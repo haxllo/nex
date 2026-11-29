@@ -2833,12 +2833,14 @@ fn handle_ipc(
             // chip must not turn into a read of something else.
             let path = std::path::PathBuf::from(&p.path);
             let generation = CHAT_FOLDER_GENERATION.fetch_add(1, Ordering::SeqCst);
-            if !path.is_absolute() || !path.is_dir() {
+            // Stat once: this runs on the thread that also pumps the keyboard
+            // hook, and on a network path each is_dir() is a round trip.
+            let absolute = path.is_absolute();
+            let listed = absolute && path.is_dir();
+            if !listed {
                 crate::runtime::log_info(&format!(
                     "[nex][scope] rejected path={:?} absolute={} dir={}",
-                    path,
-                    path.is_absolute(),
-                    path.is_dir()
+                    path, absolute, listed
                 ));
                 try_send_ui(
                     proxy,
@@ -2855,14 +2857,15 @@ fn handle_ipc(
             }
         }
         OverlayMessage::ChatAttachPaths(p) => {
+            // Only the cheap syntactic check happens here. Whether each file
+            // still exists is answered by read_chat_files on its own thread,
+            // which reports "Nex couldn't read <name>." for one that vanished;
+            // stat-ing every path on the IPC thread made a network pick wait.
             let paths: Vec<std::path::PathBuf> = p
                 .paths
                 .iter()
-                .filter(|path| {
-                    let path = std::path::PathBuf::from(path);
-                    path.is_absolute() && path.is_file()
-                })
                 .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
                 .collect();
             if paths.is_empty() {
                 return;

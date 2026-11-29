@@ -402,7 +402,6 @@ pub(crate) fn run_windows_runtime(
     // Bundle the runtime's mutable state into a struct that the
     // worker thread owns. The worker thread runs the message pump
     // loop and calls `on_event` for every event from the channel.
-    let voice = start_voice(&runtime_config);
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),
@@ -428,7 +427,11 @@ pub(crate) fn run_windows_runtime(
         search_session: OverlaySearchSession::default(),
         progress_window_gate: crate::indexing_progress::ProgressWindowGate::default(),
         config_generation: 0,
-        voice,
+        // A session is opened the first time the panel appears, not at boot:
+        // at boot nothing can be talking to it, and an empty session is a
+        // metered stream held open for nothing.
+        voice: None,
+        voice_hidden_since: None,
         hotkey_issue_status,
         event_rx,
         is_running,
@@ -690,8 +693,14 @@ struct RuntimeWorker {
     progress_window_gate: crate::indexing_progress::ProgressWindowGate,
     hotkey_issue_status: Option<String>,
     /// The voice layer, when it is switched on. Absent means off, which is the
-    /// default: an open Live session is metered.
+    /// default: an open Live session is metered. It is also absent after the
+    /// session has died or been closed, and the next panel show starts a new one
+    /// - a handle that outlives its thread is a microphone that silently does
+    /// nothing.
     voice: Option<crate::voice::runtime::VoiceHandle>,
+    /// When the panel went away, so an unused session can be closed without
+    /// closing one that is still being talked to.
+    voice_hidden_since: Option<std::time::Instant>,
     event_rx: crossbeam_channel::Receiver<OverlayEvent>,
     is_running: Arc<AtomicBool>,
     tray_gm_tx: crossbeam_channel::Sender<bool>,
@@ -765,9 +774,16 @@ impl RuntimeWorker {
     /// Open the microphone when the panel appears, if that is what the user
     /// asked for. Off by default: an app that starts listening the moment it is
     /// opened has to be a choice.
-    fn voice_listen_on_show(&self) {
+    fn voice_listen_on_show(&mut self) {
+        self.voice_hidden_since = None;
         if !self.runtime_config.voice.listen_on_show {
             return;
+        }
+        // A session that died - the service closes an idle one after about two
+        // minutes - must be replaced here rather than leaving a handle whose
+        // thread is gone. This is what made the first live test do nothing.
+        if self.voice.is_none() {
+            self.voice = start_voice(&self.runtime_config);
         }
         if let Some(voice) = self.voice.as_ref() {
             voice.listen();
@@ -781,15 +797,31 @@ impl RuntimeWorker {
     /// played by the voice thread, so this only carries words and tool work, and
     /// 250 ms of latency on "I found 42 files" is not worth a busier loop.
     fn pump_voice(&mut self) {
+        // Close an unused session after the panel has been away for the idle
+        // limit. Dropping the handle ends its thread and its socket.
+        if let (Some(since), true) = (
+            self.voice_hidden_since,
+            self.runtime_config.voice.idle_close_secs > 0,
+        ) {
+            let limit = std::time::Duration::from_secs(self.runtime_config.voice.idle_close_secs as u64);
+            if since.elapsed() >= limit && self.voice.is_some() {
+                log_info("[nex][voice] closing an unused session");
+                self.voice = None;
+                return;
+            }
+        }
+
         let Some(voice) = self.voice.as_ref() else {
             return;
         };
 
         let mut wanted: Vec<crate::voice::protocol::FunctionCall> = Vec::new();
+        let mut died = false;
         while let Ok(event) = voice.events.try_recv() {
             match event {
                 crate::voice::runtime::VoiceEvent::State(state) => {
                     if let crate::voice::runtime::VoiceState::Failed(reason) = &state {
+                        died = true;
                         log_warn(&format!("[nex][voice] stopped: {reason}"));
                         self.overlay
                             .set_status_text("Voice stopped. Check the voice settings.");
@@ -807,6 +839,10 @@ impl RuntimeWorker {
             }
         }
 
+        if died {
+            // The next show opens a fresh session.
+            self.voice = None;
+        }
         if wanted.is_empty() {
             return;
         }
@@ -2803,6 +2839,7 @@ impl RuntimeWorker {
                 if let Some(voice) = self.voice.as_ref() {
                     voice.stop_listening();
                 }
+                self.voice_hidden_since = Some(std::time::Instant::now());
                 if self.overlay.is_chat_file_picker_active() {
                     log_info("[nex] ignored overlay dismissal while native chat file picker is active");
                     return;

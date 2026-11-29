@@ -14,6 +14,8 @@
 //! * [`session`] - the blocking WebSocket session: setup, duplex audio, tool calls.
 //! * [`audio`] - capture at 16 kHz and playback at 24 kHz, resampled to whatever
 //!   the device actually runs at, with barge-in that empties the speaker queue.
+//! * [`runtime`] - the one thread that owns a session: when to connect, when to
+//!   listen, when the session has gone quiet long enough to close.
 //! * `session` - the WebSocket session: setup, duplex audio, tool calls.
 //! * `audio` - capture and playback, and the barge-in flag between them.
 //!
@@ -21,6 +23,7 @@
 
 pub(crate) mod audio;
 pub(crate) mod protocol;
+pub(crate) mod runtime;
 pub(crate) mod session;
 pub(crate) mod tools;
 

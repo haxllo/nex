@@ -1,0 +1,322 @@
+//! Owns one voice session: microphone in, session, speaker out, tool calls out.
+//!
+//! Everything lives on one control thread, so there is exactly one place that
+//! decides to connect, to listen, to stop, or to give up. The session's own
+//! socket thread is below this, and it is only ever driven from here.
+//!
+//! The thread ends in one of three ways, and each is a decision this file makes:
+//! the user turned voice off, the session closed and did not recover, or nothing
+//! was said for `idle_close_secs` - that last one is not politeness, it is the
+//! difference between a metered stream and a free app.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender};
+use serde_json::Value;
+
+use super::audio::{self, Capture, Playback};
+use super::protocol::FunctionCall;
+use super::session::{Command, Event, Session};
+use crate::config::VoiceConfig;
+
+/// What the panel shows about the voice layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VoiceState {
+    Off,
+    Connecting,
+    Listening,
+    /// The model is speaking; the microphone is still open so it can be cut off.
+    Speaking,
+    /// It stopped and said why.
+    Failed(String),
+}
+
+/// What the rest of the app hears from the voice layer.
+#[derive(Debug, Clone)]
+pub(crate) enum VoiceEvent {
+    State(VoiceState),
+    /// A line the user said, transcribed.
+    Heard(String),
+    /// A line the model said, for the panel transcript.
+    Said(String),
+    /// Tools the model wants run. The caller runs them somewhere with access to
+    /// config, plugins and the overlay, then answers with
+    /// [`VoiceHandle::tool_results`].
+    ToolCalls(Vec<FunctionCall>),
+}
+
+/// Instructions to the running voice layer.
+#[derive(Debug)]
+pub(crate) enum VoiceCommand {
+    /// Open the microphone for one turn (push-to-talk pressed).
+    Listen,
+    /// Close it (released).
+    StopListening,
+    Text(String),
+    ToolResults(Vec<(String, String, Value)>),
+    Shutdown,
+}
+
+/// The handle a caller holds. Dropping it shuts the layer down.
+pub(crate) struct VoiceHandle {
+    pub(crate) commands: Sender<VoiceCommand>,
+    pub(crate) events: Receiver<VoiceEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl VoiceHandle {
+    pub(crate) fn listen(&self) {
+        let _ = self.commands.send(VoiceCommand::Listen);
+    }
+    pub(crate) fn stop_listening(&self) {
+        let _ = self.commands.send(VoiceCommand::StopListening);
+    }
+    pub(crate) fn say(&self, text: impl Into<String>) {
+        let _ = self.commands.send(VoiceCommand::Text(text.into()));
+    }
+    pub(crate) fn tool_results(&self, results: Vec<(String, String, Value)>) {
+        let _ = self.commands.send(VoiceCommand::ToolResults(results));
+    }
+}
+
+impl Drop for VoiceHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(VoiceCommand::Shutdown);
+    }
+}
+
+/// Decide whether a session has been idle long enough to close.
+///
+/// Split out so the rule is testable without a clock or a socket: an idle limit
+/// of zero disables the check, and speaking counts as activity.
+pub(crate) fn idle_expired(idle_for: Duration, limit_secs: u32, speaking: bool) -> bool {
+    if limit_secs == 0 || speaking {
+        return false;
+    }
+    idle_for >= Duration::from_secs(limit_secs as u64)
+}
+
+/// Start the voice layer. Returns `None` when it is not configured, so a caller
+/// can say "off" rather than carry a dead handle.
+pub(crate) fn spawn(
+    config: VoiceConfig,
+    system_instruction: &str,
+) -> Result<VoiceHandle, String> {
+    let key = resolve_key(&config);
+    if key.is_empty() {
+        return Err("voice is enabled but no API key is set (voice.api_key or NEX_VOICE_API_KEY)".to_string());
+    }
+    let tools = super::tools::declarations();
+
+    let (command_tx, command_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_config = config.clone();
+    let thread_system = system_instruction.to_string();
+
+    std::thread::Builder::new()
+        .name("nex-voice-runtime".into())
+        .spawn(move || run(thread_config, thread_system, key, tools, command_rx, event_tx, thread_stop))
+        .map_err(|error| format!("could not start the voice thread: {error}"))?;
+
+    Ok(VoiceHandle {
+        commands: command_tx,
+        events: event_rx,
+        stop,
+    })
+}
+
+/// The key: the config first, then the environment, because a key in an env var
+/// is how a developer runs this without writing a secret to disk.
+pub(crate) fn resolve_key(config: &VoiceConfig) -> String {
+    let from_config = config.api_key.trim();
+    if !from_config.is_empty() {
+        return from_config.to_string();
+    }
+    std::env::var("NEX_VOICE_API_KEY")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    config: VoiceConfig,
+    system_instruction: String,
+    key: String,
+    tools: Vec<Value>,
+    commands: Receiver<VoiceCommand>,
+    events: Sender<VoiceEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let report = |state: VoiceState| {
+        let _ = events.send(VoiceEvent::State(state));
+    };
+    report(VoiceState::Connecting);
+
+    let playback = match Playback::start(&config.output_device) {
+        Ok(playback) => playback,
+        Err(error) => {
+            report(VoiceState::Failed(error));
+            return;
+        }
+    };
+    let session = match Session::connect(
+        &key,
+        &config.model,
+        &config.voice,
+        &system_instruction,
+        tools,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            report(VoiceState::Failed(error));
+            return;
+        }
+    };
+
+    // The microphone opens on demand: an always-open mic in a launcher is both a
+    // privacy problem and a token burn.
+    let mut capture: Option<(Capture, Receiver<Vec<u8>>)> = None;
+    let mut listening = false;
+    let mut last_activity = Instant::now();
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // Outgoing instructions.
+        match commands.recv_timeout(Duration::from_millis(30)) {
+            Ok(VoiceCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return;
+            }
+            Ok(VoiceCommand::Listen) => {
+                if !listening {
+                    let (tx, rx) = crossbeam_channel::unbounded();
+                    match audio::start_capture(&config.input_device, tx) {
+                        Ok(open) => {
+                            capture = Some((open, rx));
+                            listening = true;
+                            last_activity = Instant::now();
+                            report(VoiceState::Listening);
+                        }
+                        Err(error) => report(VoiceState::Failed(error)),
+                    }
+                }
+            }
+            Ok(VoiceCommand::StopListening) => {
+                capture = None;
+                listening = false;
+                report(VoiceState::Listening);
+            }
+            Ok(VoiceCommand::Text(text)) => {
+                let _ = session.commands.send(Command::Text(text));
+                last_activity = Instant::now();
+            }
+            Ok(VoiceCommand::ToolResults(results)) => {
+                let _ = session.commands.send(Command::ToolResults(results));
+                last_activity = Instant::now();
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+
+        // Microphone chunks.
+        if let Some((_, rx)) = capture.as_ref() {
+            while let Ok(chunk) = rx.try_recv() {
+                let _ = session.commands.send(Command::Audio(chunk));
+                last_activity = Instant::now();
+            }
+        }
+
+        // What the session said.
+        let mut closed = None;
+        while let Ok(event) = session.events.try_recv() {
+            last_activity = Instant::now();
+            match event {
+                Event::Ready => report(VoiceState::Listening),
+                Event::Audio(pcm) => {
+                    playback.push_pcm16(&pcm);
+                    if listening {
+                        report(VoiceState::Speaking);
+                    }
+                }
+                Event::Said(text) => {
+                    let _ = events.send(VoiceEvent::Said(text));
+                }
+                Event::Heard(text) => {
+                    let _ = events.send(VoiceEvent::Heard(text));
+                }
+                Event::Interrupted => {
+                    // The user spoke over the model: drop what is queued.
+                    playback.interrupt();
+                    report(VoiceState::Listening);
+                }
+                Event::ToolCalls(calls) => {
+                    let _ = events.send(VoiceEvent::ToolCalls(calls));
+                }
+                Event::Closed(reason) => closed = Some(reason),
+            }
+        }
+        if let Some(reason) = closed {
+            report(VoiceState::Failed(reason));
+            return;
+        }
+
+        if idle_expired(last_activity.elapsed(), config.idle_close_secs, playback.is_speaking()) {
+            report(VoiceState::Off);
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_session_closes_after_the_limit() {
+        assert!(idle_expired(Duration::from_secs(121), 120, false));
+        assert!(!idle_expired(Duration::from_secs(119), 120, false));
+    }
+
+    #[test]
+    fn talking_keeps_the_session_open() {
+        assert!(!idle_expired(Duration::from_secs(600), 120, true));
+    }
+
+    #[test]
+    fn a_zero_limit_disables_the_check() {
+        assert!(!idle_expired(Duration::from_secs(10_000), 0, false));
+    }
+
+    #[test]
+    fn the_config_key_wins_and_the_env_var_is_the_fallback() {
+        let mut config = VoiceConfig::default();
+        config.api_key = " from-config ".to_string();
+        assert_eq!(resolve_key(&config), "from-config");
+
+        config.api_key.clear();
+        // SAFETY: single-threaded test process section; the variable is read,
+        // never used to observe another test's state.
+        unsafe { std::env::set_var("NEX_VOICE_API_KEY", " from-env ") };
+        assert_eq!(resolve_key(&config), "from-env");
+        unsafe { std::env::remove_var("NEX_VOICE_API_KEY") };
+        assert_eq!(resolve_key(&config), "");
+    }
+
+    #[test]
+    fn no_key_means_no_thread() {
+        let mut config = VoiceConfig::default();
+        config.enabled = true;
+        config.api_key.clear();
+        // SAFETY: as above; this test owns the variable for its duration.
+        unsafe { std::env::remove_var("NEX_VOICE_API_KEY") };
+        let error = spawn(config, "").err().expect("voice without a key must not start");
+        assert!(error.contains("API key"));
+    }
+}

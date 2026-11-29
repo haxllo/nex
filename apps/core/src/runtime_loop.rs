@@ -946,6 +946,7 @@ impl RuntimeWorker {
             Plan::Logs { lines, filter } => {
                 reply(crate::voice::dispatch::read_logs(lines, filter.as_deref()))
             }
+            Plan::Search { query, limit } => reply(self.run_voice_search(&query, limit)),
             Plan::Action { id, confirm } => {
                 if confirm {
                     // The user presses the button; the model cannot confirm its
@@ -1052,6 +1053,38 @@ impl RuntimeWorker {
                 ))
             }
         }
+    }
+
+    /// Search the same index the panel searches.
+    ///
+    /// The filesystem tools find files by walking paths; this finds what the
+    /// launcher finds - installed applications, indexed folders, and the app's
+    /// own actions - because that is what the person sees when they type. The
+    /// answer is text with paths, so the model can follow up with open_path.
+    fn run_voice_search(&mut self, query: &str, limit: usize) -> String {
+        let items = {
+            let guard = self.service.read().unwrap_or_else(|error| error.into_inner());
+            match guard.search(query, limit) {
+                Ok(items) => items,
+                Err(error) => return format!("the index could not be searched: {error}"),
+            }
+        };
+        if items.is_empty() {
+            return format!("Nothing in the index matches {query:?}.");
+        }
+        let mut out = String::from("Top matches from the index:
+");
+        for (index, item) in items.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. {} ({}) - {}
+",
+                index + 1,
+                item.title,
+                item.kind,
+                if item.path.is_empty() { item.subtitle.as_str() } else { item.path.as_str() }
+            ));
+        }
+        out
     }
 
     /// Run one of the panel's own rows through the same path a click takes.

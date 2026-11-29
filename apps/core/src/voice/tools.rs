@@ -26,11 +26,14 @@ pub(crate) enum Route {
     BuiltinAction(&'static str),
     /// The tail of `nex.log`, for "what went wrong?".
     ReadLogs,
+    /// The panel's own index: apps, files, folders and actions.
+    Search,
 }
 
 /// Tools bundled here rather than in `chat_tools`, because only voice needs them.
 pub(crate) const READ_LOGS: &str = "read_logs";
 pub(crate) const RUN_NEX_ACTION: &str = "run_nex_action";
+pub(crate) const NEX_SEARCH: &str = "nex_search";
 
 /// The declarations sent in the session setup message.
 ///
@@ -81,6 +84,19 @@ pub(crate) fn declarations() -> Vec<Value> {
             }
         }));
     }
+
+    out.push(json!({
+        "name": NEX_SEARCH,
+        "description": "Search this PC the way the panel does: applications, files, folders                        and Nex's own actions, ranked by what the person actually uses. Use this                        for 'find X' and 'open X' when you do not know the path - it is the same                        index the launcher searches, so it finds installed apps that the                        filesystem does not. Each result carries its path, which you can then                        pass to open_path.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "What to look for, in the person's words."},
+                "limit": {"type": "INTEGER", "description": "How many results, 1 to 12. Defaults to 5."}
+            },
+            "required": ["query"]
+        }
+    }));
 
     out.push(json!({
         "name": READ_LOGS,
@@ -171,6 +187,9 @@ pub(crate) fn route(name: &str) -> Option<Route> {
     }
     if name == RUN_NEX_ACTION {
         return Some(Route::BuiltinAction("")); // the action id arrives in the arguments
+    }
+    if name == NEX_SEARCH {
+        return Some(Route::Search);
     }
     crate::chat_tools::all_tool_names()
         .iter()

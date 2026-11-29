@@ -32,6 +32,8 @@ pub(crate) enum Plan {
     },
     /// The tail of the log.
     Logs { lines: usize, filter: Option<String> },
+    /// A search over the panel's index.
+    Search { query: String, limit: usize },
     /// Not ours, or not usable. The text is what the model is told.
     Refused(String),
 }
@@ -44,6 +46,27 @@ pub(crate) fn plan(call: &FunctionCall) -> Plan {
             "there is no tool called {}; Nex cannot do that",
             call.name
         )),
+        Some(super::tools::Route::Search) => {
+            let query = call
+                .args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if query.is_empty() {
+                return Plan::Refused("a search needs something to look for".to_string());
+            }
+            Plan::Search {
+                query,
+                limit: call
+                    .args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 12) as usize,
+            }
+        }
         Some(super::tools::Route::ReadLogs) => Plan::Logs {
             lines: call
                 .args
@@ -224,5 +247,50 @@ mod tests {
         // Whether or not this machine has a log, the answer is a sentence.
         let text = read_logs(5, None);
         assert!(!text.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_search_carries_the_query_and_a_bounded_limit() {
+        let call = FunctionCall {
+            id: "s1".into(),
+            name: crate::voice::tools::NEX_SEARCH.into(),
+            args: json!({"query": "  tax return  ", "limit": 99}),
+        };
+        match plan(&call) {
+            Plan::Search { query, limit } => {
+                assert_eq!(query, "tax return", "the query is trimmed");
+                assert_eq!(limit, 12, "an oversized limit is capped");
+            }
+            other => panic!("expected a search, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_search_with_nothing_to_look_for_is_refused() {
+        let call = FunctionCall {
+            id: "s2".into(),
+            name: crate::voice::tools::NEX_SEARCH.into(),
+            args: json!({"query": "   "}),
+        };
+        assert!(matches!(plan(&call), Plan::Refused(_)));
+    }
+
+    #[test]
+    fn the_default_limit_is_small_enough_to_speak() {
+        let call = FunctionCall {
+            id: "s3".into(),
+            name: crate::voice::tools::NEX_SEARCH.into(),
+            args: json!({"query": "discord"}),
+        };
+        match plan(&call) {
+            Plan::Search { limit, .. } => assert_eq!(limit, 5),
+            other => panic!("expected a search, got {other:?}"),
+        }
     }
 }

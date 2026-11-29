@@ -21,6 +21,9 @@ use super::protocol::FunctionCall;
 use super::session::{Command, Event, Session};
 use crate::config::VoiceConfig;
 
+/// How many times a closed session is reopened before the layer gives up.
+const MAX_RECONNECTS: u32 = 3;
+
 /// Below this RMS, a chunk heard while the model is speaking is the room or our
 /// own audio coming back - not someone interrupting.
 const ECHO_FLOOR: f32 = 0.02;
@@ -188,12 +191,12 @@ fn run(
             return;
         }
     };
-    let session = match Session::connect(
+    let mut session = match Session::connect(
         &key,
         &config.model,
         &config.voice,
         &system_instruction,
-        tools,
+        tools.clone(),
     ) {
         Ok(session) => session,
         Err(error) => {
@@ -225,6 +228,7 @@ fn run(
     // is sent to the first audio back. "It feels slow" is not a number, and this
     // is.
     let mut turn_started: Option<Instant> = None;
+    let mut attempts: u32 = 0;
     let mut last_audio_sent = Instant::now();
 
     loop {
@@ -336,6 +340,29 @@ fn run(
             }
         }
         if let Some(reason) = closed {
+            // A Live session is finite by design - the connection is capped at
+            // roughly ten minutes and the server says goAway before it ends. If
+            // every one of those ended the voice layer, voice would go dead
+            // during a long conversation with no way back but a restart.
+            attempts += 1;
+            if attempts <= MAX_RECONNECTS {
+                crate::runtime::log_warn(&format!(
+                    "[nex][voice] session closed ({reason}); reconnecting attempt {attempts}/{MAX_RECONNECTS}"
+                ));
+                std::thread::sleep(Duration::from_millis(500 * attempts as u64));
+                match Session::connect(&key, &config.model, &config.voice, &system_instruction, tools.clone()) {
+                    Ok(fresh) => {
+                        session = fresh;
+                        report(VoiceState::Listening);
+                        last_activity = Instant::now();
+                        continue;
+                    }
+                    Err(error) => {
+                        report(VoiceState::Failed(error));
+                        return;
+                    }
+                }
+            }
             report(VoiceState::Failed(reason));
             return;
         }

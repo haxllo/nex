@@ -101,14 +101,20 @@ impl Session {
         let mut ready = false;
         while Instant::now() < deadline {
             match socket.read() {
-                Ok(Message::Text(text)) => match protocol::parse_server_message(&text) {
-                    Ok(ServerEvent::SetupComplete) => {
-                        ready = true;
-                        break;
+                Ok(message) if frame_text(message.clone()).is_some() => {
+                    let text = frame_text(message).unwrap_or_default();
+                    if let Some(error) = frame_error(&text) {
+                        return Err(format!("the voice service refused the session: {error}"));
                     }
-                    Ok(event) => queued.push(event),
-                    Err(_) => continue,
-                },
+                    match protocol::parse_server_message(&text) {
+                        Ok(ServerEvent::SetupComplete) => {
+                            ready = true;
+                            break;
+                        }
+                        Ok(event) => queued.push(event),
+                        Err(_) => continue,
+                    }
+                }
                 Ok(Message::Close(frame)) => {
                     return Err(format!(
                         "the voice service closed the connection during setup: {}",
@@ -206,7 +212,13 @@ fn run(
         }
 
         match socket.read() {
-            Ok(Message::Text(text)) => match protocol::parse_server_message(&text) {
+            Ok(message) if frame_text(message.clone()).is_some() => {
+                let text = frame_text(message).unwrap_or_default();
+                if let Some(error) = frame_error(&text) {
+                    closed = format!("the voice service reported: {error}");
+                    break;
+                }
+                match protocol::parse_server_message(&text) {
                 Ok(ServerEvent::SetupComplete) => {}
                 Ok(ServerEvent::GoAway) => {
                     closed = "the voice service asked for a reconnect".to_string();
@@ -222,7 +234,8 @@ fn run(
                     }
                 }
                 Err(_) => {}
-            },
+                }
+            }
             Ok(Message::Close(frame)) => {
                 closed = format!(
                     "the voice service closed the session: {}",
@@ -302,6 +315,36 @@ fn translate_all(event: ServerEvent) -> Vec<Event> {
     }
 }
 
+/// The text of one frame, whichever kind it arrived as.
+///
+/// The Live API answers in binary frames on some models and text on others, and
+/// a client that only reads one kind sits in its handshake timeout with nothing
+/// to show for it.
+fn frame_text(message: Message) -> Option<String> {
+    match message {
+        Message::Text(text) => Some(text.to_string()),
+        Message::Binary(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+        _ => None,
+    }
+}
+
+/// The message the API put in an error frame, if this is one.
+///
+/// A failure that is parsed as "some unknown event" becomes a silent timeout,
+/// which is exactly what this client did before this function existed.
+fn frame_error(text: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let error = root.get("error")?;
+    let status = error.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    Some(match (status.is_empty(), message.is_empty()) {
+        (false, false) => format!("{status}: {message}"),
+        (false, true) => status.to_string(),
+        (true, false) => message.to_string(),
+        (true, true) => "the voice service rejected the session".to_string(),
+    })
+}
+
 /// A short read timeout is what lets one thread both send and receive: each read
 /// gives up quickly, the loop drains queued microphone audio, then reads again.
 fn set_read_timeout(socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>, timeout: Duration) {
@@ -319,6 +362,29 @@ fn set_read_timeout(socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_frame_is_read_instead_of_becoming_a_silent_timeout() {
+        let frame = r#"{"error":{"code":400,"message":"model not found","status":"INVALID_ARGUMENT"}}"#;
+        let text = frame_error(frame).expect("an error frame is recognised");
+        assert!(text.contains("INVALID_ARGUMENT"));
+        assert!(text.contains("model not found"));
+        assert!(frame_error(r#"{"setupComplete":{}}"#).is_none());
+        assert!(frame_error("not json").is_none());
+    }
+
+    #[test]
+    fn binary_and_text_frames_are_both_read() {
+        assert_eq!(
+            frame_text(Message::Text(r#"{"a":1}"#.into())),
+            Some(r#"{"a":1}"#.to_string())
+        );
+        assert_eq!(
+            frame_text(Message::Binary(b"{\"a\":1}".to_vec().into())),
+            Some(r#"{"a":1}"#.to_string())
+        );
+        assert_eq!(frame_text(Message::Ping(Vec::new().into())), None);
+    }
 
     #[test]
     fn a_missing_key_is_refused_before_any_network_call() {

@@ -238,7 +238,12 @@ fn run(
         while let Ok(event) = session.events.try_recv() {
             last_activity = Instant::now();
             match event {
-                Event::Ready => report(VoiceState::Listening),
+                Event::Ready => {
+                    // Worth a line: it is the only positive proof that the
+                    // handshake completed and audio may flow.
+                    crate::runtime::log_info("[nex][voice] session ready");
+                    report(VoiceState::Listening);
+                }
                 Event::Audio(pcm) => {
                     playback.push_pcm16(&pcm);
                     if listening {

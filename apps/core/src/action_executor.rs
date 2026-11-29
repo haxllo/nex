@@ -59,6 +59,12 @@ impl std::error::Error for LaunchError {}
 #[cfg(test)]
 static TEST_LAUNCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(test)]
+thread_local! {
+    /// Counts real (unmemoised) resolutions so a test can prove the memo works.
+    static RESOLVER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Records a launch instead of performing one, under test.
 #[cfg(test)]
 fn record_test_launch(target: &str) -> bool {
@@ -334,8 +340,59 @@ pub fn open_file_location(target: &str) -> Result<(), LaunchError> {
 /// 3. A bare app alias (AUMID): UWP packages ("…!App") have no file and
 ///    return None; desktop-program AUMIDs resolve through the uninstall
 ///    registry map ("Brave" → brave.exe, Squirrel "Discord…" → install dir).
+/// Resolves a `shell:AppsFolder\...` row target to a real filesystem path.
+///
+/// Memoised: the overlay builds its JSON on the tao event-loop thread, which
+/// also pumps the low-level keyboard hook, and it calls this once per row on
+/// every push. Shape 3 clones the whole uninstall entry list per call and
+/// stats candidate paths up to three times, so an unmemoised row cost was paid
+/// again on every keystroke. Results - including misses - are kept briefly so
+/// an app that gets installed or updated is picked up without a restart.
 #[cfg(target_os = "windows")]
 pub fn resolve_shell_appsfolder_path(value: &str) -> Option<String> {
+    let key = value.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let memo = RESOLVED_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut map = memo.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((resolved, at)) = map.get(key) {
+            if now.duration_since(*at) < RESOLVED_PATH_TTL {
+                return resolved.clone();
+            }
+            map.remove(key);
+        }
+    }
+    let resolved = resolve_shell_appsfolder_path_uncached(key);
+    {
+        let mut map = memo.lock().unwrap_or_else(|error| error.into_inner());
+        if map.len() >= RESOLVED_PATH_LIMIT {
+            map.clear();
+        }
+        map.insert(key.to_string(), (resolved.clone(), now));
+    }
+    resolved
+}
+
+/// How long a resolution is trusted. Long enough to cover a session's worth of
+/// pushes, short enough that reinstalling a program fixes its path.
+#[cfg(target_os = "windows")]
+const RESOLVED_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(target_os = "windows")]
+const RESOLVED_PATH_LIMIT: usize = 512;
+
+#[cfg(target_os = "windows")]
+static RESOLVED_PATHS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (Option<String>, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn resolve_shell_appsfolder_path_uncached(value: &str) -> Option<String> {
+    #[cfg(test)]
+    RESOLVER_CALLS.with(|calls| calls.set(calls.get() + 1));
     const TOKEN: &str = "shell:appsfolder\\";
     let trimmed = value.trim();
     if !trimmed.to_ascii_lowercase().starts_with(TOKEN) {
@@ -565,6 +622,19 @@ mod shell_resolver_probe {
             "expected Gone, got {error:?}"
         );
         assert_eq!(error.to_string(), "Gone is no longer installed");
+    }
+
+    /// The overlay resolves every row's target on every push from the UI
+    /// thread - the same thread that pumps the keyboard hook. Twenty pushes for
+    /// one row must cost one resolution, not twenty.
+    #[test]
+    fn repeated_pushes_resolve_a_row_target_once() {
+        let unique = r"shell:AppsFolder\C:\NexNoSuchDirectory\MemoProbe.exe";
+        for _ in 0..20 {
+            assert_eq!(super::resolve_shell_appsfolder_path(unique), None);
+        }
+        let calls = super::RESOLVER_CALLS.with(|calls| calls.get());
+        assert!(calls <= 1, "expected the memo to answer, but the resolver ran {calls} times");
     }
 
     #[test]

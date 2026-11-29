@@ -247,6 +247,7 @@ pub(crate) fn run_windows_runtime(
         event_tx.clone(),
         runtime_config.config_path.to_string_lossy().as_ref(),
         runtime_config.game_mode_enabled,
+        runtime_config.voice.enabled,
     )
     .map_err(|e| RuntimeError::Overlay(format!("tray icon: {e}")))?;
     log_info("[nex] system tray icon created");
@@ -255,6 +256,7 @@ pub(crate) fn run_windows_runtime(
     // from the worker thread. A dedicated updater thread owns the
     // tray_icon and applies state changes.
     let (tray_gm_tx, tray_gm_rx) = crossbeam_channel::unbounded::<bool>();
+    let (tray_voice_tx, tray_voice_rx) = crossbeam_channel::unbounded::<bool>();
     let _tray_updater = std::thread::Builder::new()
         .name("nex-tray-updater".into())
         .spawn(move || {
@@ -263,6 +265,12 @@ pub(crate) fn run_windows_runtime(
                     recv(tray_gm_rx) -> msg => {
                         match msg {
                             Ok(enabled) => tray_icon.set_game_mode(enabled),
+                            Err(_) => break,
+                        }
+                    }
+                    recv(tray_voice_rx) -> msg => {
+                        match msg {
+                            Ok(enabled) => tray_icon.set_voice_enabled(enabled),
                             Err(_) => break,
                         }
                     }
@@ -440,6 +448,7 @@ pub(crate) fn run_windows_runtime(
         event_rx,
         is_running,
         tray_gm_tx,
+        tray_voice_tx,
         hotkey_listener: hotkey_listener.clone(),
         event_tx: event_tx.clone(),
         hotkey_check_counter: 0,
@@ -717,6 +726,8 @@ struct RuntimeWorker {
     event_rx: crossbeam_channel::Receiver<OverlayEvent>,
     is_running: Arc<AtomicBool>,
     tray_gm_tx: crossbeam_channel::Sender<bool>,
+    /// The tray's Voice tick, updated from the worker thread.
+    tray_voice_tx: crossbeam_channel::Sender<bool>,
     hotkey_listener: Arc<Mutex<Option<HotkeyListener>>>,
     event_tx: crossbeam_channel::Sender<OverlayEvent>,
     hotkey_check_counter: u32,
@@ -864,7 +875,23 @@ impl RuntimeWorker {
         while let Ok(event) = voice.events.try_recv() {
             match event {
                 crate::voice::runtime::VoiceEvent::State(state) => {
+                    // A visible indicator, because a microphone with no feedback
+                    // is indistinguishable from one that is not listening. Any
+                    // other status line is left alone.
+                    match &state {
+                        crate::voice::runtime::VoiceState::Listening => {
+                            self.overlay.set_status_text("Listening");
+                        }
+                        crate::voice::runtime::VoiceState::Speaking => {
+                            self.overlay.set_status_text("Speaking");
+                        }
+                        crate::voice::runtime::VoiceState::Off => {
+                            self.clear_voice_status();
+                        }
+                        _ => {}
+                    }
                     if let crate::voice::runtime::VoiceState::Failed(reason) = &state {
+                        self.clear_voice_status();
                         died = true;
                         log_warn(&format!("[nex][voice] stopped: {reason}"));
                         self.overlay
@@ -1053,6 +1080,17 @@ impl RuntimeWorker {
                 ))
             }
         }
+    }
+
+    /// Clear the status line only when it is ours.
+    ///
+    /// The status line also carries search and indexing messages, and blanking
+    /// it blindly would erase someone else's.
+    fn clear_voice_status(&self) {
+        // Only while it still shows ours: a transient hint never wipes a newer,
+        // unrelated status.
+        self.overlay.clear_status_text_if("Listening");
+        self.overlay.clear_status_text_if("Speaking");
     }
 
     /// Search the same index the panel searches.
@@ -2574,6 +2612,24 @@ impl RuntimeWorker {
                 self.search_worker.clear_session();
                 while self.search_worker.try_recv().is_some() {}
                 self.overlay.quit_if_running();
+            }
+            OverlayEvent::TrayToggleVoice => {
+                let mut config = self.runtime_config.clone();
+                config.voice.enabled = !config.voice.enabled;
+                if let Err(error) = crate::settings_snapshot::save(&config) {
+                    log_warn(&format!("[nex][voice] could not save the voice setting: {error}"));
+                }
+                log_info(&format!(
+                    "[nex][voice] turned {} from the tray",
+                    if config.voice.enabled { "on" } else { "off" }
+                ));
+                self.runtime_config = config.clone();
+                if !config.voice.enabled {
+                    // Off means off now, not at the next restart.
+                    self.voice = None;
+                    self.voice_last_visible = false;
+                }
+                let _ = self.tray_voice_tx.send(config.voice.enabled);
             }
             OverlayEvent::TrayToggleGameMode => {
                 toggle_game_mode_from_tray(&self.overlay, &mut self.runtime_config);

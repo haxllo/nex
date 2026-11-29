@@ -537,6 +537,7 @@ impl NativeOverlayShell {
         self.with_state(|s| s.game_mode_enabled = enabled);
     }
 
+
     pub fn set_grid_view(&self, enabled: bool) {
         self.with_state(|s| s.grid_view = enabled);
         self.post(UiCommand::Apply);

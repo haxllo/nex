@@ -33,6 +33,7 @@ const TRAY_MENU_SHUTDOWN: u32 = 41008;
 const TRAY_MENU_RESTART: u32 = 41009;
 const TRAY_MENU_SIGN_OUT: u32 = 41010;
 const TRAY_MENU_SETTINGS: u32 = 41011;
+const TRAY_MENU_VOICE: u32 = 41012;
 fn to_wide(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = s.encode_utf16().collect();
     wide.push(0);
@@ -67,6 +68,9 @@ struct TrayState {
     event_tx: Sender<OverlayEvent>,
     config_path: String,
     game_mode_enabled: bool,
+    /// Whether voice is on, so the menu item can show a tick rather than asking
+    /// the user to remember which state they left it in.
+    voice_enabled: bool,
     hotkey_issue_active: bool,
 }
 
@@ -86,6 +90,7 @@ impl TrayIcon {
         event_tx: Sender<OverlayEvent>,
         config_path: &str,
         game_mode_enabled: bool,
+        voice_enabled: bool,
     ) -> Result<Self, String> {
         let state = Arc::new(Mutex::new(TrayState {
             event_tx,
@@ -95,6 +100,7 @@ impl TrayIcon {
             // so the user had no way to tell the mode was active until they
             // toggled it twice.
             game_mode_enabled,
+            voice_enabled,
             hotkey_issue_active: false,
         }));
 
@@ -182,6 +188,11 @@ impl TrayIcon {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.game_mode_enabled = enabled;
         self.update_tray_tooltip(&guard);
+    }
+
+    pub(crate) fn set_voice_enabled(&self, enabled: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.voice_enabled = enabled;
     }
 
     pub(crate) fn set_hotkey_issue(&self, active: bool) {
@@ -294,6 +305,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     event_tx: guard.event_tx.clone(),
                     config_path: guard.config_path.clone(),
                     game_mode_enabled: guard.game_mode_enabled,
+                    voice_enabled: guard.voice_enabled,
                 }
             };
             show_context_menu(hwnd, &snapshot);
@@ -314,6 +326,7 @@ struct MenuSnapshot {
     event_tx: Sender<OverlayEvent>,
     config_path: String,
     game_mode_enabled: bool,
+    voice_enabled: bool,
 }
 
 fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
@@ -328,6 +341,11 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
     // Spell the state out rather than relying on the tick alone: a checkmark
     // is easy to miss, and game mode silently suppressing the hotkey is
     // exactly the kind of thing a user needs to be able to see at a glance.
+    let voice_text = to_wide(if s.voice_enabled {
+        "Voice on (click to turn off)"
+    } else {
+        "Voice off (click to turn on)"
+    });
     let game_mode_text = to_wide(if s.game_mode_enabled {
         "Game Mode: On"
     } else {
@@ -368,6 +386,17 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
                 },
             TRAY_MENU_GAME_MODE as usize,
             game_mode_text.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if s.voice_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            TRAY_MENU_VOICE as usize,
+            voice_text.as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, TRAY_MENU_LOCK as usize, lock_text.as_ptr());
@@ -437,6 +466,9 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
         }
         TRAY_MENU_GAME_MODE => {
             let _ = s.event_tx.send(OverlayEvent::TrayToggleGameMode);
+        }
+        TRAY_MENU_VOICE => {
+            let _ = s.event_tx.send(OverlayEvent::TrayToggleVoice);
         }
         TRAY_MENU_LOCK => {
             let _ = s.event_tx.send(OverlayEvent::TrayLock);

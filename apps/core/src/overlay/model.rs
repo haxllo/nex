@@ -70,6 +70,8 @@ pub enum OverlayEvent {
     ExternalShow,
     ExternalQuit,
     TrayToggleGameMode,
+    /// Turn voice control on or off from the tray.
+    TrayToggleVoice,
     TrayCheckForUpdates,
     /// Status text result from a background updater run (shown in overlay).
     UpdateStatus(String),

@@ -433,6 +433,7 @@ pub(crate) fn run_windows_runtime(
         // metered stream held open for nothing.
         voice: None,
         voice_hidden_since: None,
+        voice_last_visible: false,
         voice_jobs,
         voice_job_tx,
         hotkey_issue_status,
@@ -708,6 +709,9 @@ struct RuntimeWorker {
     /// seconds, and a voice interface that says nothing for that long has
     /// already failed, so the answer to the model goes out immediately and the
     /// real outcome is logged when it lands.
+    /// Panel visibility as of the last heartbeat, so the microphone follows the
+    /// window rather than one of the several events that can show it.
+    voice_last_visible: bool,
     voice_jobs: crossbeam_channel::Receiver<(String, String, serde_json::Value, u128)>,
     voice_job_tx: crossbeam_channel::Sender<(String, String, serde_json::Value, u128)>,
     event_rx: crossbeam_channel::Receiver<OverlayEvent>,
@@ -806,6 +810,25 @@ impl RuntimeWorker {
     /// played by the voice thread, so this only carries words and tool work, and
     /// 250 ms of latency on "I found 42 files" is not worth a busier loop.
     fn pump_voice(&mut self) {
+        // Follow the window, not the event.
+        //
+        // The panel can be shown by the hotkey event, by the helper, by an
+        // external show, or by the WebView requesting it - and a microphone
+        // wired to one of those is a microphone that works until the day the
+        // panel arrives another way. Watching visibility covers every route.
+        let visible = self.overlay.is_visible();
+        if visible != self.voice_last_visible {
+            self.voice_last_visible = visible;
+            if visible {
+                self.voice_listen_on_show();
+            } else {
+                if let Some(voice) = self.voice.as_ref() {
+                    voice.stop_listening();
+                }
+                self.voice_hidden_since = Some(std::time::Instant::now());
+            }
+        }
+
         // Close an unused session after the panel has been away for the idle
         // limit. Dropping the handle ends its thread and its socket.
         if let (Some(since), true) = (

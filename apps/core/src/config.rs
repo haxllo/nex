@@ -1359,6 +1359,11 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str(&json_string(&cfg.voice.input_device));
     text.push_str("\noutput_device = ");
     text.push_str(&json_string(&cfg.voice.output_device));
+    text.push_str("
+# Open the microphone each time the panel appears.
+");
+    text.push_str("listen_on_show = ");
+    text.push_str(if cfg.voice.listen_on_show { "true" } else { "false" });
     text.push_str("\n# Close an idle session so an unused Nex does not hold a stream open.\n");
     text.push_str("idle_close_secs = ");
     text.push_str(&cfg.voice.idle_close_secs.to_string());
@@ -2480,5 +2485,71 @@ listen_on_show = true
         // The session refuses an empty model and an empty key rather than
         // starting something that cannot work.
         assert!(config.voice.model.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod template_completeness_tests {
+    use super::*;
+
+    /// Every voice setting must survive a rewrite.
+    ///
+    /// This is not hypothetical: `listen_on_show` was missing from the template
+    /// writer, so the first time Nex rewrote config.toml the setting vanished and
+    /// voice silently stopped listening when the panel opened. A key that exists
+    /// in the struct but not in the writer is a setting that deletes itself.
+    #[test]
+    fn every_voice_setting_is_written_into_the_template() {
+        let mut config = Config::default();
+        config.voice.enabled = true;
+        config.voice.listen_on_show = true;
+        config.voice.api_key = "probe-key".to_string();
+        config.voice.input_device = "probe-in".to_string();
+        config.voice.output_device = "probe-out".to_string();
+        config.voice.idle_close_secs = 77;
+
+        let dir = std::env::temp_dir().join(format!("nex-voice-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("config.toml");
+        write_user_template_toml(&config, &path).expect("the template is written");
+        let text = std::fs::read_to_string(&path).expect("the template is readable");
+        std::fs::remove_dir_all(&dir).ok();
+
+        for key in [
+            "enabled = true",
+            "model = ",
+            "voice = ",
+            "api_key = \"probe-key\"",
+            "input_device = \"probe-in\"",
+            "output_device = \"probe-out\"",
+            "listen_on_show = true",
+            "idle_close_secs = 77",
+        ] {
+            assert!(
+                text.contains(key),
+                "the template drops a voice setting: {key} is missing from\n{text}"
+            );
+        }
+    }
+
+    /// And the file it writes must load back to the same values.
+    #[test]
+    fn a_written_template_round_trips_the_voice_section() {
+        let mut config = Config::default();
+        config.voice.enabled = true;
+        config.voice.listen_on_show = true;
+        config.voice.idle_close_secs = 45;
+
+        let dir = std::env::temp_dir().join(format!("nex-voice-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("config.toml");
+        write_user_template_toml(&config, &path).expect("written");
+        let text = std::fs::read_to_string(&path).expect("readable");
+        std::fs::remove_dir_all(&dir).ok();
+
+        let reloaded: Config = toml::from_str(&text).expect("the template parses as config");
+        assert!(reloaded.voice.enabled);
+        assert!(reloaded.voice.listen_on_show, "the microphone setting survived the write");
+        assert_eq!(reloaded.voice.idle_close_secs, 45);
     }
 }

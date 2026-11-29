@@ -30,6 +30,26 @@ pub(crate) struct Capture {
     _stream: cpal::Stream,
 }
 
+/// What the microphone turned out to be. Logged, shown in the self-check, and
+/// the first thing to look at when nothing is heard: a device that is not the
+/// one the person is speaking into looks exactly like a broken model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaptureInfo {
+    pub device: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub format: String,
+}
+
+/// What the speaker turned out to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaybackInfo {
+    pub device: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub format: String,
+}
+
 /// Start capturing, delivering 16 kHz mono PCM16 chunks on `sink`.
 ///
 /// `device_name` is matched case-insensitively; an empty name or no match uses
@@ -37,7 +57,7 @@ pub(crate) struct Capture {
 pub(crate) fn start_capture(
     device_name: &str,
     sink: Sender<Vec<u8>>,
-) -> Result<Capture, String> {
+) -> Result<(Capture, CaptureInfo), String> {
     let device = pick_device(device_name, DeviceDirection::Input)?;
     let supported = device
         .default_input_config()
@@ -74,7 +94,20 @@ pub(crate) fn start_capture(
     stream
         .play()
         .map_err(|error| format!("could not start the microphone: {error}"))?;
-    Ok(Capture { _stream: stream })
+    let info = CaptureInfo {
+        device: device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| device_name.to_string()),
+        sample_rate,
+        channels: channels as u16,
+        format: format!("{format:?}"),
+    };
+    crate::runtime::log_info(&format!(
+        "[nex][voice] microphone open device={:?} rate={} channels={} format={}",
+        info.device, info.sample_rate, info.channels, info.format
+    ));
+    Ok((Capture { _stream: stream }, info))
 }
 
 /// Accumulate device audio into 16 kHz chunks and hand them over.
@@ -110,7 +143,7 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn start(device_name: &str) -> Result<Self, String> {
+    pub(crate) fn start(device_name: &str) -> Result<(Self, PlaybackInfo), String> {
         let device = pick_device(device_name, DeviceDirection::Output)?;
         let supported = device
             .default_output_config()
@@ -187,12 +220,28 @@ impl Playback {
         stream
             .play()
             .map_err(|error| format!("could not start the speaker: {error}"))?;
-        Ok(Self {
-            queue,
-            queued,
-            speaking,
-            _stream: stream,
-        })
+        let info = PlaybackInfo {
+            device: device
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|_| device_name.to_string()),
+            sample_rate: device_rate,
+            channels: channels as u16,
+            format: format!("{format:?}"),
+        };
+        crate::runtime::log_info(&format!(
+            "[nex][voice] speaker open device={:?} rate={} channels={} format={}",
+            info.device, info.sample_rate, info.channels, info.format
+        ));
+        Ok((
+            Self {
+                queue,
+                queued,
+                speaking,
+                _stream: stream,
+            },
+            info,
+        ))
     }
 
     /// Queue model speech. `pcm` is 24 kHz mono PCM16 as the API sends it.

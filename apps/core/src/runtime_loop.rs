@@ -2847,6 +2847,13 @@ impl RuntimeWorker {
                 self.dismiss_overlay();
             }
             OverlayEvent::OutsideClick => {
+                // Clicking away hides the panel exactly like Escape. Leaving the
+                // microphone open behind a closed window is the one thing a
+                // voice feature must never do.
+                if let Some(voice) = self.voice.as_ref() {
+                    voice.stop_listening();
+                }
+                self.voice_hidden_since = Some(std::time::Instant::now());
                 // Genuine click, never a flap: close a stale picker and
                 // hide on this event, no settle delays.
                 if self.overlay.is_chat_file_picker_active() {

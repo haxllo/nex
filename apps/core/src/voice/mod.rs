@@ -24,6 +24,7 @@
 //! Nothing in this module runs unless `voice_enabled` is set in the config.
 
 pub(crate) mod audio;
+pub(crate) mod check;
 pub(crate) mod dispatch;
 pub(crate) mod protocol;
 pub(crate) mod runtime;

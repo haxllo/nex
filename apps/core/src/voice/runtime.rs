@@ -159,7 +159,7 @@ fn run(
     report(VoiceState::Connecting);
 
     let playback = match Playback::start(&config.output_device) {
-        Ok(playback) => playback,
+        Ok((playback, _info)) => playback,
         Err(error) => {
             report(VoiceState::Failed(error));
             return;
@@ -185,6 +185,14 @@ fn run(
     let mut listening = false;
     let mut last_activity = Instant::now();
 
+    // Counters, reported once every few seconds. Without these, "it does not
+    // work" is indistinguishable from "the microphone is muted" or "the model
+    // said nothing", and the report is the difference between a guess and a
+    // diagnosis.
+    let mut mic_bytes: u64 = 0;
+    let mut model_bytes: u64 = 0;
+    let mut last_report = Instant::now();
+
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -199,8 +207,7 @@ fn run(
                 if !listening {
                     let (tx, rx) = crossbeam_channel::unbounded();
                     match audio::start_capture(&config.input_device, tx) {
-                        Ok(open) => {
-                            crate::runtime::log_info("[nex][voice] microphone open");
+                        Ok((open, _info)) => {
                             capture = Some((open, rx));
                             listening = true;
                             last_activity = Instant::now();
@@ -229,6 +236,7 @@ fn run(
         // Microphone chunks.
         if let Some((_, rx)) = capture.as_ref() {
             while let Ok(chunk) = rx.try_recv() {
+                mic_bytes += chunk.len() as u64;
                 let _ = session.commands.send(Command::Audio(chunk));
                 last_activity = Instant::now();
             }
@@ -246,6 +254,7 @@ fn run(
                     report(VoiceState::Listening);
                 }
                 Event::Audio(pcm) => {
+                    model_bytes += pcm.len() as u64;
                     playback.push_pcm16(&pcm);
                     if listening {
                         report(VoiceState::Speaking);
@@ -271,6 +280,18 @@ fn run(
         if let Some(reason) = closed {
             report(VoiceState::Failed(reason));
             return;
+        }
+
+        if last_report.elapsed() >= Duration::from_secs(5) {
+            last_report = Instant::now();
+            if listening || model_bytes > 0 {
+                crate::runtime::log_info(&format!(
+                    "[nex][voice] audio mic_sent_kb={} model_received_kb={} queued_ms={}",
+                    mic_bytes / 1024,
+                    model_bytes / 1024,
+                    playback.queued_millis()
+                ));
+            }
         }
 
         if idle_expired(last_activity.elapsed(), config.idle_close_secs, playback.is_speaking()) {

@@ -192,6 +192,12 @@ fn run(
     let mut mic_bytes: u64 = 0;
     let mut model_bytes: u64 = 0;
     let mut last_report = Instant::now();
+    // Watchdog: a capture stream can stop delivering without reporting an error
+    // (the device is taken by another app, or a Bluetooth headset reconnects).
+    // The symptom is a microphone that is open and silent forever, so the last
+    // byte count is compared every tick and the stream is reopened when it
+    // stalls.
+    let mut mic_bytes_at_last_report: u64 = 0;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -284,6 +290,24 @@ fn run(
 
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
+            // Always, even when silent: this line is the proof that the loop is
+            // alive at all, which "no reply" cannot distinguish from a dead thread.
+            crate::runtime::log_info(&format!(
+                "[nex][voice] loop alive listening={listening} mic_kb={} model_kb={}",
+                mic_bytes / 1024,
+                model_bytes / 1024
+            ));
+            if listening && mic_bytes == mic_bytes_at_last_report {
+                crate::runtime::log_warn(
+                    "[nex][voice] microphone stalled; reopening the capture stream",
+                );
+                let (tx, rx) = crossbeam_channel::unbounded();
+                match audio::start_capture(&config.input_device, tx) {
+                    Ok((open, _info)) => capture = Some((open, rx)),
+                    Err(error) => report(VoiceState::Failed(error)),
+                }
+            }
+            mic_bytes_at_last_report = mic_bytes;
             if listening || model_bytes > 0 {
                 crate::runtime::log_info(&format!(
                     "[nex][voice] audio mic_sent_kb={} model_received_kb={} queued_ms={}",

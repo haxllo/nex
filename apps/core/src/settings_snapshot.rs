@@ -266,7 +266,14 @@ mod tests {
 
     #[test]
     fn save_accepts_every_field_the_settings_page_sends() {
-        let ids = settings_page_field_ids();
+        // Write-only fields are in the page's field list so they are saved, but
+        // deliberately absent from the snapshot: the API key is never sent back
+        // to the page, so a round-trip test cannot expect to read it.
+        const WRITE_ONLY: &[&str] = &["voiceApiKey"];
+        let ids: Vec<String> = settings_page_field_ids()
+            .into_iter()
+            .filter(|id| !WRITE_ONLY.contains(&id.as_str()))
+            .collect();
         assert!(ids.len() >= 5, "FIELDS parse found only {ids:?}");
         let snapshot: serde_json::Value =
             serde_json::from_str(&build(&Config::default(), "dark")).expect("snapshot json");
@@ -280,6 +287,16 @@ mod tests {
         let raw = serde_json::json!({ "t": "save", "cfg": cfg }).to_string();
         apply(&Config::default(), &raw)
             .unwrap_or_else(|e| panic!("save rejected a settings page field: {e}"));
+
+        // And the write-only ones are still accepted on the way in.
+        let raw = serde_json::json!({
+            "t": "save",
+            "cfg": { "voiceApiKey": "a-key-from-the-page" }
+        })
+        .to_string();
+        let saved = apply(&Config::default(), &raw)
+            .unwrap_or_else(|e| panic!("save rejected a write-only field: {e}"));
+        assert_eq!(saved.voice.api_key, "a-key-from-the-page");
     }
 
     fn unique_dir(name: &str) -> PathBuf {

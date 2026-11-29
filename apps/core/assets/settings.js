@@ -11,6 +11,11 @@ const FIELDS = [
   ["viewMode", "valueSelect"],
   ["searchDslEnabled", "checked"],
   ["webSearchProvider", "valueSelect"],
+  ["voiceEnabled", "checked"],
+  ["voiceListenOnShow", "checked"],
+  ["voiceModel", "value"],
+  ["voiceName", "value"],
+  ["voiceApiKey", "value"],
 ];
 
 window.discoveryRoots = [];
@@ -354,6 +359,13 @@ window.applySettings = function (s) {
         el.value = s[id];
       }
     } else el.value = s[id];
+  }
+  // The key itself is never sent to the page, so the field only ever says
+  // whether one is stored. Blank on save means "keep what is there".
+  const keyField = document.getElementById("voiceApiKey");
+  if (keyField) {
+    keyField.value = "";
+    keyField.placeholder = s.voiceKeySet ? "set - leave blank to keep" : "not set";
   }
   window.discoveryRoots = Array.isArray(s.discoveryRoots) ? s.discoveryRoots.slice() : [];
   renderDiscoveryRoots();

@@ -38,6 +38,19 @@ struct SettingsSaveCfg {
     view_mode: Option<String>,
     #[serde(default, rename = "discoveryRoots")]
     discovery_roots: Option<Vec<String>>,
+    #[serde(default, rename = "voiceEnabled")]
+    voice_enabled: Option<bool>,
+    #[serde(default, rename = "voiceListenOnShow")]
+    voice_listen_on_show: Option<bool>,
+    #[serde(default, rename = "voiceModel")]
+    voice_model: Option<String>,
+    #[serde(default, rename = "voiceName")]
+    voice_name: Option<String>,
+    /// Only written when the page actually sends one. An empty string means
+    /// "leave the stored key alone", because the page never receives the key
+    /// back and would otherwise erase it on every save.
+    #[serde(default, rename = "voiceApiKey")]
+    voice_api_key: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -116,6 +129,37 @@ pub(crate) fn apply(base: &Config, raw: &str) -> Result<Config, String> {
     if let Some(roots) = cfg_obj.discovery_roots.as_deref() {
         cfg.discovery_roots = normalize_discovery_roots(roots)?;
     }
+    if let Some(v) = cfg_obj.voice_enabled {
+        cfg.voice.enabled = v;
+    }
+    if let Some(v) = cfg_obj.voice_listen_on_show {
+        cfg.voice.listen_on_show = v;
+    }
+    if let Some(model) = cfg_obj.voice_model.as_deref() {
+        let model = model.trim();
+        if !model.is_empty() {
+            cfg.voice.model = model.to_string();
+        }
+    }
+    if let Some(name) = cfg_obj.voice_name.as_deref() {
+        let name = name.trim();
+        if !name.is_empty() {
+            cfg.voice.voice = name.to_string();
+        }
+    }
+    if let Some(key) = cfg_obj.voice_api_key.as_deref() {
+        // Blank means "unchanged": the page never sees the key, so an untouched
+        // field must not clear it.
+        if !key.trim().is_empty() {
+            cfg.voice.api_key = key.trim().to_string();
+        }
+    }
+    if cfg.voice.enabled && crate::voice::runtime::resolve_key(&cfg.voice).is_empty() {
+        return Err(
+            "voice is switched on but there is no API key: paste one, or set NEX_VOICE_API_KEY"
+                .to_string(),
+        );
+    }
     crate::config::validate(&cfg).map_err(|e| format!("invalid settings: {e}"))?;
     Ok(cfg)
 }
@@ -190,6 +234,13 @@ pub(crate) fn build(cfg: &Config, theme: &str) -> String {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
+        // The key itself never leaves the process: the page learns only whether
+        // one is set.
+        "voiceEnabled": cfg.voice.enabled,
+        "voiceListenOnShow": cfg.voice.listen_on_show,
+        "voiceModel": cfg.voice.model,
+        "voiceName": cfg.voice.voice,
+        "voiceKeySet": !crate::voice::runtime::resolve_key(&cfg.voice).is_empty(),
         "version": env!("CARGO_PKG_VERSION"),
     })
     .to_string()
@@ -306,5 +357,47 @@ mod tests {
             Some(dir.to_string_lossy().as_ref())
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod voice_settings_tests {
+    use super::*;
+
+    fn body(voice: &str) -> String {
+        serde_json::json!({"t": "save", "cfg": {"voiceEnabled": true, "voiceListenOnShow": true, "voiceApiKey": voice}}).to_string()
+    }
+
+    #[test]
+    fn switching_voice_on_through_the_page_saves_and_requires_a_key() {
+        let mut base = Config::default();
+        base.voice.api_key.clear();
+        // SAFETY: this test owns the variable for its duration.
+        unsafe { std::env::remove_var("NEX_VOICE_API_KEY") };
+
+        let error = apply(&base, &body("")).expect_err("no key means no voice");
+        assert!(error.contains("API key"), "got: {error}");
+
+        let saved = apply(&base, &body("page-key")).expect("a key makes it valid");
+        assert!(saved.voice.enabled);
+        assert!(saved.voice.listen_on_show);
+        assert_eq!(saved.voice.api_key, "page-key");
+    }
+
+    #[test]
+    fn a_blank_key_does_not_erase_the_stored_one() {
+        let mut base = Config::default();
+        base.voice.api_key = "stored".to_string();
+        let saved = apply(&base, &body("")).expect("an untouched key field is fine");
+        assert_eq!(saved.voice.api_key, "stored");
+    }
+
+    #[test]
+    fn the_page_is_told_whether_a_key_exists_but_never_gets_it() {
+        let mut cfg = Config::default();
+        cfg.voice.api_key = "secret-key".to_string();
+        let json = build(&cfg, "dark");
+        assert!(json.contains("\"voiceKeySet\":true"));
+        assert!(!json.contains("secret-key"), "the key must not be sent to the page");
     }
 }

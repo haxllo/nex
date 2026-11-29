@@ -827,7 +827,25 @@ impl RuntimeWorker {
         // external show, or by the WebView requesting it - and a microphone
         // wired to one of those is a microphone that works until the day the
         // panel arrives another way. Watching visibility covers every route.
-        let visible = self.overlay.is_visible();
+        // A session that dies while the panel stays open - the service closes an
+        // idle one, or reconnect attempts run out - used to leave voice dead
+        // until the panel was hidden and shown again. Nothing on screen said so,
+        // so the only cure was a restart. While the panel is up and listening on
+        // show is enabled, a missing session is replaced.
+        let visible_now = self.overlay.is_visible();
+        if visible_now
+            && self.voice.is_none()
+            && self.runtime_config.voice.enabled
+            && self.runtime_config.voice.listen_on_show
+        {
+            crate::runtime::log_info("[nex][voice] no live session while the panel is up; starting one");
+            self.voice = start_voice(&self.runtime_config);
+            if let Some(voice) = self.voice.as_ref() {
+                voice.listen();
+            }
+        }
+
+        let visible = visible_now;
         if visible != self.voice_last_visible {
             self.voice_last_visible = visible;
             if visible {

@@ -11,12 +11,17 @@
 //! * [`protocol`] - the wire format, pinned by tests, no I/O.
 //! * [`tools`] - what the model may do, composed from the chat tools and the
 //!   panel's own action list rather than restated.
+//! * [`session`] - the blocking WebSocket session: setup, duplex audio, tool calls.
+//! * [`audio`] - capture at 16 kHz and playback at 24 kHz, resampled to whatever
+//!   the device actually runs at, with barge-in that empties the speaker queue.
 //! * `session` - the WebSocket session: setup, duplex audio, tool calls.
 //! * `audio` - capture and playback, and the barge-in flag between them.
 //!
 //! Nothing in this module runs unless `voice_enabled` is set in the config.
 
+pub(crate) mod audio;
 pub(crate) mod protocol;
+pub(crate) mod session;
 pub(crate) mod tools;
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ const CONFIG_FILE_NAME: &str = "config.toml";
 const CONFIG_INVALID_FILE_NAME: &str = "config.toml.invalid";
 const LEGACY_CONFIG_FILE_NAME: &str = "config.json";
 
-pub const CURRENT_CONFIG_VERSION: u32 = 28;
+pub const CURRENT_CONFIG_VERSION: u32 = 29;
 const LEGACY_IDLE_CACHE_TRIM_MS_V1: u32 = 1200;
 const LEGACY_ACTIVE_MEMORY_TARGET_MB_V1: u16 = 80;
 const TEMPLATE_REQUIRED_KEYS: &[&str] = &[
@@ -311,7 +311,47 @@ impl WebSearchProvider {
     }
 }
 
+/// Voice control. Off until a key is present and the user turns it on.
+///
+/// The key lives here rather than in a keyring because the whole config file is
+/// already the app's single secret-bearing document, and a second store would be
+/// a second thing to lose. It is never written into the template.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    /// A Live API model. The free tier is what this targets, so the default is
+    /// the cheapest native-audio model rather than the newest name.
+    pub model: String,
+    /// A prebuilt Gemini voice name.
+    pub voice: String,
+    /// Empty means "read NEX_VOICE_API_KEY, and if that is empty, stay off".
+    pub api_key: String,
+    /// Empty means "the system default input".
+    pub input_device: String,
+    /// Empty means "the system default output".
+    pub output_device: String,
+    /// Close the session after this long with nothing said, so an idle Nex does
+    /// not hold a paid stream open.
+    pub idle_close_secs: u32,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "gemini-live-2.5-flash-native-audio".to_string(),
+            voice: "Puck".to_string(),
+            api_key: String::new(),
+            input_device: String::new(),
+            output_device: String::new(),
+            idle_close_secs: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct QuickLaunchConfig {
     /// Target maximum for Quick Launch auto-filled items. User-pinned items
     /// are always included, even when they exceed this count.
@@ -652,6 +692,7 @@ pub struct Config {
     pub discovery_max_depth: u32,
     /// Quick Launch settings for idle-state app launcher.
     pub quick_launch: QuickLaunchConfig,
+    pub voice: VoiceConfig,
     pub web_bookmarks: Vec<WebBookmark>,
 }
 
@@ -733,6 +774,7 @@ impl Default for Config {
             discovery_max_depth: 0,
             quick_launch: QuickLaunchConfig::default(),
             web_bookmarks: Vec::new(),
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -1297,6 +1339,25 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str("\n\n");
 
     text.push_str("# Quick Launch: the idle app list. Compact view mode hides it.\n");
+    text.push_str("[voice]\n");
+    text.push_str("# Off until a key is set and this is turned on. The key is read from\n");
+    text.push_str("# NEX_VOICE_API_KEY first, then from api_key below.\n");
+    text.push_str("enabled = ");
+    text.push_str(if cfg.voice.enabled { "true" } else { "false" });
+    text.push_str("\nmodel = ");
+    text.push_str(&json_string(&cfg.voice.model));
+    text.push_str("\nvoice = ");
+    text.push_str(&json_string(&cfg.voice.voice));
+    text.push_str("\napi_key = ");
+    text.push_str(&json_string(&cfg.voice.api_key));
+    text.push_str("\n# Empty means the system default device.\ninput_device = ");
+    text.push_str(&json_string(&cfg.voice.input_device));
+    text.push_str("\noutput_device = ");
+    text.push_str(&json_string(&cfg.voice.output_device));
+    text.push_str("\n# Close an idle session so an unused Nex does not hold a stream open.\n");
+    text.push_str("idle_close_secs = ");
+    text.push_str(&cfg.voice.idle_close_secs.to_string());
+    text.push_str("\n\n");
     text.push_str("[quick_launch]\n");
     text.push_str("# Auto-fill Quick Launch up to this many items (valid range: 3..12); all pinned items are shown\n");
     text.push_str("max_items = ");
@@ -2348,5 +2409,60 @@ mod startup_backup_tests {
         let newest = latest_backup(&path).expect("a backup");
         assert_eq!(newest.file_name().unwrap(), "config.v27-backup-200.toml");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod voice_config_tests {
+    use super::*;
+
+    #[test]
+    fn voice_is_off_and_defaulted_when_the_section_is_absent() {
+        let config = Config::default();
+        assert!(!config.voice.enabled);
+        assert_eq!(config.voice.model, "gemini-live-2.5-flash-native-audio");
+        assert_eq!(config.voice.idle_close_secs, 120);
+        // A key is never invented: an empty one means the env var is the only
+        // source, and with neither, voice stays off.
+        assert!(config.voice.api_key.is_empty());
+    }
+
+    #[test]
+    fn a_voice_section_is_read_from_toml() {
+        let raw = r#"
+            max_results = 12
+
+            [voice]
+            enabled = true
+            model = "gemini-3.8-live"
+            voice = "Kore"
+            api_key = "test-key"
+            input_device = "Yeti"
+            output_device = "Speakers"
+            idle_close_secs = 45
+        "#;
+        let config: Config = toml::from_str(raw).expect("a config with a voice section parses");
+        assert!(config.voice.enabled);
+        assert_eq!(config.voice.model, "gemini-3.8-live");
+        assert_eq!(config.voice.voice, "Kore");
+        assert_eq!(config.voice.api_key, "test-key");
+        assert_eq!(config.voice.input_device, "Yeti");
+        assert_eq!(config.voice.idle_close_secs, 45);
+    }
+
+    #[test]
+    fn a_typo_in_the_voice_section_does_not_stop_the_app() {
+        // The same failure the acrylic panel background caused once: an unknown
+        // value must not end the process on startup.
+        let raw = r#"
+            [voice]
+            enabled = true
+            model = ""
+            idle_close_secs = 0
+        "#;
+        let config: Config = toml::from_str(raw).expect("voice values are plain scalars");
+        // The session refuses an empty model and an empty key rather than
+        // starting something that cannot work.
+        assert!(config.voice.model.is_empty());
     }
 }

@@ -24,9 +24,22 @@ use crate::config::VoiceConfig;
 /// How many times a closed session is reopened before the layer gives up.
 const MAX_RECONNECTS: u32 = 3;
 
-/// Below this RMS, a chunk heard while the model is speaking is the room or our
-/// own audio coming back - not someone interrupting.
-const ECHO_FLOOR: f32 = 0.02;
+/// The floor a chunk must clear while the model is speaking for it to count as a
+/// person rather than the room or our own audio coming back.
+///
+/// A fixed number is wrong on half the machines it meets: 0.02 is deaf in a loud
+/// room and lets every breath through in a quiet one. The floor is therefore
+/// calibrated from what the microphone measures during the first moment of
+/// listening, when nobody is talking yet.
+const ECHO_FLOOR_MIN: f32 = 0.012;
+const ECHO_FLOOR_MAX: f32 = 0.12;
+
+/// Room noise in, threshold out: three times the measured floor, kept inside
+/// bounds so a silent room still needs real speech and a noisy one is not
+/// impossible to interrupt.
+pub(crate) fn echo_floor_for(noise_rms: f32) -> f32 {
+    (noise_rms * 3.0).clamp(ECHO_FLOOR_MIN, ECHO_FLOOR_MAX)
+}
 
 /// Root-mean-square of one PCM16 chunk.
 fn chunk_level(chunk: &[u8]) -> f32 {
@@ -229,6 +242,11 @@ fn run(
     // is.
     let mut turn_started: Option<Instant> = None;
     let mut attempts: u32 = 0;
+    // Room calibration: the first chunks after the microphone opens are the room,
+    // not the user, and they decide the floor.
+    let mut noise_sum: f64 = 0.0;
+    let mut noise_count: usize = 0;
+    let mut echo_floor = ECHO_FLOOR_MIN;
     let mut last_audio_sent = Instant::now();
 
     loop {
@@ -248,6 +266,8 @@ fn run(
                         Ok((open, _info)) => {
                             capture = Some((open, rx));
                             listening = true;
+                            noise_sum = 0.0;
+                            noise_count = 0;
                             last_activity = Instant::now();
                             report(VoiceState::Listening);
                         }
@@ -258,6 +278,8 @@ fn run(
             Ok(VoiceCommand::StopListening) => {
                 capture = None;
                 listening = false;
+                // The panel is gone; do not keep talking to an empty screen.
+                playback.interrupt();
                 report(VoiceState::Listening);
             }
             Ok(VoiceCommand::Text(text)) => {
@@ -283,7 +305,18 @@ fn run(
         let mut dropped = 0usize;
         if let Some((_, rx)) = capture.as_ref() {
             while let Ok(chunk) = rx.try_recv() {
-                if speaking && chunk_level(&chunk) < ECHO_FLOOR {
+                let level = chunk_level(&chunk);
+                if !speaking && noise_count < 15 {
+                    noise_sum += level as f64;
+                    noise_count += 1;
+                    if noise_count == 15 {
+                        echo_floor = echo_floor_for((noise_sum / 15.0) as f32);
+                        crate::runtime::log_info(&format!(
+                            "[nex][voice] room floor calibrated={echo_floor:.3}"
+                        ));
+                    }
+                }
+                if speaking && level < echo_floor {
                     dropped += 1;
                     continue;
                 }
@@ -459,7 +492,16 @@ mod echo_tests {
     #[test]
     fn a_quiet_chunk_is_below_the_floor() {
         let silence = vec![0u8; 640];
-        assert!(chunk_level(&silence) < ECHO_FLOOR);
+        assert!(chunk_level(&silence) < echo_floor_for(0.0));
+    }
+
+    #[test]
+    fn the_floor_follows_the_room_within_bounds() {
+        // A silent room still needs real speech.
+        assert_eq!(echo_floor_for(0.0), ECHO_FLOOR_MIN);
+        // A loud room raises it, and never beyond the cap.
+        assert!(echo_floor_for(0.02) > ECHO_FLOOR_MIN);
+        assert_eq!(echo_floor_for(1.0), ECHO_FLOOR_MAX);
     }
 
     /// A person speaking into the microphone clears it.
@@ -471,7 +513,7 @@ mod echo_tests {
             loud.extend_from_slice(&value.to_le_bytes());
         }
         assert!(
-            chunk_level(&loud) > ECHO_FLOOR,
+            chunk_level(&loud) > echo_floor_for(0.02),
             "speech must still reach the model while it talks, or barge-in is gone"
         );
     }

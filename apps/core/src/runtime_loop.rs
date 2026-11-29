@@ -856,13 +856,20 @@ impl RuntimeWorker {
 
         // Launches that finished since the last tick.
         while let Ok((id, name, reply, millis)) = self.voice_jobs.try_recv() {
+            let output = reply
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             log_info(&format!(
-                "[nex][voice] tool finished name={name} took_ms={millis} result={}",
-                reply
-                    .get("output")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
+                "[nex][voice] tool finished name={name} took_ms={millis} result={output}"
             ));
+            // A launch that fails after the answer has already gone out is
+            // otherwise invisible: the model was told "opening", and the person
+            // is left waiting for a window that never appears.
+            if output.starts_with("failed") || output.contains("could not validate") {
+                self.overlay.set_status_text(&format!("Could not {name}"));
+            }
             let _ = id;
         }
 

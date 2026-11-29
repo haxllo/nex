@@ -51,6 +51,10 @@ struct SettingsSaveCfg {
     /// back and would otherwise erase it on every save.
     #[serde(default, rename = "voiceApiKey")]
     voice_api_key: Option<String>,
+    #[serde(default, rename = "voiceInputDevice")]
+    voice_input_device: Option<String>,
+    #[serde(default, rename = "voiceOutputDevice")]
+    voice_output_device: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -147,6 +151,12 @@ pub(crate) fn apply(base: &Config, raw: &str) -> Result<Config, String> {
             cfg.voice.voice = name.to_string();
         }
     }
+    if let Some(device) = cfg_obj.voice_input_device.as_deref() {
+        cfg.voice.input_device = device.trim().trim_end_matches(" (default)").to_string();
+    }
+    if let Some(device) = cfg_obj.voice_output_device.as_deref() {
+        cfg.voice.output_device = device.trim().trim_end_matches(" (default)").to_string();
+    }
     if let Some(key) = cfg_obj.voice_api_key.as_deref() {
         // Blank means "unchanged": the page never sees the key, so an untouched
         // field must not clear it.
@@ -241,6 +251,12 @@ pub(crate) fn build(cfg: &Config, theme: &str) -> String {
         "voiceModel": cfg.voice.model,
         "voiceName": cfg.voice.voice,
         "voiceKeySet": !crate::voice::runtime::resolve_key(&cfg.voice).is_empty(),
+        "voiceInputDevice": cfg.voice.input_device,
+        "voiceOutputDevice": cfg.voice.output_device,
+        // The lists come from the machine, so the page offers what exists
+        // rather than asking the user to spell a device name correctly.
+        "audioInputs": crate::voice::audio::input_device_names(),
+        "audioOutputs": crate::voice::audio::output_device_names(),
         "version": env!("CARGO_PKG_VERSION"),
     })
     .to_string()
@@ -407,6 +423,29 @@ mod voice_settings_tests {
         base.voice.api_key = "stored".to_string();
         let saved = apply(&base, &body("")).expect("an untouched key field is fine");
         assert_eq!(saved.voice.api_key, "stored");
+    }
+
+    #[test]
+    fn a_chosen_device_is_saved_without_the_default_marker() {
+        let raw = serde_json::json!({
+            "t": "save",
+            "cfg": {
+                "voiceInputDevice": "Microphone (USB Audio Device) (default)",
+                "voiceOutputDevice": "Speakers (USB Audio Device)"
+            }
+        })
+        .to_string();
+        let saved = apply(&Config::default(), &raw).expect("device choices save");
+        assert_eq!(saved.voice.input_device, "Microphone (USB Audio Device)");
+        assert_eq!(saved.voice.output_device, "Speakers (USB Audio Device)");
+    }
+
+    #[test]
+    fn the_page_is_offered_the_devices_that_exist() {
+        let json = build(&Config::default(), "dark");
+        // Whatever this machine has, the lists are present and are lists.
+        assert!(json.contains("\"audioInputs\":["));
+        assert!(json.contains("\"audioOutputs\":["));
     }
 
     #[test]

@@ -123,7 +123,13 @@ Voice control is off until you switch it on, and it lives in the `[voice]` secti
 | `output_device` | Same, for the speaker. |
 | `idle_close_secs` | How long an unused session is held open before it is closed. A Live session is metered and capped at about ten minutes, so this is a cost control, not a nicety. `0` disables it. |
 
-Settings → **Voice** edits all of these. The API key is never sent back to the
+Settings → **Voice** edits all of these, and offers the machine's own devices as
+suggestions for the microphone and speaker, so a device name does not have to be
+spelled correctly by hand. Picking one pins it; leaving the field empty follows
+the system default, which is what to leave it at unless a virtual cable like
+VB-Audio has become the default - that device carries silence, and Nex listening
+to it looks exactly like a broken model. The log warns when the chosen
+microphone looks virtual. The API key is never sent back to the
 page: the field shows whether one is stored and an empty field means "keep the
 one you have", so saving other settings cannot erase it.
 

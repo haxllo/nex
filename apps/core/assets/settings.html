@@ -1016,6 +1016,22 @@
             </div>
             <div class="row">
               <div class="row-label">
+                <span class="name">Microphone</span>
+                <span class="hint">Pick the device you actually speak into. Empty means the system default.</span>
+              </div>
+              <input class="field row-control" type="text" id="voiceInputDevice" list="voiceInputs" spellcheck="false" placeholder="System default"/>
+              <datalist id="voiceInputs"></datalist>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Speaker</span>
+                <span class="hint">Where Nex talks back.</span>
+              </div>
+              <input class="field row-control" type="text" id="voiceOutputDevice" list="voiceOutputs" spellcheck="false" placeholder="System default"/>
+              <datalist id="voiceOutputs"></datalist>
+            </div>
+            <div class="row">
+              <div class="row-label">
                 <span class="name">API key</span>
                 <span class="hint">Stored in config.toml. Leave blank to keep the current key, or use NEX_VOICE_API_KEY instead.</span>
               </div>

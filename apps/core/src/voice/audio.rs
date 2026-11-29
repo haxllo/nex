@@ -279,6 +279,50 @@ fn queue_len(queue: &Arc<Mutex<VecDeque<f32>>>) -> usize {
     queue.lock().map(|q| q.len()).unwrap_or(0)
 }
 
+/// Every input device name, default first.
+pub(crate) fn input_device_names() -> Vec<String> {
+    device_names(DeviceDirection::Input)
+}
+
+/// Every output device name, default first.
+pub(crate) fn output_device_names() -> Vec<String> {
+    device_names(DeviceDirection::Output)
+}
+
+fn device_names(direction: DeviceDirection) -> Vec<String> {
+    let host = cpal::default_host();
+    let default = match direction {
+        DeviceDirection::Input => host.default_input_device(),
+        DeviceDirection::Output => host.default_output_device(),
+    }
+    .and_then(|device| device.description().ok())
+    .map(|d| d.name().to_string());
+
+    let devices = match direction {
+        DeviceDirection::Input => host.input_devices(),
+        DeviceDirection::Output => host.output_devices(),
+    };
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(devices) = devices {
+        for device in devices {
+            if let Ok(description) = device.description() {
+                let name = description.name().to_string();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    // The default belongs at the top: it is the answer most people want.
+    if let Some(default) = default {
+        if let Some(index) = names.iter().position(|name| *name == default) {
+            names.remove(index);
+        }
+        names.insert(0, format!("{default} (default)"));
+    }
+    names
+}
+
 #[derive(Debug, Clone, Copy)]
 enum DeviceDirection {
     Input,
@@ -309,6 +353,28 @@ fn pick_device(name: &str, direction: DeviceDirection) -> Result<cpal::Device, S
             "[nex][voice] no {direction:?} device matches {name:?}; using the system default"
         ));
     }
+    // A virtual cable as the default input is a silent microphone: the person
+    // talks into a real one while Nex listens to a loopback that nothing is
+    // feeding. It looks exactly like a broken model, so say it in the log rather
+    // than letting it be discovered twice.
+    if let DeviceDirection::Input = direction {
+        let host = cpal::default_host();
+        if let Some(default) = host.default_input_device() {
+            let label = default
+                .description()
+                .map(|d| d.name().to_ascii_lowercase())
+                .unwrap_or_default();
+            if ["cable", "virtual", "vb-audio", "voicemeeter", "loopback"]
+                .iter()
+                .any(|marker| label.contains(marker))
+            {
+                crate::runtime::log_warn(&format!(
+                    "[nex][voice] the default microphone is {label:?}, which is a virtual device and hears nothing unless something feeds it; set voice.input_device"
+                ));
+            }
+        }
+    }
+
     let fallback = match direction {
         DeviceDirection::Input => host.default_input_device(),
         DeviceDirection::Output => host.default_output_device(),

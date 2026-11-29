@@ -200,6 +200,7 @@ fn run(
                     let (tx, rx) = crossbeam_channel::unbounded();
                     match audio::start_capture(&config.input_device, tx) {
                         Ok(open) => {
+                            crate::runtime::log_info("[nex][voice] microphone open");
                             capture = Some((open, rx));
                             listening = true;
                             last_activity = Instant::now();

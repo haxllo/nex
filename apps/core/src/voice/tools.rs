@@ -54,9 +54,9 @@ pub(crate) fn declarations() -> Vec<Value> {
 
     let mut action_ids = Vec::new();
     let mut action_hints = Vec::new();
-    for action in crate::action_registry::built_in_actions() {
-        action_ids.push(Value::String(action.id.to_string()));
-        action_hints.push(format!("{}: {}", action.title, action.subtitle));
+    for (id, title, hint) in action_catalogue() {
+        action_ids.push(Value::String(id.to_string()));
+        action_hints.push(format!("{title}: {hint}"));
     }
     if !action_ids.is_empty() {
         out.push(json!({
@@ -104,6 +104,43 @@ pub(crate) fn declarations() -> Vec<Value> {
     }));
 
     out
+}
+
+/// Every panel command voice may use: the built-in list plus the power row.
+///
+/// The power verbs live in their own part of the panel rather than in
+/// `built_in_actions()`, and "lock my PC" is exactly the sentence a person says
+/// out loud, so they are named here.
+pub(crate) fn action_catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str, &'static str)> = crate::action_registry::built_in_actions()
+        .iter()
+        .map(|action| (action.id, action.title, action.subtitle))
+        .collect();
+    out.extend_from_slice(&[
+        (crate::action_registry::ACTION_LOCK_ID, "Lock", "Lock the screen"),
+        (crate::action_registry::ACTION_SLEEP_ID, "Sleep", "Put the PC to sleep"),
+        (
+            crate::action_registry::ACTION_SHUTDOWN_ID,
+            "Shut down",
+            "Shut the PC down - irreversible, confirmed on screen",
+        ),
+        (
+            crate::action_registry::ACTION_RESTART_ID,
+            "Restart",
+            "Restart the PC - irreversible, confirmed on screen",
+        ),
+        (
+            crate::action_registry::ACTION_SIGN_OUT_ID,
+            "Sign out",
+            "Sign the user out - irreversible, confirmed on screen",
+        ),
+    ]);
+    out
+}
+
+/// Whether the id names a command Nex actually has.
+pub(crate) fn is_known_action(id: &str) -> bool {
+    action_catalogue().iter().any(|(known, _, _)| *known == id)
 }
 
 /// Map a declared name to the code that runs it. `None` means the call is not
@@ -220,6 +257,33 @@ mod tests {
                 "chat tool {name} was never declared to the voice model"
             );
         }
+    }
+
+    #[test]
+    fn the_power_row_is_reachable_by_voice() {
+        for (id, _, _) in action_catalogue() {
+            assert!(is_known_action(id), "{id} is listed but not recognised");
+        }
+        for id in [
+            crate::action_registry::ACTION_LOCK_ID,
+            crate::action_registry::ACTION_SLEEP_ID,
+            crate::action_registry::ACTION_SHUTDOWN_ID,
+            crate::action_registry::ACTION_RESTART_ID,
+            crate::action_registry::ACTION_SIGN_OUT_ID,
+        ] {
+            let declaration = declarations()
+                .into_iter()
+                .find(|d| d.get("name").and_then(Value::as_str) == Some(RUN_NEX_ACTION))
+                .expect("run_nex_action is declared");
+            let ids = declaration["parameters"]["properties"]["action"]["enum"]
+                .as_array()
+                .expect("an enum of action ids");
+            assert!(
+                ids.iter().any(|value| value.as_str() == Some(id)),
+                "{id} is not offered to the model"
+            );
+        }
+        assert!(!is_known_action("__nex_action_invented__"));
     }
 
     #[test]

@@ -1,0 +1,228 @@
+//! Turning what the model asked for into the code that does it.
+//!
+//! This is the decision layer, kept apart from the voice thread so it can be
+//! tested without a microphone or a socket. It answers one question: given a
+//! function call the model made, which of Nex's own paths runs it?
+//!
+//! Three rules hold here, and each is a bug this file exists to prevent:
+//!
+//! * an unknown tool is reported as unknown, never guessed at, because a model
+//!   that gets silence invents a success;
+//! * a chat tool's arguments are validated by [`crate::chat_tools::RawToolCall`]
+//!   rather than read by hand, so a spoken `open_path` is checked exactly as a
+//!   typed one is;
+//! * an irreversible panel command is named as such, so the caller can make the
+//!   user press the button instead of the model deciding.
+
+use serde_json::Value;
+
+use super::protocol::FunctionCall;
+use super::tools::{READ_LOGS, RUN_NEX_ACTION, action_requires_confirmation};
+
+/// What to run for one function call.
+#[derive(Debug, Clone)]
+pub(crate) enum Plan {
+    /// A chat tool, ready to be validated and run.
+    Chat(crate::chat_tools::RawToolCall),
+    /// A panel command, by id.
+    Action {
+        id: String,
+        /// Whether the user must agree before it runs.
+        confirm: bool,
+    },
+    /// The tail of the log.
+    Logs { lines: usize, filter: Option<String> },
+    /// Not ours, or not usable. The text is what the model is told.
+    Refused(String),
+}
+
+/// Decide what one call means. Arguments are carried through, not interpreted:
+/// interpretation belongs to the code that already owns it.
+pub(crate) fn plan(call: &FunctionCall) -> Plan {
+    match super::tools::route(&call.name) {
+        None => Plan::Refused(format!(
+            "there is no tool called {}; Nex cannot do that",
+            call.name
+        )),
+        Some(super::tools::Route::ReadLogs) => Plan::Logs {
+            lines: call
+                .args
+                .get("lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(40)
+                .clamp(1, 400) as usize,
+            filter: call
+                .args
+                .get("filter")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|filter| !filter.is_empty())
+                .map(str::to_string),
+        },
+        Some(super::tools::Route::BuiltinAction(_)) => {
+            let Some(id) = call.args.get("action").and_then(Value::as_str) else {
+                return Plan::Refused(format!(
+                    "{RUN_NEX_ACTION} needs an action id; none was given"
+                ));
+            };
+            if !super::tools::is_known_action(id) {
+                return Plan::Refused(format!("Nex has no command called {id}"));
+            }
+            Plan::Action {
+                id: id.to_string(),
+                confirm: action_requires_confirmation(id),
+            }
+        }
+        Some(super::tools::Route::Chat(_)) => {
+            if super::tools::requires_confirmation(&call.name) {
+                // The chat path has its own confirmation; voice must not bypass
+                // it by calling the tool directly.
+                return Plan::Chat(crate::chat_tools::RawToolCall {
+                    name: call.name.clone(),
+                    arguments: call.args.clone(),
+                    id: Some(call.id.clone()),
+                });
+            }
+            Plan::Chat(crate::chat_tools::RawToolCall {
+                name: call.name.clone(),
+                arguments: call.args.clone(),
+                id: Some(call.id.clone()),
+            })
+        }
+    }
+}
+
+/// The last `lines` lines of `nex.log`, newest last, optionally filtered.
+///
+/// The whole file is not read into memory: an app that has been running for
+/// weeks has a large log, and the model only ever needs the tail.
+pub(crate) fn read_logs(lines: usize, filter: Option<&str>) -> String {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+    let path = crate::logging::logs_dir().join(crate::logging::LOG_FILE_NAME);
+    let Ok(file) = std::fs::File::open(&path) else {
+        return format!("There is no log file yet at {}.", path.display());
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    // 256 KB of tail is far more than 400 lines, and bounded regardless of size.
+    let window = length.min(256 * 1024);
+    let mut reader = BufReader::new(file);
+    if reader.seek(SeekFrom::Start(length - window)).is_err() {
+        return "The log file could not be read.".to_string();
+    }
+
+    let needle = filter.map(str::to_ascii_lowercase);
+    let mut collected: Vec<String> = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(needle) = &needle {
+            if !line.to_ascii_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        collected.push(line);
+        if collected.len() > lines * 8 {
+            // Bound the scan even when every line matches.
+            collected.drain(..collected.len() - lines * 4);
+        }
+    }
+    if collected.is_empty() {
+        return match filter {
+            Some(filter) => format!("Nothing in the log mentions {filter:?}."),
+            None => "The log is empty.".to_string(),
+        };
+    }
+    let start = collected.len().saturating_sub(lines);
+    collected[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(name: &str, args: Value) -> FunctionCall {
+        FunctionCall {
+            id: "c1".to_string(),
+            name: name.to_string(),
+            args,
+        }
+    }
+
+    #[test]
+    fn a_chat_tool_is_carried_through_for_validation() {
+        match plan(&call("open_path", json!({"path": "C:\\Windows"}))) {
+            Plan::Chat(raw) => {
+                assert_eq!(raw.name, "open_path");
+                assert_eq!(raw.arguments["path"], "C:\\Windows");
+                // The provider's id is kept so the answer can be matched to the
+                // call that asked for it.
+                assert_eq!(raw.id.as_deref(), Some("c1"));
+            }
+            other => panic!("expected a chat tool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_panel_command_carries_its_confirmation_requirement() {
+        match plan(&call(
+            RUN_NEX_ACTION,
+            json!({"action": crate::action_registry::ACTION_LOCK_ID}),
+        )) {
+            Plan::Action { confirm, .. } => assert!(!confirm),
+            other => panic!("expected an action, got {other:?}"),
+        }
+        match plan(&call(
+            RUN_NEX_ACTION,
+            json!({"action": crate::action_registry::ACTION_SHUTDOWN_ID}),
+        )) {
+            Plan::Action { confirm, .. } => assert!(confirm, "shutdown must ask first"),
+            other => panic!("expected an action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_made_up_command_is_refused_by_name() {
+        match plan(&call(RUN_NEX_ACTION, json!({"action": "format_c"}))) {
+            Plan::Refused(text) => assert!(text.contains("format_c")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_invented_tool_is_refused_rather_than_guessed() {
+        match plan(&call("install_software", json!({}))) {
+            Plan::Refused(text) => assert!(text.contains("install_software")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_requests_are_bounded() {
+        match plan(&call(READ_LOGS, json!({"lines": 10_000}))) {
+            Plan::Logs { lines, .. } => assert_eq!(lines, 400),
+            other => panic!("expected logs, got {other:?}"),
+        }
+        match plan(&call(READ_LOGS, json!({}))) {
+            Plan::Logs { lines, filter } => {
+                assert_eq!(lines, 40);
+                assert!(filter.is_none());
+            }
+            other => panic!("expected logs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_blank_filter_is_the_same_as_no_filter() {
+        match plan(&call(READ_LOGS, json!({"filter": "   "}))) {
+            Plan::Logs { filter, .. } => assert!(filter.is_none()),
+            other => panic!("expected logs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reading_the_log_never_panics_without_one() {
+        // Whether or not this machine has a log, the answer is a sentence.
+        let text = read_logs(5, None);
+        assert!(!text.is_empty());
+    }
+}

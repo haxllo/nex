@@ -334,6 +334,10 @@ pub struct VoiceConfig {
     /// Close the session after this long with nothing said, so an idle Nex does
     /// not hold a paid stream open.
     pub idle_close_secs: u32,
+    /// Open the microphone every time the panel appears, so talking needs no
+    /// keypress. Off by default: an app that starts listening the moment it is
+    /// opened has to be a choice, not a surprise.
+    pub listen_on_show: bool,
 }
 
 impl Default for VoiceConfig {
@@ -346,6 +350,7 @@ impl Default for VoiceConfig {
             input_device: String::new(),
             output_device: String::new(),
             idle_close_secs: 120,
+            listen_on_show: false,
         }
     }
 }
@@ -2425,6 +2430,17 @@ mod voice_config_tests {
         // A key is never invented: an empty one means the env var is the only
         // source, and with neither, voice stays off.
         assert!(config.voice.api_key.is_empty());
+    }
+
+    #[test]
+    fn listening_when_the_panel_opens_is_opt_in() {
+        assert!(!Config::default().voice.listen_on_show);
+        let raw = "[voice]
+enabled = true
+listen_on_show = true
+";
+        let config: Config = toml::from_str(raw).expect("the flag parses");
+        assert!(config.voice.listen_on_show);
     }
 
     #[test]

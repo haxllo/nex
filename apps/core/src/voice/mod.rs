@@ -74,6 +74,24 @@ pub(crate) fn instruction(config: &crate::config::Config) -> String {
         "Use the tools instead of describing what you would do. If a request needs something you have no tool for, say so in one sentence rather than inventing a path, and never substitute a different app or a web page for the one that was named.".to_string(),
     );
 
+    // Exactly what the tools are, in their own words. The reference
+    // implementation writes its declaration list into the prompt for the same
+    // reason: the model routes better when the capability sentence and the
+    // declaration cannot disagree.
+    lines.push(format!(
+        "Your file and system tools: {}.",
+        crate::chat_tools::capability_sentence()
+    ));
+    let mut commands: Vec<String> = tools::action_catalogue()
+        .iter()
+        .map(|(_, title, hint)| format!("{title} ({hint})"))
+        .collect();
+    commands.sort();
+    lines.push(format!(
+        "Your commands for Nex itself, all called through one tool: {}.",
+        commands.join("; ")
+    ));
+
     lines.push(format!(
         "Search covers applications, files ({}) and folders ({}), across {} indexed root(s).",
         if config.show_files { "on" } else { "off" },

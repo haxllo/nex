@@ -27,7 +27,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a read blocks before the loop looks for outgoing work again. Short
 /// enough that a microphone chunk is never held up behind an idle socket.
-const READ_SLICE: Duration = Duration::from_millis(50);
+const READ_SLICE: Duration = Duration::from_millis(20);
 
 /// What the caller asks the session to do.
 #[derive(Debug)]

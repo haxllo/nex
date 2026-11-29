@@ -21,6 +21,29 @@ use super::protocol::FunctionCall;
 use super::session::{Command, Event, Session};
 use crate::config::VoiceConfig;
 
+/// Below this RMS, a chunk heard while the model is speaking is the room or our
+/// own audio coming back - not someone interrupting.
+const ECHO_FLOOR: f32 = 0.02;
+
+/// Root-mean-square of one PCM16 chunk.
+fn chunk_level(chunk: &[u8]) -> f32 {
+    if chunk.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for pair in chunk.chunks_exact(2) {
+        let value = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+        sum += (value as f64) * (value as f64);
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64).sqrt() as f32
+    }
+}
+
 /// What the panel shows about the voice layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VoiceState {
@@ -198,6 +221,11 @@ fn run(
     // byte count is compared every tick and the stream is reopened when it
     // stalls.
     let mut mic_bytes_at_last_report: u64 = 0;
+    // How long a turn takes, measured rather than felt: from the moment speech
+    // is sent to the first audio back. "It feels slow" is not a number, and this
+    // is.
+    let mut turn_started: Option<Instant> = None;
+    let mut last_audio_sent = Instant::now();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -205,7 +233,7 @@ fn run(
         }
 
         // Outgoing instructions.
-        match commands.recv_timeout(Duration::from_millis(30)) {
+        match commands.recv_timeout(Duration::from_millis(10)) {
             Ok(VoiceCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 return;
             }
@@ -240,8 +268,26 @@ fn run(
         }
 
         // Microphone chunks.
+        //
+        // While the model is speaking, the microphone is still open so the user
+        // can cut in - but it also hears the speakers. Sending that back makes
+        // the server treat its own voice as the user talking, so it waits for a
+        // silence that never comes and every turn takes seconds. Chunks below a
+        // floor while we are speaking are the room and ourselves, not a person;
+        // dropping them keeps barge-in working and stops the false turn.
+        let speaking = playback.is_speaking();
+        let mut dropped = 0usize;
         if let Some((_, rx)) = capture.as_ref() {
             while let Ok(chunk) = rx.try_recv() {
+                if speaking && chunk_level(&chunk) < ECHO_FLOOR {
+                    dropped += 1;
+                    continue;
+                }
+                if !speaking && last_audio_sent.elapsed() > Duration::from_millis(400) {
+                    // A new turn begins after a pause.
+                    turn_started = Some(Instant::now());
+                }
+                last_audio_sent = Instant::now();
                 mic_bytes += chunk.len() as u64;
                 let _ = session.commands.send(Command::Audio(chunk));
                 last_activity = Instant::now();
@@ -260,6 +306,12 @@ fn run(
                     report(VoiceState::Listening);
                 }
                 Event::Audio(pcm) => {
+                    if let Some(started) = turn_started.take() {
+                        crate::runtime::log_info(&format!(
+                            "[nex][voice] turn latency_ms={}",
+                            started.elapsed().as_millis()
+                        ));
+                    }
                     model_bytes += pcm.len() as u64;
                     playback.push_pcm16(&pcm);
                     if listening {
@@ -369,5 +421,36 @@ mod tests {
         unsafe { std::env::remove_var("NEX_VOICE_API_KEY") };
         let error = spawn(config, "").err().expect("voice without a key must not start");
         assert!(error.contains("API key"));
+    }
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::*;
+
+    /// A quiet chunk: room tone or the tail of our own speech.
+    #[test]
+    fn a_quiet_chunk_is_below_the_floor() {
+        let silence = vec![0u8; 640];
+        assert!(chunk_level(&silence) < ECHO_FLOOR);
+    }
+
+    /// A person speaking into the microphone clears it.
+    #[test]
+    fn a_loud_chunk_clears_the_floor() {
+        let mut loud = Vec::with_capacity(640);
+        for index in 0..320 {
+            let value = if index % 2 == 0 { 12_000i16 } else { -12_000i16 };
+            loud.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(
+            chunk_level(&loud) > ECHO_FLOOR,
+            "speech must still reach the model while it talks, or barge-in is gone"
+        );
+    }
+
+    #[test]
+    fn an_empty_chunk_has_no_level() {
+        assert_eq!(chunk_level(&[]), 0.0);
     }
 }

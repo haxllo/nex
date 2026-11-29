@@ -345,7 +345,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: false,
             model: "gemini-live-2.5-flash-native-audio".to_string(),
-            voice: "Puck".to_string(),
+            voice: "Charon".to_string(),
             api_key: String::new(),
             input_device: String::new(),
             output_device: String::new(),

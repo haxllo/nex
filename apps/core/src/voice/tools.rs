@@ -116,6 +116,9 @@ pub(crate) fn action_catalogue() -> Vec<(&'static str, &'static str, &'static st
         .iter()
         .map(|action| (action.id, action.title, action.subtitle))
         .collect();
+    // Panel surfaces that are not in either list: they are window events, and a
+    // person who says "open settings" means exactly this.
+    out.extend_from_slice(NEX_COMMANDS);
     out.extend_from_slice(&[
         (crate::action_registry::ACTION_LOCK_ID, "Lock", "Lock the screen"),
         (crate::action_registry::ACTION_SLEEP_ID, "Sleep", "Put the PC to sleep"),
@@ -137,6 +140,22 @@ pub(crate) fn action_catalogue() -> Vec<(&'static str, &'static str, &'static st
     ]);
     out
 }
+
+/// Commands that drive a Nex surface rather than a system action.
+///
+/// These are the features with no chat tool and no registry entry - settings, the
+/// What's New view, media keys, game mode - and leaving them out is what makes a
+/// voice layer feel like it only half knows the app.
+pub(crate) const NEX_COMMANDS: &[(&str, &str, &str)] = &[
+    ("nex.open_settings", "Settings", "Open the Settings window"),
+    ("nex.whats_new", "What's new", "Show the release notes"),
+    ("nex.check_updates", "Check for updates", "Look for a new version now"),
+    ("nex.game_mode_toggle", "Game mode", "Turn game mode on or off"),
+    ("nex.media_toggle", "Play or pause", "Play or pause whatever is playing"),
+    ("nex.media_next", "Next track", "Skip to the next track"),
+    ("nex.media_prev", "Previous track", "Go back a track"),
+    ("nex.media_mute", "Mute", "Mute or unmute system audio"),
+];
 
 /// Whether the id names a command Nex actually has.
 pub(crate) fn is_known_action(id: &str) -> bool {

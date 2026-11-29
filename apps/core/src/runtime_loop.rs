@@ -402,6 +402,7 @@ pub(crate) fn run_windows_runtime(
     // Bundle the runtime's mutable state into a struct that the
     // worker thread owns. The worker thread runs the message pump
     // loop and calls `on_event` for every event from the channel.
+    let (voice_job_tx, voice_jobs) = crossbeam_channel::unbounded();
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),
@@ -432,6 +433,8 @@ pub(crate) fn run_windows_runtime(
         // metered stream held open for nothing.
         voice: None,
         voice_hidden_since: None,
+        voice_jobs,
+        voice_job_tx,
         hotkey_issue_status,
         event_rx,
         is_running,
@@ -701,6 +704,12 @@ struct RuntimeWorker {
     /// When the panel went away, so an unused session can be closed without
     /// closing one that is still being talked to.
     voice_hidden_since: Option<std::time::Instant>,
+    /// Launches report back here when they finish. Opening Discord takes
+    /// seconds, and a voice interface that says nothing for that long has
+    /// already failed, so the answer to the model goes out immediately and the
+    /// real outcome is logged when it lands.
+    voice_jobs: crossbeam_channel::Receiver<(String, String, serde_json::Value, u128)>,
+    voice_job_tx: crossbeam_channel::Sender<(String, String, serde_json::Value, u128)>,
     event_rx: crossbeam_channel::Receiver<OverlayEvent>,
     is_running: Arc<AtomicBool>,
     tray_gm_tx: crossbeam_channel::Sender<bool>,
@@ -811,6 +820,18 @@ impl RuntimeWorker {
             }
         }
 
+        // Launches that finished since the last tick.
+        while let Ok((id, name, reply, millis)) = self.voice_jobs.try_recv() {
+            log_info(&format!(
+                "[nex][voice] tool finished name={name} took_ms={millis} result={}",
+                reply
+                    .get("output")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            ));
+            let _ = id;
+        }
+
         let Some(voice) = self.voice.as_ref() else {
             return;
         };
@@ -867,6 +888,36 @@ impl RuntimeWorker {
 
         let reply = |text: String| (call.id.clone(), call.name.clone(), serde_json::json!({ "output": text }));
 
+        let started = std::time::Instant::now();
+        let answer = self.run_voice_tool_inner(call);
+        log_info(&format!(
+            "[nex][voice] tool name={} args={} took_ms={} result={}",
+            call.name,
+            call.args,
+            started.elapsed().as_millis(),
+            answer
+                .2
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        ));
+        answer
+    }
+
+    fn run_voice_tool_inner(
+        &mut self,
+        call: &crate::voice::protocol::FunctionCall,
+    ) -> (String, String, serde_json::Value) {
+        use crate::voice::dispatch::Plan;
+
+        let reply = |text: String| {
+            (
+                call.id.clone(),
+                call.name.clone(),
+                serde_json::json!({ "output": text }),
+            )
+        };
+
         match crate::voice::dispatch::plan(call) {
             Plan::Refused(text) => reply(text),
             Plan::Logs { lines, filter } => {
@@ -890,6 +941,21 @@ impl RuntimeWorker {
                         "{id} is waiting for the person to confirm on screen. Tell them to confirm; do not say it is done."
                     ));
                 }
+                let surface = match id.as_str() {
+                    "nex.open_settings" => Some(OverlayEvent::OpenSettings),
+                    "nex.whats_new" => Some(OverlayEvent::WhatsNew),
+                    "nex.check_updates" => Some(OverlayEvent::TrayCheckForUpdates),
+                    "nex.game_mode_toggle" => Some(OverlayEvent::TrayToggleGameMode),
+                    "nex.media_toggle" => Some(OverlayEvent::MediaToggle),
+                    "nex.media_next" => Some(OverlayEvent::MediaNext),
+                    "nex.media_prev" => Some(OverlayEvent::MediaPrev),
+                    "nex.media_mute" => Some(OverlayEvent::MediaMute),
+                    _ => None,
+                };
+                if let Some(event) = surface {
+                    let _ = self.event_tx.send(event);
+                    return reply(format!("{id} ran."));
+                }
                 let event = match id.as_str() {
                     crate::action_registry::ACTION_LOCK_ID => Some(OverlayEvent::TrayLock),
                     crate::action_registry::ACTION_SLEEP_ID => Some(OverlayEvent::TraySleep),
@@ -903,6 +969,45 @@ impl RuntimeWorker {
             }
             Plan::Chat(raw) => {
                 let name = raw.name.clone();
+                if matches!(name.as_str(), "open_path" | "open_url" | "reveal_path") {
+                    // These block until Windows answers, and Discord answers in
+                    // seconds. Reply now so the model can acknowledge, then run.
+                    let id = call.id.clone();
+                    let reply_id = id.clone();
+                    let reply_name = name.clone();
+                    let job_tx = self.voice_job_tx.clone();
+                    let create_base = self.runtime_config.default_create_dir.clone();
+                    let validated = raw.clone();
+                    std::thread::Builder::new()
+                        .name("nex-voice-launch".into())
+                        .spawn(move || {
+                            let started = std::time::Instant::now();
+                            let outcome = match validated.validate() {
+                                Ok(tool) => crate::chat_tools::run(&tool, false, create_base.as_path()),
+                                Err(error) => {
+                                    let _ = job_tx.send((
+                                        id,
+                                        reply_name,
+                                        serde_json::json!({ "output": format!("could not validate: {error}") }),
+                                        started.elapsed().as_millis(),
+                                    ));
+                                    return;
+                                }
+                            };
+                            let _ = job_tx.send((
+                                id,
+                                reply_name,
+                                serde_json::json!({
+                                    "output": format!("{} {}", if outcome.ok { "ok" } else { "failed" }, outcome.summary)
+                                }),
+                                started.elapsed().as_millis(),
+                            ));
+                        })
+                        .ok();
+                    return reply(format!(
+                        "{reply_id} is opening now. Tell them it is opening; do not say it failed and do not say it is done."
+                    ));
+                }
                 if crate::voice::tools::requires_confirmation(&name) {
                     return reply(format!(
                         "{name} changes files and needs the person to confirm it in the panel. Ask them to do it there; do not claim it ran."
@@ -3904,11 +4009,11 @@ mod voice_wiring_tests {
         config.show_folders = false;
         config.clipboard_enabled = true;
         let prompt = crate::voice::instruction(&config);
-        assert!(prompt.contains("Nex"));
-        assert!(prompt.contains("confirmed by the person on screen"));
+        assert!(prompt.contains("You are Nex"));
+        assert!(prompt.contains("confirm on screen"));
         assert!(prompt.contains("Clipboard history is on"));
         assert!(
-            prompt.contains("files off, folders off"),
+            prompt.contains("files (off) and folders (off)"),
             "a prompt that hides files and folders must say so, got: {prompt}"
         );
 
@@ -3917,7 +4022,7 @@ mod voice_wiring_tests {
         config.show_files = true;
         let prompt = crate::voice::instruction(&config);
         assert!(!prompt.contains("Clipboard history is on"));
-        assert!(prompt.contains("files on, folders off"));
+        assert!(prompt.contains("files (on) and folders (off)"));
     }
 
     #[test]

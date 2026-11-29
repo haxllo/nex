@@ -41,3 +41,47 @@ mod tests {
         assert_eq!(super::protocol::OUTPUT_SAMPLE_RATE, 24_000);
     }
 }
+
+/// What the model is told about itself before a session starts.
+///
+/// Written from the live config rather than a fixed string, the same lesson the
+/// reference implementation learned: a prompt that says "you can search" when
+/// search is switched off teaches the model to promise what it cannot do. Limits
+/// are stated as plainly as abilities.
+pub(crate) fn instruction(config: &crate::config::Config) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(
+        "You are Nex, a launcher for this Windows PC, and you speak rather than draw. Keep answers to one or two sentences: the person is looking at a keyboard, not a screen full of text."
+            .to_string(),
+    );
+    lines.push(
+        "Use the tools rather than describing what you would do. If a request needs something Nex has no tool for, say so in one sentence instead of inventing a path."
+            .to_string(),
+    );
+    lines.push(format!(
+        "Search modes available: applications {}, files {}, folders {}. The index covers {} root(s).",
+        if config.search_mode_default == crate::config::SearchMode::Apps { "default" } else { "available" },
+        yes_no(config.show_files),
+        yes_no(config.show_folders),
+        config.discovery_roots.len(),
+    ));
+    if config.clipboard_enabled {
+        lines.push("Clipboard history is on, so recently copied text can be found.".to_string());
+    }
+    if config.uninstall_actions_enabled {
+        lines.push("Uninstalling is offered by the panel; say so rather than running it yourself.".to_string());
+    }
+    lines.push(
+        "Shutting down, restarting and signing out are confirmed by the person on screen. Say what you are about to do, then call the tool; never claim it is done before the confirmation."
+            .to_string(),
+    );
+    lines.push(
+        "When something in Nex misbehaves, read the log before explaining it, and quote the line you found."
+            .to_string(),
+    );
+    lines.join(" ")
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}

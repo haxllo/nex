@@ -305,10 +305,11 @@ fn translate_all(event: ServerEvent) -> Vec<Event> {
             if let Some(text) = text {
                 out.push(Event::Said(text));
             }
-            if out.is_empty() {
-                let _ = turn_complete;
-                out.push(Event::Ready);
-            }
+            // An empty content frame is a keepalive or a frame carrying only
+            // usage metadata. Reporting it as "ready" made the log say the
+            // session was ready dozens of times a second and pushed overlay
+            // state for nothing.
+            let _ = turn_complete;
             out
         }
         other => vec![translate(other)],
@@ -425,15 +426,17 @@ mod tests {
         assert!(matches!(event[0], Event::Interrupted));
     }
 
+    /// An empty content frame is a keepalive or a usage-metadata frame. It must
+    /// not be reported as "ready": doing that logged the session as ready dozens
+    /// of times a second and pushed overlay state for nothing.
     #[test]
-    fn an_empty_content_frame_is_not_an_error() {
+    fn an_empty_content_frame_reports_nothing() {
         let events = translate_all(ServerEvent::Content {
             audio: Vec::new(),
             text: None,
             interrupted: false,
             turn_complete: true,
         });
-        assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], Event::Ready));
+        assert!(events.is_empty(), "an empty frame produced {events:?}");
     }
 }

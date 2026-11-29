@@ -1046,6 +1046,17 @@ impl RuntimeWorker {
             Plan::Chat(raw) => {
                 let name = raw.name.clone();
                 if matches!(name.as_str(), "open_path" | "open_url" | "reveal_path") {
+                    // A path that is not there cannot open, and acknowledging
+                    // first meant the model said "Opening Spotify" for a path
+                    // that was never going to load. The check is one stat, so it
+                    // belongs here rather than behind the acknowledgement.
+                    if let Some(path) = raw.arguments.get("path").and_then(|v| v.as_str()) {
+                        if name != "open_url" && !std::path::Path::new(path).exists() {
+                            return reply(format!(
+                                "{path} does not exist on this PC. Search for the item and open the path it returns, or say you cannot find it."
+                            ));
+                        }
+                    }
                     // These block until Windows answers, and Discord answers in
                     // seconds. Reply now so the model can acknowledge, then run.
                     let id = call.id.clone();

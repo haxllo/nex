@@ -97,22 +97,49 @@ pub(crate) fn plan(call: &FunctionCall) -> Plan {
             }
         }
         Some(super::tools::Route::Chat(_)) => {
+            let mut args = call.args.clone();
+            // The panel shows shell:AppsFolder\... rows, so the model copies
+            // that prefix onto paths that are already real files. Strip it
+            // rather than failing a path that is correct underneath.
+            if let Some(path) = args.get("path").and_then(Value::as_str) {
+                let cleaned = strip_shell_prefix(path);
+                if cleaned != path {
+                    args["path"] = Value::String(cleaned);
+                }
+            }
             if super::tools::requires_confirmation(&call.name) {
                 // The chat path has its own confirmation; voice must not bypass
                 // it by calling the tool directly.
                 return Plan::Chat(crate::chat_tools::RawToolCall {
                     name: call.name.clone(),
-                    arguments: call.args.clone(),
+                    arguments: args,
                     id: Some(call.id.clone()),
                 });
             }
             Plan::Chat(crate::chat_tools::RawToolCall {
                 name: call.name.clone(),
-                arguments: call.args.clone(),
+                arguments: args,
                 id: Some(call.id.clone()),
             })
         }
     }
+}
+
+/// `shell:AppsFolder\C:\pathpp.exe` is the panel's row format, not a target of
+/// its own: the real path is what follows.
+fn strip_shell_prefix(path: &str) -> String {
+    let trimmed = path.trim();
+    for prefix in ["shell:AppsFolder\\", "shell:appsfolder\\"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            // Only when what follows is a real filesystem path, so a genuine
+            // AUMID like "shell:AppsFolder\Spotify" is left alone.
+            if rest.len() > 2 && rest.as_bytes()[1] == b':' {
+                return rest.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// The last `lines` lines of `nex.log`, newest last, optionally filtered.
@@ -291,6 +318,46 @@ mod search_tests {
         match plan(&call) {
             Plan::Search { limit, .. } => assert_eq!(limit, 5),
             other => panic!("expected a search, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_prefix_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(name: &str, args: Value) -> FunctionCall {
+        FunctionCall {
+            id: "p1".into(),
+            name: name.into(),
+            args,
+        }
+    }
+
+    /// The panel shows `shell:AppsFolder\...` rows, so the model copies that
+    /// prefix onto real paths. A path that exists underneath must not fail.
+    #[test]
+    fn a_shell_prefix_is_stripped_from_a_real_path() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefixed = format!("shell:AppsFolder{sep}C:{sep}Users{sep}me{sep}Spotify.exe");
+        let expected = format!("C:{sep}Users{sep}me{sep}Spotify.exe");
+        let call = call("open_path", json!({ "path": prefixed }));
+        match plan(&call) {
+            Plan::Chat(raw) => assert_eq!(raw.arguments["path"], json!(expected)),
+            other => panic!("expected a chat tool, got {other:?}"),
+        }
+    }
+
+    /// A genuine AUMID has no drive path under it and must be left alone.
+    #[test]
+    fn a_real_aumid_keeps_its_prefix() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let aumid = format!("shell:AppsFolder{sep}Spotify");
+        let call = call("open_path", json!({ "path": aumid.clone() }));
+        match plan(&call) {
+            Plan::Chat(raw) => assert_eq!(raw.arguments["path"], json!(aumid)),
+            other => panic!("expected a chat tool, got {other:?}"),
         }
     }
 }

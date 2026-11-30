@@ -948,6 +948,11 @@ impl RuntimeWorker {
             .map(|call| self.run_voice_tool(call))
             .collect();
         if let Some(voice) = self.voice.as_ref() {
+            let names: Vec<&str> = answers.iter().map(|(_, name, _)| name.as_str()).collect();
+            crate::runtime::log_info(&format!(
+                "[nex][voice] tool reply sent name={}",
+                names.join(",")
+            ));
             voice.tool_results(answers);
         }
     }
@@ -1965,7 +1970,12 @@ impl RuntimeWorker {
             )
         };
         let _ = overlay.run_message_pump(&event_rx, &is_running, move |event| {
-            let _ = shared_for_closure.borrow_mut().on_event(event);
+            let mut worker = shared_for_closure.borrow_mut();
+            worker.on_event(event);
+            // Drain the voice layer after every event, not only on the 250 ms
+            // heartbeat: a tool answer handed back a quarter of a second late is
+            // a quarter of a second added to every spoken turn.
+            worker.pump_voice();
         });
     }
 

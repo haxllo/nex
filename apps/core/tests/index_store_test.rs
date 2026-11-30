@@ -114,3 +114,61 @@ fn prefix_helpers_respect_folder_boundaries_and_like_escapes() {
     let folders_only = nex_core::index_store::search_file_folder_items(&db, "foo", false, true, 10).unwrap();
     assert!(folders_only.iter().all(|r| r.kind == "folder") && !folders_only.is_empty());
 }
+
+/// A scanner re-describing a row must never reset the usage counters the user
+/// earned by opening it. The full discovery pass merges them before writing; the
+/// watcher and USN-delta paths used to overwrite them with the zeros their
+/// `SearchItem::new` row carries, so saving a document silently dropped it back
+/// to zero (CIQ-276).
+#[test]
+fn scanner_upserts_never_reset_user_usage() {
+    use nex_core::index_store::{get_item, merge_user_usage, upsert_item, upsert_items};
+    use nex_core::model::SearchItem;
+
+    let db = nex_core::index_store::open_memory().unwrap();
+    let id = r"file:c:\docs\report.docx";
+    let path = r"C:\docs\report.docx";
+
+    let launched = SearchItem::new(id, "file", "report.docx", path)
+        .with_usage(11, 1_700_000_000)
+        .with_launch_usage(6, 1_700_000_050);
+    upsert_item(&db, &launched).unwrap();
+
+    // What the watcher or a journal delta builds: metadata only, no counters,
+    // and an mtime in the place of an access time.
+    let scanned = SearchItem::new(id, "file", "report.docx", path).with_usage(0, 1_600_000_000);
+
+    let assert_counters_survived = |when: &str| {
+        let got = get_item(&db, id).unwrap().unwrap();
+        assert_eq!(got.use_count, 11, "use_count was reset by the {when} path");
+        assert_eq!(got.launch_count, 6, "launch_count was reset by the {when} path");
+        assert_eq!(got.last_accessed_epoch_secs, 1_700_000_000);
+        assert_eq!(got.last_launched_at, 1_700_000_050);
+        assert_eq!(got.title, "report.docx", "the scanner still owns the metadata");
+    };
+
+    upsert_item(&db, &scanned).unwrap();
+    assert_counters_survived("single-row upsert");
+
+    // The USN delta writes in batches, through its own statement use.
+    upsert_items(&db, std::slice::from_ref(&scanned)).unwrap();
+    assert_counters_survived("batched upsert");
+
+    // A real launch still advances them, and rewritten metadata still lands.
+    let relaunched = SearchItem::new(id, "file", "report-final.docx", path)
+        .with_usage(12, 1_700_000_900)
+        .with_launch_usage(7, 1_700_000_900);
+    upsert_item(&db, &relaunched).unwrap();
+    let got = get_item(&db, id).unwrap().unwrap();
+    assert_eq!((got.use_count, got.launch_count), (12, 7));
+    assert_eq!(got.title, "report-final.docx");
+    assert_eq!(got.last_launched_at, 1_700_000_900);
+
+    // The same rule in Rust, for callers that also publish what they write.
+    let mut incoming = SearchItem::new(id, "file", "report-final.docx", path).with_usage(0, 0);
+    merge_user_usage(&got, &mut incoming);
+    assert_eq!(incoming.use_count, 12);
+    assert_eq!(incoming.launch_count, 7);
+    assert_eq!(incoming.last_accessed_epoch_secs, 1_700_000_900);
+    assert_eq!(incoming.last_launched_at, 1_700_000_900);
+}

@@ -1344,7 +1344,7 @@ impl CoreService {
             if let Some(result) = incremental {
                 match result {
                     Ok(update) => {
-                        let upserted = update.upserts.len();
+                        let mut upserts = update.upserts;
                         let mut removed_ids = update.deleted_ids.clone();
                         for chunk in update.deleted_ids.chunks(STORE_WRITE_BATCH_SIZE) {
                             index_store::delete_items(&*self.db(), chunk)?;
@@ -1360,11 +1360,27 @@ impl CoreService {
                         for id in &removed_ids {
                             self.remove_item_from_backends(id);
                         }
-                        for chunk in update.upserts.chunks(STORE_WRITE_BATCH_SIZE) {
-                            index_store::upsert_items(&*self.db(), chunk)?;
+                        // A journal delta says what changed on disk, not what the
+                        // user did with the item, and every row in it was built
+                        // with `SearchItem::new` and therefore carries no usage
+                        // counters. Merging before the write keeps the stored
+                        // ranking history, and merging before the publish keeps
+                        // it in the other process's cache, which replaces a row
+                        // with whatever the delta names.
+                        let upserted = upserts.len();
+                        {
+                            let db = self.db();
+                            for item in upserts.iter_mut() {
+                                if let Some(stored) = index_store::get_item(&db, &item.id)? {
+                                    index_store::merge_user_usage(&stored, item);
+                                }
+                            }
+                            for chunk in upserts.chunks(STORE_WRITE_BATCH_SIZE) {
+                                index_store::upsert_items(&db, chunk)?;
+                            }
                         }
                         let removed = removed_ids.len();
-                        self.record_publish(&update.upserts, &removed_ids);
+                        self.record_publish(&upserts, &removed_ids);
                         // Advance the journal only after every write landed.
                         #[cfg(target_os = "windows")]
                         for (letter, journal_id, next_usn) in &update.states {
@@ -1472,22 +1488,10 @@ impl CoreService {
                         let stored = index_store::get_item(&*self.db(), &item.id)
                             .map_err(|e| crate::discovery::ProviderError::new(e.to_string()))?;
                         if let Some(previous) = stored.as_ref() {
-                            if item.use_count == 0 {
-                                item.use_count = previous.use_count;
-                            }
-                            if item.last_accessed_epoch_secs <= 0 {
-                                item.last_accessed_epoch_secs =
-                                    previous.last_accessed_epoch_secs;
-                            }
                             // Usage counters belong to the user, not the scanner:
                             // a rescan must never reset launch history, or the
                             // idle "your apps" list empties itself every scan.
-                            if item.launch_count == 0 {
-                                item.launch_count = previous.launch_count;
-                            }
-                            if item.last_launched_at <= 0 {
-                                item.last_launched_at = previous.last_launched_at;
-                            }
+                            index_store::merge_user_usage(previous, &mut item);
                         }
 
                         pending_seen.push(item.id.clone());
@@ -1654,11 +1658,28 @@ impl CoreService {
         log.outcome(known, client_instance)
     }
 
+    /// Upsert one scanned row, keeping the usage counters the store already
+    /// holds.
+    ///
+    /// The watcher builds its item from the filesystem, so it carries zeros for
+    /// `use_count` and `launch_count`, and the file's mtime in place of an access
+    /// time. `UPSERT_ITEM_SQL` refuses to lower the stored counters, but the
+    /// cache and the published delta are built from what we pass in, so the row
+    /// is merged here before either of them sees it. Publishing the zeroed row
+    /// also made the other process replace its cached row and bump its search
+    /// generation, so a single save churned the panel's result set for nothing.
     pub fn upsert_item(&self, item: &SearchItem) -> Result<(), ServiceError> {
-        index_store::upsert_item(&*self.db(), item)?;
-        self.upsert_cached_item(item.clone());
-        self.index_item_on_backends(item);
-        self.record_publish(std::slice::from_ref(item), &[]);
+        let mut merged = item.clone();
+        {
+            let db = self.db();
+            if let Some(stored) = index_store::get_item(&db, &merged.id)? {
+                index_store::merge_user_usage(&stored, &mut merged);
+            }
+            index_store::upsert_item(&db, &merged)?;
+        }
+        self.upsert_cached_item(merged.clone());
+        self.index_item_on_backends(&merged);
+        self.record_publish(std::slice::from_ref(&merged), &[]);
         Ok(())
     }
 
@@ -3615,6 +3636,135 @@ mod tests {
                 .expect("delete should succeed"),
             "a present id must be reported as removed"
         );
+    }
+
+    /// A file the user has launched keeps its ranking history when the
+    /// directory watcher re-describes it after a save (CIQ-276).
+    ///
+    /// The watcher builds its row from the filesystem, so it carries no usage
+    /// counters. Writing that row as-is reset `use_count` and `launch_count` to
+    /// zero for every touched file, and the published copy did the same to the
+    /// panel's own cache.
+    #[test]
+    fn watcher_upserts_keep_the_usage_counters_the_user_earned() {
+        let service = CoreService::with_connection(
+            isolated_config("watcher-usage"),
+            open_memory().unwrap(),
+        )
+        .expect("service should initialize");
+        let path = r"C:\docs\report.docx";
+        let id = r"file:c:\docs\report.docx";
+        let launched = SearchItem::new(id, "file", "report.docx", path)
+            .with_usage(11, 1_700_000_000)
+            .with_launch_usage(6, 1_700_000_050);
+        service.upsert_item(&launched).expect("launch row should upsert");
+
+        // What `path_to_search_item` builds after the user saves the file: no
+        // counters, and the file's mtime where an access time belongs.
+        let rescanned = SearchItem::new(id, "file", "report.docx", path)
+            .with_usage(0, 1_600_000_000)
+            .with_subtitle("edited");
+        service.upsert_item(&rescanned).expect("rescan should upsert");
+
+        let stored = index_store::get_item(&*service.db(), id)
+            .expect("store read should succeed")
+            .expect("row should still exist");
+        assert_eq!(
+            stored.use_count, 11,
+            "a rescan must not reset ranking history"
+        );
+        assert_eq!(stored.launch_count, 6);
+        assert_eq!(stored.last_accessed_epoch_secs, 1_700_000_000);
+        assert_eq!(stored.last_launched_at, 1_700_000_050);
+        assert_eq!(
+            stored.subtitle, "edited",
+            "the scanner still owns the metadata it just wrote"
+        );
+
+        let cached = service
+            .cached_items_snapshot()
+            .into_iter()
+            .find(|item| item.id == id)
+            .expect("row should be cached");
+        assert_eq!(cached.use_count, 11, "the panel ranks from this copy");
+        assert_eq!(cached.launch_count, 6);
+    }
+
+    /// The USN journal delta does not go through `upsert_item`, so it needs its
+    /// own check: it used to write the scanner's zeros straight over the counters
+    /// and hand them to the other process as the authoritative row (CIQ-276).
+    #[test]
+    fn journal_deltas_keep_the_usage_counters_the_user_earned() {
+        use crate::discovery::IncrementalUpdate;
+        use std::sync::Mutex;
+
+        struct OneShotDelta {
+            update: Mutex<Option<IncrementalUpdate>>,
+        }
+        impl DiscoveryProvider for OneShotDelta {
+            fn provider_name(&self) -> &'static str {
+                "test-delta"
+            }
+            fn discover(&self) -> Result<Vec<SearchItem>, ProviderError> {
+                Ok(Vec::new())
+            }
+            fn take_incremental(
+                &self,
+            ) -> Option<Result<IncrementalUpdate, ProviderError>> {
+                self.update.lock().unwrap_or_else(|e| e.into_inner()).take().map(Ok)
+            }
+        }
+
+        let service = CoreService::with_connection(
+            isolated_config("delta-usage"),
+            open_memory().unwrap(),
+        )
+        .expect("service should initialize");
+        let path = r"C:\docs\notes.txt";
+        let id = r"file:c:\docs\notes.txt";
+        let launched = SearchItem::new(id, "file", "notes.txt", path)
+            .with_usage(4, 1_700_000_000)
+            .with_launch_usage(2, 1_700_000_020);
+        service.upsert_item(&launched).expect("launch row should upsert");
+        let instance = match service.publish_outcome(0, 0) {
+            super::PublishOutcome::Snapshot { instance, .. } => instance,
+            other => panic!("expected snapshot, got {other:?}"),
+        };
+
+        service.replace_providers(vec![Box::new(OneShotDelta {
+            update: Mutex::new(Some(IncrementalUpdate {
+                upserts: vec![SearchItem::new(id, "file", "notes.txt", path)],
+                deleted_ids: Vec::new(),
+                deleted_prefixes: Vec::new(),
+                states: Vec::new(),
+            })),
+        })]);
+        service
+            .rebuild_index_incremental_with_report()
+            .expect("delta pass should apply");
+
+        let stored = index_store::get_item(&*service.db(), id)
+            .expect("store read should succeed")
+            .expect("row should still exist");
+        assert_eq!(stored.use_count, 4);
+        assert_eq!(stored.launch_count, 2);
+        assert_eq!(stored.last_accessed_epoch_secs, 1_700_000_000);
+        assert_eq!(stored.last_launched_at, 1_700_000_020);
+
+        match service.publish_outcome(1, instance) {
+            super::PublishOutcome::Delta { upserts, .. } => {
+                let row = upserts
+                    .iter()
+                    .find(|item| item.id == id)
+                    .expect("the delta should name the row");
+                assert_eq!(
+                    row.use_count, 4,
+                    "the other process replaces its cached row with this one"
+                );
+                assert_eq!(row.launch_count, 2);
+            }
+            other => panic!("expected a delta, got {other:?}"),
+        }
     }
 
     #[test]

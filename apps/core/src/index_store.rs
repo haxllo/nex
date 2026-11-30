@@ -73,11 +73,44 @@ pub fn open_from_config(cfg: &Config) -> Result<Connection, StoreError> {
     open_file(&cfg.index_db_path)
 }
 
+/// Upsert one row, keeping the larger usage counter from either side.
+///
+/// Usage counters belong to the user, not to whatever wrote the row last. The
+/// discovery pass, the directory watcher and the USN journal delta all
+/// re-describe items they do not own, and every one of them builds its row with
+/// `SearchItem::new`, which leaves `use_count`, `launch_count` and both
+/// timestamps at zero. The conflict clause used to assign `excluded.*`, so any
+/// of those scanners writing a row the user had actually opened reset its
+/// ranking history to zero: saving a document, or adding a file to a folder,
+/// was enough. Nothing legitimately lowers a counter (the only writer that sets
+/// one, `CoreService::record_successful_launch`, increments), so the merge keeps
+/// the larger value and the store can no longer lose user data no matter which
+/// caller is introduced later.
 const UPSERT_ITEM_SQL: &str =
     "INSERT INTO item (id, kind, title, path, subtitle, use_count, last_accessed_epoch_secs, launch_count, last_launched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, title=excluded.title, path=excluded.path, subtitle=excluded.subtitle,
-         use_count=excluded.use_count, last_accessed_epoch_secs=excluded.last_accessed_epoch_secs,
-         launch_count=excluded.launch_count, last_launched_at=excluded.last_launched_at";
+         use_count=MAX(item.use_count, excluded.use_count),
+         last_accessed_epoch_secs=MAX(item.last_accessed_epoch_secs, excluded.last_accessed_epoch_secs),
+         launch_count=MAX(item.launch_count, excluded.launch_count),
+         last_launched_at=MAX(item.last_launched_at, excluded.last_launched_at)";
+
+/// Copy the usage counters a stored row holds onto the row a scanner is about to
+/// write, taking the larger of the two.
+///
+/// `UPSERT_ITEM_SQL` already protects the stored row, but the same row is also
+/// kept in this process's cache and published to the other process, and both of
+/// those copies are built from the caller's item. Without this the store would
+/// keep the counters while the panel ranked against the zeros the scanner passed
+/// in, until the next full sync. Callers that publish what they write must merge
+/// first; the SQL merge is the backstop for callers that do not.
+pub fn merge_user_usage(stored: &SearchItem, incoming: &mut SearchItem) {
+    incoming.use_count = incoming.use_count.max(stored.use_count);
+    incoming.last_accessed_epoch_secs = incoming
+        .last_accessed_epoch_secs
+        .max(stored.last_accessed_epoch_secs);
+    incoming.launch_count = incoming.launch_count.max(stored.launch_count);
+    incoming.last_launched_at = incoming.last_launched_at.max(stored.last_launched_at);
+}
 
 pub fn upsert_item(db: &Connection, item: &SearchItem) -> Result<(), StoreError> {
     db.execute(

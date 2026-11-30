@@ -50,6 +50,8 @@ pub(crate) enum ServerEvent {
     ToolCall(Vec<FunctionCall>),
     /// The server is about to drop the connection; the client should reconnect.
     GoAway,
+    /// What the user said, when input transcription is on.
+    Heard(String),
     /// Whether the session can be resumed after a drop.
     ResumptionUpdate { resumable: bool },
 }
@@ -178,6 +180,17 @@ pub(crate) fn parse_server_message(text: &str) -> Result<ServerEvent, serde_json
                         text.get_or_insert_with(String::new).push_str(chunk);
                     }
                 }
+            }
+        }
+        // What the user said, when input transcription is on. Dropping this
+        // left no way to tell "it misheard" from "it never heard".
+        if let Some(heard) = content
+            .get("inputTranscription")
+            .and_then(|t| t.get("text"))
+            .and_then(Value::as_str)
+        {
+            if !heard.is_empty() {
+                return Ok(ServerEvent::Heard(heard.to_string()));
             }
         }
         // With transcription on, the transcript arrives beside the audio rather

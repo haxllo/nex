@@ -237,6 +237,11 @@ fn run(
     // byte count is compared every tick and the stream is reopened when it
     // stalls.
     let mut mic_bytes_at_last_report: u64 = 0;
+    // Transcripts arrive in fragments ("Sunbird is" / "opening."). Logging each
+    // fragment made the log read like stutter; they are gathered and written
+    // once the sentence stops arriving.
+    let mut said_buffer = String::new();
+    let mut said_at = Instant::now();
     // How long a turn takes, measured rather than felt: from the moment speech
     // is sent to the first audio back. "It feels slow" is not a number, and this
     // is.
@@ -356,6 +361,8 @@ fn run(
                     }
                 }
                 Event::Said(text) => {
+                    said_buffer.push_str(&text);
+                    said_at = Instant::now();
                     let _ = events.send(VoiceEvent::Said(text));
                 }
                 Event::Heard(text) => {
@@ -398,6 +405,11 @@ fn run(
             }
             report(VoiceState::Failed(reason));
             return;
+        }
+
+        if !said_buffer.is_empty() && said_at.elapsed() > Duration::from_millis(400) {
+            crate::runtime::log_info(&format!("[nex][voice] said: {}", said_buffer.trim()));
+            said_buffer.clear();
         }
 
         if last_report.elapsed() >= Duration::from_secs(5) {

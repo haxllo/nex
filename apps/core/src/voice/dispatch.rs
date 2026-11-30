@@ -88,12 +88,14 @@ pub(crate) fn plan(call: &FunctionCall) -> Plan {
                     "{RUN_NEX_ACTION} needs an action id; none was given"
                 ));
             };
-            if !super::tools::is_known_action(id) {
-                return Plan::Refused(format!("Nex has no command called {id}"));
-            }
+            let Some(internal) = super::tools::resolve_action_id(id) else {
+                return Plan::Refused(format!(
+                    "Nex has no command called {id}. Use one of the command names offered to you."
+                ));
+            };
             Plan::Action {
-                id: id.to_string(),
-                confirm: action_requires_confirmation(id),
+                confirm: action_requires_confirmation(&internal),
+                id: internal,
             }
         }
         Some(super::tools::Route::Chat(_)) => {

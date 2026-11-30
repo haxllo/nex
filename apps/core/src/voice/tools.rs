@@ -128,33 +128,60 @@ pub(crate) fn declarations() -> Vec<Value> {
 /// `built_in_actions()`, and "lock my PC" is exactly the sentence a person says
 /// out loud, so they are named here.
 pub(crate) fn action_catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
+    // Internal ids are things like `__nex_action_shutdown__`. Asking a model to
+    // reproduce that spelling exactly is how the log shows two failed attempts
+    // before the third landed; a plain word is both easier to say and easier to
+    // get right.
     let mut out: Vec<(&'static str, &'static str, &'static str)> = crate::action_registry::built_in_actions()
         .iter()
-        .map(|action| (action.id, action.title, action.subtitle))
+        .map(|action| (friendly_name(action.id), action.title, action.subtitle))
         .collect();
     // Panel surfaces that are not in either list: they are window events, and a
     // person who says "open settings" means exactly this.
     out.extend_from_slice(NEX_COMMANDS);
     out.extend_from_slice(&[
-        (crate::action_registry::ACTION_LOCK_ID, "Lock", "Lock the screen"),
-        (crate::action_registry::ACTION_SLEEP_ID, "Sleep", "Put the PC to sleep"),
+        ("lock", "Lock", "Lock the screen"),
+        ("sleep", "Sleep", "Put the PC to sleep"),
         (
-            crate::action_registry::ACTION_SHUTDOWN_ID,
+            "shutdown",
             "Shut down",
             "Shut the PC down - irreversible, confirmed on screen",
         ),
         (
-            crate::action_registry::ACTION_RESTART_ID,
+            "restart",
             "Restart",
             "Restart the PC - irreversible, confirmed on screen",
         ),
         (
-            crate::action_registry::ACTION_SIGN_OUT_ID,
+            "sign_out",
             "Sign out",
             "Sign the user out - irreversible, confirmed on screen",
         ),
     ]);
     out
+}
+
+/// A plain word for a panel command: `__nex_action_shutdown__` becomes
+/// `shutdown`, `__nex_action_clipboard_history__` becomes `clipboard_history`.
+pub(crate) fn friendly_name(id: &str) -> &str {
+    id.trim_start_matches("__nex_action_").trim_end_matches("__")
+}
+
+/// The internal id behind a name the model used, accepting both spellings.
+pub(crate) fn resolve_action_id(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if let Some((id, _, _)) = action_catalogue().iter().find(|(id, _, _)| *id == trimmed) {
+        return Some((*id).to_string());
+    }
+    // An internal id spoken or carried over from an older prompt still works.
+    if trimmed.starts_with("__nex_action_") && is_known_action(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let internal = format!("__nex_action_{trimmed}__");
+    if is_known_action(&internal) {
+        return Some(internal);
+    }
+    None
 }
 
 /// Commands that drive a Nex surface rather than a system action.
@@ -163,19 +190,22 @@ pub(crate) fn action_catalogue() -> Vec<(&'static str, &'static str, &'static st
 /// What's New view, media keys, game mode - and leaving them out is what makes a
 /// voice layer feel like it only half knows the app.
 pub(crate) const NEX_COMMANDS: &[(&str, &str, &str)] = &[
-    ("nex.open_settings", "Settings", "Open the Settings window"),
-    ("nex.whats_new", "What's new", "Show the release notes"),
-    ("nex.check_updates", "Check for updates", "Look for a new version now"),
-    ("nex.game_mode_toggle", "Game mode", "Turn game mode on or off"),
-    ("nex.media_toggle", "Play or pause", "Play or pause whatever is playing"),
-    ("nex.media_next", "Next track", "Skip to the next track"),
-    ("nex.media_prev", "Previous track", "Go back a track"),
-    ("nex.media_mute", "Mute", "Mute or unmute system audio"),
+    ("open_settings", "Settings", "Open the Settings window"),
+    ("whats_new", "What's new", "Show the release notes"),
+    ("check_updates", "Check for updates", "Look for a new version now"),
+    ("game_mode", "Game mode", "Turn game mode on or off"),
+    ("play_pause", "Play or pause", "Play or pause whatever is playing"),
+    ("next_track", "Next track", "Skip to the next track"),
+    ("previous_track", "Previous track", "Go back a track"),
+    ("mute", "Mute", "Mute or unmute system audio"),
 ];
 
 /// Whether the id names a command Nex actually has.
 pub(crate) fn is_known_action(id: &str) -> bool {
-    action_catalogue().iter().any(|(known, _, _)| *known == id)
+    let friendly = friendly_name(id);
+    action_catalogue()
+        .iter()
+        .any(|(known, _, _)| *known == id || *known == friendly)
 }
 
 /// Map a declared name to the code that runs it. `None` means the call is not
@@ -302,13 +332,7 @@ mod tests {
         for (id, _, _) in action_catalogue() {
             assert!(is_known_action(id), "{id} is listed but not recognised");
         }
-        for id in [
-            crate::action_registry::ACTION_LOCK_ID,
-            crate::action_registry::ACTION_SLEEP_ID,
-            crate::action_registry::ACTION_SHUTDOWN_ID,
-            crate::action_registry::ACTION_RESTART_ID,
-            crate::action_registry::ACTION_SIGN_OUT_ID,
-        ] {
+        for name in ["lock", "sleep", "shutdown", "restart", "sign_out"] {
             let declaration = declarations()
                 .into_iter()
                 .find(|d| d.get("name").and_then(Value::as_str) == Some(RUN_NEX_ACTION))
@@ -317,8 +341,8 @@ mod tests {
                 .as_array()
                 .expect("an enum of action ids");
             assert!(
-                ids.iter().any(|value| value.as_str() == Some(id)),
-                "{id} is not offered to the model"
+                ids.iter().any(|value| value.as_str() == Some(name)),
+                "{name} is not offered to the model"
             );
         }
         assert!(!is_known_action("__nex_action_invented__"));
@@ -334,9 +358,10 @@ mod tests {
             .as_array()
             .expect("an enum of action ids");
         for action in crate::action_registry::built_in_actions() {
+            let name = friendly_name(action.id);
             assert!(
-                ids.iter().any(|id| id.as_str() == Some(action.id)),
-                "panel action {} is not reachable by voice",
+                ids.iter().any(|id| id.as_str() == Some(name)),
+                "panel action {} is offered as {name}, which is not in the enum",
                 action.title
             );
         }

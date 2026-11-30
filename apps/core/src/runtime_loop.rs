@@ -926,8 +926,9 @@ impl RuntimeWorker {
                 crate::voice::runtime::VoiceEvent::Heard(text) => {
                     log_info(&format!("[nex][voice] heard: {text}"));
                 }
-                crate::voice::runtime::VoiceEvent::Said(text) => {
-                    log_info(&format!("[nex][voice] said: {text}"));
+                crate::voice::runtime::VoiceEvent::Said(_text) => {
+                    // Logged once per finished sentence by the voice thread, so
+                    // the fragments do not read like a stutter here.
                 }
                 crate::voice::runtime::VoiceEvent::ToolCalls(calls) => {
                     wanted.extend(calls);
@@ -1018,14 +1019,14 @@ impl RuntimeWorker {
                     ));
                 }
                 let surface = match id.as_str() {
-                    "nex.open_settings" => Some(OverlayEvent::OpenSettings),
-                    "nex.whats_new" => Some(OverlayEvent::WhatsNew),
-                    "nex.check_updates" => Some(OverlayEvent::TrayCheckForUpdates),
-                    "nex.game_mode_toggle" => Some(OverlayEvent::TrayToggleGameMode),
-                    "nex.media_toggle" => Some(OverlayEvent::MediaToggle),
-                    "nex.media_next" => Some(OverlayEvent::MediaNext),
-                    "nex.media_prev" => Some(OverlayEvent::MediaPrev),
-                    "nex.media_mute" => Some(OverlayEvent::MediaMute),
+                    "open_settings" => Some(OverlayEvent::OpenSettings),
+                    "whats_new" => Some(OverlayEvent::WhatsNew),
+                    "check_updates" => Some(OverlayEvent::TrayCheckForUpdates),
+                    "game_mode" => Some(OverlayEvent::TrayToggleGameMode),
+                    "play_pause" => Some(OverlayEvent::MediaToggle),
+                    "next_track" => Some(OverlayEvent::MediaNext),
+                    "previous_track" => Some(OverlayEvent::MediaPrev),
+                    "mute" => Some(OverlayEvent::MediaMute),
                     _ => None,
                 };
                 if let Some(event) = surface {
@@ -1096,8 +1097,15 @@ impl RuntimeWorker {
                     ));
                 }
                 if crate::voice::tools::requires_confirmation(&name) {
+                    // "open terminal" arrives as run_command often enough that a
+                    // blanket refusal needs to name the way that works.
+                    let hint = if name == "run_command" {
+                        " To open an application, search for it and open the path the search returns."
+                    } else {
+                        ""
+                    };
                     return reply(format!(
-                        "{name} changes files and needs the person to confirm it in the panel. Ask them to do it there; do not claim it ran."
+                        "{name} changes files and needs the person to confirm it in the panel. Ask them to do it there; do not claim it ran.{hint}"
                     ));
                 }
                 let tool = match raw.validate() {

@@ -266,6 +266,7 @@ fn translate(event: ServerEvent) -> Event {
         ServerEvent::GoAway => Event::Closed("the voice service asked for a reconnect".to_string()),
         ServerEvent::ResumptionUpdate { .. } => Event::Ready,
         ServerEvent::ToolCall(calls) => Event::ToolCalls(calls),
+        ServerEvent::Heard(text) => Event::Heard(text),
         ServerEvent::Content {
             audio,
             text,

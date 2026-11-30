@@ -1005,6 +1005,53 @@ impl RuntimeWorker {
                 reply(crate::voice::dispatch::read_logs(lines, filter.as_deref()))
             }
             Plan::Search { query, limit } => reply(self.run_voice_search(&query, limit)),
+            Plan::OpenApp { name } => {
+                // Find it, then open it, in one step. The model asked for an
+                // application by name; making it search first and open second
+                // was two round trips and two chances to lose the path.
+                let mut items = {
+                    let guard = self.service.read().unwrap_or_else(|error| error.into_inner());
+                    match guard.search(&name, 5) {
+                        Ok(items) => items,
+                        Err(error) => return reply(format!("search failed: {error}")),
+                    }
+                };
+                let Some(item) = items.drain(..).find(|item| !item.path.trim().is_empty()) else {
+                    return reply(format!("nothing on this PC matches {name:?}"));
+                };
+                let title = item.title.clone();
+                let title_for_job = title.clone();
+                let path = item.path.clone();
+                let job_tx = self.voice_job_tx.clone();
+                let id = call.id.clone();
+                let target = path.clone();
+                std::thread::Builder::new()
+                    .name("nex-voice-open-app".into())
+                    .spawn(move || {
+                        let started = std::time::Instant::now();
+                        let result = crate::action_executor::launch_path(target.as_str());
+                        let _ = job_tx.send((
+                            id,
+                            "open_app".to_string(),
+                            match result {
+                                Ok(()) => serde_json::json!({ "output": format!("opened {title_for_job}") }),
+                                Err(error) => serde_json::json!({ "output": format!("failed {error}") }),
+                            },
+                            started.elapsed().as_millis(),
+                        ));
+                    })
+                    .ok();
+                reply(format!("launching {title}"))
+            }
+            Plan::WebSearch { query } => {
+                match crate::action_registry::provider_web_search_url(&self.runtime_config, &query) {
+                    Some(url) => {
+                        let _ = crate::action_executor::launch_open_target(&url);
+                        reply(format!("searched the web for {query}"))
+                    }
+                    None => reply("no web search provider is configured".to_string()),
+                }
+            }
             Plan::Action { id, confirm } => {
                 if confirm {
                     // The user presses the button; the model cannot confirm its
@@ -1058,9 +1105,7 @@ impl RuntimeWorker {
                     // belongs here rather than behind the acknowledgement.
                     if let Some(path) = raw.arguments.get("path").and_then(|v| v.as_str()) {
                         if name != "open_url" && !std::path::Path::new(path).exists() {
-                            return reply(format!(
-                                "{path} does not exist on this PC. Search for the item and open the path it returns, or say you cannot find it."
-                            ));
+                            return reply(format!("no such path: {path}"));
                         }
                     }
                     // These block until Windows answers, and Discord answers in
@@ -1097,21 +1142,11 @@ impl RuntimeWorker {
                             ));
                         })
                         .ok();
-                    return reply(format!(
-                        "{reply_id} is opening now. Tell them it is opening; do not say it failed and do not say it is done."
-                    ));
+                    return reply(format!("launching {reply_id}"));
                 }
                 if crate::voice::tools::requires_confirmation(&name) {
-                    // "open terminal" arrives as run_command often enough that a
-                    // blanket refusal needs to name the way that works.
-                    let hint = if name == "run_command" {
-                        " To open an application, search for it and open the path the search returns."
-                    } else {
-                        ""
-                    };
-                    return reply(format!(
-                        "{name} changes files and needs the person to confirm it in the panel. Ask them to do it there; do not claim it ran.{hint}"
-                    ));
+                    // A fact, not a script: the model decides how to say it.
+                    return reply(format!("{name} needs the person to confirm it in the panel"));
                 }
                 let tool = match raw.validate() {
                     Ok(tool) => tool,

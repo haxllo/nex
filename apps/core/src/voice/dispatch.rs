@@ -34,6 +34,10 @@ pub(crate) enum Plan {
     Logs { lines: usize, filter: Option<String> },
     /// A search over the panel's index.
     Search { query: String, limit: usize },
+    /// Find an application and open it.
+    OpenApp { name: String },
+    /// Hand the query to the browser.
+    WebSearch { query: String },
     /// Not ours, or not usable. The text is what the model is told.
     Refused(String),
 }
@@ -42,10 +46,21 @@ pub(crate) enum Plan {
 /// interpretation belongs to the code that already owns it.
 pub(crate) fn plan(call: &FunctionCall) -> Plan {
     match super::tools::route(&call.name) {
-        None => Plan::Refused(format!(
-            "there is no tool called {}; Nex cannot do that",
-            call.name
-        )),
+        None => Plan::Refused(format!("unknown tool: {}", call.name)),
+        Some(super::tools::Route::OpenApp) => {
+            let name = text_arg(call, "name");
+            if name.is_empty() {
+                return Plan::Refused("no application was named".into());
+            }
+            Plan::OpenApp { name }
+        }
+        Some(super::tools::Route::WebSearch) => {
+            let query = text_arg(call, "query");
+            if query.is_empty() {
+                return Plan::Refused("no search terms were given".into());
+            }
+            Plan::WebSearch { query }
+        }
         Some(super::tools::Route::Search) => {
             let query = call
                 .args
@@ -89,9 +104,7 @@ pub(crate) fn plan(call: &FunctionCall) -> Plan {
                 ));
             };
             let Some(internal) = super::tools::resolve_action_id(id) else {
-                return Plan::Refused(format!(
-                    "Nex has no command called {id}. Use one of the command names offered to you."
-                ));
+                return Plan::Refused(format!("unknown command: {id}"));
             };
             Plan::Action {
                 confirm: action_requires_confirmation(&internal),
@@ -125,6 +138,16 @@ pub(crate) fn plan(call: &FunctionCall) -> Plan {
             })
         }
     }
+}
+
+/// A trimmed string argument, or an empty string.
+fn text_arg(call: &FunctionCall, key: &str) -> String {
+    call.args
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// `shell:AppsFolder\C:\pathpp.exe` is the panel's row format, not a target of

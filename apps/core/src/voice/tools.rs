@@ -28,12 +28,18 @@ pub(crate) enum Route {
     ReadLogs,
     /// The panel's own index: apps, files, folders and actions.
     Search,
+    /// Search and open an application by name, in one call.
+    OpenApp,
+    /// Search the web in the browser.
+    WebSearch,
 }
 
 /// Tools bundled here rather than in `chat_tools`, because only voice needs them.
 pub(crate) const READ_LOGS: &str = "read_logs";
 pub(crate) const RUN_NEX_ACTION: &str = "run_nex_action";
 pub(crate) const NEX_SEARCH: &str = "nex_search";
+pub(crate) const OPEN_APP: &str = "open_app";
+pub(crate) const SEARCH_WEB: &str = "search_web";
 
 /// The declarations sent in the session setup message.
 ///
@@ -84,6 +90,30 @@ pub(crate) fn declarations() -> Vec<Value> {
             }
         }));
     }
+
+    out.push(json!({
+        "name": OPEN_APP,
+        "description": "Open an application by the name the person said, whether or not it                        has a normal file path - installed Store apps, Terminal, Spotify. This is                        the one to call for 'open X' when X is a program rather than a document.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "name": {"type": "STRING", "description": "The application, in the person's words."}
+            },
+            "required": ["name"]
+        }
+    }));
+
+    out.push(json!({
+        "name": SEARCH_WEB,
+        "description": "Search the web in the person's browser using the configured provider.                        Use it when the answer is not on this PC: prices, news, current facts.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "What to search for."}
+            },
+            "required": ["query"]
+        }
+    }));
 
     out.push(json!({
         "name": NEX_SEARCH,
@@ -220,6 +250,12 @@ pub(crate) fn route(name: &str) -> Option<Route> {
     }
     if name == NEX_SEARCH {
         return Some(Route::Search);
+    }
+    if name == OPEN_APP {
+        return Some(Route::OpenApp);
+    }
+    if name == SEARCH_WEB {
+        return Some(Route::WebSearch);
     }
     crate::chat_tools::all_tool_names()
         .iter()

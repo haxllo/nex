@@ -246,6 +246,7 @@ fn run(
     // is sent to the first audio back. "It feels slow" is not a number, and this
     // is.
     let mut turn_started: Option<Instant> = None;
+    let mut speech_ended = Instant::now();
     let mut attempts: u32 = 0;
     // Room calibration: the first chunks after the microphone opens are the room,
     // not the user, and they decide the floor.
@@ -325,10 +326,6 @@ fn run(
                     dropped += 1;
                     continue;
                 }
-                if !speaking && last_audio_sent.elapsed() > Duration::from_millis(400) {
-                    // A new turn begins after a pause.
-                    turn_started = Some(Instant::now());
-                }
                 last_audio_sent = Instant::now();
                 mic_bytes += chunk.len() as u64;
                 let _ = session.commands.send(Command::Audio(chunk));
@@ -348,10 +345,13 @@ fn run(
                     report(VoiceState::Listening);
                 }
                 Event::Audio(pcm) => {
-                    if let Some(started) = turn_started.take() {
+                    // Latency is measured from the end of the person's speech, not
+                // from its beginning: including the sentence made a fast answer
+                // to a long question look like a twenty-second stall.
+                    if turn_started.take().is_some() {
                         crate::runtime::log_info(&format!(
-                            "[nex][voice] turn latency_ms={}",
-                            started.elapsed().as_millis()
+                            "[nex][voice] turn latency_ms={} (from the end of speech)",
+                            speech_ended.elapsed().as_millis()
                         ));
                     }
                     model_bytes += pcm.len() as u64;
@@ -405,6 +405,11 @@ fn run(
             }
             report(VoiceState::Failed(reason));
             return;
+        }
+
+        // The end of a turn is a pause in what is being sent.
+        if last_audio_sent.elapsed() > Duration::from_millis(400) && turn_started.is_some() {
+            speech_ended = last_audio_sent;
         }
 
         if !said_buffer.is_empty() && said_at.elapsed() > Duration::from_millis(400) {

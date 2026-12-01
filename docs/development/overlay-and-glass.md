@@ -40,9 +40,17 @@ A few consequences follow from that design:
 - **The silhouette is per-pixel.** Rounded corners are part of the surface rather
   than a clipped rectangle, so they stay smooth at fractional display scaling and
   no straight step appears where the curve meets the edge.
-- **The tint is derived from the backdrop.** The palette is decided from the
-  panel's own darkest captured pixels, so a dark window underneath makes the pane
-  read deeper without a fixed tint being applied.
+- **The tint is derived from the backdrop.** The tint colour and alpha follow the
+  panel's own captured pixels, so a dark window underneath makes the pane read
+  deeper without a fixed tint being applied.
+- **The text palette is scored, not thresholded.** Both palettes are scored by
+  their *worst* tile of the captured backdrop — the composited surface with the
+  ink ramp applied — and the panel only flips when the other palette beats the
+  current one by `PALETTE_MARGIN` (a ratio, not a difference: the two scores climb
+  steeply through the middle, so an additive margin would give a band about 0.01
+  of luma wide). Dwell and cooldown then gate the flip itself. The score is
+  measured against the alpha the running material actually paints, so acrylic
+  (whose tint is lifted and scaled) is not scored as if it were the lens.
 - **All capture and rendering run on one worker thread.** The UI thread only moves
   and shows the window, so a slow frame cannot block input.
 

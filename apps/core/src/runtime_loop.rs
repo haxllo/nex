@@ -1009,15 +1009,29 @@ impl RuntimeWorker {
                 // Find it, then open it, in one step. The model asked for an
                 // application by name; making it search first and open second
                 // was two round trips and two chances to lose the path.
-                let mut items = {
+                let items = {
                     let guard = self.service.read().unwrap_or_else(|error| error.into_inner());
-                    match guard.search(&name, 5) {
+                    match guard.search(&name, 8) {
                         Ok(items) => items,
                         Err(error) => return reply(format!("search failed: {error}")),
                     }
                 };
-                let Some(item) = items.drain(..).find(|item| !item.path.trim().is_empty()) else {
-                    return reply(format!("nothing on this PC matches {name:?}"));
+                // "Open the Lelia app" matched an HTML file once and the answer
+                // was "the Lelia app is now open" for a document. An application
+                // request opens an application; if the index has none, say so
+                // rather than launching the nearest thing.
+                let app = items
+                    .iter()
+                    .find(|item| item.kind == "app" && !item.path.trim().is_empty())
+                    .cloned();
+                let Some(item) = app else {
+                    let other = items
+                        .first()
+                        .map(|item| format!("{} ({})", item.title, item.kind))
+                        .unwrap_or_else(|| "nothing".to_string());
+                    return reply(format!(
+                        "no application matches {name:?}; the closest indexed item is {other}"
+                    ));
                 };
                 let title = item.title.clone();
                 let title_for_job = title.clone();

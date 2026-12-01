@@ -21,6 +21,12 @@ use super::protocol::FunctionCall;
 use super::session::{Command, Event, Session};
 use crate::config::VoiceConfig;
 
+/// Whether a closed session should be reopened. Only while someone is in a
+/// conversation: an idle one is left closed for the next panel show.
+fn should_reconnect(listening: bool) -> bool {
+    listening
+}
+
 /// How many times a closed session is reopened before the layer gives up.
 const MAX_RECONNECTS: u32 = 3;
 
@@ -266,7 +272,7 @@ fn run(
                 return;
             }
             Ok(VoiceCommand::Listen) => {
-                if !listening {
+                if !should_reconnect(listening) {
                     let (tx, rx) = crossbeam_channel::unbounded();
                     match audio::start_capture(&config.input_device, tx) {
                         Ok((open, _info)) => {
@@ -385,6 +391,13 @@ fn run(
             // every one of those ended the voice layer, voice would go dead
             // during a long conversation with no way back but a restart.
             attempts += 1;
+            // Reconnecting a session the user is not talking to spends a
+            // connection to sit silent: the overlay closes an unused one anyway,
+            // and the next panel show starts a fresh session.
+            if !should_reconnect(listening) {
+                crate::runtime::log_info("[nex][voice] session closed while idle; not reconnecting");
+                return;
+            }
             if attempts <= MAX_RECONNECTS {
                 crate::runtime::log_warn(&format!(
                     "[nex][voice] session closed ({reason}); reconnecting attempt {attempts}/{MAX_RECONNECTS}"
@@ -538,5 +551,20 @@ mod echo_tests {
     #[test]
     fn an_empty_chunk_has_no_level() {
         assert_eq!(chunk_level(&[]), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_policy_tests {
+    use super::should_reconnect;
+
+    /// A session that closes while nobody is listening must not be reopened:
+    /// it would spend a connection to sit silent, and the next panel show
+    /// starts a fresh one anyway.
+    #[test]
+    fn an_idle_close_does_not_reconnect() {
+        let listening = false;
+        assert!(!should_reconnect(listening), "idle sessions stay closed");
+        assert!(should_reconnect(true), "a session in use is reopened");
     }
 }

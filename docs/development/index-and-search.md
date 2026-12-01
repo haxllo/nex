@@ -30,6 +30,19 @@ is why a helper outage costs a slower scan and not an empty index.
 A full MFT pass publishes progress counts, which is what the small progress window
 in the bottom right of the screen reports. Short incremental passes do not show it.
 
+**One pass at a time.** A full pass prunes against a seen set held in one TEMP
+table on the one connection the store shares (`scan_begin` / `scan_mark` /
+`scan_prune` / `scan_end`), and every caller reaches the pass through the same
+`CoreService`, so two concurrent passes can only interleave destructively: the
+second one's `scan_begin` empties the first one's marks, the first one's prune then
+deletes rows it had already discovered, and whichever ends first drops the table the
+other is still writing to. `CoreService::rebuild_index_internal` therefore takes a
+pass gate. A caller that finds the gate busy does not queue a second walk: it asks
+for one follow-up pass and returns, so a burst (a resync per watcher root, a
+reconcile, an app notification) costs at most one extra pass instead of one per
+caller. The prune's damage is permanent, not temporary - the rows come back as
+inserts, so their usage counters are gone with them.
+
 ### What is indexed
 
 Applications come from the Start Menu for the current user and for all users, the

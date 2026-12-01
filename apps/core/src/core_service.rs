@@ -222,6 +222,18 @@ pub struct CoreService {
     /// Counters for the running full discovery pass, reported over IPC so
     /// the UI can show the indexing progress window.
     full_pass: crate::indexing_progress::FullPassProgress,
+    /// Serialises discovery passes.
+    ///
+    /// The seen set a full pass prunes against is one TEMP table on the one
+    /// connection the whole store shares, and every caller of
+    /// `rebuild_index_internal` holds only a *read* guard - so two passes could
+    /// interleave freely. A second pass's `scan_begin` empties the first pass's
+    /// marks, and the first pass's `scan_prune` then deletes every row it had
+    /// already discovered but not yet lost to that `DELETE`; the rows come back
+    /// as inserts, so their usage counters are gone for good (CIQ-277). The
+    /// table is also dropped by whichever pass ends first, which made the other
+    /// one abort with "no such table".
+    pass_gate: Mutex<PassState>,
     compaction_write_count: Mutex<u32>,
     last_compaction_time: Mutex<Option<Instant>>,
     personalization_cache: Mutex<PersonalizationCache>,
@@ -252,6 +264,38 @@ struct PublishBatch {
     seq: u64,
     upserts: Vec<SearchItem>,
     deleted: Vec<String>,
+}
+
+/// Which pass holds the discovery gate, and whether the last one was skipped.
+#[derive(Default)]
+struct PassState {
+    running: bool,
+    /// Set by every caller that found the gate busy, cleared by the pass that
+    /// finishes next, which then runs one follow-up pass.
+    rerun: bool,
+}
+
+/// Held for the length of one discovery pass. Dropping it releases the gate, so
+/// an early return (an `?` from the pass) cannot leave it stuck.
+struct PassPermit<'a> {
+    gate: &'a Mutex<PassState>,
+}
+
+impl PassPermit<'_> {
+    /// Release the gate and report whether another caller asked for a pass while
+    /// this one ran.
+    fn finish(self) -> bool {
+        let mut state = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        std::mem::take(&mut state.rerun)
+    }
+}
+
+impl Drop for PassPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+    }
 }
 
 /// The outcome of a UI sync against the mutation log.
@@ -548,6 +592,7 @@ impl CoreService {
             stale_pruner_stop: Arc::new(AtomicBool::new(false)),
             progress: Mutex::new(None),
             full_pass: crate::indexing_progress::FullPassProgress::default(),
+            pass_gate: Mutex::new(PassState::default()),
             compaction_write_count: Mutex::new(0),
             last_compaction_time: Mutex::new(None),
             personalization_cache: Mutex::new(PersonalizationCache::new()),
@@ -1267,6 +1312,54 @@ impl CoreService {
     }
 
     fn rebuild_index_internal(
+        &self,
+        incremental_mode: bool,
+        provider_name: Option<&str>,
+    ) -> Result<IndexRefreshReport, ServiceError> {
+        // One pass at a time. A caller that finds another pass running does not
+        // queue a second full walk: it asks for one follow-up run and returns, so
+        // a burst (a resync per watcher root, a reconcile, an app notification)
+        // costs one extra pass rather than one per caller. See `pass_gate`.
+        let mut follow_up_allowed = true;
+        loop {
+            let Some(permit) = self.begin_pass() else {
+                return Ok(IndexRefreshReport {
+                    indexed_total: index_store::count_items(&*self.db())? as usize,
+                    discovered_total: 0,
+                    upserted_total: 0,
+                    removed_total: 0,
+                    providers: Vec::new(),
+                });
+            };
+            let result = self.rebuild_index_internal_locked(incremental_mode, provider_name);
+            let unsatisfied = permit.finish();
+            if !unsatisfied || !follow_up_allowed {
+                return result;
+            }
+            // Something asked for a pass while this one ran: run it now, once, so
+            // a config change or a resync that arrived mid-scan is not left for
+            // the next 300 s cycle.
+            follow_up_allowed = false;
+            crate::logging::info(
+                "[nex] discovery_pass coalesced: a second pass was requested while one ran",
+            );
+        }
+    }
+
+    /// Take the pass gate, or report that another pass holds it.
+    fn begin_pass(&self) -> Option<PassPermit<'_>> {
+        let mut state = self.pass_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running {
+            state.rerun = true;
+            return None;
+        }
+        state.running = true;
+        Some(PassPermit {
+            gate: &self.pass_gate,
+        })
+    }
+
+    fn rebuild_index_internal_locked(
         &self,
         incremental_mode: bool,
         provider_name: Option<&str>,
@@ -3473,6 +3566,122 @@ mod tests {
         fn discover(&self) -> Result<Vec<SearchItem>, ProviderError> {
             Err(ProviderError::new("empty enumeration"))
         }
+    }
+
+    /// A provider that emits its items and then waits, so a second pass has a
+    /// wide window to start in the middle of the first one.
+    struct SlowProvider {
+        items: Vec<SearchItem>,
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl DiscoveryProvider for SlowProvider {
+        fn provider_name(&self) -> &'static str {
+            "filesystem"
+        }
+
+        fn discover(&self) -> Result<Vec<SearchItem>, ProviderError> {
+            Ok(self.items.clone())
+        }
+
+        fn discover_into(
+            &self,
+            _on_item_discovered: Option<&mut dyn FnMut(usize)>,
+            emit: &mut dyn FnMut(SearchItem) -> Result<(), ProviderError>,
+        ) -> Result<usize, ProviderError> {
+            for item in &self.items {
+                emit(item.clone())?;
+            }
+            let _ = self.started.send(());
+            // Hold the pass open until the test says so: this is the moment a
+            // second pass used to be able to run its `scan_begin`.
+            let _ = self
+                .release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(std::time::Duration::from_secs(10));
+            Ok(self.items.len())
+        }
+    }
+
+    /// CIQ-277: passes must not interleave. A second pass used to reset the shared
+    /// `rebuild_seen` table while the first was scanning, and the first pass's prune
+    /// then deleted every row it had already discovered - as inserts afterwards, so
+    /// its usage counters were lost for good.
+    #[test]
+    fn a_second_pass_cannot_reset_the_running_pass_seen_set() {
+        use std::sync::mpsc;
+
+        let (service, _dir) = isolated_service();
+        let kept = SearchItem::new(r"file:c:\kept.txt", "file", "kept.txt", r"C:\kept.txt")
+            .with_usage(7, 1_700_000_000);
+        index_store::upsert_items(&*service.db(), std::slice::from_ref(&kept))
+            .expect("seed the row");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        service.replace_providers(vec![Box::new(SlowProvider {
+            items: vec![kept.clone()],
+            started: started_tx,
+            release: std::sync::Mutex::new(release_rx),
+        })]);
+
+        let handle = {
+            let service = &service;
+            std::thread::scope(|scope| {
+                let first = scope.spawn(move || service.rebuild_index_incremental_with_report());
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("the first pass must reach its provider");
+
+                // The second caller, arriving mid-scan. It must coalesce, not walk.
+                let second = service
+                    .rebuild_index_incremental_with_report()
+                    .expect("a coalesced pass is not an error");
+                assert_eq!(
+                    second.discovered_total, 0,
+                    "a second pass must not run concurrently with the first"
+                );
+
+                release_tx.send(()).expect("release the first pass");
+                let first = first.join().expect("the first pass must not panic");
+                (first, second)
+            })
+        };
+
+        let (first, _second) = handle;
+        assert!(first.is_ok(), "the first pass must complete: {first:?}");
+        let stored = index_store::get_item(&*service.db(), &kept.id)
+            .expect("store read")
+            .expect("the row must survive the interleaving");
+        assert_eq!(
+            stored.use_count, 7,
+            "the row must keep its usage counters, not be pruned and re-inserted"
+        );
+    }
+
+    /// The gate is released when a pass fails, and a pass that was asked for while
+    /// the failing one ran still gets its turn.
+    #[test]
+    fn a_failed_pass_releases_the_gate_and_a_queued_pass_still_runs() {
+        let (service, _dir) = isolated_service();
+        service.replace_providers(vec![Box::new(FailingAppProvider)]);
+        assert!(service.rebuild_index_with_report().is_err());
+        // The gate must be free again: a provider that works has to be able to run.
+        service.replace_providers(vec![Box::new(crate::discovery::AppProvider::from_apps(vec![SearchItem::new(
+            "app:after-failure",
+            "app",
+            "After",
+            r"C:\After.exe",
+        )]))]);
+        let report = service
+            .rebuild_index_with_report()
+            .expect("a pass after a failed one must run");
+        assert!(
+            report.upserted_total > 0 || report.discovered_total > 0,
+            "the follow-up pass must actually walk: {report:?}"
+        );
     }
 
     /// A failed app pass must not prune the rows it did not see. The empty

@@ -59,7 +59,28 @@ pub(crate) fn target_icon_size() -> u32 {
     TARGET_ICON_SIZE
 }
 
-static PACKAGE_DIR_CACHE: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+/// A family's install folders, or the fact that it has none for this user.
+///
+/// A miss is remembered as an empty list. Before this, `remember_package_dirs`
+/// returned early on an empty result, so a family that resolves nowhere was
+/// re-resolved on every call - and up to three calls per cold icon in one batch
+/// reach `resolve_package_dirs`. Remembering the miss costs one native lookup per
+/// window instead of one per keystroke (CIQ-259).
+#[derive(Clone)]
+struct PackageDirs {
+    dirs: Vec<PathBuf>,
+    resolved_at: Instant,
+}
+
+/// How long a remembered miss stands before the family is looked up again. Long
+/// enough that typing is never charged for it, short enough that an app installed
+/// while Nex runs appears within a session without a restart. A resolved family
+/// does not wait for this: its folders are checked on every read (a Store update
+/// changes the versioned folder name), and the entry is dropped when they stop
+/// existing.
+const PACKAGE_MISS_TTL: Duration = Duration::from_secs(10 * 60);
+
+static PACKAGE_DIR_CACHE: OnceLock<Mutex<HashMap<String, PackageDirs>>> = OnceLock::new();
 
 fn cache_key(path: &str) -> PathBuf {
     PathBuf::from(format!("v{}|{}", ICON_NORMALIZATION_VERSION, path))
@@ -725,28 +746,51 @@ fn cached_package_dirs(family: &str) -> Option<Vec<PathBuf>> {
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .ok()?;
-    let dirs = cache.get(family)?.clone();
-    let live = dirs
-        .into_iter()
-        .filter(|path| path.is_dir())
-        .collect::<Vec<_>>();
-    if live.is_empty() {
+    let entry = cache.get(family)?;
+    if entry.resolved_at.elapsed() >= PACKAGE_MISS_TTL {
         cache.remove(family);
         return None;
     }
-    cache.insert(family.to_string(), live.clone());
+    // A remembered miss: the family has no install folder for this user. This is
+    // a real answer, not an absent one - returning it is what stops the caller
+    // from resolving the same nothing again.
+    if entry.dirs.is_empty() {
+        return Some(Vec::new());
+    }
+    let live = entry
+        .dirs
+        .iter()
+        .filter(|path| path.is_dir())
+        .cloned()
+        .collect::<Vec<_>>();
+    if live.is_empty() {
+        // The install moved or was removed (a Store update reinstalls into a new
+        // versioned folder): forget it so the next call resolves again.
+        cache.remove(family);
+        return None;
+    }
+    if let Some(slot) = cache.get_mut(family) {
+        slot.dirs = live.clone();
+    }
     Some(live)
 }
 
 fn remember_package_dirs(family: &str, dirs: &[PathBuf]) {
-    if dirs.is_empty() {
-        return;
-    }
+    // An empty list is remembered on purpose: it is the answer "this family has
+    // no install folder for this user", and not remembering it is what made the
+    // same miss cost a filesystem scan (and, before CIQ-259, a PowerShell start)
+    // on every call for that icon.
     if let Ok(mut cache) = PACKAGE_DIR_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
     {
-        cache.insert(family.to_string(), dirs.to_vec());
+        cache.insert(
+            family.to_string(),
+            PackageDirs {
+                dirs: dirs.to_vec(),
+                resolved_at: Instant::now(),
+            },
+        );
     }
 }
 
@@ -872,32 +916,21 @@ fn resolve_package_dirs(family: &str) -> Vec<PathBuf> {
             }
         }
     }
-    // WindowsApps is commonly readable only through the AppX deployment
-    // service. Fall back to that service instead of assuming directory
-    // enumeration permissions, which is why packaged icons previously
-    // worked for Terminal only on some machines.
+    // No interpreter fallback here on purpose (CIQ-259).
+    //
+    // This used to end with a hidden `powershell.exe -Command "(Get-AppxPackage |
+    // Where-Object { $_.PackageFamilyName -eq '…' }).InstallLocation"`, spawned on
+    // the icon-prefetch thread with no timeout, whenever the two lookups above came
+    // back empty - which is exactly the case where `Get-AppxPackage` (current user by
+    // default) also finds nothing. So it could not succeed where the native calls
+    // failed, it could only block the thread that serves every row icon, and it gave
+    // an antivirus heuristic a hidden interpreter start triggered by typing.
+    //
+    // `GetPackagesByPackageFamily` is the same deployment query the shell uses and
+    // needs no directory access, so it covers what the interpreter could.
     if packages.is_empty() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let family_arg = format!("{package_name}_{publisher_id}");
-        let script = format!(
-            "(Get-AppxPackage | Where-Object {{ $_.PackageFamilyName -eq '{}' }}).InstallLocation",
-            family_arg.replace('\'', "''")
-        );
-        let output = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile", "-NonInteractive",
-                "-WindowStyle", "Hidden", "-Command", &script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok();
-        if let Some(output) = output.filter(|value| value.status.success()) {
-            let location = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !location.is_empty() {
-                packages.push(PathBuf::from(location));
-            }
-        }
+        remember_package_dirs(family, &[]);
+        return Vec::new();
     }
     // Multiple versions can remain installed. The highest version sorts last
     // for the WindowsApps naming convention; try newest first.
@@ -2034,6 +2067,38 @@ mod tests {
             &[PathBuf::from(r"C:\nex-icon-test-missing-package")],
         );
         assert_eq!(cached_package_dirs("nex-test-missing-family"), None);
+    }
+
+    /// A family that resolves nowhere keeps that answer, so the three callers per
+    /// cold icon (prefetch warm-up, fingerprint, logo) share one lookup instead of
+    /// repeating the scan - and, before CIQ-259, the interpreter start - each time.
+    #[test]
+    fn a_family_that_resolves_nowhere_remembers_it() {
+        let family = "nex-test-absent-family_8wekyb3d8bbwe";
+        assert_eq!(cached_package_dirs(family), None, "nothing is cached yet");
+        assert!(resolve_package_dirs(family).is_empty());
+        assert_eq!(
+            cached_package_dirs(family),
+            Some(Vec::new()),
+            "the miss itself must be remembered"
+        );
+        // And the remembered miss is what the second and third caller see.
+        assert!(resolve_package_dirs(family).is_empty());
+    }
+
+    /// CIQ-259 removed the hidden `Get-AppxPackage` fallback from this path. The
+    /// needle is assembled at runtime so this assertion does not match itself, and
+    /// it targets the spawn rather than the name, so prose may still say what the
+    /// module must not do.
+    #[test]
+    fn the_packaged_icon_path_starts_no_interpreter() {
+        let source = include_str!("icons.rs");
+        let needle = ["Command::new(\"", "power", "shell.exe\","].concat();
+        assert!(
+            !source.contains(&needle),
+            "icon extraction must not spawn an interpreter: it runs on the prefetch \
+             thread, serves every row, and cannot be given a timeout"
+        );
     }
 
     /// Head/tail split contract with `shim::set_results`: rows

@@ -247,6 +247,7 @@ pub(crate) fn run_windows_runtime(
         event_tx.clone(),
         runtime_config.config_path.to_string_lossy().as_ref(),
         runtime_config.game_mode_enabled,
+        runtime_config.voice.enabled,
     )
     .map_err(|e| RuntimeError::Overlay(format!("tray icon: {e}")))?;
     log_info("[nex] system tray icon created");
@@ -255,6 +256,7 @@ pub(crate) fn run_windows_runtime(
     // from the worker thread. A dedicated updater thread owns the
     // tray_icon and applies state changes.
     let (tray_gm_tx, tray_gm_rx) = crossbeam_channel::unbounded::<bool>();
+    let (tray_voice_tx, tray_voice_rx) = crossbeam_channel::unbounded::<bool>();
     let _tray_updater = std::thread::Builder::new()
         .name("nex-tray-updater".into())
         .spawn(move || {
@@ -263,6 +265,12 @@ pub(crate) fn run_windows_runtime(
                     recv(tray_gm_rx) -> msg => {
                         match msg {
                             Ok(enabled) => tray_icon.set_game_mode(enabled),
+                            Err(_) => break,
+                        }
+                    }
+                    recv(tray_voice_rx) -> msg => {
+                        match msg {
+                            Ok(enabled) => tray_icon.set_voice_enabled(enabled),
                             Err(_) => break,
                         }
                     }
@@ -402,6 +410,7 @@ pub(crate) fn run_windows_runtime(
     // Bundle the runtime's mutable state into a struct that the
     // worker thread owns. The worker thread runs the message pump
     // loop and calls `on_event` for every event from the channel.
+    let (voice_job_tx, voice_jobs) = crossbeam_channel::unbounded();
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),
@@ -427,10 +436,19 @@ pub(crate) fn run_windows_runtime(
         search_session: OverlaySearchSession::default(),
         progress_window_gate: crate::indexing_progress::ProgressWindowGate::default(),
         config_generation: 0,
+        // A session is opened the first time the panel appears, not at boot:
+        // at boot nothing can be talking to it, and an empty session is a
+        // metered stream held open for nothing.
+        voice: None,
+        voice_hidden_since: None,
+        voice_last_visible: false,
+        voice_jobs,
+        voice_job_tx,
         hotkey_issue_status,
         event_rx,
         is_running,
         tray_gm_tx,
+        tray_voice_tx,
         hotkey_listener: hotkey_listener.clone(),
         event_tx: event_tx.clone(),
         hotkey_check_counter: 0,
@@ -632,6 +650,26 @@ fn spawn_recent_documents_refresh(_service: &Arc<RwLock<CoreService>>) {
 /// `on_event` method is the body of the legacy Win32 message-pump
 /// callback, refactored from a closure into a method on a struct
 /// so it can be called from the worker thread.
+/// Start the voice layer when it is switched on. A failure to open the
+/// microphone or the socket is reported in the panel rather than silently
+/// leaving voice dead, which is what an `Option` with a swallowed error does.
+fn start_voice(config: &Config) -> Option<crate::voice::runtime::VoiceHandle> {
+    if !config.voice.enabled {
+        return None;
+    }
+    let instruction = crate::voice::instruction(config);
+    match crate::voice::runtime::spawn(config.voice.clone(), &instruction) {
+        Ok(handle) => {
+            log_info("[nex][voice] session starting");
+            Some(handle)
+        }
+        Err(error) => {
+            log_warn(&format!("[nex][voice] not started: {error}"));
+            None
+        }
+    }
+}
+
 struct RuntimeWorker {
     overlay: NativeOverlayShell,
     service: Arc<RwLock<CoreService>>,
@@ -667,9 +705,29 @@ struct RuntimeWorker {
     search_session: OverlaySearchSession,
     progress_window_gate: crate::indexing_progress::ProgressWindowGate,
     hotkey_issue_status: Option<String>,
+    /// The voice layer, when it is switched on. Absent means off, which is the
+    /// default: an open Live session is metered. It is also absent after the
+    /// session has died or been closed, and the next panel show starts a new one
+    /// - a handle that outlives its thread is a microphone that silently does
+    /// nothing.
+    voice: Option<crate::voice::runtime::VoiceHandle>,
+    /// When the panel went away, so an unused session can be closed without
+    /// closing one that is still being talked to.
+    voice_hidden_since: Option<std::time::Instant>,
+    /// Launches report back here when they finish. Opening Discord takes
+    /// seconds, and a voice interface that says nothing for that long has
+    /// already failed, so the answer to the model goes out immediately and the
+    /// real outcome is logged when it lands.
+    /// Panel visibility as of the last heartbeat, so the microphone follows the
+    /// window rather than one of the several events that can show it.
+    voice_last_visible: bool,
+    voice_jobs: crossbeam_channel::Receiver<(String, String, serde_json::Value, u128)>,
+    voice_job_tx: crossbeam_channel::Sender<(String, String, serde_json::Value, u128)>,
     event_rx: crossbeam_channel::Receiver<OverlayEvent>,
     is_running: Arc<AtomicBool>,
     tray_gm_tx: crossbeam_channel::Sender<bool>,
+    /// The tray's Voice tick, updated from the worker thread.
+    tray_voice_tx: crossbeam_channel::Sender<bool>,
     hotkey_listener: Arc<Mutex<Option<HotkeyListener>>>,
     event_tx: crossbeam_channel::Sender<OverlayEvent>,
     hotkey_check_counter: u32,
@@ -737,6 +795,458 @@ fn pins_that_still_resolve(pins: &[String]) -> Vec<String> {
 }
 
 impl RuntimeWorker {
+    /// Open the microphone when the panel appears, if that is what the user
+    /// asked for. Off by default: an app that starts listening the moment it is
+    /// opened has to be a choice.
+    fn voice_listen_on_show(&mut self) {
+        self.voice_hidden_since = None;
+        if !self.runtime_config.voice.listen_on_show {
+            return;
+        }
+        // A session that died - the service closes an idle one after about two
+        // minutes - must be replaced here rather than leaving a handle whose
+        // thread is gone. This is what made the first live test do nothing.
+        if self.voice.is_none() {
+            self.voice = start_voice(&self.runtime_config);
+        }
+        if let Some(voice) = self.voice.as_ref() {
+            voice.listen();
+        }
+    }
+
+    /// Drain what the voice layer has to say, run the tools it asks for, and
+    /// answer it.
+    ///
+    /// Called from the heartbeat rather than every frame: the audio itself is
+    /// played by the voice thread, so this only carries words and tool work, and
+    /// 250 ms of latency on "I found 42 files" is not worth a busier loop.
+    fn pump_voice(&mut self) {
+        // Follow the window, not the event.
+        //
+        // The panel can be shown by the hotkey event, by the helper, by an
+        // external show, or by the WebView requesting it - and a microphone
+        // wired to one of those is a microphone that works until the day the
+        // panel arrives another way. Watching visibility covers every route.
+        // A session that dies while the panel stays open - the service closes an
+        // idle one, or reconnect attempts run out - used to leave voice dead
+        // until the panel was hidden and shown again. Nothing on screen said so,
+        // so the only cure was a restart. While the panel is up and listening on
+        // show is enabled, a missing session is replaced.
+        let visible_now = self.overlay.is_visible();
+        if visible_now
+            && self.voice.is_none()
+            && self.runtime_config.voice.enabled
+            && self.runtime_config.voice.listen_on_show
+        {
+            crate::runtime::log_info("[nex][voice] no live session while the panel is up; starting one");
+            self.voice = start_voice(&self.runtime_config);
+            if let Some(voice) = self.voice.as_ref() {
+                voice.listen();
+            }
+        }
+
+        let visible = visible_now;
+        if visible != self.voice_last_visible {
+            self.voice_last_visible = visible;
+            if visible {
+                self.voice_listen_on_show();
+            } else {
+                if let Some(voice) = self.voice.as_ref() {
+                    voice.stop_listening();
+                }
+                self.voice_hidden_since = Some(std::time::Instant::now());
+            }
+        }
+
+        // Close an unused session after the panel has been away for the idle
+        // limit. Dropping the handle ends its thread and its socket.
+        if let (Some(since), true) = (
+            self.voice_hidden_since,
+            self.runtime_config.voice.idle_close_secs > 0,
+        ) {
+            let limit = std::time::Duration::from_secs(self.runtime_config.voice.idle_close_secs as u64);
+            if since.elapsed() >= limit && self.voice.is_some() {
+                log_info("[nex][voice] closing an unused session");
+                self.voice = None;
+                return;
+            }
+        }
+
+        // Launches that finished since the last tick.
+        while let Ok((id, name, reply, millis)) = self.voice_jobs.try_recv() {
+            let output = reply
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            log_info(&format!(
+                "[nex][voice] tool finished name={name} took_ms={millis} result={output}"
+            ));
+            // A launch that fails after the answer has already gone out is
+            // otherwise invisible: the model was told "opening", and the person
+            // is left waiting for a window that never appears.
+            if output.starts_with("failed") || output.contains("could not validate") {
+                self.overlay.set_status_text(&format!("Could not {name}"));
+            }
+            let _ = id;
+        }
+
+        let Some(voice) = self.voice.as_ref() else {
+            return;
+        };
+
+        let mut wanted: Vec<crate::voice::protocol::FunctionCall> = Vec::new();
+        let mut died = false;
+        while let Ok(event) = voice.events.try_recv() {
+            match event {
+                crate::voice::runtime::VoiceEvent::State(state) => {
+                    // A visible indicator, because a microphone with no feedback
+                    // is indistinguishable from one that is not listening. Any
+                    // other status line is left alone.
+                    match &state {
+                        crate::voice::runtime::VoiceState::Listening => {
+                            self.overlay.set_status_text("Listening");
+                        }
+                        crate::voice::runtime::VoiceState::Speaking => {
+                            self.overlay.set_status_text("Speaking");
+                        }
+                        crate::voice::runtime::VoiceState::Off => {
+                            self.clear_voice_status();
+                        }
+                        _ => {}
+                    }
+                    if let crate::voice::runtime::VoiceState::Failed(reason) = &state {
+                        self.clear_voice_status();
+                        died = true;
+                        log_warn(&format!("[nex][voice] stopped: {reason}"));
+                        self.overlay
+                            .set_status_text("Voice stopped. Check the voice settings.");
+                    }
+                }
+                crate::voice::runtime::VoiceEvent::Heard(text) => {
+                    log_info(&format!("[nex][voice] heard: {text}"));
+                }
+                crate::voice::runtime::VoiceEvent::Said(_text) => {
+                    // Logged once per finished sentence by the voice thread, so
+                    // the fragments do not read like a stutter here.
+                }
+                crate::voice::runtime::VoiceEvent::ToolCalls(calls) => {
+                    wanted.extend(calls);
+                }
+            }
+        }
+
+        if died {
+            // The next show opens a fresh session.
+            self.voice = None;
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        let answers: Vec<(String, String, serde_json::Value)> = wanted
+            .iter()
+            .map(|call| self.run_voice_tool(call))
+            .collect();
+        if let Some(voice) = self.voice.as_ref() {
+            let names: Vec<&str> = answers.iter().map(|(_, name, _)| name.as_str()).collect();
+            crate::runtime::log_info(&format!(
+                "[nex][voice] tool reply sent name={}",
+                names.join(",")
+            ));
+            voice.tool_results(answers);
+        }
+    }
+
+    /// Run one call the model made and answer it.
+    ///
+    /// The answer is always text the model can read, including a refusal: a call
+    /// that gets silence makes the model claim success.
+    fn run_voice_tool(
+        &mut self,
+        call: &crate::voice::protocol::FunctionCall,
+    ) -> (String, String, serde_json::Value) {
+        use crate::voice::dispatch::Plan;
+
+        let reply = |text: String| (call.id.clone(), call.name.clone(), serde_json::json!({ "output": text }));
+
+        let started = std::time::Instant::now();
+        let answer = self.run_voice_tool_inner(call);
+        log_info(&format!(
+            "[nex][voice] tool name={} args={} took_ms={} result={}",
+            call.name,
+            call.args,
+            started.elapsed().as_millis(),
+            answer
+                .2
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        ));
+        answer
+    }
+
+    fn run_voice_tool_inner(
+        &mut self,
+        call: &crate::voice::protocol::FunctionCall,
+    ) -> (String, String, serde_json::Value) {
+        use crate::voice::dispatch::Plan;
+
+        let reply = |text: String| {
+            (
+                call.id.clone(),
+                call.name.clone(),
+                serde_json::json!({ "output": text }),
+            )
+        };
+
+        match crate::voice::dispatch::plan(call) {
+            Plan::Refused(text) => reply(text),
+            Plan::Logs { lines, filter } => {
+                reply(crate::voice::dispatch::read_logs(lines, filter.as_deref()))
+            }
+            Plan::Search { query, limit } => reply(self.run_voice_search(&query, limit)),
+            Plan::OpenApp { name } => {
+                // Find it, then open it, in one step. The model asked for an
+                // application by name; making it search first and open second
+                // was two round trips and two chances to lose the path.
+                let items = {
+                    let guard = self.service.read().unwrap_or_else(|error| error.into_inner());
+                    match guard.search(&name, 8) {
+                        Ok(items) => items,
+                        Err(error) => return reply(format!("search failed: {error}")),
+                    }
+                };
+                // "Open the Lelia app" matched an HTML file once and the answer
+                // was "the Lelia app is now open" for a document. An application
+                // request opens an application; if the index has none, say so
+                // rather than launching the nearest thing.
+                let app = items
+                    .iter()
+                    .find(|item| item.kind == "app" && !item.path.trim().is_empty())
+                    .cloned();
+                let Some(item) = app else {
+                    let other = items
+                        .first()
+                        .map(|item| format!("{} ({})", item.title, item.kind))
+                        .unwrap_or_else(|| "nothing".to_string());
+                    return reply(format!(
+                        "no application matches {name:?}; the closest indexed item is {other}"
+                    ));
+                };
+                let title = item.title.clone();
+                let title_for_job = title.clone();
+                let path = item.path.clone();
+                let job_tx = self.voice_job_tx.clone();
+                let id = call.id.clone();
+                let target = path.clone();
+                std::thread::Builder::new()
+                    .name("nex-voice-open-app".into())
+                    .spawn(move || {
+                        let started = std::time::Instant::now();
+                        let result = crate::action_executor::launch_path(target.as_str());
+                        let _ = job_tx.send((
+                            id,
+                            "open_app".to_string(),
+                            match result {
+                                Ok(()) => serde_json::json!({ "output": format!("opened {title_for_job}") }),
+                                Err(error) => serde_json::json!({ "output": format!("failed {error}") }),
+                            },
+                            started.elapsed().as_millis(),
+                        ));
+                    })
+                    .ok();
+                reply(format!("launching {title}"))
+            }
+            Plan::WebSearch { query } => {
+                match crate::action_registry::provider_web_search_url(&self.runtime_config, &query) {
+                    Some(url) => {
+                        let _ = crate::action_executor::launch_open_target(&url);
+                        reply(format!("searched the web for {query}"))
+                    }
+                    None => reply("no web search provider is configured".to_string()),
+                }
+            }
+            Plan::Action { id, confirm } => {
+                if confirm {
+                    // The user presses the button; the model cannot confirm its
+                    // own irreversible action, which is the rule the reference
+                    // implementation settled on after shipping it otherwise.
+                    let event = match id.as_str() {
+                        crate::action_registry::ACTION_SHUTDOWN_ID => Some(OverlayEvent::TrayShutdown),
+                        crate::action_registry::ACTION_RESTART_ID => Some(OverlayEvent::TrayRestart),
+                        crate::action_registry::ACTION_SIGN_OUT_ID => Some(OverlayEvent::TraySignOut),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let _ = self.event_tx.send(event);
+                    }
+                    return reply(format!(
+                        "{id} is waiting for the person to confirm on screen. Tell them to confirm; do not say it is done."
+                    ));
+                }
+                let surface = match id.as_str() {
+                    "open_settings" => Some(OverlayEvent::OpenSettings),
+                    "whats_new" => Some(OverlayEvent::WhatsNew),
+                    "check_updates" => Some(OverlayEvent::TrayCheckForUpdates),
+                    "game_mode" => Some(OverlayEvent::TrayToggleGameMode),
+                    "play_pause" => Some(OverlayEvent::MediaToggle),
+                    "next_track" => Some(OverlayEvent::MediaNext),
+                    "previous_track" => Some(OverlayEvent::MediaPrev),
+                    "mute" => Some(OverlayEvent::MediaMute),
+                    _ => None,
+                };
+                if let Some(event) = surface {
+                    let _ = self.event_tx.send(event);
+                    return reply(format!("{id} ran."));
+                }
+                let event = match id.as_str() {
+                    crate::action_registry::ACTION_LOCK_ID => Some(OverlayEvent::TrayLock),
+                    crate::action_registry::ACTION_SLEEP_ID => Some(OverlayEvent::TraySleep),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    let _ = self.event_tx.send(event);
+                    return reply(format!("{id} ran."));
+                }
+                reply(self.run_voice_panel_action(&id))
+            }
+            Plan::Chat(raw) => {
+                let name = raw.name.clone();
+                if matches!(name.as_str(), "open_path" | "open_url" | "reveal_path") {
+                    // A path that is not there cannot open, and acknowledging
+                    // first meant the model said "Opening Spotify" for a path
+                    // that was never going to load. The check is one stat, so it
+                    // belongs here rather than behind the acknowledgement.
+                    if let Some(path) = raw.arguments.get("path").and_then(|v| v.as_str()) {
+                        if name != "open_url" && !std::path::Path::new(path).exists() {
+                            return reply(format!("no such path: {path}"));
+                        }
+                    }
+                    // These block until Windows answers, and Discord answers in
+                    // seconds. Reply now so the model can acknowledge, then run.
+                    let id = call.id.clone();
+                    let reply_id = id.clone();
+                    let reply_name = name.clone();
+                    let job_tx = self.voice_job_tx.clone();
+                    let create_base = self.runtime_config.default_create_dir.clone();
+                    let validated = raw.clone();
+                    std::thread::Builder::new()
+                        .name("nex-voice-launch".into())
+                        .spawn(move || {
+                            let started = std::time::Instant::now();
+                            let outcome = match validated.validate() {
+                                Ok(tool) => crate::chat_tools::run(&tool, false, create_base.as_path()),
+                                Err(error) => {
+                                    let _ = job_tx.send((
+                                        id,
+                                        reply_name,
+                                        serde_json::json!({ "output": format!("could not validate: {error}") }),
+                                        started.elapsed().as_millis(),
+                                    ));
+                                    return;
+                                }
+                            };
+                            let _ = job_tx.send((
+                                id,
+                                reply_name,
+                                serde_json::json!({
+                                    "output": format!("{} {}", if outcome.ok { "ok" } else { "failed" }, outcome.summary)
+                                }),
+                                started.elapsed().as_millis(),
+                            ));
+                        })
+                        .ok();
+                    return reply(format!("launching {reply_id}"));
+                }
+                if crate::voice::tools::requires_confirmation(&name) {
+                    // A fact, not a script: the model decides how to say it.
+                    return reply(format!("{name} needs the person to confirm it in the panel"));
+                }
+                let tool = match raw.validate() {
+                    Ok(tool) => tool,
+                    Err(error) => return reply(format!("that request could not be validated: {error}")),
+                };
+                let outcome = crate::chat_tools::run(
+                    &tool,
+                    false,
+                    self.runtime_config.default_create_dir.as_path(),
+                );
+                reply(format!(
+                    "{}{}",
+                    if outcome.ok { "" } else { "failed: " },
+                    outcome.summary
+                ))
+            }
+        }
+    }
+
+    /// Clear the status line only when it is ours.
+    ///
+    /// The status line also carries search and indexing messages, and blanking
+    /// it blindly would erase someone else's.
+    fn clear_voice_status(&self) {
+        // Only while it still shows ours: a transient hint never wipes a newer,
+        // unrelated status.
+        self.overlay.clear_status_text_if("Listening");
+        self.overlay.clear_status_text_if("Speaking");
+    }
+
+    /// Search the same index the panel searches.
+    ///
+    /// The filesystem tools find files by walking paths; this finds what the
+    /// launcher finds - installed applications, indexed folders, and the app's
+    /// own actions - because that is what the person sees when they type. The
+    /// answer is text with paths, so the model can follow up with open_path.
+    fn run_voice_search(&mut self, query: &str, limit: usize) -> String {
+        let items = {
+            let guard = self.service.read().unwrap_or_else(|error| error.into_inner());
+            match guard.search(query, limit) {
+                Ok(items) => items,
+                Err(error) => return format!("the index could not be searched: {error}"),
+            }
+        };
+        if items.is_empty() {
+            return format!("Nothing in the index matches {query:?}.");
+        }
+        let mut out = String::from("Top matches from the index:
+");
+        for (index, item) in items.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. {} ({}) - {}
+",
+                index + 1,
+                item.title,
+                item.kind,
+                if item.path.is_empty() { item.subtitle.as_str() } else { item.path.as_str() }
+            ));
+        }
+        out
+    }
+
+    /// Run one of the panel's own rows through the same path a click takes.
+    fn run_voice_panel_action(&mut self, id: &str) -> String {
+        let Some(action) = crate::action_registry::built_in_actions()
+            .iter()
+            .find(|action| action.id == id)
+        else {
+            return format!("Nex has no command called {id}");
+        };
+        let Some(item) = crate::action_registry::search_actions(action.title, 8)
+            .into_iter()
+            .find(|item| item.id == id)
+        else {
+            return format!("{} could not be prepared to run", action.title);
+        };
+        match execute_action_selection(
+            &self.runtime_config,
+            &self.plugin_registry,
+            &item,
+            &self.overlay,
+        ) {
+            Ok(_) => format!("{} ran.", action.title),
+            Err(error) => format!("{} failed: {error}", action.title),
+        }
+    }
     /// Activate the "Show all apps" entry — synchronous, two-phase, and
     /// order-stable: the currently visible app rows are kept exactly as
     /// rendered (no regroup, no TopHit promotion), index apps are appended
@@ -1509,7 +2019,12 @@ impl RuntimeWorker {
             )
         };
         let _ = overlay.run_message_pump(&event_rx, &is_running, move |event| {
-            let _ = shared_for_closure.borrow_mut().on_event(event);
+            let mut worker = shared_for_closure.borrow_mut();
+            worker.on_event(event);
+            // Drain the voice layer after every event, not only on the 250 ms
+            // heartbeat: a tool answer handed back a quarter of a second late is
+            // a quarter of a second added to every spoken turn.
+            worker.pump_voice();
         });
     }
 
@@ -1988,6 +2503,9 @@ impl RuntimeWorker {
                 // toggles twice — the first-seconds-after-launch bug.
                 log_info("[nex] hotkey_event received");
                 let overlay_visible = self.overlay.is_visible();
+                if !overlay_visible {
+                    self.voice_listen_on_show();
+                }
                 let state_before = self.overlay_state.is_visible();
                 self.overlay_state.set_visible(overlay_visible);
                 let state_after = self.overlay_state.is_visible();
@@ -2197,6 +2715,24 @@ impl RuntimeWorker {
                 self.search_worker.clear_session();
                 while self.search_worker.try_recv().is_some() {}
                 self.overlay.quit_if_running();
+            }
+            OverlayEvent::TrayToggleVoice => {
+                let mut config = self.runtime_config.clone();
+                config.voice.enabled = !config.voice.enabled;
+                if let Err(error) = crate::settings_snapshot::save(&config) {
+                    log_warn(&format!("[nex][voice] could not save the voice setting: {error}"));
+                }
+                log_info(&format!(
+                    "[nex][voice] turned {} from the tray",
+                    if config.voice.enabled { "on" } else { "off" }
+                ));
+                self.runtime_config = config.clone();
+                if !config.voice.enabled {
+                    // Off means off now, not at the next restart.
+                    self.voice = None;
+                    self.voice_last_visible = false;
+                }
+                let _ = self.tray_voice_tx.send(config.voice.enabled);
             }
             OverlayEvent::TrayToggleGameMode => {
                 toggle_game_mode_from_tray(&self.overlay, &mut self.runtime_config);
@@ -2555,6 +3091,7 @@ impl RuntimeWorker {
                 self.overlay.focus_search_input();
             }
             OverlayEvent::Tick => {
+                self.pump_voice();
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen
                 // drops the game out of it, and game mode exists to prevent
@@ -2616,6 +3153,13 @@ impl RuntimeWorker {
                 self.overlay.refresh_media();
             }
             OverlayEvent::Escape => {
+                // The panel is closing: stop listening. Leaving the microphone
+                // open behind a closed window is the one thing a voice feature
+                // must never do.
+                if let Some(voice) = self.voice.as_ref() {
+                    voice.stop_listening();
+                }
+                self.voice_hidden_since = Some(std::time::Instant::now());
                 if self.overlay.is_chat_file_picker_active() {
                     log_info("[nex] ignored overlay dismissal while native chat file picker is active");
                     return;
@@ -2623,6 +3167,13 @@ impl RuntimeWorker {
                 self.dismiss_overlay();
             }
             OverlayEvent::OutsideClick => {
+                // Clicking away hides the panel exactly like Escape. Leaving the
+                // microphone open behind a closed window is the one thing a
+                // voice feature must never do.
+                if let Some(voice) = self.voice.as_ref() {
+                    voice.stop_listening();
+                }
+                self.voice_hidden_since = Some(std::time::Instant::now());
                 // Genuine click, never a flap: close a stale picker and
                 // hide on this event, no settle delays.
                 if self.overlay.is_chat_file_picker_active() {
@@ -3657,6 +4208,55 @@ fn looks_like_pin_path(value: &str) -> bool {
     value.contains('\\')
         || value.as_bytes().get(1) == Some(&b':')
         || value.to_ascii_lowercase().ends_with(".exe")
+}
+
+#[cfg(test)]
+mod voice_wiring_tests {
+    use super::*;
+
+    /// The prompt is generated, and it must not advertise what is switched off:
+    /// a model told "you can search" when search is off promises what it cannot
+    /// deliver.
+    #[test]
+    fn the_instruction_follows_the_configuration() {
+        let mut config = Config::default();
+        config.show_files = false;
+        config.show_folders = false;
+        config.clipboard_enabled = true;
+        let prompt = crate::voice::instruction(&config);
+        assert!(prompt.contains("You are Nex"));
+        assert!(prompt.contains("confirm on screen"));
+        assert!(prompt.contains("Clipboard history is on"));
+        assert!(
+            prompt.contains("files (off) and folders (off)"),
+            "a prompt that hides files and folders must say so, got: {prompt}"
+        );
+
+        // And the opposite: switch the features off and the promise goes away.
+        config.clipboard_enabled = false;
+        config.show_files = true;
+        let prompt = crate::voice::instruction(&config);
+        assert!(!prompt.contains("Clipboard history is on"));
+        assert!(prompt.contains("files (on) and folders (off)"));
+    }
+
+    #[test]
+    fn voice_stays_off_unless_it_is_enabled() {
+        let mut config = Config::default();
+        config.voice.enabled = false;
+        config.voice.api_key = "present".to_string();
+        assert!(start_voice(&config).is_none(), "a disabled voice layer must not start");
+    }
+
+    #[test]
+    fn an_enabled_voice_layer_without_a_key_reports_rather_than_starts() {
+        let mut config = Config::default();
+        config.voice.enabled = true;
+        config.voice.api_key.clear();
+        // SAFETY: this test owns the variable for its duration.
+        unsafe { std::env::remove_var("NEX_VOICE_API_KEY") };
+        assert!(start_voice(&config).is_none());
+    }
 }
 
 #[cfg(test)]

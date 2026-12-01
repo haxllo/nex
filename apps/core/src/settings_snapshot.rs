@@ -38,6 +38,23 @@ struct SettingsSaveCfg {
     view_mode: Option<String>,
     #[serde(default, rename = "discoveryRoots")]
     discovery_roots: Option<Vec<String>>,
+    #[serde(default, rename = "voiceEnabled")]
+    voice_enabled: Option<bool>,
+    #[serde(default, rename = "voiceListenOnShow")]
+    voice_listen_on_show: Option<bool>,
+    #[serde(default, rename = "voiceModel")]
+    voice_model: Option<String>,
+    #[serde(default, rename = "voiceName")]
+    voice_name: Option<String>,
+    /// Only written when the page actually sends one. An empty string means
+    /// "leave the stored key alone", because the page never receives the key
+    /// back and would otherwise erase it on every save.
+    #[serde(default, rename = "voiceApiKey")]
+    voice_api_key: Option<String>,
+    #[serde(default, rename = "voiceInputDevice")]
+    voice_input_device: Option<String>,
+    #[serde(default, rename = "voiceOutputDevice")]
+    voice_output_device: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -116,6 +133,43 @@ pub(crate) fn apply(base: &Config, raw: &str) -> Result<Config, String> {
     if let Some(roots) = cfg_obj.discovery_roots.as_deref() {
         cfg.discovery_roots = normalize_discovery_roots(roots)?;
     }
+    if let Some(v) = cfg_obj.voice_enabled {
+        cfg.voice.enabled = v;
+    }
+    if let Some(v) = cfg_obj.voice_listen_on_show {
+        cfg.voice.listen_on_show = v;
+    }
+    if let Some(model) = cfg_obj.voice_model.as_deref() {
+        let model = model.trim();
+        if !model.is_empty() {
+            cfg.voice.model = model.to_string();
+        }
+    }
+    if let Some(name) = cfg_obj.voice_name.as_deref() {
+        let name = name.trim();
+        if !name.is_empty() {
+            cfg.voice.voice = name.to_string();
+        }
+    }
+    if let Some(device) = cfg_obj.voice_input_device.as_deref() {
+        cfg.voice.input_device = device.trim().trim_end_matches(" (default)").to_string();
+    }
+    if let Some(device) = cfg_obj.voice_output_device.as_deref() {
+        cfg.voice.output_device = device.trim().trim_end_matches(" (default)").to_string();
+    }
+    if let Some(key) = cfg_obj.voice_api_key.as_deref() {
+        // Blank means "unchanged": the page never sees the key, so an untouched
+        // field must not clear it.
+        if !key.trim().is_empty() {
+            cfg.voice.api_key = key.trim().to_string();
+        }
+    }
+    if cfg.voice.enabled && crate::voice::runtime::resolve_key(&cfg.voice).is_empty() {
+        return Err(
+            "voice is switched on but there is no API key: paste one, or set NEX_VOICE_API_KEY"
+                .to_string(),
+        );
+    }
     crate::config::validate(&cfg).map_err(|e| format!("invalid settings: {e}"))?;
     Ok(cfg)
 }
@@ -190,6 +244,19 @@ pub(crate) fn build(cfg: &Config, theme: &str) -> String {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
+        // The key itself never leaves the process: the page learns only whether
+        // one is set.
+        "voiceEnabled": cfg.voice.enabled,
+        "voiceListenOnShow": cfg.voice.listen_on_show,
+        "voiceModel": cfg.voice.model,
+        "voiceName": cfg.voice.voice,
+        "voiceKeySet": !crate::voice::runtime::resolve_key(&cfg.voice).is_empty(),
+        "voiceInputDevice": cfg.voice.input_device,
+        "voiceOutputDevice": cfg.voice.output_device,
+        // The lists come from the machine, so the page offers what exists
+        // rather than asking the user to spell a device name correctly.
+        "audioInputs": crate::voice::audio::input_device_names(),
+        "audioOutputs": crate::voice::audio::output_device_names(),
         "version": env!("CARGO_PKG_VERSION"),
     })
     .to_string()
@@ -215,7 +282,14 @@ mod tests {
 
     #[test]
     fn save_accepts_every_field_the_settings_page_sends() {
-        let ids = settings_page_field_ids();
+        // Write-only fields are in the page's field list so they are saved, but
+        // deliberately absent from the snapshot: the API key is never sent back
+        // to the page, so a round-trip test cannot expect to read it.
+        const WRITE_ONLY: &[&str] = &["voiceApiKey"];
+        let ids: Vec<String> = settings_page_field_ids()
+            .into_iter()
+            .filter(|id| !WRITE_ONLY.contains(&id.as_str()))
+            .collect();
         assert!(ids.len() >= 5, "FIELDS parse found only {ids:?}");
         let snapshot: serde_json::Value =
             serde_json::from_str(&build(&Config::default(), "dark")).expect("snapshot json");
@@ -229,6 +303,16 @@ mod tests {
         let raw = serde_json::json!({ "t": "save", "cfg": cfg }).to_string();
         apply(&Config::default(), &raw)
             .unwrap_or_else(|e| panic!("save rejected a settings page field: {e}"));
+
+        // And the write-only ones are still accepted on the way in.
+        let raw = serde_json::json!({
+            "t": "save",
+            "cfg": { "voiceApiKey": "a-key-from-the-page" }
+        })
+        .to_string();
+        let saved = apply(&Config::default(), &raw)
+            .unwrap_or_else(|e| panic!("save rejected a write-only field: {e}"));
+        assert_eq!(saved.voice.api_key, "a-key-from-the-page");
     }
 
     fn unique_dir(name: &str) -> PathBuf {
@@ -306,5 +390,70 @@ mod tests {
             Some(dir.to_string_lossy().as_ref())
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod voice_settings_tests {
+    use super::*;
+
+    fn body(voice: &str) -> String {
+        serde_json::json!({"t": "save", "cfg": {"voiceEnabled": true, "voiceListenOnShow": true, "voiceApiKey": voice}}).to_string()
+    }
+
+    #[test]
+    fn switching_voice_on_through_the_page_saves_and_requires_a_key() {
+        let mut base = Config::default();
+        base.voice.api_key.clear();
+        // SAFETY: this test owns the variable for its duration.
+        unsafe { std::env::remove_var("NEX_VOICE_API_KEY") };
+
+        let error = apply(&base, &body("")).expect_err("no key means no voice");
+        assert!(error.contains("API key"), "got: {error}");
+
+        let saved = apply(&base, &body("page-key")).expect("a key makes it valid");
+        assert!(saved.voice.enabled);
+        assert!(saved.voice.listen_on_show);
+        assert_eq!(saved.voice.api_key, "page-key");
+    }
+
+    #[test]
+    fn a_blank_key_does_not_erase_the_stored_one() {
+        let mut base = Config::default();
+        base.voice.api_key = "stored".to_string();
+        let saved = apply(&base, &body("")).expect("an untouched key field is fine");
+        assert_eq!(saved.voice.api_key, "stored");
+    }
+
+    #[test]
+    fn a_chosen_device_is_saved_without_the_default_marker() {
+        let raw = serde_json::json!({
+            "t": "save",
+            "cfg": {
+                "voiceInputDevice": "Microphone (USB Audio Device) (default)",
+                "voiceOutputDevice": "Speakers (USB Audio Device)"
+            }
+        })
+        .to_string();
+        let saved = apply(&Config::default(), &raw).expect("device choices save");
+        assert_eq!(saved.voice.input_device, "Microphone (USB Audio Device)");
+        assert_eq!(saved.voice.output_device, "Speakers (USB Audio Device)");
+    }
+
+    #[test]
+    fn the_page_is_offered_the_devices_that_exist() {
+        let json = build(&Config::default(), "dark");
+        // Whatever this machine has, the lists are present and are lists.
+        assert!(json.contains("\"audioInputs\":["));
+        assert!(json.contains("\"audioOutputs\":["));
+    }
+
+    #[test]
+    fn the_page_is_told_whether_a_key_exists_but_never_gets_it() {
+        let mut cfg = Config::default();
+        cfg.voice.api_key = "secret-key".to_string();
+        let json = build(&cfg, "dark");
+        assert!(json.contains("\"voiceKeySet\":true"));
+        assert!(!json.contains("secret-key"), "the key must not be sent to the page");
     }
 }

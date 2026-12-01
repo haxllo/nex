@@ -824,6 +824,13 @@
       </svg>
       Search
     </button>
+    <button type="button" class="nav-item" data-page="voice">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="6" y="1.8" width="4" height="7" rx="2"/>
+        <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2"/>
+      </svg>
+      Voice
+    </button>
     <button type="button" class="nav-item" data-page="folders">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
         <path d="M1.8 4.2c0-.6.5-1.1 1.1-1.1h3l1.2 1.5h5.1c.6 0 1.1.5 1.1 1.1v6.1c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1z"/>
@@ -954,6 +961,81 @@
                 <input type="number" id="quickLaunchMaxItems" min="3" max="12"/>
                 <span class="unit">items</span>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Voice -->
+      <div class="page" id="page-voice">
+        <header class="page-header">
+          <h1 class="page-title">Voice</h1>
+          <p class="page-desc">Talk to Nex. It opens what you ask for, searches the same index the panel does, and reads its own log when something goes wrong.</p>
+        </header>
+        <div class="group">
+          <div class="group-label">Listening</div>
+          <div class="group-rows">
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Enable voice</span>
+                <span class="hint">Off by default. A session is only open while it is in use.</span>
+              </div>
+              <label class="toggle row-control">
+                <input type="checkbox" id="voiceEnabled"/>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Listen when the panel opens</span>
+                <span class="hint">Press the hotkey and start talking, with no second keypress.</span>
+              </div>
+              <label class="toggle row-control">
+                <input type="checkbox" id="voiceListenOnShow"/>
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="group">
+          <div class="group-label">Model</div>
+          <div class="group-rows">
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Model</span>
+                <span class="hint">A Gemini Live model name.</span>
+              </div>
+              <input class="field row-control" type="text" id="voiceModel" spellcheck="false"/>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Voice</span>
+                <span class="hint">Charon, Puck, Kore, Fenrir or Aoede.</span>
+              </div>
+              <input class="field row-control" type="text" id="voiceName" spellcheck="false"/>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Microphone</span>
+                <span class="hint">Pick the device you actually speak into. Empty means the system default.</span>
+              </div>
+              <input class="field row-control" type="text" id="voiceInputDevice" list="voiceInputs" spellcheck="false" placeholder="System default"/>
+              <datalist id="voiceInputs"></datalist>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <span class="name">Speaker</span>
+                <span class="hint">Where Nex talks back.</span>
+              </div>
+              <input class="field row-control" type="text" id="voiceOutputDevice" list="voiceOutputs" spellcheck="false" placeholder="System default"/>
+              <datalist id="voiceOutputs"></datalist>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <span class="name">API key</span>
+                <span class="hint">Stored in config.toml. Leave blank to keep the current key, or use NEX_VOICE_API_KEY instead.</span>
+              </div>
+              <input class="field row-control" type="password" id="voiceApiKey" spellcheck="false" autocomplete="off" placeholder="unchanged"/>
             </div>
           </div>
         </div>

@@ -108,6 +108,41 @@ History is local. Nothing is sent anywhere.
 Hiding the panel never tears down the web view, which is what makes the next
 press instant. Only the icon cache is released.
 
+## Voice
+
+Voice control is off until you switch it on, and it lives in the `[voice]` section.
+
+| Key | What it does |
+|---|---|
+| `enabled` | Turns voice on. Off by default. |
+| `listen_on_show` | Opens the microphone every time the panel appears, so pressing the hotkey and talking is enough. Off by default: an app that listens the moment it opens has to be a choice. |
+| `model` | A Gemini Live model name. `gemini-live-2.5-flash-native-audio` is the cheapest; `gemini-3.8-live` is the best and what the Settings page offers. |
+| `voice` | Which voice speaks: Charon, Puck, Kore, Fenrir or Aoede. |
+| `api_key` | Your Gemini API key. The environment variable `NEX_VOICE_API_KEY` is read first, so a key does not have to live in the file. |
+| `input_device` | Part of the microphone's name, matched case-insensitively. Empty means the system default. |
+| `output_device` | Same, for the speaker. |
+| `idle_close_secs` | How long an unused session is held open before it is closed. A Live session is metered and capped at about ten minutes, so this is a cost control, not a nicety. `0` disables it. |
+
+Settings → **Voice** edits all of these, and offers the machine's own devices as
+suggestions for the microphone and speaker, so a device name does not have to be
+spelled correctly by hand. Picking one pins it; leaving the field empty follows
+the system default, which is what to leave it at unless a virtual cable like
+VB-Audio has become the default - that device carries silence, and Nex listening
+to it looks exactly like a broken model. The log warns when the chosen
+microphone looks virtual. The API key is never sent back to the
+page: the field shows whether one is stored and an empty field means "keep the
+one you have", so saving other settings cannot erase it.
+
+Voice closes the microphone when the panel hides. Pressing the hotkey and
+speaking straight away is the normal way to use it; leaving the microphone open
+behind a closed window is not something this app does.
+
+If it hears nothing, run `NexUIProcess.exe --voice-check`. It prints every input
+and output device, opens the microphone for three seconds and reports the level
+it measured, then plays a tone. That separates a muted or wrong device from a
+model problem in one command. `--voice-say="say something"` then proves the
+speaker end without a microphone at all.
+
 ## Quick Launch
 
 Quick Launch is the idle app list.

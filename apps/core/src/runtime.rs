@@ -114,7 +114,7 @@ impl From<std::io::Error> for RuntimeError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeCommand {
     Run,
     Status,
@@ -126,11 +126,13 @@ pub enum RuntimeCommand {
     SetLaunchAtStartup(bool),
     DiagnosticsBundle,
     ProbeIndex,
+    VoiceCheck,
+    VoiceSay(String),
     UpdatePlan,
     Update,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeOptions {
     pub command: RuntimeCommand,
     pub background: bool,
@@ -176,12 +178,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<RuntimeOptions, String> {
             "--sync-startup" => options.command = RuntimeCommand::SyncStartup,
             "--diagnostics-bundle" => options.command = RuntimeCommand::DiagnosticsBundle,
             "--probe-index" => options.command = RuntimeCommand::ProbeIndex,
+            "--voice-check" => options.command = RuntimeCommand::VoiceCheck,
+            other if other.starts_with("--voice-say=") => {
+                let text = other.trim_start_matches("--voice-say=").to_string();
+                if text.trim().is_empty() {
+                    return Err("--voice-say needs a sentence after the equals sign".to_string());
+                }
+                options.command = RuntimeCommand::VoiceSay(text);
+            }
             "--update-plan" => options.command = RuntimeCommand::UpdatePlan,
             "--update" => options.command = RuntimeCommand::Update,
             "--force" => options.force = true,
             "--help" | "-h" => {
                 return Err(
-                    "usage: nex [--background|--foreground] [--status|--status-json|--quit|--restart|--ensure-config|--sync-startup|--set-launch-at-startup=true|false|--diagnostics-bundle|--probe-index]".to_string(),
+                    "usage: nex [--background|--foreground] [--status|--status-json|--quit|--restart|--ensure-config|--sync-startup|--set-launch-at-startup=true|false|--diagnostics-bundle|--probe-index|--voice-check|--voice-say=<sentence>]".to_string(),
                 )
             }
             unknown => return Err(format!("unknown argument: {unknown}")),
@@ -205,7 +215,9 @@ pub fn run() -> Result<(), RuntimeError> {
 }
 
 pub fn run_with_options(options: RuntimeOptions) -> Result<(), RuntimeError> {
-    configure_stdio_logging(options);
+    // Cloned because the command can carry a sentence now; one clone at
+    // startup costs nothing.
+    configure_stdio_logging(options.clone());
 
     if let Err(error) = crate::logging::init() {
         log_warn(&format!("[nex] logging init warning: {error}"));
@@ -228,6 +240,14 @@ pub fn run_with_options(options: RuntimeOptions) -> Result<(), RuntimeError> {
         }
         RuntimeCommand::DiagnosticsBundle => return command_diagnostics_bundle(),
         RuntimeCommand::ProbeIndex => return command_probe_index(),
+        RuntimeCommand::VoiceCheck => {
+            println!("{}", crate::voice::check::run());
+            return Ok(());
+        }
+        RuntimeCommand::VoiceSay(text) => {
+            println!("{}", crate::voice::check::say(&text));
+            return Ok(());
+        }
         RuntimeCommand::UpdatePlan => return command_update_plan(),
         RuntimeCommand::Update => return command_update(options.force),
         RuntimeCommand::Run => {}

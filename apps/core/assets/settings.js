@@ -11,6 +11,13 @@ const FIELDS = [
   ["viewMode", "valueSelect"],
   ["searchDslEnabled", "checked"],
   ["webSearchProvider", "valueSelect"],
+  ["voiceEnabled", "checked"],
+  ["voiceListenOnShow", "checked"],
+  ["voiceModel", "value"],
+  ["voiceName", "value"],
+  ["voiceApiKey", "value"],
+  ["voiceInputDevice", "value"],
+  ["voiceOutputDevice", "value"],
 ];
 
 window.discoveryRoots = [];
@@ -354,6 +361,28 @@ window.applySettings = function (s) {
         el.value = s[id];
       }
     } else el.value = s[id];
+  }
+  // Devices are listed from the machine, so nobody has to spell a name right.
+  // " (default)" marks the system default and is stripped again on save.
+  const fillList = (listId, names) => {
+    const list = document.getElementById(listId);
+    if (!list || !Array.isArray(names)) return;
+    list.innerHTML = "";
+    for (const name of names) {
+      const option = document.createElement("option");
+      option.value = name;
+      list.appendChild(option);
+    }
+  };
+  fillList("voiceInputs", s.audioInputs);
+  fillList("voiceOutputs", s.audioOutputs);
+
+  // The key itself is never sent to the page, so the field only ever says
+  // whether one is stored. Blank on save means "keep what is there".
+  const keyField = document.getElementById("voiceApiKey");
+  if (keyField) {
+    keyField.value = "";
+    keyField.placeholder = s.voiceKeySet ? "set - leave blank to keep" : "not set";
   }
   window.discoveryRoots = Array.isArray(s.discoveryRoots) ? s.discoveryRoots.slice() : [];
   renderDiscoveryRoots();

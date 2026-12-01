@@ -123,6 +123,7 @@ hotkey. Right-clicking it opens this menu, in this order:
 | **Settings** | Opens the Settings window |
 | **Check for Updates** | Looks for a newer release and offers it |
 | **Game Mode: On / Off** | Toggles the setting that keeps a stray Win press from pulling you out of a game; the tick shows the state and the label spells it out |
+| **Voice on / Voice off** | Turns voice control on or off and saves it. The tick shows the state; switching it off ends the session immediately rather than at the next restart |
 | **Lock screen** | Locks Windows |
 | **Sleep PC** | Puts the PC to sleep |
 | **Shut down PC** | Asks for confirmation, then shuts Windows down |
@@ -133,6 +134,9 @@ hotkey. Right-clicking it opens this menu, in this order:
 The items that end the session say **PC**, because "Restart" beside an app's own
 icon is easy to read as "restart Nex". Nothing in the tray restarts Nex itself;
 to do that, quit it and start it again, or use the `--restart` command line.
+
+While voice is listening the panel's status line reads **Listening**, and
+**Speaking** while the model talks, so an open microphone is never invisible.
 
 The tooltip reports `Nex (hotkey issue)` when the elevated helper is not running,
 which is the usual reason a hotkey stops working over elevated windows, and

@@ -375,17 +375,28 @@ const TINT_MIN_ALPHA: f32 = 0.03;
 const TINT_MAX_ALPHA: f32 = 0.12;
 const MATERIAL_SWITCH: f32 = 0.55;
 const MATERIAL_HYSTERESIS: f32 = 0.18;
-/// The palette goes light - dark text - only where the *darkest tenth* of
-/// the panel's own backdrop is already bright. A window that is half dark
-/// cannot qualify however bright its other half is: p10 stays dark, the
-/// panel keeps light text, and that is the side that still reads over the
-/// dark part. Luma, not apparent brightness, is the test: a saturated red
-/// or blue is vivid but black text on it is unreadable, so it keeps light
-/// text.
-const LIGHT_PANEL_MIN: f32 = 0.58;
-/// Below this the palette returns to dark text. The 0.06 between the two
-/// is the band a backdrop may rest in without flipping anything.
-const LIGHT_PANEL_EXIT: f32 = 0.52;
+/// The palette goes light - dark text - only where the backdrop, over the area
+/// the text actually sits on, is bright enough for dark text to win. The old rule
+/// was `p10 >= LIGHT_PANEL_MIN`: the *darkest tenth*. On any backdrop with some
+/// dark in it that is a trap - a bright wallpaper with a taskbar, a window edge or
+/// a shadow in the panel kept the dark palette, so white text sat on a bright
+/// panel at ~1.0-1.6:1 (CIQ-322). The decision now compares the two palettes by
+/// their *worst case* over a tile grid, which is the question the reader asks:
+/// is the text legible everywhere it is drawn, not is there anywhere dark.
+const PALETTE_TILES: usize = 4;
+/// How much better, in ratio terms, the other palette's worst case must be before
+/// the panel flips. A ratio and not a difference: the two scores climb steeply
+/// through the middle (about 37 contrast units per unit of luma there), so an
+/// additive margin of 0.15 collapsed the rest band to ~0.01 of luma and the
+/// palette would have chased any small backdrop change. 1.20 keeps a band roughly
+/// as wide as the old `LIGHT_PANEL_MIN`/`EXIT` pair, and it reads as what it is:
+/// only move the palette when the current one is measurably worse.
+const PALETTE_MARGIN: f32 = 1.20;
+/// Body text tokens, encoded sRGB luma of `#ededed` and `#171717` in `style.css`.
+/// The worst-case score needs the colour that will actually be drawn, and the page
+/// pushes those tokens toward pure black/white by `--glass-ink`.
+const TEXT_LUMA_DARK: f32 = 237.0 / 255.0;
+const TEXT_LUMA_LIGHT: f32 = 23.0 / 255.0;
 /// The backdrop must disagree with the palette for this long before it
 /// flips. Frames only arrive when the desktop changes, so a frame count
 /// cannot express this.
@@ -3309,6 +3320,9 @@ fn worker_main(
     let mut material = Material {
         luma: None,
         floor: None,
+        material: PanelMaterial::Lens,
+        worst_dark: 0.0,
+        worst_light: 0.0,
         light: false,
         pending: None,
         flipped_at: None,
@@ -3415,6 +3429,9 @@ fn worker_main(
                 // Applies to the next presented frame. The lens numbers are
                 // untouched; `present_shader` picks a different look.
                 panel_material = m;
+                // The palette score and the ink ramp are measured against the
+                // alpha this material paints, so the model follows the look.
+                material.material = m;
                 if let Some(e) = &engine {
                     e.set_material(m);
                 }
@@ -3874,10 +3891,12 @@ fn worker_main(
                 // check against what is on screen ("black text over a
                 // bright panel, not over its dark edge").
                 crate::logging::info(&format!(
-                    "[nex][refract] palette {} p10={:.2} p50={:.2}{}",
+                    "[nex][refract] palette {} p10={:.2} p50={:.2} worst_dark={:.2} worst_light={:.2}{}",
                     if material.light { "light (dark text)" } else { "dark (light text)" },
                     material.floor.unwrap_or(0.0),
                     material.luma.unwrap_or(0.0),
+                    material.worst_dark,
+                    material.worst_light,
                     if flipped { " (flipped)" } else { "" },
                 ));
                 let _ = proxy.send_event(UiCommand::GlassPalette(material.light));
@@ -4045,13 +4064,91 @@ impl Capture {
 }
 
 /// Backdrop statistics over the panel's own pixels, in encoded sRGB luma.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct BackdropStats {
-    /// Darkest tenth of the sampled cells: the palette's confidence. Black
-    /// text is only safe where even this is bright.
+    /// Darkest tenth of the sampled cells. Kept for the diagnostics line; the
+    /// palette decision reads `tiles`, not this.
     p10: f32,
     /// Median cell; the wash and the ink ramp work from this.
     p50: f32,
+    /// Mean luma of each cell of a `PALETTE_TILES` square grid, row-major. The
+    /// palette is chosen by the worst tile, because a single percentile cannot
+    /// describe a panel straddling a bright window and a dark desktop.
+    tiles: Vec<f32>,
+}
+
+/// Worst-case contrast the given palette achieves over the backdrop's tiles, at
+/// the strength the ink ramp would actually push the text to.
+///
+/// Everything is measured against the *drawn* surface, so the material matters:
+/// acrylic paints `ACRYLIC_WASH_LIFT + a * ACRYLIC_WASH_GAIN` where the lens paints
+/// `a`, and scoring acrylic with the lens alpha overstates contrast by up to 3x.
+fn palette_worst_case(stats: &BackdropStats, light: bool, material: PanelMaterial) -> f32 {
+    let mut worst = f32::INFINITY;
+    for tile in &stats.tiles {
+        let surface = surface_luma_at(*tile, material);
+        let text = text_luma_at(light, ink_ramp(surface));
+        worst = worst.min(contrast_ratio(text, surface));
+    }
+    if worst.is_finite() {
+        worst
+    } else {
+        1.0
+    }
+}
+
+/// The palette whose worst case is better, as `(dark, light)` scores.
+fn palette_scores(stats: &BackdropStats, material: PanelMaterial) -> (f32, f32) {
+    (
+        palette_worst_case(stats, false, material),
+        palette_worst_case(stats, true, material),
+    )
+}
+
+/// Luma of the glass as the page sees it, for a backdrop at `luma`.
+fn surface_luma_at(luma: f32, material: PanelMaterial) -> f32 {
+    let (r, g, b, a) = wash_at(luma);
+    let tint = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let a = drawn_alpha(a, material);
+    (a * tint + (1.0 - a) * luma).clamp(0.0, 1.0)
+}
+
+/// The alpha the shader is handed for a wash alpha: the lens paints it as is,
+/// acrylic lifts and scales it (`present_shader`).
+fn drawn_alpha(a: f32, material: PanelMaterial) -> f32 {
+    match material {
+        PanelMaterial::Lens => a,
+        PanelMaterial::Acrylic => ACRYLIC_WASH_LIFT + a * ACRYLIC_WASH_GAIN,
+    }
+}
+
+/// Body text luma for a palette at a given `--glass-ink` strength (0-100).
+fn text_luma_at(light: bool, ink: u8) -> f32 {
+    let (base, target) = if light {
+        (TEXT_LUMA_LIGHT, 0.0)
+    } else {
+        (TEXT_LUMA_DARK, 1.0)
+    };
+    base + (target - base) * (ink as f32 / 100.0)
+}
+
+/// WCAG 2.x contrast ratio between two encoded sRGB luma values. The luma is the
+/// channel value for a neutral, so linearizing it is the same operation the
+/// contrast formula applies to a grey pixel.
+fn contrast_ratio(a: f32, b: f32) -> f32 {
+    let linear = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (hi, lo) = {
+        let (x, y) = (linear(a), linear(b));
+        if x >= y { (x, y) } else { (y, x) }
+    };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// Backdrop-driven material: the panel's own luma picks a light or dark
@@ -4060,8 +4157,17 @@ struct BackdropStats {
 struct Material {
     /// Smoothed median backdrop luma; None until the first frame.
     luma: Option<f32>,
-    /// Smoothed darkest tenth of the backdrop.
+    /// Smoothed darkest tenth of the backdrop. Diagnostics only now; the
+    /// palette reads `tiles` (see `palette_worst_case`).
     floor: Option<f32>,
+    /// Which material is on screen. The ink ramp and the palette score have to
+    /// use the alpha that is actually drawn, or acrylic is scored as if it were
+    /// the lens (CIQ-322).
+    material: PanelMaterial,
+    /// Worst-case contrast of each palette on the last frame, for the log line
+    /// the owner checks against what is on screen.
+    worst_dark: f32,
+    worst_light: f32,
     /// Light surface + dark text (true) or dark surface + light text.
     light: bool,
     /// When the backdrop first disagreed with the palette, for the dwell.
@@ -4100,14 +4206,15 @@ impl Material {
         self.fresh = false;
         self.luma = Some(luma);
         self.floor = Some(floor);
-        // Which way the backdrop is asking to go, if it is asking at all.
-        // The band between the two thresholds answers `None`: nothing flips
-        // while the backdrop rests there.
-        let want = if self.light {
-            (floor <= LIGHT_PANEL_EXIT).then_some(false)
-        } else {
-            (floor >= LIGHT_PANEL_MIN).then_some(true)
-        };
+        // Which palette wins on this frame, and by how much. The band between
+        // them is the rest state: while a backdrop scores the two palettes within
+        // `PALETTE_MARGIN` of each other nothing flips, which is what the old
+        // LIGHT_PANEL_MIN/EXIT band did for a single threshold.
+        let (dark, light) = palette_scores(&stats, self.material);
+        self.worst_dark = dark;
+        self.worst_light = light;
+        let (current, other) = if self.light { (light, dark) } else { (dark, light) };
+        let want = (other > current * PALETTE_MARGIN).then_some(!self.light);
         let Some(target) = want else {
             self.pending = None;
             return false;
@@ -4140,13 +4247,12 @@ impl Material {
     }
 
     /// Luminance of the glass as the page sees it: the wash composited
-    /// over the backdrop. Used for both the palette decision and the ink
-    /// ramp, so text and surface always agree on where the contrast is.
+    /// over the backdrop, with the alpha the running material actually paints.
+    /// Used for both the palette decision and the ink ramp, so text and surface
+    /// always agree on where the contrast is.
     fn surface_luma(&self) -> Option<f32> {
-        let luma = self.luma?.clamp(0.0, 1.0);
-        let (r, g, b, a) = self.wash();
-        let tint = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        Some((a * tint + (1.0 - a) * luma).clamp(0.0, 1.0))
+        self.luma
+            .map(|luma| surface_luma_at(luma.clamp(0.0, 1.0), self.material))
     }
 
     /// Text-ink ramp, 0-100 in 5% steps: 0 keeps the palette's base
@@ -4163,22 +4269,29 @@ impl Material {
     /// flips, so the composite under the text never jumps; `light` only
     /// picks the page palette.
     fn wash(&self) -> (f32, f32, f32, f32) {
-        let luma = self.luma.unwrap_or(0.5).clamp(0.0, 1.0);
-        let floor = MATERIAL_SWITCH - MATERIAL_HYSTERESIS;
-        let t = ((luma - floor) / (2.0 * MATERIAL_HYSTERESIS)).clamp(0.0, 1.0);
-        // A dark material washes a bright backdrop and follows the
-        // backdrop; a light one is the mirror of it. Blend both across
-        // the band so the crossover is continuous.
-        let alpha = |push: f32| TINT_MIN_ALPHA + (TINT_MAX_ALPHA - TINT_MIN_ALPHA) * push;
-        let a = alpha(1.0 - luma) * (1.0 - t) + alpha(luma) * t;
-        let mix = |dark: f32, light: f32| dark + (light - dark) * t;
-        (
-            mix(TINT_DARK.0, TINT_LIGHT.0),
-            mix(TINT_DARK.1, TINT_LIGHT.1),
-            mix(TINT_DARK.2, TINT_LIGHT.2),
-            a,
-        )
+        wash_at(self.luma.unwrap_or(0.5).clamp(0.0, 1.0))
     }
+}
+
+/// Wash (r, g, b, a) over a backdrop at `luma`. Colour and alpha ease across the
+/// hysteresis band rather than stepping when the palette flips, so the composite
+/// under the text never jumps.
+fn wash_at(luma: f32) -> (f32, f32, f32, f32) {
+    let luma = luma.clamp(0.0, 1.0);
+    let floor = MATERIAL_SWITCH - MATERIAL_HYSTERESIS;
+    let t = ((luma - floor) / (2.0 * MATERIAL_HYSTERESIS)).clamp(0.0, 1.0);
+    // A dark material washes a bright backdrop and follows the
+    // backdrop; a light one is the mirror of it. Blend both across
+    // the band so the crossover is continuous.
+    let alpha = |push: f32| TINT_MIN_ALPHA + (TINT_MAX_ALPHA - TINT_MIN_ALPHA) * push;
+    let a = alpha(1.0 - luma) * (1.0 - t) + alpha(luma) * t;
+    let mix = |dark: f32, light: f32| dark + (light - dark) * t;
+    (
+        mix(TINT_DARK.0, TINT_LIGHT.0),
+        mix(TINT_DARK.1, TINT_LIGHT.1),
+        mix(TINT_DARK.2, TINT_LIGHT.2),
+        a,
+    )
 }
 
 /// How far the text must travel from its palette base toward the pure
@@ -4189,16 +4302,23 @@ fn ink_ramp(surface: f32) -> u8 {
     ((k * 20.0).round() as u8) * 5
 }
 
-/// Percentiles of the backdrop's own luminance. A full-panel frame is
-/// sampled every 16th pixel; the 16x16 statistics surface is small enough
-/// to read completely. The median alone cannot tell a uniform mid-grey from
-/// a half-dark window, which is the difference between "one palette, a
-/// scrim" and "no palette that works": the darkest tenth can.
+/// Percentiles and tile means of the backdrop's own luminance. A full-panel frame
+/// is sampled every 16th pixel; the 16x16 statistics surface is small enough to
+/// read completely. Neither a mean nor a percentile can tell a uniform mid-grey
+/// from a half-dark window, and a percentile cannot tell "dark somewhere" from
+/// "bright where the text is" - that is what the tile grid is for: the palette is
+/// scored by its worst tile, not by the darkest cell of the whole panel (CIQ-322).
 fn frame_stats(pixels: &[u8]) -> Option<BackdropStats> {
     let step = if pixels.len() <= (SAMPLE_W * SAMPLE_H * 4) as usize {
         4
     } else {
         64
+    };
+    let rows = if pixels.len() <= (SAMPLE_W * SAMPLE_H * 4) as usize {
+        SAMPLE_H as usize
+    } else {
+        // A full frame sampled at 64 bytes steps across its width.
+        0
     };
     let mut cells: Vec<f32> = Vec::with_capacity(SAMPLE_W as usize * SAMPLE_H as usize);
     let mut i = 0usize;
@@ -4214,6 +4334,39 @@ fn frame_stats(pixels: &[u8]) -> Option<BackdropStats> {
     if cells.is_empty() {
         return None;
     }
+    // Tile grid, read off the sample before it is sorted.
+    let per_row = if rows > 0 {
+        (cells.len() / rows).max(1)
+    } else {
+        (cells.len() as f64).sqrt().round().max(1.0) as usize
+    };
+    let mut tiles = Vec::with_capacity(PALETTE_TILES * PALETTE_TILES);
+    let rows_total = if rows > 0 {
+        rows
+    } else {
+        (cells.len() + per_row - 1) / per_row
+    };
+    for ty in 0..PALETTE_TILES {
+        for tx in 0..PALETTE_TILES {
+            let y0 = ty * rows_total / PALETTE_TILES;
+            let y1 = ((ty + 1) * rows_total / PALETTE_TILES).max(y0 + 1);
+            let x0 = tx * per_row / PALETTE_TILES;
+            let x1 = ((tx + 1) * per_row / PALETTE_TILES).max(x0 + 1);
+            let mut sum = 0.0f32;
+            let mut n = 0usize;
+            for y in y0..y1.min(rows_total) {
+                for x in x0..x1.min(per_row) {
+                    if let Some(v) = cells.get(y * per_row + x) {
+                        sum += *v;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                tiles.push(sum / n as f32);
+            }
+        }
+    }
     cells.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let at = |q: f32| {
         let idx = ((cells.len() - 1) as f32 * q).round() as usize;
@@ -4222,6 +4375,7 @@ fn frame_stats(pixels: &[u8]) -> Option<BackdropStats> {
     Some(BackdropStats {
         p10: at(0.10),
         p50: at(0.50),
+        tiles,
     })
 }
 
@@ -4327,11 +4481,11 @@ fn main_rect(main_sys: isize) -> Option<(i32, i32, u32, u32)> {
 mod tests {
     use super::{
         clamp_panel_box, desktop_recent, display_frame_cap_ms, frame_stats, glass_region_size,
-        ink_ramp, pass_plan, refresh_wait_ms, swell_bend,
-        swell_pass_due, swell_wants_mirror, GeometryCache, Material, Pass, ShowCycle,
-        DESKTOP_RECENT_MS, GEOMETRY_CACHE_DEPTH,
+        ink_ramp, palette_scores, pass_plan, refresh_wait_ms, swell_bend,
+        swell_pass_due, swell_wants_mirror, GeometryCache, Material, PanelMaterial, Pass, ShowCycle,
+        contrast_ratio, DESKTOP_RECENT_MS, GEOMETRY_CACHE_DEPTH,
         HIDDEN_POLL_MS, INK_SPAN, MATERIAL_HYSTERESIS, MATERIAL_SWITCH, MIN_FRAME_MS,
-        LIGHT_PANEL_EXIT, LIGHT_PANEL_MIN, PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL,
+        PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL, PALETTE_MARGIN,
         SHOW_REFRESH_WAIT_MS, SWELL_MS, SWELL_START, TINT_MAX_ALPHA, TINT_MIN_ALPHA,
     };
     use std::time::{Duration, Instant};
@@ -4845,11 +4999,35 @@ mod tests {
         Material {
             luma,
             floor: luma,
+            material: PanelMaterial::Lens,
+            worst_dark: 0.0,
+            worst_light: 0.0,
             light,
             pending: None,
             flipped_at: None,
             fresh: false,
         }
+    }
+
+    /// `settled` on the acrylic material, for the places where the drawn alpha is
+    /// the thing under test.
+    fn settled_acrylic(luma: Option<f32>, light: bool) -> Material {
+        Material {
+            material: PanelMaterial::Acrylic,
+            ..settled(luma, light)
+        }
+    }
+
+    /// A frame that is `bright` everywhere except a strip of `dark` covering the
+    /// last `dark_rows` of `rows`.
+    fn bright_with_dark_strip(bright: u8, dark: u8, rows: usize, dark_rows: usize) -> Vec<u8> {
+        let per_row = 16;
+        let mut out = Vec::with_capacity(rows * per_row * 4);
+        for y in 0..rows {
+            let level = if y >= rows - dark_rows { dark } else { bright };
+            out.extend(gray(level, per_row));
+        }
+        out
     }
 
     /// Feed `level` frames `step` apart from `from`. Returns the moment the
@@ -4904,16 +5082,81 @@ mod tests {
     fn a_half_dark_backdrop_has_a_dark_floor() {
         // The median of a half-dark, half-bright window is mid-grey - the
         // value the old mean collapsed to, where neither palette is
-        // readable. The darkest tenth is what tells them apart.
+        // readable. Neither percentile answers the real question, though:
+        // the palette is scored by its worst tile, and a panel with a black
+        // half cannot get dark text on that half.
         let mut half = gray(255, 128);
         half.extend(gray(0, 128));
         let stats = frame_stats(&half).unwrap();
         assert!(stats.p50 > 0.45, "median is the useless middle: {stats:?}");
         assert!(stats.p10 < 0.01, "half the panel is black: {stats:?}");
+        let (dark, light) = palette_scores(&stats, PanelMaterial::Lens);
         assert!(
-            stats.p10 < LIGHT_PANEL_MIN,
-            "a half-dark window must not get dark text"
+            light <= dark * PALETTE_MARGIN,
+            "a half-dark window must not go light: {dark:.2} vs {light:.2}"
         );
+    }
+
+    /// The reported bug (CIQ-322): a bright backdrop with one dark strip kept the
+    /// dark palette, because the darkest tenth was dark. Scoring by worst tile
+    /// makes the bright majority win.
+    #[test]
+    fn a_bright_backdrop_with_a_dark_strip_goes_light() {
+        let frame = bright_with_dark_strip(240, 8, 16, 2);
+        let stats = frame_stats(&frame).unwrap();
+        assert!(
+            stats.p10 < 0.05,
+            "the old rule's input is still dark: {stats:?}"
+        );
+        assert!(stats.p50 > 0.85, "and the panel is bright: {stats:?}");
+        let (dark, light) = palette_scores(&stats, PanelMaterial::Lens);
+        assert!(
+            light > dark * PALETTE_MARGIN,
+            "dark text must win on a bright panel: {dark:.2} vs {light:.2}"
+        );
+        let mut m = Material {
+            fresh: true,
+            ..settled(Some(0.1), false)
+        };
+        let now = Instant::now();
+        assert!(m.update_at(&frame, now), "a fresh decision may flip");
+        assert!(m.light);
+    }
+
+    /// Acrylic paints `LIFT + GAIN * a`, so the same backdrop has a different
+    /// surface, a different ink ramp and a different palette score. Scoring it
+    /// with the lens alpha was the second half of CIQ-322.
+    #[test]
+    fn the_model_measures_the_material_that_is_drawn() {
+        // Bright backdrop: the tint is white and acrylic paints far more of it.
+        let lens = settled(Some(0.85), false).surface_luma().unwrap();
+        let acrylic = settled_acrylic(Some(0.85), false).surface_luma().unwrap();
+        assert!(
+            (lens - acrylic).abs() > 0.02,
+            "acrylic must not be modelled as the lens: {lens} vs {acrylic}"
+        );
+        // Acrylic's tint follows the backdrop, so it amplifies rather than
+        // opposes: a bright backdrop gets brighter. Modelling it as the lens put
+        // the ink ramp on a surface up to ~0.06 darker than the one on screen.
+        assert!(acrylic > lens);
+        // And that changes the ink the page is told to use, in the band where the
+        // two models disagree most.
+        let ink_lens = settled(Some(0.65), false).ink();
+        let ink_acrylic = settled_acrylic(Some(0.65), false).ink();
+        assert_ne!(ink_lens, ink_acrylic, "the ink must follow the drawn material");
+        assert!(ink_lens > ink_acrylic, "the lens model over-inks acrylic: {ink_lens} vs {ink_acrylic}");
+    }
+
+    #[test]
+    fn contrast_ratio_matches_the_wcag_reference_points() {
+        // White on black is the textbook 21:1, mid-grey on white is the
+        // case the browser's own warning is about.
+        assert!((contrast_ratio(1.0, 0.0) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(0.0, 0.0) - 1.0).abs() < 0.01);
+        assert!((contrast_ratio(0.929, 0.67) - 2.0).abs() < 0.25);
+        // Symmetric, and monotone away from equal luma.
+        assert!((contrast_ratio(0.9, 0.2) - contrast_ratio(0.2, 0.9)).abs() < 1e-6);
+        assert!(contrast_ratio(0.9, 0.1) > contrast_ratio(0.9, 0.5));
     }
 
     #[test]
@@ -5364,18 +5607,19 @@ mod tests {
 
     #[test]
     fn dwell_swallows_transient_backdrops() {
-        // A scene cut lifts the smoothed floor over a couple of frames;
-        // the first crossing starts the dwell and the next frame back
-        // under the threshold abandons it. Nothing flips.
+        // A scene cut makes the panel want the other palette on the first frame;
+        // the dwell is what stops that from being a flip.
         let mut m = settled(Some(0.50), false);
         let now = Instant::now();
         let step = Duration::from_millis(50);
         assert!(!m.update_at(&gray(255, 64), now), "one frame cannot flip it");
-        assert!(m.pending.is_none(), "one bright frame is not a crossing yet");
         assert!(!m.update_at(&gray(255, 64), now + step));
         assert!(m.pending.is_some(), "a crossing frame starts the dwell");
         assert!(!m.update_at(&gray(0, 64), now + step * 2));
-        assert!(m.pending.is_none(), "a frame back under the band abandons it");
+        assert!(
+            m.pending.is_none(),
+            "a frame back under the band abandons it"
+        );
         assert!(!m.light);
     }
 
@@ -5466,17 +5710,21 @@ mod tests {
     }
 
     #[test]
-    fn the_band_between_the_thresholds_holds_either_palette() {
-        // A level inside the 0.52-0.58 band, where the palette must not
-        // move in either direction however long the backdrop rests there.
-        assert!(LIGHT_PANEL_MIN > LIGHT_PANEL_EXIT);
-        let band = 0.55f32;
-        let inside = (band * 255.0).round() as u8;
-        assert!(!reaches(inside, true), "the band must not go light");
-        assert!(!reaches(inside, false), "the band must not go dark");
+    fn the_band_between_the_palettes_holds_either_one() {
+        // Backdrops in the middle score both palettes within the margin, so the
+        // palette must not move in either direction however long it rests there.
+        // That is the hysteresis the old LIGHT_PANEL_MIN/EXIT pair provided, and
+        // the margin has to be relative or the band is a knife edge.
+        for level in [0.46f32, 0.48, 0.49] {
+            let inside = (level * 255.0).round() as u8;
+            assert!(!reaches(inside, true), "{level} must not go light");
+            assert!(!reaches(inside, false), "{level} must not go dark");
+        }
         // And the two ends still move: the band is a rest, not a dead zone.
         assert!(reaches(255, true), "a bright end must go light");
         assert!(reaches(0, false), "a dark end must go dark");
+        // The score crossover is where the ink ramp says contrast is balanced.
+        assert!(PALETTE_MARGIN > 1.0);
     }
 
     #[test]

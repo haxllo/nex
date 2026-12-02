@@ -553,6 +553,25 @@ const HIDDEN_FAST_RETRY_MS: u64 = 250;
 /// a hidden panel cannot hammer a genuinely locked output for minutes on end.
 const HIDDEN_FAST_RETRY_WINDOW_MS: u64 = 5000;
 
+/// Shortest gap between two engine rebuilds.
+///
+/// A device that was removed keeps reporting itself removed until a new one is
+/// built, so without this a dead GPU would be rebuilt on every retry - four times
+/// a second while hidden, each costing the whole geometry pass. That turns a
+/// recoverable fault into a busy loop that makes it worse.
+const ENGINE_REBUILD_COOLDOWN_MS: u64 = 2000;
+
+/// May the engine be thrown away and built again yet?
+///
+/// Never rebuilt before means yes: the first fault of a session should recover at
+/// once, not wait out a cooldown that has nothing to measure yet.
+fn rebuild_allowed(last_rebuild: Option<Instant>, now: Instant) -> bool {
+    match last_rebuild {
+        None => true,
+        Some(last) => now.duration_since(last) >= Duration::from_millis(ENGINE_REBUILD_COOLDOWN_MS),
+    }
+}
+
 /// Should the opaque fallback engage yet?
 ///
 /// `hidden` means the panel is not on screen: then the only rule is the longer
@@ -1200,6 +1219,11 @@ impl<T: Clone> GeometryCache<T> {
 /// buffers (and HWND) never resize, so presents never invalidate.
 struct Engine {
     scale: f64,
+    /// Adapter the device was created on. Compared against the adapter that owns
+    /// the panel's current monitor, because a device on the wrong adapter can
+    /// never duplicate that output - it fails at `DuplicateOutput` forever, with
+    /// nothing in the failure to say which of several faults it is.
+    adapter_luid: Option<i64>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swapchain: IDXGISwapChain1,
@@ -1334,6 +1358,60 @@ fn adapter_for_monitor(monitor: HMONITOR) -> Option<IDXGIAdapter> {
     None
 }
 
+/// Identity of an adapter, for asking "is this still the GPU the panel is on".
+///
+/// The LUID is what DXGI itself uses to tell two adapters apart, so two hybrids
+/// with an iGPU on both sides still compare unequal when they are different
+/// hardware, and a dock moving the panel to the dGPU's output compares unequal
+/// when it should.
+fn adapter_luid(adapter: &IDXGIAdapter) -> Option<i64> {
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    Some(((desc.AdapterLuid.HighPart as i64) << 32) | (desc.AdapterLuid.LowPart as i64))
+}
+
+/// Which adapter owns this monitor, if any adapter does.
+fn monitor_adapter_luid(monitor: HMONITOR) -> Option<i64> {
+    adapter_for_monitor(monitor).and_then(|adapter| adapter_luid(&adapter))
+}
+
+/// Did the device stop being the right one for this monitor?
+///
+/// Two faults look identical from the outside, because both only ever show up as
+/// `Capture::start` failing forever: the device was removed under us (a driver
+/// reset or update), or the panel moved to a display owned by another adapter (a
+/// dock, an external monitor on the dGPU). Neither is fixed by retrying against
+/// the same device, which is what the loop used to do until the process exited.
+///
+/// `device_removed` carries the reason string when `GetDeviceRemovedReason` says
+/// the device is dead; `None` when it is healthy.
+fn device_is_wrong(
+    device_removed: Option<&str>,
+    engine_luid: Option<i64>,
+    monitor_luid: Option<i64>,
+) -> bool {
+    if device_removed.is_some() {
+        return true;
+    }
+    // Unknown on either side means the machine does not distinguish adapters the
+    // way this check assumes (or the monitor owns none), and a rebuild costs the
+    // whole geometry pass. Retrying is the better mistake of the two.
+    match (engine_luid, monitor_luid) {
+        (Some(engine), Some(monitor)) => engine != monitor,
+        _ => false,
+    }
+}
+
+/// Is the device alive? `Some(reason)` when Direct3D says it was removed.
+///
+/// Reading this is how a TDR becomes known. Without it the worker only learns
+/// about it indirectly, from the same counter that also counts "another process
+/// holds the output", so the two cannot be told apart in the log.
+fn device_removed_reason(device: &ID3D11Device) -> Option<String> {
+    unsafe { device.GetDeviceRemovedReason() }
+        .err()
+        .map(|error| format!("{error:?}"))
+}
+
 impl Engine {
     /// Build everything at max-panel buffers with the current panel
     /// content size: device, swapchain (first working desc wins), D2D
@@ -1343,7 +1421,11 @@ impl Engine {
         let monitor = unsafe {
             windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
         };
+        // Remembered on the engine so a later capture failure can ask whether this
+        // device is still the one that owns the panel's monitor.
+        let mut built_luid: Option<i64> = None;
         let (device, context, feature_level) = if let Some(adapter) = adapter_for_monitor(monitor) {
+            built_luid = adapter_luid(&adapter);
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             let mut feature_level = D3D_FEATURE_LEVEL_11_0;
@@ -1433,7 +1515,13 @@ impl Engine {
                 .Commit()
                 .map_err(|e| format!("composition commit failed: {e:?}"))?;
         }
-        crate::logging::info("[nex][refract] swapchain ok via composition+premultiplied");
+        // The adapter is named because it is the thing a later `DuplicateOutput`
+        // refusal is measured against: without it, a log from a user's machine
+        // cannot say which GPU the glass was built on when the output went away.
+        crate::logging::info(&format!(
+            "[nex][refract] swapchain ok via composition+premultiplied (adapter {})",
+            built_luid.map(|l| format!("{l:x}")).unwrap_or_else(|| "system default".to_string())
+        ));
 
         let d2d = d2d_setup(&device)?;
         let range = lens_range(panel_w, panel_h, 1.0);
@@ -1575,6 +1663,7 @@ impl Engine {
         };
         let mut engine = Engine {
             scale: 1.0,
+            adapter_luid: built_luid,
             glass_ps,
             wash: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
             device,
@@ -3441,6 +3530,10 @@ fn worker_main(
     // after a few so a laptop that can never duplicate its output (hybrid
     // GPU, protected session) stops rendering a transparent panel.
     let mut n_capture_fail = 0u32;
+    /// The device has to be rebuilt on the next pass: it was removed under us, or
+    /// the panel moved to a monitor another adapter drives (CIQ-270).
+    let mut expire_engine = false;
+    let mut last_engine_rebuild: Option<Instant> = None;
     let mut capture_failed_escalated = false;
     // When the current outage began, for the time-based fallback above.
     let mut capture_failed_at: Option<Instant> = None;
@@ -3646,6 +3739,12 @@ fn worker_main(
             max_wh.0 + SHADOW_MARGIN * 2,
             max_wh.1 + SHADOW_MARGIN * 2,
         );
+        // Set from inside the capture-ensure block, where `engine` is borrowed,
+        // so the drop happens here at the top of the next pass instead.
+        if expire_engine {
+            expire_engine = false;
+            engine = None;
+        }
         if engine.is_none() {
             match Engine::build(hwnd, buf_w, buf_h, pw, ph) {
                 Ok(mut e) => {
@@ -3857,6 +3956,31 @@ fn worker_main(
                     // frame, so nothing presented from here counts toward stability.
                     recovery_frames = 0;
                     recovery_since = None;
+                    // A refusal is not always "someone else holds the output".
+                    // A driver reset leaves the device dead, and a panel that moved
+                    // to a display on another GPU leaves this device unable to
+                    // duplicate that output, and neither clears by retrying: the
+                    // loop used to sit here until the process exited, opaque and
+                    // warning on every attempt. Rebuilding is the only way out, and
+                    // it has to be checked before the retry, not after N failures.
+                    let removed = device_removed_reason(&eng.device);
+                    let monitor_luid = monitor_adapter_luid(monitor_now);
+                    if device_is_wrong(removed.as_deref(), eng.adapter_luid, monitor_luid)
+                        && rebuild_allowed(last_engine_rebuild, Instant::now())
+                    {
+                        // Once per expiry, at whatever point in a long storm it
+                        // happens, and it names the fault rather than the symptom.
+                        crate::logging::warn(&format!(
+                            "[nex][refract] glass device no longer fits this monitor ({}); rebuilding the engine",
+                            match (&removed, eng.adapter_luid, monitor_luid) {
+                                (Some(reason), _, _) => format!("device removed: {reason}"),
+                                (None, Some(a), Some(b)) => format!("adapter {a:x} -> {b:x}"),
+                                _ => "adapter unknown".to_string(),
+                            }
+                        ));
+                        expire_engine = true;
+                        last_engine_rebuild = Some(Instant::now());
+                    }
                     // One line per incident, and every twentieth after it, rather
                     // than one per attempt.
                     if n_capture_fail <= 3 || n_capture_fail % 20 == 0 {
@@ -4622,6 +4746,7 @@ mod tests {
         capture_retry_backoff_ms, contrast_ratio, fallback_due, recovery_complete,
         CAPTURE_FALLBACK_MS, DESKTOP_RECENT_MS, HIDDEN_CAPTURE_FALLBACK_MS,
         HIDDEN_FAST_RETRY_MS, HIDDEN_FAST_RETRY_WINDOW_MS, capture_retry_delay_ms,
+        device_is_wrong, rebuild_allowed, ENGINE_REBUILD_COOLDOWN_MS,
         GEOMETRY_CACHE_DEPTH, RECOVERY_FRAMES, RECOVERY_STABLE_MS,
         HIDDEN_POLL_MS, INK_SPAN, MATERIAL_HYSTERESIS, MATERIAL_SWITCH, MIN_FRAME_MS,
         PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL, PALETTE_MARGIN,
@@ -5227,6 +5352,59 @@ mod tests {
             RECOVERY_FRAMES + 100,
             Some(now),
             now + two_seconds
+        ));
+    }
+
+    #[test]
+    fn a_healthy_device_on_the_right_adapter_is_not_rebuilt() {
+        // The ordinary refusal: another process holds the output, or the secure
+        // desktop does. The device is fine and the adapter is the one that owns
+        // this monitor, so a rebuild would only cost the geometry pass and change
+        // nothing.
+        assert!(!device_is_wrong(None, Some(0x1234), Some(0x1234)));
+        assert!(!device_is_wrong(None, None, None));
+        // One side unknown is not evidence of a mismatch. Retrying is the cheaper
+        // mistake than rebuilding on a guess.
+        assert!(!device_is_wrong(None, Some(0x1234), None));
+        assert!(!device_is_wrong(None, None, Some(0x1234)));
+    }
+
+    #[test]
+    fn a_removed_device_is_rebuilt_whatever_the_adapter_says() {
+        // A driver reset or update left the device unusable. Retrying against it
+        // can never work, which is the whole defect: the panel stayed opaque until
+        // the process was restarted.
+        assert!(device_is_wrong(Some("DXGI_ERROR_DEVICE_REMOVED"), Some(1), Some(1)));
+        assert!(device_is_wrong(Some("DXGI_ERROR_DEVICE_REMOVED"), None, None));
+        assert!(device_is_wrong(Some("0x887A0005"), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn a_panel_that_moved_to_another_gpu_is_rebuilt() {
+        // Docked, undocked, or opened on the external monitor the dGPU drives: the
+        // device was built on the other adapter and cannot duplicate this output,
+        // so `DuplicateOutput` is refused no matter how often it is retried.
+        assert!(device_is_wrong(None, Some(0x0000_9C18), Some(0x0000_9C19)));
+        // The reverse direction is the same fact, not a different one.
+        assert!(device_is_wrong(None, Some(0x0000_9C19), Some(0x0000_9C18)));
+    }
+
+    #[test]
+    fn a_dead_device_is_not_rebuilt_on_every_retry() {
+        // A removed device reports itself removed until a new one exists, so the
+        // decision above stays true on every pass. Rebuilding at the retry rate
+        // would burn the geometry pass four times a second on a GPU that may be
+        // the reason everything is failing.
+        let now = Instant::now();
+        assert!(rebuild_allowed(None, now), "the first fault of a session recovers at once");
+        assert!(!rebuild_allowed(Some(now), now));
+        assert!(!rebuild_allowed(
+            Some(now),
+            now + Duration::from_millis(ENGINE_REBUILD_COOLDOWN_MS - 1)
+        ));
+        assert!(rebuild_allowed(
+            Some(now),
+            now + Duration::from_millis(ENGINE_REBUILD_COOLDOWN_MS)
         ));
     }
 

@@ -124,6 +124,31 @@ frames over `RECOVERY_STABLE_MS`. A storm hands out single frames between losses
 and un-parking on one of them is what used to leave the page transparent with
 nothing behind it - text and border over the desktop, no material (CIQ-323).
 
+### When retrying cannot help
+
+Most refusals are "someone else has the output for now", and waiting is the whole
+answer. Two are not: the device was removed under the worker (a driver reset or
+update), or the panel moved to a monitor driven by another adapter (a dock, an
+external display on the dGPU). Both only ever express themselves as
+`Capture::start` failing, and retrying against the same device cannot clear either -
+the worker used to sit there until the process exited, opaque, warning every
+attempt (CIQ-270).
+
+So on a capture-start refusal the worker asks two questions before retrying:
+
+- `ID3D11Device::GetDeviceRemovedReason` - a driver reset names itself here;
+- does the adapter that owns `MonitorFromWindow(hwnd)` still match the adapter the
+device was built on, compared by LUID, and recorded on the engine at build time
+and logged with the swapchain line?
+
+If either says the device is wrong, the engine is thrown away and built again on
+the adapter that owns the monitor now. The rebuild is rate-limited by
+`ENGINE_REBUILD_COOLDOWN_MS` (2 s): a removed device keeps reporting itself removed
+until a new one exists, so without the cooldown a dead GPU would be rebuilt on
+every retry, four times a second while hidden, each costing the whole geometry
+pass. An unknown adapter on either side is not treated as a mismatch, because a
+rebuild costs more than one more retry.
+
 ## Acrylic: the same silhouette, no lens
 
 `panel_background = "acrylic"` draws on the same GPU layer as glass, from the

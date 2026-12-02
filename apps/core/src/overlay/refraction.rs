@@ -18,7 +18,7 @@
 #![cfg(target_os = "windows")]
 
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -493,6 +493,51 @@ fn monitor_refresh_hz(hwnd: HWND) -> u32 {
 /// short enough that a show over a paused player still animates the swell
 /// off the held mirror.
 const DESKTOP_RECENT_MS: u64 = 60;
+
+/// Frames, and wall-clock span, that must present cleanly before the glass is
+/// re-engaged after a capture loss.
+///
+/// One frame used to be enough. That is how the panel ended up see-through: the
+/// page was returned to its transparent styling the moment a single frame landed,
+/// the capture died again, and nothing was behind the text (CIQ-323). Eight frames
+/// over two seconds is roughly the shortest run that cannot be a single lucky wake
+/// after an ACCESS_LOST storm.
+const RECOVERY_FRAMES: u32 = 8;
+const RECOVERY_STABLE_MS: u64 = 2000;
+
+/// Sleep after the Nth consecutive capture-start failure.
+///
+/// Was a flat 500 ms with a log line per attempt, so a four-minute refusal wrote
+/// 240 warnings and re-tried a locked output eight times more often than it needed
+/// to (CIQ-323).
+fn capture_retry_backoff_ms(consecutive: u32) -> u64 {
+    const BASE_MS: u64 = 500;
+    const MAX_MS: u64 = 5000;
+    let doublings = consecutive.saturating_sub(1).min(4);
+    (BASE_MS << doublings).min(MAX_MS)
+}
+
+/// Has capture been stable long enough to put the glass back?
+fn recovery_complete(frames: u32, since: Option<Instant>, now: Instant) -> bool {
+    frames >= RECOVERY_FRAMES
+        && since.is_some_and(|start| now.duration_since(start) >= Duration::from_millis(RECOVERY_STABLE_MS))
+}
+
+/// How long a capture outage may run before the panel is switched to the opaque
+/// fallback, whatever the attempt count.
+///
+/// The latch used to be six attempts. That was about three seconds while retries
+/// were a flat 500 ms, but with the backoff above six attempts is 12.5 s - so
+/// counting attempts would have made the see-through window four times wider than
+/// the thing this change exists to fix. Time is the property that matters: give up
+/// on the material after this long, and keep retrying in the background.
+const CAPTURE_FALLBACK_MS: u64 = 1500;
+
+/// Should the opaque fallback engage yet?
+fn fallback_due(failures: u32, since_first: Option<Instant>, now: Instant) -> bool {
+    failures >= 3
+        || since_first.is_some_and(|start| now.duration_since(start) >= Duration::from_millis(CAPTURE_FALLBACK_MS))
+}
 
 /// How long the show's refresh pass waits for a newer desktop frame while
 /// the desktop is animating. One 120 Hz frame; see `refresh_wait_ms`.
@@ -3353,6 +3398,12 @@ fn worker_main(
     // GPU, protected session) stops rendering a transparent panel.
     let mut n_capture_fail = 0u32;
     let mut capture_failed_escalated = false;
+    // When the current outage began, for the time-based fallback above.
+    let mut capture_failed_at: Option<Instant> = None;
+    // Evidence that capture is back for good, not for one frame. Reset by any
+    // capture loss or start failure (see RECOVERY_FRAMES).
+    let mut recovery_frames = 0u32;
+    let mut recovery_since: Option<Instant> = None;
     let mut motion = crate::overlay::platform::animations_enabled();
     let mut interaction = Spring { value: 1.0, velocity: 0.0 };
     let mut interaction_at = Instant::now();
@@ -3748,6 +3799,7 @@ fn worker_main(
                 Ok(c) => {
                     n_capture_fail = 0;
                     capture_failed_escalated = false;
+                    capture_failed_at = None;
                     crate::logging::info(&format!(
                         "[nex][refract] capture live {}x{}px",
                         c.frame_w, c.frame_h
@@ -3757,18 +3809,30 @@ fn worker_main(
                 }
                 Err(error) => {
                     n_capture_fail += 1;
-                    crate::logging::warn(&format!(
-                        "[nex][refract] capture start failed ({n_capture_fail}): {error}"
-                    ));
-                    if n_capture_fail >= 6 && !capture_failed_escalated {
+                    // Reset the recovery window: this attempt did not produce a
+                    // frame, so nothing presented from here counts toward stability.
+                    recovery_frames = 0;
+                    recovery_since = None;
+                    // One line per incident, and every twentieth after it, rather
+                    // than one per attempt.
+                    if n_capture_fail <= 3 || n_capture_fail % 20 == 0 {
+                        crate::logging::warn(&format!(
+                            "[nex][refract] capture start failed ({n_capture_fail}): {error}"
+                        ));
+                    }
+                    let failed_since = *capture_failed_at.get_or_insert_with(Instant::now);
+                    if !capture_failed_escalated
+                        && fallback_due(n_capture_fail, Some(failed_since), Instant::now())
+                    {
                         capture_failed_escalated = true;
                         mark_glass_failed();
-                        crate::logging::warn(
-                            "[nex][refract] capture failed repeatedly - requesting opaque fallback",
-                        );
+                        crate::logging::warn(&format!(
+                            "[nex][refract] capture unavailable for {}ms - switching to the opaque fallback",
+                            failed_since.elapsed().as_millis()
+                        ));
                         let _ = proxy.send_event(UiCommand::GlassFailed);
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(capture_retry_backoff_ms(n_capture_fail)));
                     continue;
                 }
             }
@@ -3803,6 +3867,8 @@ fn worker_main(
             Err(e) => {
                 crate::logging::warn(&format!("[nex][refract] acquire failed: {e:?} — restarting capture"));
                 capture = None;
+                recovery_frames = 0;
+                recovery_since = None;
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
@@ -3920,13 +3986,26 @@ fn worker_main(
                 copy_us += us;
                 render_us += frame_render_us;
                 n_fail = 0;
-                // Frames are flowing again: drop the opaque fallback so the
-                // host re-engages the layer instead of waiting for a restart.
-                if mark_glass_ok() {
-                    crate::logging::info(
-                        "[nex][refract] renderer recovered — restoring glass",
-                    );
-                    let _ = proxy.send_event(UiCommand::Apply);
+                // Frames are flowing again, but that alone does not prove the
+                // capture is stable: a storm gives single frames between
+                // ACCESS_LOSTs. Only un-park the opaque fallback once enough of
+                // them have landed over a long enough span, or the page goes back
+                // to its transparent styling with nothing behind it (CIQ-323).
+                if glass_failed() {
+                    if recovery_since.is_none() {
+                        recovery_since = Some(Instant::now());
+                    }
+                    recovery_frames += 1;
+                    if recovery_complete(recovery_frames, recovery_since, Instant::now())
+                        && mark_glass_ok()
+                    {
+                        crate::logging::info(&format!(
+                            "[nex][refract] renderer recovered — restoring glass after {recovery_frames} frames"
+                        ));
+                        recovery_frames = 0;
+                        recovery_since = None;
+                        let _ = proxy.send_event(UiCommand::Apply);
+                    }
                 }
                 staged = true;
                 if !warm {
@@ -4024,14 +4103,22 @@ impl Capture {
                         duplication = Some(dup);
                         break 'adapters;
                     }
-                    Err(error) => crate::logging::warn(&format!(
-                        "[nex][refract] DuplicateOutput refused (adapter mismatch?): {error:?}"
-                    )),
+                    Err(error) => {
+                        // Once per refusal streak. A four-minute ACCESS_DENIED run
+                        // calls this hundreds of times, and the caller already logs
+                        // the failure with its own backoff (CIQ-323).
+                        static REFUSALS: AtomicU32 = AtomicU32::new(0);
+                        let n = REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 2 || n % 20 == 0 {
+                            crate::logging::warn(&format!(
+                                "[nex][refract] DuplicateOutput refused ({n} in a row, adapter mismatch or another duplicator): {error:?}"
+                            ));
+                        }
+                    }
                 }
             }
         }
-        let duplication = duplication.ok_or("no output on the panel monitor duplicated")?;
-        let mode = unsafe { duplication.GetDesc() };
+        let duplication = duplication.ok_or("no output on the panel monitor duplicated")?;        let mode = unsafe { duplication.GetDesc() };
         let (fw, fh) = (mode.ModeDesc.Width, mode.ModeDesc.Height);
         if fw == 0 || fh == 0 {
             return Err("duplication mode is empty".to_string());
@@ -4483,7 +4570,9 @@ mod tests {
         clamp_panel_box, desktop_recent, display_frame_cap_ms, frame_stats, glass_region_size,
         ink_ramp, palette_scores, pass_plan, refresh_wait_ms, swell_bend,
         swell_pass_due, swell_wants_mirror, GeometryCache, Material, PanelMaterial, Pass, ShowCycle,
-        contrast_ratio, DESKTOP_RECENT_MS, GEOMETRY_CACHE_DEPTH,
+        capture_retry_backoff_ms, contrast_ratio, fallback_due, recovery_complete,
+        CAPTURE_FALLBACK_MS, DESKTOP_RECENT_MS,
+        GEOMETRY_CACHE_DEPTH, RECOVERY_FRAMES, RECOVERY_STABLE_MS,
         HIDDEN_POLL_MS, INK_SPAN, MATERIAL_HYSTERESIS, MATERIAL_SWITCH, MIN_FRAME_MS,
         PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL, PALETTE_MARGIN,
         SHOW_REFRESH_WAIT_MS, SWELL_MS, SWELL_START, TINT_MAX_ALPHA, TINT_MIN_ALPHA,
@@ -5060,6 +5149,78 @@ mod tests {
             m.update_at(&gray(level, 64), now)
         });
         flipped && m.light == light
+    }
+
+    #[test]
+    fn a_single_frame_cannot_restore_the_glass() {
+        // CIQ-323: the page was returned to transparent styling on the first
+        // presented frame, so a capture that died again left text over nothing.
+        let now = Instant::now();
+        let two_seconds = Duration::from_millis(RECOVERY_STABLE_MS);
+        assert!(!recovery_complete(1, Some(now), now + two_seconds));
+        assert!(!recovery_complete(
+            RECOVERY_FRAMES - 1,
+            Some(now),
+            now + two_seconds
+        ));
+        // Enough frames, but not enough span yet.
+        assert!(!recovery_complete(
+            RECOVERY_FRAMES,
+            Some(now),
+            now + Duration::from_millis(RECOVERY_STABLE_MS - 1)
+        ));
+        // No start mark at all is not evidence of anything.
+        assert!(!recovery_complete(RECOVERY_FRAMES, None, now));
+        // Both conditions met.
+        assert!(recovery_complete(RECOVERY_FRAMES, Some(now), now + two_seconds));
+        assert!(recovery_complete(
+            RECOVERY_FRAMES + 100,
+            Some(now),
+            now + two_seconds
+        ));
+    }
+
+    #[test]
+    fn the_opaque_fallback_is_timed_not_counted() {
+        // Counting attempts broke the moment retries began backing off: six
+        // attempts is 12.5 s there, which would leave the panel see-through four
+        // times longer than the old 3 s.
+        let now = Instant::now();
+        assert!(fallback_due(3, Some(now), now), "three attempts is enough");
+        assert!(fallback_due(
+            1,
+            Some(now),
+            now + Duration::from_millis(CAPTURE_FALLBACK_MS)
+        ));
+        assert!(!fallback_due(
+            1,
+            Some(now),
+            now + Duration::from_millis(CAPTURE_FALLBACK_MS - 1)
+        ));
+        assert!(!fallback_due(2, Some(now), now + Duration::from_millis(100)));
+        assert!(!fallback_due(0, None, now), "an outage that never happened is not due");
+        // And the whole point: a backoff of 500+1000+2000 still hands the panel
+        // over long before the 12.5 s the sixth attempt would take.
+        assert!(CAPTURE_FALLBACK_MS <= 2000);
+    }
+
+    #[test]
+    fn capture_retries_back_off_and_are_capped() {
+        // One refusal retries promptly; a long storm settles at the cap instead
+        // of hammering a locked output twice a second for minutes.
+        assert_eq!(capture_retry_backoff_ms(1), 500);
+        assert_eq!(capture_retry_backoff_ms(2), 1000);
+        assert_eq!(capture_retry_backoff_ms(3), 2000);
+        assert_eq!(capture_retry_backoff_ms(4), 4000);
+        assert_eq!(capture_retry_backoff_ms(5), 5000);
+        assert_eq!(capture_retry_backoff_ms(240), 5000);
+        // Monotone, and never shorter than the first attempt.
+        let mut prev = 0;
+        for n in 1..=40 {
+            let ms = capture_retry_backoff_ms(n);
+            assert!(ms >= prev && ms >= 500 && ms <= 5000);
+            prev = ms;
+        }
     }
 
     #[test]

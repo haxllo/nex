@@ -3131,6 +3131,51 @@ struct CommandOutput {
     summary: String,
 }
 
+/// What a command's output pipe is drained into: the head and the tail, never
+/// the middle, so a command that prints megabytes cannot allocate megabytes.
+///
+/// Both ends matter and for different reasons: the start usually holds the
+/// answer, the end holds the errors.
+#[derive(Default)]
+struct OutputCapture {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total: usize,
+}
+
+impl OutputCapture {
+    fn push(&mut self, chunk: &[u8]) {
+        self.total += chunk.len();
+        let keep = COMMAND_OUTPUT_LIMIT / 2;
+        if self.head.len() < keep {
+            let take = (keep - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            self.tail.extend(&chunk[take..]);
+        } else {
+            self.tail.extend(chunk);
+        }
+        while self.tail.len() > keep {
+            self.tail.pop_front();
+        }
+    }
+
+    fn into_bytes(self) -> (Vec<u8>, usize) {
+        let mut combined = self.head;
+        combined.extend(self.tail);
+        (combined, self.total)
+    }
+}
+
+/// Read what a drain thread has collected so far, whether or not it finished.
+fn take_capture(
+    capture: &std::sync::Arc<std::sync::Mutex<OutputCapture>>,
+) -> (Vec<u8>, usize) {
+    match capture.lock() {
+        Ok(mut capture) => std::mem::take(&mut *capture).into_bytes(),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()).into_bytes(),
+    }
+}
+
 /// Run one PowerShell command and report what happened.
 ///
 /// Deliberately not `cmd.exe`: every question this tool exists for — disk
@@ -3183,6 +3228,46 @@ fn run_powershell_cancellable(
         .spawn()
         .map_err(|error| format!("could not start PowerShell: {error}"))?;
 
+    // Put the child in a job so "stopped" covers the whole tree, not just
+    // powershell.exe. Without it every command that launches something -
+    // `npm install`, `cargo build`, `ping -t` - left that program running after
+    // a timeout or a Stop, and the survivors kept the output pipes open, so the
+    // readers below waited on EOF for as long as they lived. `None` means the
+    // job could not be used at all, and the fallback is the old behaviour.
+    let job = crate::command_job::CommandJob::attach(&child);
+
+    /// End the command: the whole tree when it is in a job, else just the child.
+    fn stop(job: &Option<crate::command_job::CommandJob>, child: &mut std::process::Child) {
+        match job {
+            Some(job) => job.terminate(),
+            None => {
+                let _ = child.kill();
+            }
+        }
+        let _ = child.wait();
+    }
+
+    /// Wait for a pipe reader, but never forever.
+    ///
+    /// These threads end at EOF, and EOF needs every holder of the write end to
+    /// close it - including a survivor the job did not catch (a process that
+    /// broke away from it). Returning `None` rather than blocking is the
+    /// difference between a command that reports and a chat turn that hangs;
+    /// the thread is left detached and exits on its own once the pipe closes.
+    fn join_bounded<T>(
+        handle: std::thread::JoinHandle<T>,
+        timeout: std::time::Duration,
+    ) -> Option<T> {
+        let deadline = std::time::Instant::now() + timeout;
+        while !handle.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        handle.join().ok()
+    }
+
     // Drain the pipes on their own threads, from the moment the process starts.
     //
     // This is not an optimisation. A pipe holds roughly 64 KB, and a child that
@@ -3193,61 +3278,40 @@ fn run_powershell_cancellable(
     // running after 30s" for a command that had finished in three seconds: the
     // process was blocked writing, not working.
     //
-    // Only the head and tail are kept, so a command that prints megabytes
-    // cannot allocate megabytes.
-    let stdout_reader = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut head = Vec::new();
-            let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-            let mut buf = [0u8; 8192];
-            let mut total = 0usize;
-            let keep = COMMAND_OUTPUT_LIMIT / 2;
-            while let Ok(read) = pipe.read(&mut buf) {
-                if read == 0 {
-                    break;
-                }
-                total += read;
-                let chunk = &buf[..read];
-                if head.len() < keep {
-                    let take = (keep - head.len()).min(chunk.len());
-                    head.extend_from_slice(&chunk[..take]);
-                    let rest = &chunk[take..];
-                    if !rest.is_empty() {
-                        tail.extend(rest);
-                    }
-                } else {
-                    tail.extend(chunk);
-                }
-                while tail.len() > keep {
-                    tail.pop_front();
-                }
-            }
-            let mut combined = head;
-            combined.extend(tail.into_iter());
-            (combined, total)
-        })
-    });
+    // What arrives is kept in a shared buffer rather than in a value the thread
+    // returns, so output read before an abandoned join below is still reported
+    // instead of disappearing with the thread.
+    let stdout_capture = std::sync::Arc::new(std::sync::Mutex::new(OutputCapture::default()));
+    let stderr_capture = std::sync::Arc::new(std::sync::Mutex::new(OutputCapture::default()));
 
-    let stderr_reader = child.stderr.take().map(|mut pipe| {
+    fn drain_pipe<R: std::io::Read + Send + 'static>(
+        mut pipe: R,
+        capture: std::sync::Arc<std::sync::Mutex<OutputCapture>>,
+    ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            use std::io::Read;
-            let mut kept = Vec::new();
             let mut buf = [0u8; 8192];
-            let mut total = 0usize;
             while let Ok(read) = pipe.read(&mut buf) {
                 if read == 0 {
                     break;
                 }
-                total += read;
-                if kept.len() < COMMAND_OUTPUT_LIMIT {
-                    let room = COMMAND_OUTPUT_LIMIT - kept.len();
-                    kept.extend_from_slice(&buf[..read.min(room)]);
+                match capture.lock() {
+                    Ok(mut capture) => capture.push(&buf[..read]),
+                    // A poisoned buffer must not stop the drain: an unread pipe
+                    // would block the child instead.
+                    Err(_) => {}
                 }
             }
-            (kept, total)
         })
-    });
+    }
+
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|pipe| drain_pipe(pipe, stdout_capture.clone()));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|pipe| drain_pipe(pipe, stderr_capture.clone()));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds);
 
@@ -3257,40 +3321,50 @@ fn run_powershell_cancellable(
             Ok(Some(_)) => break,
             Ok(None) => {
                 if cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop(&job, &mut child);
                     return Err("the command was stopped because the request was cancelled".to_string());
                 }
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop(&job, &mut child);
                     timed_out = true;
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&job, &mut child);
                 return Err(format!("could not wait for the command: {error}"));
             }
         }
     }
 
-    let (stdout_bytes, stdout_total) = match stdout_reader {
-        Some(handle) => handle.join().unwrap_or_else(|_| (Vec::new(), 0)),
-        None => (Vec::new(), 0),
-    };
-    let (stderr_bytes, stderr_total) = match stderr_reader {
-        Some(handle) => handle.join().unwrap_or_else(|_| (Vec::new(), 0)),
-        None => (Vec::new(), 0),
-    };
-
+    // Nothing to read: the tree has been terminated, and its output is not a
+    // result the model should see.
     if timed_out {
         return Err(format!(
             "the command was still running after {timeout_seconds}s, so it was stopped"
         ));
     }
+
+    // The command finished. Anything it deliberately started and left running
+    // stays running, exactly as before this job existed.
+    if let Some(job) = job {
+        job.detach();
+    }
+
+    // Two seconds is far more than a closed pipe needs and still bounds the
+    // turn: a command that leaves a background process holding its stdout has
+    // exited, and its output is already written.
+    const READER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut abandoned = false;
+    for handle in [stdout_reader, stderr_reader].into_iter().flatten() {
+        if join_bounded(handle, READER_GRACE).is_none() {
+            abandoned = true;
+        }
+    }
+
+    let (stdout_bytes, stdout_total) = take_capture(&stdout_capture);
+    let (stderr_bytes, stderr_total) = take_capture(&stderr_capture);
 
     let exit_code = child
         .wait()
@@ -3341,6 +3415,13 @@ fn run_powershell_cancellable(
             summary.push_str(&cut_note(stderr_total));
             summary.push('\n');
         }
+    }
+
+    if abandoned {
+        summary.push_str(
+            "[... a process the command left running is still holding part of its output, so the \
+             output above may be incomplete. ...]\n",
+        );
     }
 
     Ok(CommandOutput { exit_code, summary })
@@ -6072,6 +6153,120 @@ mod tests {
         // Both ends survive: the start has the first line, the end the last.
         assert!(out.summary.contains("line 1"), "head is kept");
         assert!(out.summary.contains("line 4000"), "tail is kept");
+    }
+
+    /// How many processes are running under `name` (which carries no `.exe`).
+    #[cfg(windows)]
+    fn processes_named(name: &str) -> String {
+        let script = format!("@(Get-Process -Name '{name}' -ErrorAction SilentlyContinue).Count");
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+            .output();
+        match out {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// A copy of `ping.exe` under a name nothing else on the machine uses.
+    ///
+    /// The copy is the point: "did the program the command started die" must be
+    /// answerable without touching, counting or killing somebody else's `ping`.
+    /// `None` means the platform has no `ping.exe` to copy, and the test skips.
+    #[cfg(windows)]
+    fn unique_ping_copy(tag: &str) -> Option<(String, std::path::PathBuf)> {
+        let ping = std::path::Path::new("C:\\Windows\\System32\\PING.EXE");
+        if !ping.is_file() {
+            return None;
+        }
+        let stem = format!(
+            "nex-ciq287-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let path = std::env::temp_dir().join(format!("{stem}.exe"));
+        std::fs::copy(ping, &path).expect("a copy of ping.exe for the test");
+        Some((stem, path))
+    }
+
+    /// Stop and remove the copy however the test ended.
+    #[cfg(windows)]
+    fn clean_up_ping_copy(stem: &str, path: &std::path::Path) {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", &format!("{stem}.exe")])
+            .output();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_out_command_takes_the_programs_it_started_with_it() {
+        // CIQ-287. Killing the direct child left everything PowerShell had
+        // launched running, and those survivors held the child's stdout/stderr
+        // pipes open, so the readers waited for EOF until the survivor exited:
+        // the chat turn stayed "running" after the card said "stopped", and Stop
+        // did not help because that closure is not consulted while reading.
+        //
+        // The survivor runs for ~60 s so that a regression fails this test on a
+        // stopwatch rather than hanging the suite forever.
+        let Some((survivor, path)) = unique_ping_copy("timeout") else {
+            return;
+        };
+        let command = format!(
+            "Start-Process -FilePath '{}' -ArgumentList '-n','60','127.0.0.1' -NoNewWindow |              Out-Null; Start-Sleep -Seconds 60",
+            path.display()
+        );
+
+        let started = std::time::Instant::now();
+        let err = run_powershell(&command, 3).unwrap_err();
+        let waited = started.elapsed();
+
+        // Looked for before the assertions, so a failure leaves nothing running.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut living = processes_named(&survivor);
+        while living != "0" && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            living = processes_named(&survivor);
+        }
+        clean_up_ping_copy(&survivor, &path);
+
+        assert!(err.contains("still running after 3s"), "{err}");
+        assert_eq!(
+            living, "0",
+            "the program the command started outlived the timeout"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(30),
+            "a timeout must return near its deadline, not wait for a survivor to close its \
+             output pipe, waited {waited:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_that_starts_something_lets_it_live() {
+        // The job must not turn "open notepad for me" into "launch it and kill
+        // it": a command that finishes normally leaves what it started alone.
+        let Some((background, path)) = unique_ping_copy("live") else {
+            return;
+        };
+        let command = format!(
+            "Start-Process -FilePath '{}' -ArgumentList '-n','60','127.0.0.1' -NoNewWindow \
+             | Out-Null; Write-Output 'started'",
+            path.display()
+        );
+        let out = run_powershell(&command, 30).expect("command runs");
+        let living = processes_named(&background);
+        clean_up_ping_copy(&background, &path);
+
+        assert!(out.summary.contains("started"), "{}", out.summary);
+        assert_eq!(
+            living, "1",
+            "a program a finished command started must still be running"
+        );
     }
 
     #[cfg(windows)]

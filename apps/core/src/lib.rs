@@ -13,6 +13,7 @@ mod chat_eval;
 pub mod clipboard_history;
 #[cfg(target_os = "windows")]
 pub(crate) mod codex_auth;
+pub(crate) mod command_job;
 pub mod config;
 pub mod config_watch;
 #[cfg(target_os = "windows")]

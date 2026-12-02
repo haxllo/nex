@@ -13,7 +13,10 @@
 //! sends configs; the worker owns every D3D/D2D object.
 //!
 //! Refraction is enabled by default. Set `NEX_REFRACT_LAB=0` to force
-//! the Acrylic fallback. Logs use the `[nex][refract]` prefix.
+//! the Acrylic fallback. Set `NEX_REFRACT_FORCE_DEVICE_LOSS=1` to refuse one
+//! capture start and report the device as removed once, which exercises the
+//! engine rebuild without a real TDR. Both are one-shot and log that they were
+//! forced. Logs use the `[nex][refract]` prefix.
 
 #![cfg(target_os = "windows")]
 
@@ -1407,9 +1410,53 @@ fn device_is_wrong(
 /// about it indirectly, from the same counter that also counts "another process
 /// holds the output", so the two cannot be told apart in the log.
 fn device_removed_reason(device: &ID3D11Device) -> Option<String> {
+    if let Some(forced) = forced_device_loss() {
+        return Some(forced);
+    }
     unsafe { device.GetDeviceRemovedReason() }
         .err()
         .map(|error| format!("{error:?}"))
+}
+
+/// Report one device removal that did not happen, so the rebuild path can be
+/// watched on hardware that cannot be made to fail.
+///
+/// `NEX_REFRACT_FORCE_DEVICE_LOSS=1` makes the next capture-start refusal answer
+/// "the device was removed", once. Forcing a real TDR needs `dxcap -forcetdr` from
+/// the Windows SDK Graphics Tools, which is an admin install most machines do not
+/// have; without this hook the only way to find out whether a removed device
+/// recovers the glass is to wait for a driver update to do it for real. The line
+/// it logs says the loss was forced, so a log is never mistaken for a fault.
+///
+/// One-shot on purpose: a permanent "removed" would rebuild the engine on every
+/// pass and prove nothing about recovery.
+fn forced_device_loss_requested() -> bool {
+    std::env::var("NEX_REFRACT_FORCE_DEVICE_LOSS")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Refuse one capture start, so the recovery path below is reached on demand.
+fn forced_capture_refusal() -> Option<String> {
+    static PENDING: AtomicBool = AtomicBool::new(true);
+    if forced_device_loss_requested() && PENDING.swap(false, Ordering::SeqCst) {
+        return Some("forced by NEX_REFRACT_FORCE_DEVICE_LOSS (not a real fault)".to_string());
+    }
+    None
+}
+
+fn forced_device_loss() -> Option<String> {
+    static PENDING: AtomicBool = AtomicBool::new(true);
+    let wanted = forced_device_loss_requested();
+    if wanted && PENDING.swap(false, Ordering::SeqCst) {
+        return Some("forced by NEX_REFRACT_FORCE_DEVICE_LOSS (not a real fault)".to_string());
+    }
+    None
 }
 
 impl Engine {
@@ -4230,6 +4277,9 @@ fn worker_main(
 
 impl Capture {
     fn start(device: &ID3D11Device, monitor: HMONITOR) -> Result<Capture, String> {
+        if let Some(reason) = forced_capture_refusal() {
+            return Err(reason);
+        }
         // Independent factory (not the device's parent): enumerate every
         // adapter/output, duplicate the first matching output that takes
         // our device. Survives multi-GPU boxes where device and output

@@ -89,7 +89,9 @@ for the folder you actually mean instead of the drive.
 ## Limits
 
 - Commands stop after 30 seconds unless the model marks the command as slow, in
-  which case they get five minutes.
+  which case they get five minutes. Stopping, whether the deadline or the Stop
+  button, ends everything the command started, not just the PowerShell window
+  it started them from.
 - Tool output is cut at 16 KB, keeping the start and the end.
 - A file read returns one page at a time, which is why a long file can be read
   across several steps.

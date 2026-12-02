@@ -1,4 +1,4 @@
-<!-- release: 3.5.0 -->
+<!-- release: 3.5.1 -->
 <!--
   WHAT THIS FILE IS
   The page people see inside Nex, in the What's New view, after they update.
@@ -152,28 +152,31 @@
 
 -->
 
-## The setup wizard
+## Fixes and adjustments
 
-The first thing a new install shows you now looks like the app it installs: it follows your Windows light or dark setting, asks one question, and ends with a single button.
+This release is mostly repair work, on the list and on the panel's glass.
 
-Two things that were quietly wrong are fixed here. Uninstalling used to show an error before telling you it had succeeded, and launch at startup stopped working after you turned it off and on again.
+The list could forget what you had launched. The panel could lose its backdrop and show the desktop straight through the text, and text over a bright window could turn white and disappear into it.
 
-### The installer
+### The list keeps what you use
 
-- **It follows Windows.** Light desktop, light wizard; dark desktop, dark wizard. There is no setting of its own.
-- **One page of choices**, for a desktop shortcut and for starting with Windows. Then it installs.
-- **Two clicks to finish**: Install, then Done, with the option to open Nex at the end.
-- **A shorter page list.** The licence page and the nearly empty "preparing" page are gone; the licence still ships with the app.
+- **Your launch history survives a background scan.** A scan used to rewrite the row of the item you had just opened and take its history with it, so something you open all day could drop out of the recent list.
+- **What you start from somewhere else counts too.** The history is kept whichever way the item was opened.
 
-### Settings that recover
+### The panel keeps its backdrop
 
-- **A settings file Nex cannot read no longer resets you to defaults.** It restores your most recent backup instead, and the panel tells you it did.
-- **When the backup cannot be read either**, Nex starts with defaults, says so in the panel, and keeps the unreadable file beside the original so nothing is lost.
-- **None of this used to be reported anywhere you would look.** The failure went to a log file and no further.
+- **The glass no longer turns fully transparent.** When Windows stops sharing the screen with Nex, as it does around a permission prompt or when another app takes the display, the panel went see-through and left the page's text floating over the desktop. It now turns solid instead.
+- **The glass comes back by itself** once the screen has been shared again for a couple of seconds. Waiting is enough, and nothing needs restarting.
+- **Opening the panel soon after starting Nex no longer shows it solid.** The same recovery used to catch the moment before the screen share had begun.
 
-### Fixes
+### Text over a bright window
 
-- **Uninstalling no longer shows an error** before reporting success, and "also delete my settings and search index" now actually deletes them.
-- **Launch at startup** survives being turned off and on again.
-- **`file_discovery_backend = "walkdir"`** does what the docs always said and forces directory walking. Two index caps that never bounded anything are gone rather than left pretending.
-- **The tray's power items say which machine they act on**: Shut down PC, Restart PC, Lock screen, Sleep PC. "Restart" beside Nex's own icon was easy to read as restarting Nex.
+- **White text no longer vanishes over a white page.** One bright region was enough to switch the panel to light text over a pale surface, and it now stays dark.
+
+### Smaller fixes
+
+- **Opening Settings no longer closes Nex.** A failure inside the settings window used to end the whole process.
+- **Icons for apps installed from the Store stop flashing a console window** while Nex reads them.
+- **Two background scans at once no longer drop results** from the list.
+- **Typing stays quick in long lists**, because each row's launch details are worked out once instead of on every keystroke.
+- **A panel that fails to rebuild now says so**, in place of a hotkey that quietly stopped doing anything.

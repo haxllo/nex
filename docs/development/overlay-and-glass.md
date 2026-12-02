@@ -109,6 +109,16 @@ whichever comes first. Counting attempts was right while retries were a flat
 500 ms, but with a backoff six attempts is 12.5 s, which would leave the panel
 see-through far longer than the outage it is recovering from.
 
+**Startup is exempt until something can be seen.** Every launch loses capture
+about a second in (`keyed mutex was abandoned`, then `E_ACCESSDENIED` while the
+output settles), so the timed latch fired on every start and made the first show
+arrive opaque and then recover. While the panel is hidden and `n_pre == 0` - no
+frame has ever been presented - there is no glass on screen to be see-through,
+so the latch waits `STARTUP_CAPTURE_FALLBACK_MS` (4 s) instead, and retries stay
+at `STARTUP_RETRY_MS` (250 ms) rather than backing off, because the backoff was
+what stretched the blip past the moment the panel was opened. A panel that is
+visible, or a loss after frames have flowed, keeps the short 1.5 s rule.
+
 The latch clears only on **evidence**, not on a single frame: `RECOVERY_FRAMES`
 frames over `RECOVERY_STABLE_MS`. A storm hands out single frames between losses,
 and un-parking on one of them is what used to leave the page transparent with

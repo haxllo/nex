@@ -533,10 +533,54 @@ fn recovery_complete(frames: u32, since: Option<Instant>, now: Instant) -> bool 
 /// on the material after this long, and keep retrying in the background.
 const CAPTURE_FALLBACK_MS: u64 = 1500;
 
+/// Grace before the opaque fallback engages while the panel is hidden.
+///
+/// A Nex launch loses capture about a second in - `acquire failed: keyed mutex was
+/// abandoned`, then `DuplicateOutput` refused while the output settles, right after
+/// the WebView surface is set. Latching at 1.5 s there meant the first show always
+/// arrived opaque and only then recovered, so the panel looked broken for the two
+/// seconds it takes to prove a capture stable again. While the panel is hidden there
+/// is no glass on screen to be see-through, so the latch protects nothing yet and
+/// can wait.
+const HIDDEN_CAPTURE_FALLBACK_MS: u64 = 4000;
+
+/// Retry interval while the panel is hidden and the outage is fresh. A denial this
+/// early is transient by nature, and backing off to two seconds is what stretched
+/// the blip past the moment the panel was opened.
+const HIDDEN_FAST_RETRY_MS: u64 = 250;
+
+/// How long the fast hidden retries last. Past this the normal backoff resumes, so
+/// a hidden panel cannot hammer a genuinely locked output for minutes on end.
+const HIDDEN_FAST_RETRY_WINDOW_MS: u64 = 5000;
+
 /// Should the opaque fallback engage yet?
-fn fallback_due(failures: u32, since_first: Option<Instant>, now: Instant) -> bool {
-    failures >= 3
-        || since_first.is_some_and(|start| now.duration_since(start) >= Duration::from_millis(CAPTURE_FALLBACK_MS))
+///
+/// `hidden` means the panel is not on screen: then the only rule is the longer
+/// grace, because latching now cannot prevent anything being seen and does make the
+/// next show opaque.
+fn fallback_due(failures: u32, since_first: Option<Instant>, now: Instant, hidden: bool) -> bool {
+    let Some(start) = since_first else {
+        return false;
+    };
+    let elapsed = now.duration_since(start);
+    if hidden {
+        return elapsed >= Duration::from_millis(HIDDEN_CAPTURE_FALLBACK_MS);
+    }
+    failures >= 3 || elapsed >= Duration::from_millis(CAPTURE_FALLBACK_MS)
+}
+
+/// Sleep after the Nth consecutive capture-start failure, in this phase.
+///
+/// Hidden and fresh: retry fast, because the next show should not wait out a
+/// backoff. Hidden but long: resume the backoff so a dead output is not hammered.
+/// Visible: always the backoff - that is the storm CIQ-323 measured.
+fn capture_retry_delay_ms(consecutive: u32, hidden: bool, down_for: Duration) -> u64 {
+    let backoff = capture_retry_backoff_ms(consecutive);
+    if hidden && down_for < Duration::from_millis(HIDDEN_FAST_RETRY_WINDOW_MS) {
+        backoff.min(HIDDEN_FAST_RETRY_MS)
+    } else {
+        backoff
+    }
 }
 
 /// How long the show's refresh pass waits for a newer desktop frame while
@@ -3822,7 +3866,7 @@ fn worker_main(
                     }
                     let failed_since = *capture_failed_at.get_or_insert_with(Instant::now);
                     if !capture_failed_escalated
-                        && fallback_due(n_capture_fail, Some(failed_since), Instant::now())
+                        && fallback_due(n_capture_fail, Some(failed_since), Instant::now(), warm)
                     {
                         capture_failed_escalated = true;
                         mark_glass_failed();
@@ -3832,7 +3876,12 @@ fn worker_main(
                         ));
                         let _ = proxy.send_event(UiCommand::GlassFailed);
                     }
-                    std::thread::sleep(Duration::from_millis(capture_retry_backoff_ms(n_capture_fail)));
+                    let delay = capture_retry_delay_ms(
+                        n_capture_fail,
+                        warm,
+                        failed_since.elapsed(),
+                    );
+                    std::thread::sleep(Duration::from_millis(delay));
                     continue;
                 }
             }
@@ -4571,7 +4620,8 @@ mod tests {
         ink_ramp, palette_scores, pass_plan, refresh_wait_ms, swell_bend,
         swell_pass_due, swell_wants_mirror, GeometryCache, Material, PanelMaterial, Pass, ShowCycle,
         capture_retry_backoff_ms, contrast_ratio, fallback_due, recovery_complete,
-        CAPTURE_FALLBACK_MS, DESKTOP_RECENT_MS,
+        CAPTURE_FALLBACK_MS, DESKTOP_RECENT_MS, HIDDEN_CAPTURE_FALLBACK_MS,
+        HIDDEN_FAST_RETRY_MS, HIDDEN_FAST_RETRY_WINDOW_MS, capture_retry_delay_ms,
         GEOMETRY_CACHE_DEPTH, RECOVERY_FRAMES, RECOVERY_STABLE_MS,
         HIDDEN_POLL_MS, INK_SPAN, MATERIAL_HYSTERESIS, MATERIAL_SWITCH, MIN_FRAME_MS,
         PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL, PALETTE_MARGIN,
@@ -5186,22 +5236,74 @@ mod tests {
         // attempts is 12.5 s there, which would leave the panel see-through four
         // times longer than the old 3 s.
         let now = Instant::now();
-        assert!(fallback_due(3, Some(now), now), "three attempts is enough");
+        assert!(fallback_due(3, Some(now), now, false), "three attempts is enough");
         assert!(fallback_due(
             1,
             Some(now),
-            now + Duration::from_millis(CAPTURE_FALLBACK_MS)
+            now + Duration::from_millis(CAPTURE_FALLBACK_MS),
+            false
         ));
         assert!(!fallback_due(
             1,
             Some(now),
-            now + Duration::from_millis(CAPTURE_FALLBACK_MS - 1)
+            now + Duration::from_millis(CAPTURE_FALLBACK_MS - 1),
+            false
         ));
-        assert!(!fallback_due(2, Some(now), now + Duration::from_millis(100)));
-        assert!(!fallback_due(0, None, now), "an outage that never happened is not due");
+        assert!(!fallback_due(2, Some(now), now + Duration::from_millis(100), false));
+        assert!(!fallback_due(0, None, now, false), "an outage that never happened is not due");
         // And the whole point: a backoff of 500+1000+2000 still hands the panel
         // over long before the 12.5 s the sixth attempt would take.
         assert!(CAPTURE_FALLBACK_MS <= 2000);
+    }
+
+    #[test]
+    fn a_hidden_panel_does_not_latch_opaque_on_a_startup_blip() {
+        // Every launch refuses the duplication for about a second while the output
+        // settles. Latching at 1.5 s there made the first show arrive opaque and
+        // then recover, which is exactly what the owner saw (CIQ-323).
+        let now = Instant::now();
+        assert!(
+            !fallback_due(3, Some(now), now + Duration::from_millis(700), true),
+            "three fast retries inside a second are not an outage while hidden"
+        );
+        assert!(
+            !fallback_due(20, Some(now), now + Duration::from_millis(3000), true),
+            "the attempt count must not shorten the hidden grace either"
+        );
+        // Still bounded: a capture that really is gone goes opaque before a show.
+        assert!(fallback_due(
+            1,
+            Some(now),
+            now + Duration::from_millis(HIDDEN_CAPTURE_FALLBACK_MS),
+            true
+        ));
+        // A visible panel keeps the short rule, so the see-through window is not
+        // widened by any of this.
+        assert!(fallback_due(3, Some(now), now, false));
+        assert!(fallback_due(
+            1,
+            Some(now),
+            now + Duration::from_millis(CAPTURE_FALLBACK_MS),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_hidden_panel_retries_fast_but_not_forever() {
+        // The next show must not wait out a backoff, so fresh hidden retries are
+        // fast; a long hidden outage still settles back to the backoff.
+        let fresh = Duration::from_millis(200);
+        let old = Duration::from_millis(HIDDEN_FAST_RETRY_WINDOW_MS);
+        for consecutive in 1..=8 {
+            assert_eq!(
+                capture_retry_delay_ms(consecutive, true, fresh),
+                HIDDEN_FAST_RETRY_MS,
+                "hidden retry {consecutive} must stay at the fast interval"
+            );
+        }
+        assert_eq!(capture_retry_delay_ms(3, true, old), capture_retry_backoff_ms(3));
+        assert_eq!(capture_retry_delay_ms(3, false, fresh), capture_retry_backoff_ms(3));
+        assert!(HIDDEN_FAST_RETRY_MS < capture_retry_backoff_ms(3));
     }
 
     #[test]

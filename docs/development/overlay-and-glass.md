@@ -92,6 +92,28 @@ row read as active.
 | `forced-colors: active` | Surfaces become `Canvas` with a `CanvasText` border |
 | Opaque panel modes | The page paints its own background; the tiers are already on an opaque surface |
 
+### When the capture is lost
+
+Desktop duplication can be taken away mid-run - `ACCESS_LOST`, a fullscreen
+exclusive app, the secure desktop during a UAC prompt, or another process holding
+the output. `DuplicateOutput` then refuses with `E_ACCESSDENIED`, which can last
+minutes.
+
+Six consecutive failures latch `GLASS_FAILED`, the worker sends `GlassFailed`, and
+the host parks the layer and gives the page an opaque surface. The retry loop backs
+off (500 ms doubling to 5 s) and logs the first three attempts and every twentieth
+afterwards, so one incident is a handful of lines rather than hundreds.
+
+The latch is **timed, not counted**: `CAPTURE_FALLBACK_MS` or three attempts,
+whichever comes first. Counting attempts was right while retries were a flat
+500 ms, but with a backoff six attempts is 12.5 s, which would leave the panel
+see-through far longer than the outage it is recovering from.
+
+The latch clears only on **evidence**, not on a single frame: `RECOVERY_FRAMES`
+frames over `RECOVERY_STABLE_MS`. A storm hands out single frames between losses,
+and un-parking on one of them is what used to leave the page transparent with
+nothing behind it - text and border over the desktop, no material (CIQ-323).
+
 ## Acrylic: the same silhouette, no lens
 
 `panel_background = "acrylic"` draws on the same GPU layer as glass, from the

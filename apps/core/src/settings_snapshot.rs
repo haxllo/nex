@@ -14,6 +14,8 @@ struct SettingsSaveCfg {
     hotkey: Option<String>,
     #[serde(default, rename = "gridView")]
     grid_view: Option<bool>,
+    #[serde(default, rename = "barEnabled")]
+    bar_enabled: Option<bool>,
     #[serde(default, rename = "maxResults")]
     max_results: Option<u16>,
     #[serde(default, rename = "quickLaunchMaxItems")]
@@ -68,6 +70,9 @@ pub(crate) fn apply(base: &Config, raw: &str) -> Result<Config, String> {
     }
     if let Some(v) = cfg_obj.grid_view {
         cfg.grid_view = v;
+    }
+    if let Some(v) = cfg_obj.bar_enabled {
+        cfg.bar_enabled = v;
     }
     if let Some(v) = cfg_obj.max_results {
         crate::settings::validate_max_results(v)
@@ -172,6 +177,7 @@ pub(crate) fn save(cfg: &Config) -> Result<(), String> {
 pub(crate) fn build(cfg: &Config, theme: &str) -> String {
     serde_json::json!({
         "gridView": cfg.grid_view,
+        "barEnabled": cfg.bar_enabled,
         "maxResults": cfg.max_results,
         "quickLaunchMaxItems": cfg.quick_launch.max_items,
         "quickLaunchAutoFill": cfg.quick_launch.auto_fill,

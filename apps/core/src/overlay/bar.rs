@@ -9,16 +9,14 @@
 //!
 //! ## What this is, and what it is not yet
 //!
-//! Phase 1: the window contract. It reserves the top edge, follows the theme, is
-//! gated by the `[bar] enabled` setting, and gets out of the way for fullscreen
-//! apps. It has **no contents** and **no glass**.
+//! Phase 1 was the window contract: reserve the top edge, follow the theme, gate on
+//! `[bar] enabled`, and get out of the way for fullscreen apps.
 //!
-//! The solid paint is scaffolding, and it is the only place in this crate that
-//! draws with GDI — `docs/development/overlay-and-glass.md` says rendering is HTML
-//! in a WebView. A bar needs a surface before it can have a page, so the order is:
-//! prove the reserve with something visible, then give the bar its own WebView page
-//! and the refraction engine, at which point this paint goes away and the GDI with
-//! it.
+//! Phase 2 removes the GDI scaffolding phase 1 proved the reserve with. There is no
+//! `WM_PAINT` or `WM_ERASEBKGND` handling, no class brush and no colour stored on the
+//! window, so the strip is transparent until the bar's own WebView2 page paints it —
+//! the same contract as the panel (`docs/development/overlay-and-glass.md`: rendering
+//! is HTML in a WebView). The window owns the edge; the page owns the pixels.
 //!
 //! ## Fullscreen
 //!
@@ -40,11 +38,6 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, HDC, HGDIOBJ,
-    PAINTSTRUCT,
-};
 use windows::Win32::UI::Shell::{
     APPBARDATA, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, QUNS_ACCEPTS_NOTIFICATIONS,
     QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
@@ -52,12 +45,11 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongPtrW,
-    GetSystemMetrics, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Height of the bar at 100% scale, in device-independent pixels.
@@ -152,6 +144,11 @@ pub fn bar_should_show(config: &BarConfig, owner: ScreenOwner) -> bool {
 /// The opaque panel modes win over the theme, exactly as they do for the panel: a
 /// black panel is a choice, and a bar beside it that went light with the system
 /// would read as two different apps.
+///
+/// Nothing in this module paints with it any more. It stays because the page's
+/// `--bar-surface` is this same decision, and the palette rules are tested here
+/// rather than assumed there.
+#[allow(dead_code)]
 pub fn bar_colour(config: &BarConfig) -> u32 {
     use crate::config::PanelBackground as B;
     use crate::overlay::model::Theme as T;
@@ -254,7 +251,8 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
 /// Drain whatever the shell queued for the bar window.
 ///
 /// The window belongs to this thread, so these messages arrive here and nowhere
-/// else; not pumping them means the paint never happens.
+/// else; not pumping them means the shell's own messages (position changes, the
+/// AppBar callback) are never delivered.
 fn pump_messages() {
     let mut msg = MSG::default();
     unsafe {
@@ -276,14 +274,13 @@ struct BarWindow {
     hwnd: HWND,
     /// Whether the shell currently reserves the edge for us.
     registered: bool,
-    /// The colour this window paints. Kept here as well as on the window because
-    /// `paint_now` runs outside a paint message, where there is no window to read
-    /// it back from.
-    colour: u32,
 }
 
 impl BarWindow {
-    fn create(config: BarConfig) -> Result<Self, String> {
+    /// `_config` is taken now so the signature does not change when phase 2 builds
+    /// the bar's WebView2 here and hands it the theme; the window itself no longer
+    /// keeps a copy of anything in it.
+    fn create(_config: BarConfig) -> Result<Self, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -302,10 +299,10 @@ impl BarWindow {
             lpfnWndProc: Some(bar_proc),
             hInstance: instance,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-            // The class brush is what the shell erases the window with. Without
-            // it the strip is whatever was behind it until the first paint lands,
-            // which is the transparent gap this phase shipped with.
-            hbrBackground: unsafe { CreateSolidBrush(COLORREF(bar_colour(&config))) },
+            // No class brush: the shell must not erase this window with a GDI
+            // colour. The strip is transparent until the bar's WebView2 page
+            // paints it, and a class brush would paint over the page.
+            hbrBackground: Default::default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -338,12 +335,7 @@ impl BarWindow {
         let mut window = Self {
             hwnd,
             registered: false,
-            colour: bar_colour(&config),
         };
-        // Stored before anything can paint. `WM_PAINT` reads the colour from here,
-        // and leaving it unset is how this phase shipped a black strip: the window
-        // held 0, and 0 is a valid colour, so nothing complained.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, bar_colour(&config) as isize) };
         window.reserve()?;
         window.apply_position()?;
         Ok(window)
@@ -407,38 +399,12 @@ impl BarWindow {
         if !self.registered && self.reserve().is_err() {
             return;
         }
+        // Nothing is invalidated here: the window paints nothing and has no class
+        // brush, so a repaint would be the shell erasing a surface that belongs to
+        // the page phase 2 embeds.
         let _ = self.apply_position();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
-        }
-        // Painted here as well as from `WM_PAINT`. Waiting for the message loop to
-        // deliver the paint left the reserved strip showing the wallpaper: the
-        // window held the edge and drew nothing, which is the transparent gap at the
-        // top of the screen. Measured, not assumed - the pixels at y=2..28 were the
-        // desktop colour, not this bar's.
-        self.paint_now();
-    }
-
-    /// Paint without waiting for a message.
-    fn paint_now(&mut self) {
-        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
-        unsafe {
-            let mut rect = RECT::default();
-            let _ = GetClientRect(self.hwnd, &mut rect);
-            if rect.right <= 0 || rect.bottom <= 0 {
-                return;
-            }
-            let hdc = GetDC(Some(self.hwnd));
-            if hdc.is_invalid() {
-                return;
-            }
-            let brush = CreateSolidBrush(COLORREF(self.colour));
-            if !brush.is_invalid() {
-                FillRect(hdc, &rect, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            }
-            let _ = ReleaseDC(Some(self.hwnd), hdc);
         }
     }
 
@@ -462,17 +428,13 @@ impl BarWindow {
         self.registered = false;
     }
 
-    fn restyle(&mut self, config: BarConfig) {
-        // The window is the only store of its own colour. A second copy beside it is
-        // how this phase shipped a black strip: the paint read the window, the
-        // restyle wrote the static, and 0 is a valid colour so nothing complained.
-        self.colour = bar_colour(&config);
-        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.colour as isize) };
+    /// Re-apply the geometry after a setting change.
+    ///
+    /// The window no longer holds a palette: `theme` and `background` reach the bar
+    /// as CSS custom properties on its page, so nothing here needs repainting. The
+    /// argument stays so the caller's shape does not change when the page arrives.
+    fn restyle(&mut self, _config: BarConfig) {
         let _ = self.apply_position();
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
-        }
-        self.paint_now();
     }
 
     fn monitor_rect(&self) -> RECT {
@@ -499,52 +461,12 @@ impl BarWindow {
     }
 }
 
-/// The colour lives on the window (`GWLP_USERDATA`), not in a static beside it.
-/// Two stores for one value is exactly the drift that made the strip black.
-
 unsafe extern "system" fn bar_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_ERASEBKGND {
-        // Painted here rather than left to the shell's class brush so a resize or a
-        // theme change cannot leave a band of whatever was behind the bar showing
-        // through between the steady-state paints.
-        let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-        let mut rect = RECT::default();
-        let _ = unsafe { GetClientRect(hwnd, &mut rect) };
-        let colour = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as u32;
-        let brush = unsafe { CreateSolidBrush(COLORREF(colour)) };
-        if !brush.is_invalid() {
-            unsafe {
-                FillRect(hdc, &rect, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            }
-        }
-        return LRESULT(1);
-    }
-    if msg == WM_PAINT {
-        let mut paint = PAINTSTRUCT::default();
-        let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-        let mut rect = RECT::default();
-        let _ = unsafe { GetClientRect(hwnd, &mut rect) };
-        // The colour is read from the window rather than a captured value so a
-        // restyle after the paint message was queued still lands on the new colour.
-        let colour = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as u32;
-        let brush = unsafe { CreateSolidBrush(COLORREF(colour)) };
-        if !brush.is_invalid() {
-            unsafe {
-                FillRect(hdc, &rect, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            }
-        }
-        unsafe {
-            let _ = EndPaint(hwnd, &paint);
-        }
-        return LRESULT(0);
-    }
     if msg == WM_DESTROY {
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);

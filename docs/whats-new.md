@@ -1,4 +1,4 @@
-<!-- release: 3.5.1 -->
+<!-- release: 3.5.2 -->
 <!--
   WHAT THIS FILE IS
   The page people see inside Nex, in the What's New view, after they update.
@@ -154,29 +154,22 @@
 
 ## Fixes and adjustments
 
-This release is mostly repair work, on the list and on the panel's glass.
+The Update button turns up while Nex is running now, so a new version no longer waits for your next restart. The glass also recovers on its own after a graphics driver reset, and Stop in a chat ends the work instead of leaving it running.
 
-The list could forget what you had launched. The panel could lose its backdrop and show the desktop straight through the text, and text over a bright window could turn white and disappear into it.
+### Updates while Nex is running
 
-### The list keeps what you use
+- **The Update button appears without restarting.** Nex asks for the newest release while it runs, not only when it starts, so a version published during your session turns up on its own.
+- **Opening the panel asks again** if it has been a while, so the button is there when you look rather than hours later.
+- **The tray's Check for Updates tells you** what it found instead of starting an install behind your back.
+- **Nothing installs on its own.** Finding a release only adds the button; installing is still your click.
 
-- **Your launch history survives a background scan.** A scan used to rewrite the row of the item you had just opened and take its history with it, so something you open all day could drop out of the recent list.
-- **What you start from somewhere else counts too.** The history is kept whichever way the item was opened.
+### The glass after a driver reset
 
-### The panel keeps its backdrop
+- **The glass comes back by itself** after a graphics driver reset or update, instead of staying solid until Nex is restarted.
+- **It also follows the panel to another display**, so opening Nex on an external monitor no longer leaves it without the glass.
 
-- **The glass no longer turns fully transparent.** When Windows stops sharing the screen with Nex, as it does around a permission prompt or when another app takes the display, the panel went see-through and left the page's text floating over the desktop. It now turns solid instead.
-- **The glass comes back by itself** once the screen has been shared again for a couple of seconds. Waiting is enough, and nothing needs restarting.
-- **Opening the panel soon after starting Nex no longer shows it solid.** The same recovery used to catch the moment before the screen share had begun.
+### Stopping a chat command
 
-### Text over a bright window
-
-- **White text no longer vanishes over a white page.** One bright region was enough to switch the panel to light text over a pale surface, and it now stays dark.
-
-### Smaller fixes
-
-- **Opening Settings no longer closes Nex.** A failure inside the settings window used to end the whole process.
-- **Icons for apps installed from the Store stop flashing a console window** while Nex reads them.
-- **Two background scans at once no longer drop results** from the list.
-- **Typing stays quick in long lists**, because each row's launch details are worked out once instead of on every keystroke.
-- **A panel that fails to rebuild now says so**, in place of a hotkey that quietly stopped doing anything.
+- **Stop ends the whole command**, not just the shell it started, so nothing keeps working in the background after you have stopped it.
+- **A command that runs too long is stopped the same way**, rather than being left to finish on its own.
+- **Something started on purpose still outlives the command**, so this only affects work you stopped.

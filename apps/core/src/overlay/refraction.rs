@@ -1220,6 +1220,111 @@ impl<T: Clone> GeometryCache<T> {
 /// Worker-owned renderer: every D3D/D2D object. Built once at max
 /// panel size; panel-size changes rebuild content bitmaps only — the
 /// buffers (and HWND) never resize, so presents never invalidate.
+/// The composition swapchain for one surface.
+///
+/// A surface is a window: the panel's, and - in phase 4 - the bar's. What belongs
+/// here is everything that is per-window rather than per-desktop: the swapchain
+/// DirectComposition presents and the composition tree that ties it to the window.
+///
+/// The desktop capture does *not* live here. DXGI allows one duplicator per
+/// output - a second `DuplicateOutput` on the same monitor fails
+/// `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`, which is why the bar cannot simply be a
+/// second `GlassLayer`. A second surface is a second `Presenter` over one shared
+/// feed, never a second capture.
+struct Presenter {
+    swapchain: IDXGISwapChain1,
+    /// Composition tree: the backbuffer alpha carries the rounded silhouette.
+    /// DirectComposition composes in device pixels, so the visual keeps its
+    /// identity transform and the buffer maps 1:1.
+    ///
+    /// Held, not read: dropping the device/target/visual would tear the tree
+    /// down and blank the layer.
+    #[allow(dead_code)]
+    dcomp: IDCompositionDevice,
+    #[allow(dead_code)]
+    target: IDCompositionTarget,
+    #[allow(dead_code)]
+    visual: IDCompositionVisual,
+}
+
+impl Presenter {
+    fn create(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+        let factory: IDXGIFactory2 =
+            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+                .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        // Composition, not HWND presentation: the backbuffer alpha is the
+        // surface silhouette, so the rounded edge is antialiased by the
+        // compositor instead of quantised by a GDI window region.
+        let swapchain: IDXGISwapChain1 =
+            unsafe { factory.CreateSwapChainForComposition(device, &desc, None) }
+                .map_err(|e| format!("composition swapchain failed: {e:?}"))?;
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
+        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
+            .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
+        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
+            .map_err(|e| format!("composition target failed: {e:?}"))?;
+        let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
+            .map_err(|e| format!("composition visual failed: {e:?}"))?;
+        unsafe {
+            visual
+                .SetContent(&swapchain)
+                .map_err(|e| format!("composition content failed: {e:?}"))?;
+            target
+                .SetRoot(&visual)
+                .map_err(|e| format!("composition root failed: {e:?}"))?;
+            dcomp
+                .Commit()
+                .map_err(|e| format!("composition commit failed: {e:?}"))?;
+        }
+        Ok(Self {
+            swapchain,
+            dcomp,
+            target,
+            visual,
+        })
+    }
+
+    /// Present the backbuffer. `Present(0)` avoids the extra vblank wait that
+    /// throttled the glass to ~20 FPS while the desktop was also presenting.
+    fn present(&self) -> Result<(), String> {
+        unsafe {
+            self.swapchain
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+        }
+        .ok()
+        .map_err(|e| format!("Present failed: {e:?}"))?;
+        Ok(())
+    }
+
+    fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+        unsafe {
+            self.swapchain.ResizeBuffers(
+                0,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        }
+        .map_err(|e| format!("ResizeBuffers failed: {e:?}"))
+    }
+}
+
 struct Engine {
     scale: f64,
     /// Adapter the device was created on. Compared against the adapter that owns
@@ -1229,19 +1334,9 @@ struct Engine {
     adapter_luid: Option<i64>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swapchain: IDXGISwapChain1,
-    /// Composition tree: the backbuffer alpha carries the rounded panel
-    /// silhouette. DirectComposition composes in device pixels, so the
-    /// visual keeps its identity transform and the buffer maps 1:1.
-    ///
-    /// Held, not read: dropping the device/target/visual would tear the
-    /// tree down and blank the layer.
-    #[allow(dead_code)]
-    dcomp: IDCompositionDevice,
-    #[allow(dead_code)]
-    target: IDCompositionTarget,
-    #[allow(dead_code)]
-    visual: IDCompositionVisual,
+    /// Where the rendered frame goes. Per window; the capture below is per
+    /// desktop. See `Presenter` for why those are separate.
+    presenter: Presenter,
     d2d: ID2D1DeviceContext,
     /// Size-agnostic effect graph, built once. Resizes replace source,
     /// geometry and lighting bitmaps without rebuilding the graph.
@@ -1520,48 +1615,7 @@ impl Engine {
             )
         };
 
-        let factory: IDXGIFactory2 =
-            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-                .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: buf_w,
-            Height: buf_h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
-        };
-        // Composition, not HWND presentation: the backbuffer alpha is the
-        // panel silhouette, so the rounded edge is antialiased by the
-        // compositor instead of quantised by a GDI window region.
-        let swapchain: IDXGISwapChain1 =
-            unsafe { factory.CreateSwapChainForComposition(&device, &desc, None) }
-                .map_err(|e| format!("composition swapchain failed: {e:?}"))?;
-        let dxgi_device: IDXGIDevice = device
-            .cast()
-            .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
-        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
-        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
-            .map_err(|e| format!("composition target failed: {e:?}"))?;
-        let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
-            .map_err(|e| format!("composition visual failed: {e:?}"))?;
-        unsafe {
-            visual
-                .SetContent(&swapchain)
-                .map_err(|e| format!("composition content failed: {e:?}"))?;
-            target
-                .SetRoot(&visual)
-                .map_err(|e| format!("composition root failed: {e:?}"))?;
-            dcomp
-                .Commit()
-                .map_err(|e| format!("composition commit failed: {e:?}"))?;
-        }
+        let presenter = Presenter::create(&device, hwnd, buf_w, buf_h)?;
         // The adapter is named because it is the thing a later `DuplicateOutput`
         // refusal is measured against: without it, a log from a user's machine
         // cannot say which GPU the glass was built on when the output went away.
@@ -1715,10 +1769,7 @@ impl Engine {
             wash: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
             device,
             context,
-            swapchain,
-            dcomp,
-            target,
-            visual,
+            presenter,
             d2d,
             source: None,
             source_tex: None,
@@ -2251,7 +2302,7 @@ impl Engine {
             return Ok(());
         }
         let texture: ID3D11Texture2D = unsafe {
-            self.swapchain
+            self.presenter.swapchain
                 .GetBuffer(0)
                 .map_err(|e| format!("swapchain GetBuffer failed: {e:?}"))?
         };
@@ -2283,12 +2334,7 @@ impl Engine {
         // Keep the newest desktop frame flowing. In a composed window,
         // Present(0) avoids the extra vblank wait that was throttling the
         // glass to ~20 FPS when the desktop was also presenting video.
-        unsafe {
-            self.swapchain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
-        }
-        .ok()
-        .map_err(|e| format!("Present failed: {e:?}"))?;
+        self.presenter.present()?;
         Ok(())
     }
 
@@ -2303,7 +2349,7 @@ impl Engine {
             .as_ref()
             .ok_or("no source texture for the shader path")?;
         let texture: ID3D11Texture2D = unsafe {
-            self.swapchain
+            self.presenter.swapchain
                 .GetBuffer(0)
                 .map_err(|e| format!("swapchain GetBuffer failed: {e:?}"))?
         };
@@ -2344,12 +2390,7 @@ impl Engine {
             &rtv,
         )?;
         ps.unbind();
-        unsafe {
-            self.swapchain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
-        }
-        .ok()
-        .map_err(|e| format!("Present failed: {e:?}"))?;
+        self.presenter.present()?;
         Ok(())
     }
 
@@ -2459,15 +2500,7 @@ impl Engine {
         // point at the buffers being replaced, so they go too.
         unsafe { self.d2d.SetTarget(None) };
         self.targets.borrow_mut().clear();
-        let result = unsafe {
-            self.swapchain.ResizeBuffers(
-                0,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-            )
-        };
+        let result = self.presenter.resize(width, height);
         match result {
             Ok(()) => {
                 self.width = width;

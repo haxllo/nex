@@ -71,6 +71,19 @@ strip that reserves space and paints nothing is not shippable.
 The renderer captures the desktop behind the panel, blurs it, and then displaces
 it toward the edges so the background appears to bend into the pane.
 
+Two things are deliberately separate here, and the split is what makes a second
+surface possible:
+
+| Piece | Owns | Count |
+|---|---|---|
+| `Capture` | the DXGI output duplication and the full-frame desktop mirror | one per monitor |
+| `Presenter` | the composition swapchain and the DirectComposition tree for one window | one per surface |
+
+So it is not one per window. A second surface cannot be a second `GlassLayer`: DXGI allows
+exactly one duplicator per output, and a second `DuplicateOutput` on the same monitor
+fails `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`. The bar is therefore a second `Presenter`
+over the panel's feed, never a second capture.
+
 The capture comes from DXGI Desktop Duplication. The composition is a chain of
 Direct2D effects (a Gaussian blur, an alpha mask, a displacement map, colour
 matrices, and a composite), plus an HLSL pixel shader that carries the per-pixel

@@ -39,7 +39,11 @@ page paints it. The window owns the edge; the page owns the pixels.
 
 The bar is served by the same `nexasset://` environment as the panel - a path
 filter on the page name, not a second registration - because environment creation
-is not concurrency-safe across threads sharing a user-data folder. Its palette
+is not concurrency-safe across threads sharing a user-data folder. The window
+belongs to the bar thread; the page is built on the host thread, into that HWND,
+joined by a `UiCommand` carrying the handle. The publish is retried: a bar enabled
+at launch creates its window before the host's event loop exists, and a handle
+nobody took is the transparent strip again. Its palette
 arrives as CSS custom properties (`--bar-surface`, `--bar-foreground`,
 `--bar-border`, `--bar-height`) from the same config the panel reads, and it
 scores contrast over its own top strip rather than the panel's rect: a bright

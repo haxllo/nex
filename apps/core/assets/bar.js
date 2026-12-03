@@ -97,6 +97,15 @@
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
 
+  if (typeof document !== "undefined") {
+    // The host seeds the first paint through an initialization script, which runs
+    // before this file: the strip must be the right colour in the frame the window
+    // is revealed, not one message later.
+    apply(document.documentElement, state(window.__NEX_BAR_STATE__
+      ? { t: "barState", v: window.__NEX_BAR_STATE__ }
+      : null));
+  }
+
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (event) => {
       try {

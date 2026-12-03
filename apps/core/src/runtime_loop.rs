@@ -439,12 +439,19 @@ pub(crate) fn run_windows_runtime(
     // The bar is spawned whether or not the setting starts out on: one owner of
     // the window's lifetime is easier to be sure of than a thread started later
     // from somewhere else, and it idles on the channel until it is wanted.
-    let bar = crate::overlay::bar::spawn(crate::overlay::bar::BarConfig {
-        enabled: runtime_config.bar_enabled,
-        background: runtime_config.panel_background,
-        theme: crate::overlay::platform::detect_system_theme(),
-    });
-
+    //
+    // It also gets the event-loop proxy slot: the bar thread owns the window and
+    // this thread builds the page inside it, so the bar has to be able to hand the
+    // HWND over. The slot may still be empty here - the event loop is created a
+    // few lines below - which is why `publish_window` retries.
+    let bar = crate::overlay::bar::spawn(
+        crate::overlay::bar::BarConfig {
+            enabled: runtime_config.bar_enabled,
+            background: runtime_config.panel_background,
+            theme: crate::overlay::platform::detect_system_theme(),
+        },
+        overlay.proxy_slot(),
+    );
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),

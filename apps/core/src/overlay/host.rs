@@ -303,6 +303,11 @@ impl Drop for SlowCmd {
 pub(crate) enum UiCommand {
     /// The web page finished loading and registered `window.nex`.
     WebviewReady,
+    /// The bar thread created its window. This thread builds the page inside it:
+    /// WebView2 environment creation is not concurrency-safe across threads that
+    /// share a user-data folder, so it happens here, beside the panel's, rather
+    /// than on the bar thread that owns the HWND.
+    BarWindow(isize),
     /// Re-push the current [`ShimState`] snapshot to the page.
     Apply,
     /// Watchdog tick carrying the microsecond stamp of when it was sent
@@ -554,6 +559,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             None
         }
     };
+    // The bar's page lives inside the bar's window, but it is built and owned
+    // here: one thread creates every environment, in order, over one user-data
+    // folder. `None` until the bar thread publishes its HWND - the bar starts
+    // hidden and does not create a window until it is enabled.
+    let mut bar_webview: Option<wry::WebView> = None;
     let mut settings_ui: Option<(tao::window::Window, wry::WebView)> = None;
     let mut progress_window: Option<super::indexing_progress::ProgressWindow> = None;
     let mut progress_window_gen: u64 = 0;
@@ -736,6 +746,31 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             push_state(&webview, &state, &icon_cache, true);
                         }
                     }
+                    UiCommand::BarWindow(raw) => {
+                        let _slow = SlowCmd::new("BarWindow");
+                        // One page per window. A second BarWindow message means
+                        // the bar published again after a build that already
+                        // succeeded, and a second environment over the same
+                        // user-data folder is exactly the failure the settings
+                        // window hit: ERROR_INVALID_STATE, controller creation
+                        // refused, the app taken down with it.
+                        if bar_webview.is_none() {
+                            match build_bar_webview(raw, &bar_state_json(&state)) {
+                                Ok(wv) => {
+                                    push_bar_state(&wv, &state);
+                                    bar_webview = Some(wv);
+                                    crate::runtime::log_info(
+                                        "[nex][bar] page built inside the reserved edge",
+                                    );
+                                }
+                                Err(error) => {
+                                    crate::logging::warn(&format!(
+                                        "[nex][bar] page build failed: {error}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     UiCommand::GlassPresented { w, h } => {
                         if let Some(layer) = glass_layer.as_ref() {
                             layer.note_frame(w, h);
@@ -876,6 +911,13 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     );
                     if ready && (visible || show_pending) {
                         push_state(&webview, &state, &icon_cache, false);
+                    }
+                    // The bar's page is not gated on the panel being visible: an
+                    // opaque/glass switch or a theme flip has to reach a bar that
+                    // is on screen while the panel is hidden, which is most of the
+                    // time. Same state, one push.
+                    if let Some(wv) = bar_webview.as_ref() {
+                        push_bar_state(wv, &state);
                     }
                 }
                 UiCommand::ApplyStatus => {
@@ -1446,6 +1488,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // Push state with show_pending so the JS side sends
                     // post("painted") to trigger the deferred show.
                     push_state(&webview, &state, &icon_cache, true);
+                    if let Some(wv) = bar_webview.as_ref() {
+                        push_bar_state(wv, &state);
+                    }
                     show_arm_at = Some(Instant::now());
                     // CIQ-236: one line per show with everything the idle
                     // freeze could be blamed on, so the next guess is testable.
@@ -3059,6 +3104,106 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
     crate::overlay::probe::phase("webview post", || unsafe {
         let _ = wv2.PostWebMessageAsJson(windows_core::PCWSTR::from_raw(wide.as_ptr()));
     });
+}
+
+/// The bar's palette, read from the same state the panel's is.
+fn bar_theme_for_state(
+    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+) -> crate::overlay::bar::BarTheme {
+    let (bg, theme) = state
+        .lock()
+        .map(|s| (s.panel_background, s.theme))
+        .unwrap_or((
+            crate::config::PanelBackground::Glass,
+            crate::overlay::model::Theme::Dark,
+        ));
+    crate::overlay::bar::bar_theme(&crate::overlay::bar::BarConfig {
+        // The palette does not depend on whether the strip is enabled; only the
+        // window's existence does.
+        enabled: true,
+        background: bg,
+        theme,
+    })
+}
+
+/// The `{"t":"barState","v":{…}}` message bar.js applies.
+///
+/// The page does not decide any of this. `panel_background` wins over light/dark,
+/// `bar_colour` already applied that, and the foreground follows the surface the
+/// colour resolves to - so an opaque white strip under a dark theme still gets dark
+/// text.
+fn bar_state_json(
+    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+) -> String {
+    let theme = bar_theme_for_state(state);
+    serde_json::json!({
+        "t": "barState",
+        "v": {
+            "theme": theme.theme,
+            "material": theme.material,
+            "surface": theme.surface,
+            "foreground": theme.foreground,
+            "border": theme.border,
+            "height": theme.height,
+        }
+    })
+    .to_string()
+}
+
+/// Push the strip's palette to the bar's page.
+fn push_bar_state(
+    webview: &WebView,
+    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+) {
+    post_json(webview, bar_state_json(state));
+}
+
+/// Build the bar's WebView2 inside the bar's HWND, on this thread.
+///
+/// The HWND belongs to the bar thread. The page cannot be built there: WebView2
+/// environment creation is not concurrency-safe across threads that share a
+/// user-data folder, which is why the panel's environment is built here too and
+/// the settings window is never built in parallel with it. So the bar thread owns
+/// the edge and publishes the window; this thread builds the page inside it.
+///
+/// The initial palette is injected as an initialization script rather than waiting
+/// for the first `PostWebMessageAsJson`, because the first paint is exactly the
+/// one the pixel test reads: a strip that shows transparent and then corrects
+/// itself is the gap, not the fix.
+fn build_bar_webview(hwnd: isize, initial_state: &str) -> Result<WebView, String> {
+    use wry::raw_window_handle::{
+        HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+    };
+
+    struct BarParent(isize);
+
+    impl HasWindowHandle for BarParent {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            let Some(raw) = std::num::NonZeroIsize::new(self.0) else {
+                return Err(HandleError::Unavailable);
+            };
+            let handle = Win32WindowHandle::new(raw);
+            // SAFETY: the bar thread owns this HWND for the life of the process.
+            // It hides the window rather than destroying it, and the only path
+            // that destroys it is the process ending - which takes this webview
+            // with it.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+        }
+    }
+
+    let init = format!("window.__NEX_BAR_STATE__ = {initial_state};");
+    let webview = WebViewBuilder::new()
+        .with_initialization_script(DISABLE_NATIVE_CONTEXT_MENU)
+        .with_initialization_script(init)
+        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+        .with_background_color((0, 0, 0, 0))
+        .with_url("nexasset://localhost/bar.html")
+        .with_custom_protocol("nexasset".into(), move |_id, request| {
+            serve_asset(request, false)
+        })
+        .build(&BarParent(hwnd))
+        .map_err(|e| format!("CreateWebView(bar) failed: {e}"))?;
+    Ok(webview)
 }
 
 /// Push the current state snapshot to the page.

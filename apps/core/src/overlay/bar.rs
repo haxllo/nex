@@ -36,6 +36,10 @@
 //! the calls below are written from the Win32 API and this crate's own shape.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+use super::host::UiCommand;
+use tao::event_loop::EventLoopProxy;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
@@ -145,10 +149,9 @@ pub fn bar_should_show(config: &BarConfig, owner: ScreenOwner) -> bool {
 /// black panel is a choice, and a bar beside it that went light with the system
 /// would read as two different apps.
 ///
-/// Nothing in this module paints with it any more. It stays because the page's
-/// `--bar-surface` is this same decision, and the palette rules are tested here
-/// rather than assumed there.
-#[allow(dead_code)]
+/// This module no longer paints with it: [`bar_theme`] carries the result to the
+/// page as `--bar-surface`. It stays the one place the decision is made, so the
+/// palette rule is tested here rather than re-derived in JavaScript.
 pub fn bar_colour(config: &BarConfig) -> u32 {
     use crate::config::PanelBackground as B;
     use crate::overlay::model::Theme as T;
@@ -164,6 +167,89 @@ pub fn bar_colour(config: &BarConfig) -> u32 {
     }
 }
 
+/// The strip's palette, as the page needs it.
+///
+/// The page does not re-derive any of this: it paints what it is given. Two
+/// decisions live here instead, next to the panel's, because they are the same
+/// decisions and a second implementation in JavaScript would drift.
+///
+/// * `panel_background` wins over light/dark. An opaque black panel sends
+///   `theme: "light"` with a `#121212` surface: the theme attribute is still
+///   there for the radii, the focus ring and the motion, but the strip is black.
+/// * The foreground follows the *surface*, not the theme, for the same reason.
+///   White opaque mode under a dark theme is a white strip with dark text, or the
+///   text is illegible on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarTheme {
+    /// `glass`, `acrylic` or `opaque` - what `bar.css` hangs its rim on.
+    pub material: &'static str,
+    /// `dark` or `light` - the token set around the strip.
+    pub theme: &'static str,
+    /// CSS colour for `--bar-surface`.
+    pub surface: String,
+    /// CSS colour for `--bar-foreground`, chosen against `surface`.
+    pub foreground: String,
+    /// CSS colour for `--bar-border`.
+    pub border: String,
+    /// `--bar-height`, in device-independent pixels.
+    pub height: i32,
+}
+
+/// sRGB hex from GDI's `0x00BBGGRR` order. GDI orders BGR, CSS orders RGB, so a
+/// straight format of the number would paint black as blue.
+fn css_hex(colour: u32) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        colour & 0xFF,
+        (colour >> 8) & 0xFF,
+        (colour >> 16) & 0xFF
+    )
+}
+
+/// Whether a surface reads as light, by Rec. 601 luma.
+///
+/// Rec. 601 rather than 709: the difference only matters on saturated colours, and
+/// every surface here is a neutral. The threshold is the midpoint of the ramp, so
+/// `#808080` counts as light - and gets dark text, which is the safe side of that
+/// coin.
+fn surface_is_light(colour: u32) -> bool {
+    let r = (colour & 0xFF) as f32;
+    let g = ((colour >> 8) & 0xFF) as f32;
+    let b = ((colour >> 16) & 0xFF) as f32;
+    (0.299 * r + 0.587 * g + 0.114 * b) >= 128.0
+}
+
+pub fn bar_theme(config: &BarConfig) -> BarTheme {
+    use crate::config::PanelBackground as B;
+    use crate::overlay::model::Theme as T;
+
+    let colour = bar_colour(config);
+    let light = surface_is_light(colour);
+    let material = match config.background {
+        B::Glass => "glass",
+        B::Acrylic => "acrylic",
+        B::Black | B::White => "opaque",
+    };
+    BarTheme {
+        material,
+        theme: match config.theme {
+            T::Light => "light",
+            _ => "dark",
+        },
+        surface: css_hex(colour),
+        // The panel's own text tokens: --text on dark, --text on light.
+        foreground: if light { "#373737" } else { "#c8c8c8" }.to_string(),
+        // The panel's --border on light, --panel-edge on dark.
+        border: if light {
+            "rgba(0, 0, 0, 0.09)"
+        } else {
+            "rgba(255, 255, 255, 0.1)"
+        }
+        .to_string(),
+        height: BAR_HEIGHT_DIP,
+    }
+}
+
 fn screen_owner() -> ScreenOwner {
     match unsafe { SHQueryUserNotificationState() } {
         Ok(state) => classify(state),
@@ -171,24 +257,53 @@ fn screen_owner() -> ScreenOwner {
     }
 }
 
+/// Where the host thread is reachable from this one.
+///
+/// The bar thread creates the window and owns its edge; the host thread builds the
+/// page inside it, because WebView2 environment creation is not concurrency-safe
+/// across threads sharing a user-data folder. The slot is the join between the two
+/// - it is filled by the host when its event loop starts, which can be after this
+/// thread has already created a window (the bar is spawned first).
+pub type BarProxySlot = Arc<Mutex<Option<EventLoopProxy<UiCommand>>>>;
+
 /// Spawn the bar and return the channel that changes it.
 ///
 /// Started even when the setting is off at launch, and idle until it is turned on:
 /// one owner of the window's lifetime is easier to be sure of than a thread that is
 /// started later from somewhere else.
-pub fn spawn(config: BarConfig) -> Sender<BarConfig> {
+pub fn spawn(config: BarConfig, proxy_slot: BarProxySlot) -> Sender<BarConfig> {
     let (tx, rx) = channel::<BarConfig>();
     let _ = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx));
+        .spawn(move || run(config, rx, proxy_slot));
     tx
 }
 
-fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
+/// Hand the window to the host thread, which builds the page inside it.
+///
+/// Retried until it lands: the host's event loop may not exist yet when a bar
+/// enabled at launch creates its window, and a HWND nobody builds a page into is
+/// exactly the transparent strip this phase deletes.
+///
+/// Returns whether the host took it. `false` means the event loop does not exist
+/// yet - the bar is spawned before it - and the caller retries next tick.
+fn publish_window(slot: &BarProxySlot, hwnd: HWND) -> bool {
+    let Ok(slot) = slot.lock() else { return false };
+    let Some(proxy) = slot.as_ref() else { return false };
+    proxy
+        .send_event(UiCommand::BarWindow(hwnd.0 as isize))
+        .is_ok()
+}
+
+fn run(initial: BarConfig, rx: Receiver<BarConfig>, proxy_slot: BarProxySlot) {
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
     let mut owner = screen_owner();
     let mut shown = false;
+    // Whether the host thread has the HWND and is building the page. Retried every
+    // tick until it takes it: a bar enabled at launch creates its window before the
+    // host's event loop exists, and that race is the transparent strip.
+    let mut published = false;
 
     loop {
         pump_messages();
@@ -225,6 +340,9 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
         }
 
         if let Some(w) = window.as_mut() {
+            if !published {
+                published = publish_window(&proxy_slot, w.hwnd);
+            }
             if restyle {
                 w.restyle(config);
             }

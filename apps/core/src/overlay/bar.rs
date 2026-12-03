@@ -40,6 +40,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
 
 use super::host::{DISABLE_NATIVE_CONTEXT_MENU, WEBVIEW_BROWSER_ARGS};
+use super::refraction::PanelMaterial;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
@@ -53,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Height of the bar at 100% scale, in device-independent pixels.
@@ -172,6 +173,19 @@ pub fn bar_colour(config: &BarConfig) -> u32 {
     }
 }
 
+/// The material the strip's pane draws for a panel background.
+///
+/// One mapping, used by both the bar thread (to tell the worker) and the page
+/// (as `data-bar-material`), so the two cannot disagree about what "black" means.
+pub fn bar_panel_material(background: crate::config::PanelBackground) -> PanelMaterial {
+    use crate::config::PanelBackground as B;
+    match background {
+        B::Glass => PanelMaterial::Lens,
+        B::Acrylic => PanelMaterial::Acrylic,
+        B::Black | B::White => PanelMaterial::Opaque,
+    }
+}
+
 /// The strip's palette, as the page needs it.
 ///
 /// The page does not re-derive any of this: it paints what it is given. Two
@@ -270,7 +284,14 @@ fn screen_owner() -> ScreenOwner {
 /// a black panel is a choice, and a bar that went transparent under it would show
 /// the desktop through a surface the user asked to be solid.
 fn bar_native(config: &BarConfig, live: bool) -> bool {
-    live && !config.background.is_opaque()
+    let _ = config;
+    // Every look is the pane now - lens, acrylic, and a solid fill for the opaque
+    // modes - so "native" is exactly "the pane presented". It used to be gated on
+    // `!opaque` because the page painted those, and the page's WebView2 child is
+    // hidden by the browser whenever it likes: dark and light came back a
+    // transparent hole. The page is only the fallback for a lost pane, which is
+    // exactly what `live == false` means.
+    live
 }
 
 /// The live reading of [`bar_native`].
@@ -317,7 +338,11 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
     let wv2 = webview.webview();
     let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        let _ = wv2.PostWebMessageAsJson(windows_core::PCWSTR::from_raw(wide.as_ptr()));
+        if let Err(error) =
+            wv2.PostWebMessageAsJson(windows_core::PCWSTR::from_raw(wide.as_ptr()))
+        {
+            crate::logging::warn(&format!("[nex][bar] post failed: {error:?}"));
+        }
     }
 }
 
@@ -344,6 +369,10 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
     // its surface. The pane is built on the worker's schedule, not this thread's,
     // so the flip is polled here rather than decided once at creation.
     let mut last_native: Option<bool> = None;
+    // The look last handed to the worker: material plus the solid fill, as one
+    // decision. Sending either half alone let a theme change land as
+    // material-then-colour, which is the hop the user saw before it settled.
+    let mut last_look: Option<(PanelMaterial, u32)> = None;
 
     loop {
         pump_messages();
@@ -357,6 +386,18 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
         }
 
         let wanted = bar_should_show(&config, owner);
+        // The pane paints every look now, so it is shown whenever the strip is.
+        crate::overlay::refraction::set_bar_glass_shown(wanted);
+        // One look per change: the material and the fill travel together, and a
+        // repeat tick sends nothing.
+        let look = (
+            bar_panel_material(config.background),
+            bar_colour(&config),
+        );
+        if last_look != Some(look) {
+            last_look = Some(look);
+            crate::overlay::refraction::set_bar_look(look.0, look.1);
+        }
 
         if wanted && window.is_none() {
             match BarWindow::create(config) {
@@ -415,17 +456,103 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
             let native = glass_native(&config);
             if last_native != Some(native) {
                 last_native = Some(native);
+                crate::logging::info(&format!(
+                    "[nex][bar] native={native} live={} opaque={} enabled={}",
+                    crate::overlay::refraction::bar_glass_live(),
+                    config.background.is_opaque(),
+                    config.enabled,
+                ));
+                // Show/hide the page's child FIRST, then push the token: a page
+                // revealed with the old `native="true"` from glass mode stays
+                // transparent until the next message repaints it, which is the
+                // "fully transparent bar" a switch to dark/light left behind.
+                w.set_page_visible(!native);
                 w.push_state(config, native);
+                // Read back what the page actually applied. "The host sent
+                // native=true" and "the page heard it" are the two halves a
+                // flat strip can fail between, and only the second is visible.
+                w.probe_native();
             }
         }
 
         owner = screen_owner();
-        std::thread::sleep(std::time::Duration::from_millis(FULLSCREEN_POLL_MS));
+        // Wait for the next poll, but keep pumping the thread's message queue
+        // while we do. WebView2 delivers its async work - the result of an
+        // `ExecuteScript`, an incoming `postMessage` - through this thread's
+        // queue, and one `PeekMessage` burst per second left the bar's page
+        // unable to hear the host at all: `native` stayed painted over a live
+        // pane because the page never learned the pane was there.
+        //
+        // `MsgWaitForMultipleObjects` blocks until a message arrives rather than
+        // spinning, so this is a wakeup source only when there is work, not 250
+        // wakeups a second of our own making.
+        wait_pumping(std::time::Duration::from_millis(FULLSCREEN_POLL_MS));
     }
 }
 
-/// Drain whatever the shell queued for the bar window.
+/// Sleep for `total`, pumping the thread's message queue as it goes.
 ///
+/// The bar's WebView2 lives on this thread, so its async callbacks are messages
+/// in this queue. Blocking on anything else - a plain `sleep` - starves them.
+fn wait_pumping(total: std::time::Duration) {
+    use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
+
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        pump_messages();
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let ms = left.as_millis().min(u32::MAX as u128) as u32;
+        // No handles: block until this thread has a message or the time is up.
+        unsafe {
+            let _ = MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT);
+        }
+    }
+}
+
+/// Show/hide the WRY_WEBVIEW child under `parent`.
+///
+/// The bar's page window is a child of `NexBar`, not `NexBar` itself. Hiding the
+/// parent does not hide the child, and the child is what a click lands on and what
+/// activates the parent - the black frame. `SW_SHOWNA` reveals without taking
+/// activation, matching the panel's own child toggle.
+unsafe fn set_webview_child_visible(parent: isize, visible: bool) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetClassNameW, ShowWindow, SW_HIDE, SW_SHOWNA,
+    };
+
+    struct Ctx {
+        visible: bool,
+    }
+    unsafe extern "system" fn find_webview(hwnd: HWND, param: LPARAM) -> i32 {
+        let ctx = unsafe { &*(param as *const Ctx) };
+        const WRY_WEBVIEW: &[u16] = &[
+            b'W' as u16, b'R' as u16, b'Y' as u16, b'_' as u16, b'W' as u16, b'E' as u16,
+            b'B' as u16, b'V' as u16, b'I' as u16, b'E' as u16, b'W' as u16,
+        ];
+        let mut name = [0u16; 32];
+        let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+        if len as usize == WRY_WEBVIEW.len() && name[..len as usize] == WRY_WEBVIEW[..] {
+            unsafe {
+                ShowWindow(hwnd, if ctx.visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        1
+    }
+
+    let ctx = Ctx { visible };
+    unsafe {
+        EnumChildWindows(
+            parent as HWND,
+            Some(find_webview),
+            &ctx as *const Ctx as LPARAM,
+        );
+    }
+}
+
 /// The window belongs to this thread, so these messages arrive here and nowhere
 /// else; not pumping them means the shell's own messages (position changes, the
 /// AppBar callback) are never delivered.
@@ -517,7 +644,11 @@ impl BarWindow {
 
         // WS_EX_NOACTIVATE: the bar must never take focus from what the user is
         // typing into. WS_EX_TOOLWINDOW keeps it out of Alt+Tab, which is what
-        // separates a bar from a window.
+        // separates a bar from a window. NOT WS_EX_TRANSPARENT: the bar owns its
+        // 30px and consumes clicks there, so a click cannot fall through to the
+        // desktop or the app and deactivate it - the dark frame - while
+        // `MA_NOACTIVATE` keeps the click from activating the bar itself. The
+        // paint is still the glass beneath; this window only holds the edge.
         let ex = WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -555,10 +686,22 @@ impl BarWindow {
     /// a pixel test reads: a strip that shows transparent and corrects itself one
     /// message later is the gap, not the fix.
     fn build_page(&mut self, config: BarConfig) -> Result<(), String> {
-        let init = format!(
-            "window.__NEX_BAR_STATE__ = {};",
-            bar_state_value(&config, glass_native(&config))
-        );
+        let native = glass_native(&config);
+        crate::logging::info(&format!(
+            "[nex][bar] page seeded native={native} (live={}, opaque={})",
+            crate::overlay::refraction::bar_glass_live(),
+            config.background.is_opaque(),
+        ));
+        let init = [
+            "window.__NEX_BAR_STATE__ = ",
+            &bar_state_value(&config, native).to_string(),
+            ";\n",
+            // A page that never ran leaves a flat strip and says nothing. Report
+            // the failure on the only channel the host can read.
+            "window.addEventListener('error', function (e) { try { window.chrome.webview.postMessage({ t: 'barError', m: String(e.message), s: String(e.filename) + ':' + e.lineno }); } catch (_) {} });\n",
+            "try { window.chrome.webview.postMessage({ t: 'barInit', state: window.__NEX_BAR_STATE__ }); } catch (_) {}\n",
+        ]
+        .concat();
         // Serialised across the process: the panel and the settings window create
         // their environments on the host thread, and two creations over one
         // user-data folder at once is `ERROR_INVALID_STATE`.
@@ -567,6 +710,12 @@ impl BarWindow {
             .with_initialization_script(DISABLE_NATIVE_CONTEXT_MENU)
             .with_initialization_script(init)
             .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+            .with_ipc_handler(move |req| {
+                // The page reports back what it applied, so a strip that is still
+                // painting its token can be told apart from one the host never
+                // told to drop it. One line per state change.
+                crate::logging::info(&format!("[nex][bar] page applied {}", req.body()));
+            })
             .with_background_color((0, 0, 0, 0))
             .with_url("nexasset://localhost/bar.html")
             .with_custom_protocol("nexasset".into(), move |_id, request| {
@@ -574,14 +723,97 @@ impl BarWindow {
             })
             .build(&BarParent(self.hwnd.0 as isize))
             .map_err(|e| format!("CreateWebView(bar) failed: {e}"))?;
+        // Start visible on the controller always: `put_IsVisible(false)` then
+        // `true` does not reliably restore a visual-hosting page (the WRY child
+        // stayed hidden and the strip went a transparent hole in opaque mode).
+        // Visibility is the child window's alone, toggled in `set_page_visible`.
+        let _ = page.set_visible(true);
         self.page = Some(page);
         Ok(())
     }
 
     /// Push the strip's palette to the page.
+    ///
+    /// Two carriers, because one of them is not reliable on this thread: the
+    /// message reaches `bar.js` only if its listener registered, and the bar's
+    /// page reports nothing back - no `barInit`, no `barError`, no `barApplied` -
+    /// so the surface stayed painted while the pane was live. `evaluate_script`
+    /// runs even when messaging does not, so it writes the same attribute the
+    /// page would, and the strip drops its surface either way.
     fn push_state(&self, config: BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
-            post_json(page, bar_state_json(&config, native));
+            let json = bar_state_json(&config, native);
+            crate::logging::info(&format!(
+                "[nex][bar] push native={native} bytes={}",
+                json.len()
+            ));
+            post_json(page, json);
+            let js = format!(
+                "document.documentElement.dataset.barNative = \"{}\";",
+                if native { "true" } else { "false" }
+            );
+            if let Err(error) = page.evaluate_script(&js) {
+                crate::logging::warn(&format!(
+                    "[nex][bar] native eval failed: {error:?}"
+                ));
+            }
+        } else {
+            crate::logging::warn("[nex][bar] push skipped: no page");
+        }
+    }
+
+    /// Show or hide the page's WebView child.
+    ///
+    /// Hidden while native glass presents: the page paints nothing then, and
+    /// its child HWND is the only thing a hover or a click can hit - the busy
+    /// cursor and the black frame a click left on the strip. Shown on a lost
+    /// device, where its opaque token is the fallback and must be legible.
+    fn set_page_visible(&self, visible: bool) {
+        // The controller is never made invisible: `put_IsVisible(false)` then
+        // `true` does not restore a visual-hosting page, and the strip came back
+        // a transparent hole in opaque mode. Only the WRY_WEBVIEW child HWND is
+        // toggled - hidden while the pane presents (nothing to hit), shown when
+        // the opaque page is what paints the strip.
+        unsafe { set_webview_child_visible(self.hwnd.0 as isize, visible) };
+    }
+
+    /// Tear the page down so nothing of it can take a click while the native
+    /// pane paints the strip.
+    ///
+    /// The page is WebView2 visual hosting: no child HWND to hide, and
+    /// `put_IsVisible(false)` does not stop its composition from taking the
+    /// click. Unloading is the only sure way to leave the bar owning its edge.
+    fn unload_page(&mut self) {
+        if self.page.take().is_some() {
+            crate::logging::info("[nex][bar] page unloaded while glass presents");
+        }
+    }
+
+    /// Rebuild the page as the opaque fallback for a lost pane.
+    fn ensure_page(&mut self, config: BarConfig) -> Result<(), String> {
+        if self.page.is_none() {
+            self.build_page(config)?;
+            crate::logging::info("[nex][bar] page rebuilt for the lost-pane fallback");
+        }
+        Ok(())
+    }
+
+    /// One-shot diagnostic: read back what the page actually applied.
+    ///
+    /// `data-bar-native` is the fact that decides whether the strip paints its
+    /// token, and it is not visible from Rust. Evaluating it and logging the
+    /// answer is how "the host sent native=true" is told apart from "the page
+    /// heard it" - the two halves a flat strip can fail between.
+    fn probe_native(&self) {
+        if let Some(page) = self.page.as_ref() {
+            let _ = page.evaluate_script_with_callback(
+                "(document.documentElement.dataset.barNative || 'unset')",
+                |value| {
+                    crate::logging::info(&format!(
+                        "[nex][bar] page native={value} (read back)"
+                    ));
+                },
+            );
         }
     }
 
@@ -708,17 +940,66 @@ impl BarWindow {
     }
 }
 
+static PROBE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+fn probe_once(tag: &str) {
+    if let Ok(mut g) = PROBE_AT.lock() {
+        let now = std::time::Instant::now();
+        if g.map_or(true, |t| now.duration_since(t).as_millis() > 500) {
+            *g = Some(now);
+            crate::logging::info(&format!("[nex][bar] hover hits {tag}"));
+        }
+    }
+}
+
 unsafe extern "system" fn bar_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_DESTROY {
-        unsafe { PostQuitMessage(0) };
-        return LRESULT(0);
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SetCursor,
+        WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR,
+    };
+    unsafe {
+        match msg {
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            // The bar owns the strip and must eat the click there: a click that
+            // fell through to the desktop or the app deactivated it - the dark
+            // frame - and the hover came back as the busy glyph. `HTCLIENT`
+            // consumes it over the strip; `MA_NOACTIVATE` makes sure swallowing
+            // it cannot activate this window either.
+            WM_NCHITTEST => {
+                probe_once("NexBar");
+                LRESULT(HTCLIENT as isize)
+            }
+            WM_MOUSEACTIVATE => {
+                crate::logging::info("[nex][bar] page got WM_MOUSEACTIVATE");
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN => {
+                crate::logging::info("[nex][bar] page got WM_LBUTTONDOWN - hit-test not passing");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
+                crate::logging::info("[nex][bar] page got WM_ACTIVATE");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETCURSOR => {
+                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                    let _ = SetCursor(Some(arrow));
+                }
+                LRESULT(1)
+            }
+            // Never erase: a click that repaints the backing store is the black
+            // frame, and this window draws nothing of its own.
+            windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND => LRESULT(1),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 #[cfg(test)]

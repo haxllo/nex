@@ -2591,6 +2591,13 @@ pub(crate) fn serve_asset(
 ) -> Response<std::borrow::Cow<'static, [u8]>> {
     let path = request.uri().path().to_string();
 
+    // Which of the bar's own files the page asked for, and whether it came back
+    // for the script. A strip that never loads `bar.js` is a page that cannot
+    // drop its surface, and the request is the only place that shows.
+    if path.starts_with("/bar") {
+        crate::logging::info(&format!("[nex][asset] {path}"));
+    }
+
     let (content_type, body): (&str, std::borrow::Cow<'static, [u8]>) = match path.as_str() {
         "/" | "/index.html" => {
             if acrylic_available {

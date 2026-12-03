@@ -463,6 +463,48 @@ const BLUR_PAD: u32 = BEZEL_MARGIN as u32 + 2;
 /// still starts at `(SHADOW_MARGIN, SHADOW_MARGIN)` so the panel stays
 /// aligned with the page's client area. Covers the spread lobe's 3 sigma.
 const SHADOW_MARGIN: u32 = 44;
+
+/// Per-surface effect geometry.
+///
+/// The renderer's pads are panel-shaped: `SHADOW_MARGIN` 44 and `BLUR_PAD` 58
+/// were tuned for a ~417 px panel. A 30 px strip built with those numbers carries
+/// a ~44 px shadow band lying over the app below it, and a ~58 px source pad that
+/// shifts its crop down into whatever window is behind the bar - the "glass takes
+/// part of the app" the owner saw. Carrying the pads per surface is what lets the
+/// bar scale the same effect down to its own height without the panel changing.
+///
+/// `shadow` and `blur_pad` are kept **equal** for a thin surface so the crop and
+/// the window margin agree; the offset came from the two disagreeing (44 window
+/// vs 58 source), and at the screen's top edge there is no padding above to
+/// absorb it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Geom {
+    /// Window/shadow growth around the surface, in device pixels.
+    shadow: u32,
+    /// Desktop padding around the surface in the effect source, in device pixels.
+    blur_pad: u32,
+}
+
+impl Geom {
+    /// The panel's geometry: exactly the constants the material was tuned on.
+    fn panel() -> Self {
+        Self {
+            shadow: SHADOW_MARGIN,
+            blur_pad: BLUR_PAD,
+        }
+    }
+
+    /// A thin strip's geometry: pad proportional to its height, shadow equal to
+    /// the pad so the crop and the window margin land on the same line, and both
+    /// small enough that the window does not reach past the strip into the app.
+    fn bar(strip_h: u32) -> Self {
+        let pad = (strip_h / 3).clamp(4, 16);
+        Self {
+            shadow: pad,
+            blur_pad: pad,
+        }
+    }
+}
 /// Contact shadow: a tight band under the edge plus a wide, faint spread.
 /// Two Gaussian lobes, physical px, symmetric on all four sides — the pane
 /// has no light direction. One smoothstep lobe cannot be tight and soft at
@@ -648,6 +690,13 @@ pub enum PanelMaterial {
     Lens,
     /// Frosted shift of the backdrop, no lens.
     Acrylic,
+    /// Solid: the strip's own colour, painted by the pane.
+    ///
+    /// The opaque panel modes were the page's job, and the page cannot be relied
+    /// on: WebView2 hides its child HWND on its own schedule, so a strip that
+    /// asked the page to paint came back a transparent hole. The pane always
+    /// presents, so opaque modes are a material now - see [`glass_ps::Look::solid`].
+    Opaque,
 }
 
 /// Acrylic tint is not the lens tint. The lens stays subtle because the bend
@@ -898,6 +947,7 @@ impl GlassLayer {
             material: Some(material),
         });
     }
+
 
     /// Write the rounded silhouette to the main window, unless that exact
     /// size/scale is already applied (a repeated sync must not rebuild the
@@ -1258,6 +1308,69 @@ pub(crate) fn set_bar_window(hwnd: isize) {
     BAR_SYS.store(hwnd, Ordering::SeqCst);
 }
 
+/// Whether the bar's strip should show glass right now.
+///
+/// The bar thread owns this: it is `!background.is_opaque()`, the same rule the
+/// page uses to drop its surface. The glass window sits ABOVE the bar page in
+/// z-order, so a pane left presenting covered the opaque page the user asked
+/// for - dark and light modes read as glass. `false` parks (cloaks) the pane so
+/// the solid page underneath is what shows.
+static BAR_SHOWN: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_bar_glass_shown(shown: bool) {
+    BAR_SHOWN.store(shown, Ordering::SeqCst);
+}
+
+/// The strip pane's look, as the bar thread hands it over.
+///
+/// Material and fill are two atomics but one decision, and the worker applies
+/// both before it presents: a theme change that landed material-then-colour
+/// showed the previous surface for a frame or two - the hop between themes.
+static BAR_LOOK: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Hand the bar thread's look to one engine.
+fn apply_bar_look(engine: &Engine) {
+    let key = BAR_LOOK.load(Ordering::SeqCst);
+    if key == u32::MAX {
+        return;
+    }
+    // One line per change: "the host asked for opaque" and "the pane paints
+    // opaque" are the two halves a strip that stayed transparent failed between.
+    static APPLIED: AtomicU32 = AtomicU32::new(u32::MAX);
+    if APPLIED.swap(key, Ordering::SeqCst) != key {
+        crate::logging::info(&format!(
+            "[nex][bar] strip look {} fill=#{:06x}",
+            match key >> 24 {
+                0 => "lens",
+                1 => "acrylic",
+                _ => "solid",
+            },
+            key & 0x00ff_ffff,
+        ));
+    }
+    let material = match key >> 24 {
+        0 => PanelMaterial::Lens,
+        1 => PanelMaterial::Acrylic,
+        _ => PanelMaterial::Opaque,
+    };
+    engine.set_material(material);
+    engine.set_solid(key & 0x00ff_ffff);
+}
+
+/// `PanelMaterial` in the high byte, the GDI fill (`0x00BBGGRR`) in the low 24.
+fn bar_look_key(material: PanelMaterial, solid: u32) -> u32 {
+    let tag = match material {
+        PanelMaterial::Lens => 0u32,
+        PanelMaterial::Acrylic => 1,
+        PanelMaterial::Opaque => 2,
+    };
+    (tag << 24) | (solid & 0x00ff_ffff)
+}
+
+pub(crate) fn set_bar_look(material: PanelMaterial, solid: u32) {
+    BAR_LOOK.store(bar_look_key(material, solid), Ordering::SeqCst);
+}
+
 /// Whether the bar's strip pane is presenting right now.
 ///
 /// The bar thread reads this per poll and pushes it to the page as `native`, so
@@ -1273,6 +1386,17 @@ static BAR_GLASS_LIVE: AtomicBool = AtomicBool::new(false);
 /// so this only has to be as fresh as the next tick.
 pub(crate) fn bar_glass_live() -> bool {
     BAR_GLASS_LIVE.load(Ordering::SeqCst)
+}
+
+/// Set the strip's live flag, logging the transition once.
+///
+/// The present path calls this every pass, so the swap is what keeps the log to
+/// the two moments that matter: the first frame behind the strip, and the frame
+/// the pane went away.
+fn set_bar_glass_live(live: bool) {
+    if BAR_GLASS_LIVE.swap(live, Ordering::SeqCst) != live {
+        crate::logging::info(&format!("[nex][bar] strip glass live={live}"));
+    }
 }
 
 /// The composition swapchain for one surface.
@@ -1381,6 +1505,9 @@ impl Presenter {
 }
 
 struct Engine {
+    /// Corner radius of the surface's silhouette, logical px. The panel rounds
+    /// at `CORNER_RADIUS`; a full-width strip passes 0 so its edges are square.
+    corner_radius: f32,
     scale: f64,
     /// Adapter the device was created on. Compared against the adapter that owns
     /// the panel's current monitor, because a device on the wrong adapter can
@@ -1458,6 +1585,9 @@ struct Engine {
     /// textures (see `resize_buffers`).
     targets: std::cell::RefCell<Vec<(usize, ID2D1Bitmap1)>>,
     tint_brush: ID2D1SolidColorBrush,
+    /// The strip's solid colour, premultiplied share `[r, g, b, a]` in 0..1. Read
+    /// by `present_shader` only when the material is `Opaque`.
+    solid: std::cell::Cell<[f32; 4]>,
     /// Swapchain buffer size (max panel; grow-only).
     width: u32,
     height: u32,
@@ -1698,13 +1828,13 @@ impl Engine {
     #[cfg(test)]
     fn build_for_test(hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
         let gpu = Gpu::acquire(hwnd)?;
-        Engine::build(&gpu, hwnd, buf_w, buf_h, panel_w, panel_h)
+        Engine::build(&gpu, hwnd, buf_w, buf_h, panel_w, panel_h, CORNER_RADIUS)
     }
 
     /// Build everything at max-panel buffers with the current panel
     /// content size: device, swapchain (first working desc wins), D2D
     /// graph, and effect resources.
-    fn build(gpu: &Gpu, hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+    fn build(gpu: &Gpu, hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32, corner_radius: f32) -> Result<Engine, String> {
         // COM refs clone as the same object, so the engine can own its handles
         // while every surface still draws from one device.
         let device = gpu.device.clone();
@@ -1860,10 +1990,14 @@ impl Engine {
             }
         };
         let mut engine = Engine {
+            corner_radius,
             scale: 1.0,
             adapter_luid: built_luid,
             glass_ps,
             wash: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
+            // Default solid fill: the panel's graphite, opaque. Only used when the
+            // surface carries `PanelMaterial::Opaque`.
+            solid: std::cell::Cell::new([0.071, 0.071, 0.071, 1.0]),
             device,
             context,
             presenter,
@@ -2037,7 +2171,7 @@ impl Engine {
         for alpha in map_bytes.iter_mut().skip(3).step_by(4) {
             *alpha = 255;
         }
-        let panel_map = bezel_bytes_scaled(self.panel_w as usize, self.panel_h as usize, self.scale as f32);
+        let panel_map = bezel_bytes_scaled(self.panel_w as usize, self.panel_h as usize, self.scale as f32, self.corner_radius);
         for row in 0..self.panel_h as usize {
             let dst = ((row + BLUR_PAD as usize) * w + BLUR_PAD as usize) * 4;
             let src = row * self.panel_w as usize * 4;
@@ -2058,7 +2192,7 @@ impl Engine {
                 )
                 .map_err(|e| format!("map CreateBitmap failed: {e:?}"))?
         };
-        let layers = surface_layers(self.panel_w as usize, self.panel_h as usize, self.scale as f32);
+        let layers = surface_layers(self.panel_w as usize, self.panel_h as usize, self.scale as f32, self.corner_radius);
         let mut speculars = Vec::with_capacity(4);
         for bytes in &layers[..4] {
             speculars.push(self.bitmap(self.panel_w, self.panel_h, bytes)?);
@@ -2071,7 +2205,7 @@ impl Engine {
             *alpha = 255;
         }
         let panel_reflect =
-            reflect_bytes(self.panel_w as usize, self.panel_h as usize, self.scale as f32);
+            reflect_bytes(self.panel_w as usize, self.panel_h as usize, self.scale as f32, self.corner_radius);
         for row in 0..self.panel_h as usize {
             let dst = ((row + BLUR_PAD as usize) * w + BLUR_PAD as usize) * 4;
             let src = row * self.panel_w as usize * 4;
@@ -2099,7 +2233,7 @@ impl Engine {
         let mask = self.bitmap(
             self.panel_w,
             self.panel_h,
-            &rounded_mask(self.panel_w, self.panel_h, self.scale as f32, CORNER_RADIUS),
+            &rounded_mask(self.panel_w, self.panel_h, self.scale as f32, self.corner_radius),
         )?;
         let (sw, sh) = (
             self.panel_w + SHADOW_MARGIN * 2,
@@ -2115,6 +2249,7 @@ impl Engine {
                 self.panel_h as usize,
                 SHADOW_MARGIN as usize,
                 self.scale as f32,
+                self.corner_radius,
             ),
         )?;
         Ok(SizedGeometry {
@@ -2377,6 +2512,15 @@ impl Engine {
         }
     }
 
+    /// The solid fill `PanelMaterial::Opaque` paints, from a GDI colour
+    /// (`0x00BBGGRR`). Premultiplied, so a solid strip is `colour` at alpha 1.
+    fn set_solid(&self, colour: u32) {
+        let b = (colour & 0xff) as f32 / 255.0;
+        let g = ((colour >> 8) & 0xff) as f32 / 255.0;
+        let r = ((colour >> 16) & 0xff) as f32 / 255.0;
+        self.solid.set([r, g, b, 1.0]);
+    }
+
     /// Wash colour + alpha over the refracted backdrop.
     fn set_tint(&self, wash: (f32, f32, f32, f32)) {
         self.wash.set(wash);
@@ -2470,6 +2614,11 @@ impl Engine {
                 b,
                 ACRYLIC_WASH_LIFT + a * ACRYLIC_WASH_GAIN,
             ]),
+            // Opaque modes are a material, not the page's job: the pane is the only
+            // painter WebView2 cannot hide under us. `Look::solid` carries the strip's
+            // own colour at full alpha with every optic term zero, so the fragment is
+            // a flat fill with the same silhouette and the same present path.
+            PanelMaterial::Opaque => glass_ps::Look::solid(self.solid.get()),
         };
         ps.draw(
             source,
@@ -2481,7 +2630,7 @@ impl Engine {
             (self.panel_w, self.panel_h),
             SHADOW_MARGIN,
             BLUR_PAD,
-            CORNER_RADIUS as f32,
+            self.corner_radius,
             self.scale as f32,
             &look,
             &rtv,
@@ -2850,14 +2999,18 @@ fn lens_profile(x: f32, y: f32, w: f32, h: f32, radius: f32) -> (f32, f32, f32) 
     }
 }
 
-fn surface_layers(w: usize, h: usize, scale: f32) -> Vec<Vec<u8>> {
+fn surface_layers(w: usize, h: usize, scale: f32, radius: f32) -> Vec<Vec<u8>> {
     let band = bezel_band(w.min(h) as f32 / scale);
     // Depth from the true outline, direction from a box rounder than it: the
     // outline's own normal jumps to the nearest edge a few px inside a corner,
     // and a highlight laid on that normal shows a 45 degree seam in the corners
     // the light does not face. Same split the displacement maps use.
-    let r_true = CORNER_RADIUS * scale;
-    let r_dir = (band * scale).max(r_true);
+    let r_true = radius * scale;
+    // Direction shares the true outline: with a real radius the rounder box keeps
+    // the bend from fanning at the corners, but on a square surface (radius 0) a
+    // rounded direction box tapered the rim a few px short of each end - the
+    // bottom line stopped before the corner. Straight normals carry it to the end.
+    let r_dir = if r_true > 0.0 { (band * scale).max(r_true) } else { 0.0 };
     // Layers 0..4 are the specular highlights, one per edge; 4 is grain and
     // inner shade. There is no rim light here any more: the rim is the
     // reflected view the effect graph blends in, so nothing white is painted
@@ -2921,16 +3074,17 @@ fn surface_layers(w: usize, h: usize, scale: f32) -> Vec<Vec<u8>> {
 ///
 /// Encoded like the lens map: B unused, G is the Y offset, R the X offset, 128
 /// is no shift, 255 is opaque.
-fn reflect_bytes(w: usize, h: usize, scale: f32) -> Vec<u8> {
+fn reflect_bytes(w: usize, h: usize, scale: f32, radius: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h * 4);
     let (pw, ph) = (w as f32, h as f32);
     let (half_w, half_h) = (pw * 0.5, ph * 0.5);
     let band = bezel_band(pw.min(ph) / scale) * scale;
-    let r_true = (CORNER_RADIUS * scale).min(half_w).min(half_h);
+    let r_true = (radius * scale).min(half_w).min(half_h);
     // Direction comes from a box rounder than the outline: the outline's own
     // normal jumps to the nearest edge a few px inside a corner, which fans the
-    // band apart there.
-    let r_dir = band.max(r_true).min(half_w).min(half_h);
+    // band apart there. Square (radius 0): straight normals, so the rim reaches
+    // the corner instead of stopping a couple px short.
+    let r_dir = if r_true > 0.0 { band.max(r_true).min(half_w).min(half_h) } else { 0.0 };
     for y in 0..h {
         let py = y as f32 + 0.5;
         for x in 0..w {
@@ -3075,10 +3229,10 @@ fn backdrop_grid(pixels: &[u8], w: usize, h: usize, wash: (f32, f32, f32, f32)) 
 /// channels bend samples inward (Source[p + Amount·(channel − 0.5)]).
 #[cfg(test)]
 fn bezel_bytes(w: usize, h: usize) -> Vec<u8> {
-    bezel_bytes_scaled(w, h, 1.0)
+    bezel_bytes_scaled(w, h, 1.0, CORNER_RADIUS)
 }
 
-fn bezel_bytes_scaled(w: usize, h: usize, scale: f32) -> Vec<u8> {
+fn bezel_bytes_scaled(w: usize, h: usize, scale: f32, radius: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h * 4);
     let (width, height) = (w as f32, h as f32);
     let (half_w, half_h) = (width * 0.5, height * 0.5);
@@ -3087,12 +3241,13 @@ fn bezel_bytes_scaled(w: usize, h: usize, scale: f32) -> Vec<u8> {
     let thickness = band_logical * RIM_THICKNESS;
     // The one 8-bit range the map can carry: the widest shift it can hold.
     let range = band_logical;
-    let r_true = (CORNER_RADIUS * scale).min(half_w).min(half_h);
+    let r_true = (radius * scale).min(half_w).min(half_h);
     // The bend's DEPTH comes from the true outline, so the band hugs the real
     // corner. Its DIRECTION comes from a box rounder than that outline: the
     // outline's own normal jumps to the nearest edge a few px inside a corner,
-    // which folds a band this wide into a fan.
-    let r_dir = band.max(r_true).min(half_w).min(half_h);
+    // which folds a band this wide into a fan. Square (radius 0): no rounder box,
+    // so the edge line reaches the corner instead of fading before it.
+    let r_dir = if r_true > 0.0 { band.max(r_true).min(half_w).min(half_h) } else { 0.0 };
     for y in 0..h {
         for x in 0..w {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -3241,12 +3396,13 @@ fn shadow_bytes(
     panel_h: usize,
     margin: usize,
     scale: f32,
+    radius_logical: f32,
 ) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
     if panel_w == 0 || panel_h == 0 || margin == 0 {
         return out;
     }
-    let radius = (CORNER_RADIUS * scale)
+    let radius = (radius_logical * scale)
         .min(panel_w as f32 * 0.5)
         .min(panel_h as f32 * 0.5)
         .max(0.0);
@@ -3619,6 +3775,26 @@ fn note_engine_failure(n: &mut u32, proxy: &EventLoopProxy<UiCommand>) {
     }
 }
 
+/// Service this thread's window messages.
+///
+/// The glass windows are created and owned by the worker thread, and the shell
+/// sends them `WM_SETCURSOR` / `WM_NCHITTEST` with a reply timeout. A thread
+/// that never pumps never answers, so Windows paints its busy cursor over the
+/// whole strip and offers "not responding" when the strip is clicked. Pumping
+/// between frames costs nothing and lets the glass keep its own arrow.
+fn pump_thread_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 fn worker_main(
     glass_sys: isize,
     initial_main_sys: isize,
@@ -3638,6 +3814,13 @@ fn worker_main(
     // shared device. Both exist only while the bar does.
     let mut bar_window: Option<GlassWindow> = None;
     let mut bar_engine: Option<Engine> = None;
+    // Whether the bar's glass has been un-cloaked. `GlassWindow::create` starts
+    // cloaked so a hidden window never composes an empty surface; the panel is
+    // un-cloaked by the host's reveal handshake, but the bar has no host window
+    // call for this, so its first presented frame is the reveal. Without it the
+    // strip stayed empty and the desktop showed through a hole that read as
+    // "glass with a slight tint".
+    let mut bar_revealed = false;
     // The strip's own palette decision, scored over the strip and not the panel's
     // rect: a bright title bar at the top edge is exactly the CIQ-322 failure.
     let mut bar_material = Material {
@@ -3678,6 +3861,9 @@ fn worker_main(
     let mut last_warm = Instant::now();
     let mut stat_t = Instant::now();
     let (mut n_cap, mut n_pre, mut copy_us, mut render_us) = (0u64, 0u64, 0u64, 0u64);
+    // "Is the strip actually being redrawn while the panel is hidden?" - the
+    // question `presented/s` cannot answer, because it counts the panel only.
+    let mut n_bar = 0u64;
     // Last panel position the glass was aligned to. Re-align if the
     // window position changes while the capture worker is active.
     let mut last_glass_at = (0i32, 0i32);
@@ -3758,6 +3944,9 @@ fn worker_main(
     let mut pending_cfgs: Vec<GlassConfig> = Vec::new();
 
     loop {
+        // Keep the glass windows answering hover/click on the thread that owns
+        // them, even before the first frame or while the pane is rebuilding.
+        pump_thread_messages();
         loop {
             let cfg = match pending_cfgs.pop() {
                 Some(cfg) => cfg,
@@ -3953,7 +4142,8 @@ fn worker_main(
             // next pass acquires a live one for both. The strip has no pane until
             // the next present, so the page is told to paint its fallback.
             bar_engine = None;
-            BAR_GLASS_LIVE.store(false, Ordering::SeqCst);
+            set_bar_glass_live(false);
+            bar_revealed = false;
             gpu = None;
         }
         if engine.is_none() {
@@ -3973,7 +4163,7 @@ fn worker_main(
                 }
             }
             let built = match gpu.as_ref() {
-                Some(gpu) => Engine::build(gpu, hwnd, buf_w, buf_h, pw, ph),
+                Some(gpu) => Engine::build(gpu, hwnd, buf_w, buf_h, pw, ph, CORNER_RADIUS),
                 None => Err("no device for the panel engine".to_string()),
             };
             match built {
@@ -4081,8 +4271,8 @@ fn worker_main(
                             cap.frame_w,
                             cap.frame_h,
                         );
-                        let dx = (bx as i32 - want_x.max(0)).max(0) as u32;
-                        let dy = (by as i32 - want_y.max(0)).max(0) as u32;
+                        let dx = clamp_offset(bx, want_x);
+                        let dy = clamp_offset(by, want_y);
                         let cropped = e
                             .copy_crop(&cap.mirror, bx, by, bw, bh, dx, dy)
                             .inspect_err(|error| {
@@ -4258,7 +4448,8 @@ fn worker_main(
             if bar_sys == 0 {
                 bar_window = None;
                 bar_engine = None;
-                BAR_GLASS_LIVE.store(false, Ordering::SeqCst);
+                set_bar_glass_live(false);
+                bar_revealed = false;
             } else if let Some(gpu) = gpu.as_ref() {
                 // The strip's surface: same construction as the panel's, one
                 // window wide as the monitor it hangs from and as tall as the
@@ -4282,24 +4473,51 @@ fn worker_main(
                         }
                     }
                 }
-                if bar_engine.is_none() && bar_window.is_some() {
-                    match Engine::build(
-                        gpu,
-                        HWND(bar_sys as *mut std::ffi::c_void),
-                        strip_w,
-                        strip_h,
-                        strip_w,
-                        strip_h,
-                    ) {
-                        Ok(engine) => {
-                            bar_engine = Some(engine);
-                            crate::logging::info(&format!(
-                                "[nex][bar] strip pane ready {strip_w}x{strip_h}px"
-                            ));
+                // The pane draws into the *glass window's* HWND, exactly as the
+                // panel's does - not into `bar_sys`, which is the page's window.
+                // Targeting the page left the glass surface empty and the strip a
+                // sharp hole through to the desktop: the pane was presenting into
+                // a window the user never sees the composition of.
+                //
+                // Buffers cover the shadow margin the glass window was grown by,
+                // the same way the panel's do; the strip itself is the panel size.
+                let bar_glass_hwnd = bar_window.as_ref().map(GlassWindow::hwnd);
+                if bar_engine.is_none() {
+                    if let Some(bar_hwnd) = bar_glass_hwnd {
+                        let buf_w = strip_w + SHADOW_MARGIN * 2;
+                        let buf_h = strip_h + SHADOW_MARGIN * 2;
+                        match Engine::build(
+                            gpu,
+                            bar_hwnd,
+                            buf_w,
+                            buf_h,
+                            strip_w,
+                            strip_h,
+                            0.0,
+                        ) {
+                            Ok(engine) => {
+                                // The strip's look before its first frame, so the bar
+                                // never opens on the lens when the saved background
+                                // is acrylic or opaque.
+                                apply_bar_look(&engine);
+                                bar_engine = Some(engine);
+                                // The buffer is `strip + 2*SHADOW_MARGIN` tall for
+                                // the shadow; clip the window to just the strip so
+                                // that band is never painted over, or hit-tested in
+                                // front of, the app beneath the bar.
+                                clip_bar_glass_region(
+                                    bar_hwnd.0 as isize,
+                                    buf_w,
+                                    SHADOW_MARGIN + strip_h,
+                                );
+                                crate::logging::info(&format!(
+                                    "[nex][bar] strip pane ready {strip_w}x{strip_h}px"
+                                ));
+                            }
+                            Err(error) => crate::logging::warn(&format!(
+                                "[nex][bar] strip pane failed: {error}"
+                            )),
                         }
-                        Err(error) => crate::logging::warn(&format!(
-                            "[nex][bar] strip pane failed: {error}"
-                        )),
                     }
                 }
             }
@@ -4324,13 +4542,37 @@ fn worker_main(
         } {
             Ok(()) => true,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                let wait_ms = frame_cap_ms.max(1) as u32;
-                unsafe {
-                    cap.duplication
-                        .AcquireNextFrame(wait_ms, &mut info as *mut _, &mut resource as *mut _)
+                // Block for the next frame, but service the thread's window
+                // messages while we wait: the glass windows are ours, and an
+                // unanswered WM_SETCURSOR is the busy cursor Windows draws over
+                // the strip - and the "not responding" a click then offers.
+                let wait_ms = frame_cap_ms.max(1) as u64;
+                let started = Instant::now();
+                let mut got = false;
+                loop {
+                    pump_thread_messages();
+                    match unsafe {
+                        cap.duplication.AcquireNextFrame(
+                            0,
+                            &mut info as *mut _,
+                            &mut resource as *mut _,
+                        )
+                    } {
+                            Ok(()) => {
+                                got = true;
+                                break;
+                            }
+                            Err(ee) if ee.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                if started.elapsed() >= Duration::from_millis(wait_ms) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    got
                 }
-                .is_ok()
-            }
             Err(e) => {
                 crate::logging::warn(&format!("[nex][refract] acquire failed: {e:?} — restarting capture"));
                 capture = None;
@@ -4376,8 +4618,8 @@ fn worker_main(
             let _ = unsafe { cap.duplication.ReleaseFrame() };
             continue;
         }
-        let dx = (bx as i32 - want_x.max(0)).max(0) as u32;
-        let dy = (by as i32 - want_y.max(0)).max(0) as u32;
+        let dx = clamp_offset(bx, want_x);
+        let dy = clamp_offset(by, want_y);
         let frame_ok = (|| -> Result<(u64, u64), String> {
             let tex: ID3D11Texture2D = resource
                 .as_ref()
@@ -4405,52 +4647,117 @@ fn worker_main(
                 Some(pixels) => material.update(pixels),
                 None => false,
             };
-            // A hidden poll decides the material only: no draw.
+            // The panel draws only while visible: a hidden poll decides the
+            // material only.
             if !warm {
                 if let Some(pixels) = &sample {
                     eng.update_local_tint(pixels, SAMPLE_W, SAMPLE_H, &material)?;
                 }
                 eng.present(&material, bend)?;
-                // The strip draws from the same frame, not a second capture: one
-                // duplicator per output is all DXGI allows, so the bar's engine
-                // copies its own crop - the top strip - out of the frame the panel
-                // just took. Present after the panel so the strip cannot hold a
-                // frame the panel has moved on from.
-                if let Some(bar_eng) = bar_engine.as_mut() {
-                    if let Err(error) =
-                        bar_eng.copy_crop(&tex, 0, 0, bar_eng.panel_w, bar_eng.panel_h, 0, 0)
-                    {
-                        crate::logging::warn(&format!("[nex][bar] strip crop failed: {error}"));
-                    } else {
-                        let bar_sample = bar_eng.sample_backdrop();
-                        let bar_flipped = match &bar_sample {
-                            Some(pixels) => bar_material.update(pixels),
-                            None => false,
-                        };
-                        if let Some(pixels) = &bar_sample {
-                            bar_eng.update_local_tint(
-                                pixels, SAMPLE_W, SAMPLE_H, &bar_material,
-                            )?;
-                        }
-                        bar_eng.present(&bar_material, bend)?;
-                        // A frame is behind the pixels now: the page can drop its
-                        // surface and let the refracted strip show through.
-                        BAR_GLASS_LIVE.store(true, Ordering::SeqCst);
-                        if bar_flipped || bar_palette_sent != Some(bar_material.light) {
-                            bar_palette_sent = Some(bar_material.light);
-                            crate::logging::info(&format!(
-                                "[nex][bar] strip palette {}",
-                                if bar_material.light { "light (dark text)" } else { "dark (light text)" }
-                            ));
-                        }
-                    }
-                }
                 // Reveal handshake: the host lifts the glass cloak only on a
                 // frame that matches the panel size it is about to show, so
                 // the first thing seen is this backdrop rather than the last
                 // session's held buffer. Cheap to repeat; the host ignores
                 // every ack once it is revealed.
                 let _ = proxy.send_event(UiCommand::GlassPresented { w: pw, h: ph });
+            }
+            // The bar is its own window with its own visibility, so it presents
+            // whether or not the panel is showing. Leaving this inside `!warm`
+            // froze a persistent top strip the moment the panel closed - it held
+            // the page's fallback token instead of the desktop behind it, which is
+            // exactly the flat `#202020` a sample kept reading.
+            //
+            // The strip draws from the same frame, not a second capture: one
+            // duplicator per output is all DXGI allows, so the bar's engine
+            // copies its own crop - the top strip - out of the frame taken above.
+            // Present after the panel so the strip cannot hold a frame the panel
+            // has moved on from.
+            // Opaque panel mode owns the strip and paints it solid. The glass
+            // window sits ABOVE the bar page in z-order, so a pane left presenting
+            // put the lens back over the user's black/white bar - dark and light
+            // read as glass. Park it and re-arm the reveal for the next glass show.
+            if !BAR_SHOWN.load(Ordering::SeqCst) {
+                if bar_revealed {
+                    if let Some(bw) = bar_window.as_ref() {
+                        bw.show(false);
+                    }
+                    bar_revealed = false;
+                    set_bar_glass_live(false);
+                }
+            }
+            if BAR_SHOWN.load(Ordering::SeqCst) {
+            if let Some(bar_eng) = bar_engine.as_mut() {
+                // The strip's look, applied before this frame so a theme change
+                // cannot land as material-then-colour: the surface the user picked
+                // is the surface that paints, in the first frame after the save.
+                apply_bar_look(bar_eng);
+                // Sample the strip the way the panel samples its box: the desktop
+                // under the bar's own screen rect, padded by `BLUR_PAD` so the
+                // blur has real pixels to reach into, clamped at the screen's top
+                // edge. Copying `(0,0)` alone left the pad uninitialised and the
+                // pane presented transparent - the strip read as the raw desktop.
+                let mut bar_rect = windows_sys::Win32::Foundation::RECT::default();
+                let _ = unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                        bar_sys as _,
+                        &mut bar_rect,
+                    )
+                };
+                let pad = BLUR_PAD as i32;
+                let want_x = bar_rect.left - cap.origin_x - pad;
+                let want_y = bar_rect.top - cap.origin_y - pad;
+                let (bx, by, bw, bh) = clamp_panel_box(
+                    want_x,
+                    want_y,
+                    bar_eng.panel_w + BLUR_PAD * 2,
+                    bar_eng.panel_h + BLUR_PAD * 2,
+                    0,
+                    0,
+                    cap.frame_w,
+                    cap.frame_h,
+                );
+                let dx = clamp_offset(bx, want_x);
+                let dy = clamp_offset(by, want_y);
+                let cropped = if bw == 0 || bh == 0 {
+                    Err("empty strip crop".to_string())
+                } else {
+                    bar_eng.copy_crop(&tex, bx, by, bw, bh, dx, dy)
+                };
+                if let Err(error) = cropped {
+                    crate::logging::warn(&format!("[nex][bar] strip crop failed: {error}"));
+                } else {
+                    let bar_sample = bar_eng.sample_backdrop();
+                    let bar_flipped = match &bar_sample {
+                        Some(pixels) => bar_material.update(pixels),
+                        None => false,
+                    };
+                    if let Some(pixels) = &bar_sample {
+                        bar_eng.update_local_tint(
+                            pixels, SAMPLE_W, SAMPLE_H, &bar_material,
+                        )?;
+                    }
+                    bar_eng.present(&bar_material, bend)?;
+                    // First presented frame: lift the cloak, so the strip shows
+                    // the material rather than the desktop through an empty hole.
+                    if !bar_revealed {
+                        if let Some(bw) = bar_window.as_ref() {
+                            bw.show(true);
+                        }
+                        bar_revealed = true;
+                    }
+                    n_bar += 1;
+                    // A frame is behind the pixels now: the page can drop its
+                    // surface and let the refracted strip show through.
+                    set_bar_glass_live(true);
+                    if bar_flipped || bar_palette_sent != Some(bar_material.light) {
+                        bar_palette_sent = Some(bar_material.light);
+                        crate::logging::info(&format!(
+                            "[nex][bar] strip palette {}",
+                            if bar_material.light { "light (dark text)" } else { "dark (light text)" }
+                        ));
+                    }
+                }
+            }
             }
             if flipped || palette_sent != Some(material.light) {
                 palette_sent = Some(material.light);
@@ -4545,11 +4852,12 @@ fn worker_main(
             let avg = if n_pre > 0 { copy_us / n_pre } else { 0 };
             let render_avg = if n_pre > 0 { render_us / n_pre } else { 0 };
             crate::logging::info(&format!(
-                "[nex][refract] captured/s={n_cap} presented/s={n_pre} copy_avg={avg}us render_avg={render_avg}us"
+                "[nex][refract] captured/s={n_cap} presented/s={n_pre} bar_presents={n_bar} copy_avg={avg}us render_avg={render_avg}us"
             ));
             stat_t = Instant::now();
             n_cap = 0;
             n_pre = 0;
+            n_bar = 0;
             copy_us = 0;
             render_us = 0;
         }
@@ -4710,6 +5018,9 @@ fn drawn_alpha(a: f32, material: PanelMaterial) -> f32 {
     match material {
         PanelMaterial::Lens => a,
         PanelMaterial::Acrylic => ACRYLIC_WASH_LIFT + a * ACRYLIC_WASH_GAIN,
+        // A solid fill replaces the backdrop entirely, so its alpha is 1 whatever
+        // the wash alpha is: the strip is the surface, not a wash over one.
+        PanelMaterial::Opaque => 1.0,
     }
 }
 
@@ -4994,13 +5305,95 @@ fn clamp_panel_box(
     )
 }
 
+/// Where a clamped crop is copied in the effect source.
+///
+/// The crop box is clamped to the output; a box that ran off the top-left is
+/// copied shifted by the amount it was clamped, so the surface lands where the
+/// shader reads it. Collapsing the shift to zero (the `want.max(0)` this used to
+/// carry) sampled `pad` device pixels *below* the surface at a screen edge - a
+/// 30 px bar at the top showed the app window behind it, not the desktop under
+/// the reserved strip.
+fn clamp_offset(clamped: u32, want: i32) -> u32 {
+    (clamped as i32 - want).max(0) as u32
+}
+
+static PROBE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+fn probe_once(tag: &str) {
+    if let Ok(mut g) = PROBE_AT.lock() {
+        let now = std::time::Instant::now();
+        if g.map_or(true, |t| now.duration_since(t).as_millis() > 500) {
+            *g = Some(now);
+            crate::logging::info(&format!("[nex][bar] hover hits {tag}"));
+        }
+    }
+}
+
+/// Clip the bar's glass window to the strip itself.
+///
+/// The buffer runs `SHADOW_MARGIN` below the surface for the contact shadow,
+/// and on a full-width bar that band lands squarely on the title bar of the
+/// app pushed below the reserve: the shadow slab is painted over it and its
+/// hit region sits in front of it. The region ends at the strip's bottom edge,
+/// so nothing is drawn over the app and a click in that band falls through.
+fn clip_bar_glass_region(hwnd: isize, w: u32, visible_h: u32) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+    unsafe {
+        let region = CreateRectRgn(0, 0, w as i32, visible_h as i32);
+        if region.is_null() {
+            return;
+        }
+        if SetWindowRgn(hwnd as _, region, 1) == 0 {
+            DeleteObject(region);
+        }
+    }
+}
+
 unsafe extern "system" fn glass_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTTRANSPARENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WM_SETCURSOR,
+    };
+    unsafe {
+        match msg {
+            // Paint and nothing else: the strip must never take a hover or a click
+            // from the app behind it. `WS_EX_TRANSPARENT` alone did not hold on a
+            // composition (`NOREDIRECTIONBITMAP`) top-level window - the pointer
+            // still got the busy glyph and a click still landed - so the pass
+            // through is stated here rather than inferred from the ex-style.
+            WM_NCHITTEST => {
+                probe_once("glass");
+                LRESULT(HTTRANSPARENT as isize)
+            }
+            // A click on the strip must not activate it, which is what repainted
+            // the page opaque black under the semi-transparent material.
+            WM_MOUSEACTIVATE => {
+                crate::logging::info("[nex][bar] glass got WM_MOUSEACTIVATE");
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN => {
+                crate::logging::info("[nex][bar] glass got WM_LBUTTONDOWN - hit-test not passing");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
+                crate::logging::info("[nex][bar] glass got WM_ACTIVATE");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETCURSOR => {
+                // Never the busy/app-starting glyph over the strip.
+                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                    let _ = SetCursor(Some(arrow));
+                }
+                LRESULT(1)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND => LRESULT(1),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
 }
 
 fn last_error_code() -> u32 {
@@ -5082,6 +5475,7 @@ mod tests {
         HIDDEN_POLL_MS, INK_SPAN, MATERIAL_HYSTERESIS, MATERIAL_SWITCH, MIN_FRAME_MS,
         PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL, PALETTE_MARGIN,
         SHOW_REFRESH_WAIT_MS, SWELL_MS, SWELL_START, TINT_MAX_ALPHA, TINT_MIN_ALPHA,
+        BLUR_PAD, Geom,
     };
     use std::time::{Duration, Instant};
 
@@ -5116,6 +5510,57 @@ mod tests {
         assert!(r <= 15.0, "radius {r} eats a 30px strip");
         assert!(r <= super::CORNER_RADIUS, "the strip rounds more than the panel");
         assert!(bar_corner_radius(4) > 0.0, "a thin strip must not go unrounded");
+    }
+
+    #[test]
+    fn a_thin_surface_carries_pads_scaled_to_its_height() {
+        // The panel's pads (44 shadow / 58 blur) over a 30px strip put a band
+        // over the app and shifted the crop 14px down from where the window
+        // margin put it. The bar's pads are proportional, small enough to stay
+        // inside the strip's own band, and equal so crop and margin agree.
+        let bar = Geom::bar(30);
+        assert!(
+            bar.shadow < Geom::panel().shadow,
+            "bar shadow {} is not smaller than the panel's",
+            bar.shadow
+        );
+        assert!(bar.blur_pad < Geom::panel().blur_pad);
+        assert_eq!(bar.shadow, bar.blur_pad, "crop and window margin must agree");
+        assert!(bar.shadow <= 30 / 2, "pad {} reaches past half the strip", bar.shadow);
+        // Taller strips get no smaller, and never exceed the cap.
+        assert!(Geom::bar(60).blur_pad >= bar.blur_pad);
+        // The panel's geometry is exactly the constants the material was tuned on.
+        assert_eq!(Geom::panel().shadow, super::SHADOW_MARGIN);
+        assert_eq!(Geom::panel().blur_pad, super::BLUR_PAD);
+    }
+
+    #[test]
+    fn a_surface_at_the_screen_top_copies_at_its_true_offset() {
+        // A 30px bar flush with the top of a 1920x1080 output: the crop wants to
+        // start BLUR_PAD above the screen, clamps to row 0, and must be copied
+        // shifted down by that pad so the strip lands where the shader reads it.
+        // Collapsing that shift is the slice of the app window the owner saw.
+        let pad = BLUR_PAD as i32;
+        let (_, by, _, bh) = clamp_panel_box(
+            0,
+            -pad,
+            1920 + BLUR_PAD * 2,
+            30 + BLUR_PAD * 2,
+            0,
+            0,
+            1920,
+            1080,
+        );
+        assert_eq!(by, 0, "the crop clamps to the top row");
+        let dy = super::clamp_offset(by, -pad);
+        assert_eq!(dy, pad as u32, "the copy must shift in by the pad");
+        // The shifted copy still fits the source texture: dy + bh <= panel + 2*pad.
+        assert!(
+            dy + bh <= 30 + BLUR_PAD * 2,
+            "shifted crop {dy}+{bh} overruns the source"
+        );
+        // Away from the edge nothing clamps, so nothing shifts.
+        assert_eq!(super::clamp_offset(100, 100), 0);
     }
 
     fn optics_keep_center_neutral_and_bend_the_rim_at_the_edge() {
@@ -6204,7 +6649,7 @@ mod tests {
     fn shadow_is_clear_under_the_panel_and_fades_outward() {
         let (pw, ph, margin) = (200usize, 120usize, super::SHADOW_MARGIN as usize);
         let (w, h) = (pw + margin * 2, ph + margin * 2);
-        let bytes = super::shadow_bytes(w, h, pw, ph, margin, 1.0);
+        let bytes = super::shadow_bytes(w, h, pw, ph, margin, 1.0, super::CORNER_RADIUS);
         let alpha = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
         assert_eq!(alpha(margin + pw / 2, margin + ph / 2), 0, "panel interior darkened");
         let near = alpha(margin + pw / 2, margin + ph + 2);
@@ -6250,7 +6695,7 @@ mod tests {
         // has to sample the desktop *around* the panel while its middle passes
         // the backdrop straight through.
         let (w, h) = (160usize, 96usize);
-        let map = super::reflect_bytes(w, h, 1.0);
+        let map = super::reflect_bytes(w, h, 1.0, super::CORNER_RADIUS);
         let at = |x: usize, y: usize| {
             let i = (y * w + x) * 4;
             (map[i + 2] as i32 - 128, map[i + 1] as i32 - 128)
@@ -6760,8 +7205,8 @@ mod tests {
             cap.frame_w,
             cap.frame_h,
         );
-        let dx = (bx as i32 - want_x.max(0)).max(0) as u32;
-        let dy = (by as i32 - want_y.max(0)).max(0) as u32;
+        let dx = clamp_offset(bx, want_x);
+        let dy = clamp_offset(by, want_y);
         engine
             .copy_crop(&cap.mirror, bx, by, cw, ch, dx, dy)
             .expect("crop");
@@ -6809,6 +7254,176 @@ mod tests {
             std::fs::write(r"D:\glass-frame.bin", &bytes).expect("dump");
         }
         eprintln!("dumped {bw}x{bh} from {}x{} frame", cap.frame_w, cap.frame_h);
+    }
+
+    /// The panel's shadow margin must not take the click from what is under it.
+    ///
+    /// CIQ-327: the panel's glass window is grown by `SHADOW_MARGIN` on every
+    /// side so its contact shadow has room to fall, and that band lies over
+    /// whatever the panel overlaps. A click in the band must go through to the
+    /// app, not land on the pane - the glass answers `HTTRANSPARENT` for every
+    /// point, margin included. This asks the window itself rather than inferring
+    /// it from the ex-style, because `WS_EX_TRANSPARENT` alone was not enough for
+    /// the bar and only the hit test is what the shell acts on.
+    #[test]
+    #[ignore = "requires Windows GPU; run explicitly with --ignored"]
+    fn probe_panel_margin_passes_the_click_through() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{HTTRANSPARENT, WM_NCHITTEST};
+        use super::*;
+        let (pw, ph) = (760u32, 417u32);
+        let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
+        let window = GlassWindow::create(0, bw, bh).expect("panel glass");
+        // Window coordinates are what WM_NCHITTEST lparam carries, and the panel
+        // box starts at the margin: a point inside the panel and a point in the
+        // band below it must answer the same.
+        for (label, x, y) in [
+            ("panel centre", bw / 2, bh / 2),
+            ("margin below the panel", bw / 2, SHADOW_MARGIN + ph + SHADOW_MARGIN / 2),
+            ("margin right of the panel", SHADOW_MARGIN + pw + SHADOW_MARGIN / 2, bh / 2),
+            ("margin above the panel", bw / 2, SHADOW_MARGIN / 2),
+        ] {
+            let lparam = ((y as isize) << 16) | (x as isize & 0xffff);
+            // The window's own procedure, asked the way the shell asks it.
+            let answer =
+                unsafe { glass_wndproc(window.hwnd(), WM_NCHITTEST, WPARAM(0), LPARAM(lparam)) };
+            eprintln!("{label}: HT={}", answer.0);
+            assert_eq!(
+                answer.0 as i32, HTTRANSPARENT as i32,
+                "{label} must pass the click through"
+            );
+        }
+    }
+
+    /// Probe: does the rim reach the strip's right end?
+    ///
+    /// The owner reported the bottom line softening a couple px before the right
+    /// screen edge after the left corner was fixed. This renders the bar's own
+    /// geometry (1920x30, radius 0) over a real desktop frame and prints the rim's
+    /// peak luminance per column, so the taper - if any - is a number here rather
+    /// than a photo.
+    #[test]
+    #[ignore = "requires Windows GPU; run explicitly with --ignored"]
+    fn probe_bar_rim_reaches_the_right_end() {
+        use super::*;
+        use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ};
+        let (pw, ph) = (1920u32, 30u32);
+        let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
+        let window = GlassWindow::create(0, bw, bh).expect("cloaked probe window");
+        let gpu = Gpu::acquire(window.hwnd()).expect("gpu");
+        let mut engine =
+            Engine::build(&gpu, window.hwnd(), bw, bh, pw, ph, 0.0).expect("bar engine");
+        let monitor =
+            unsafe { MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST) };
+        let mut cap = Capture::start(&engine.device, monitor).expect("desktop duplication");
+        let ok = refresh_mirror(&mut cap, &engine.context, 500);
+        eprintln!("mirror refreshed: {ok}");
+        let pad = BLUR_PAD as i32;
+        let want_x = -pad;
+        let want_y = -pad;
+        let (bx, by, cw, ch) = clamp_panel_box(
+            want_x,
+            want_y,
+            pw + BLUR_PAD * 2,
+            ph + BLUR_PAD * 2,
+            0,
+            0,
+            cap.frame_w,
+            cap.frame_h,
+        );
+        let dx = clamp_offset(bx, want_x);
+        let dy = clamp_offset(by, want_y);
+        engine
+            .copy_crop(&cap.mirror, bx, by, cw, ch, dx, dy)
+            .expect("crop");
+        let sample = engine.sample_backdrop().expect("sample");
+        let mut material = Material { fresh: true, ..settled(None, true) };
+        material.update(&sample);
+        engine
+            .update_local_tint(&sample, SAMPLE_W, SAMPLE_H, &material)
+            .expect("tint");
+        engine.set_tint(material.wash());
+        engine.set_bend(1.0);
+        let target = unsafe {
+            engine.d2d.CreateBitmap(
+                D2D_SIZE_U { width: bw, height: bh },
+                None,
+                0,
+                &bitmap_props(D2D1_BITMAP_OPTIONS_TARGET),
+            )
+        }
+        .expect("probe target");
+        let readback = unsafe {
+            engine.d2d.CreateBitmap(
+                D2D_SIZE_U { width: bw, height: bh },
+                None,
+                0,
+                &bitmap_props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+            )
+        }
+        .expect("probe readback");
+        engine.draw_frame(&target).expect("draw");
+        unsafe {
+            readback.CopyFromBitmap(None, &target, None).expect("copy");
+            let mapped = readback.Map(D2D1_MAP_OPTIONS_READ).expect("map");
+            let row = |y: u32, x: u32| -> f32 {
+                let p = mapped.bits.add((y as usize * mapped.pitch as usize) + x as usize * 4);
+                let (b, g, r) = (*p, *p.add(1), *p.add(2));
+                0.0722 * b as f32 + 0.7152 * g as f32 + 0.2126 * r as f32
+            };
+            // The strip's own rows: the buffer carries SHADOW_MARGIN above and
+            // below it, so its bottom edge is SHADOW_MARGIN + ph - 1.
+            let bottom = SHADOW_MARGIN + ph - 1;
+            let mut prev: Option<f32> = None;
+            for x in [0u32, 1, 2, 4, 8, 16, 100, 960, 1800, 1900, 1904, 1908, 1910, 1912, 1914, 1916, 1918, 1919] {
+                let mut peak = 0.0f32;
+                for y in bottom.saturating_sub(4)..=bottom {
+                    peak = peak.max(row(y, x + SHADOW_MARGIN));
+                }
+                let step = prev.map(|p| peak - p).unwrap_or(0.0);
+                prev = Some(peak);
+                eprintln!("x={x:>4} rim={peak:7.2} d={step:+7.2}");
+            }
+            // A 2-up zoom of both ends, so the corners can be looked at: the
+            // live strip is capture-excluded, this dump is the only picture of it.
+            const END: u32 = 80;
+            const ZOOM: u32 = 8;
+            const GAP: u32 = 8;
+            let out_w = (END * ZOOM * 2) + GAP;
+            let out_h = ph * ZOOM;
+            let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    let (src_x, local_x) = if x < END * ZOOM {
+                        (x / ZOOM, x % ZOOM)
+                    } else if x >= END * ZOOM + GAP {
+                        let lx = x - END * ZOOM - GAP;
+                        (pw - END + lx / ZOOM, lx % ZOOM)
+                    } else {
+                        out[((y * out_w + x) * 4 + 3) as usize] = 255;
+                        continue;
+                    };
+                    let _ = local_x;
+                    let sy = SHADOW_MARGIN + y / ZOOM;
+                    let sx = SHADOW_MARGIN + src_x;
+                    let p = mapped.bits.add(
+                        (sy as usize * mapped.pitch as usize) + sx as usize * 4,
+                    );
+                    let d = ((y * out_w + x) * 4) as usize;
+                    out[d] = *p.add(2);
+                    out[d + 1] = *p.add(1);
+                    out[d + 2] = *p;
+                    out[d + 3] = 255;
+                }
+            }
+            readback.Unmap().expect("unmap");
+            let file = std::fs::File::create("D:/bar-rim.png").expect("png");
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), out_w, out_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().expect("hdr").write_image_data(&out).expect("data");
+            eprintln!("wrote D:/bar-rim.png {out_w}x{out_h} (left end | right end)");
+        }
     }
 
     /// Probe: find a horizontal *blur* strip. The source is vertical stripes

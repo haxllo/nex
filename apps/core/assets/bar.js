@@ -105,6 +105,19 @@
     return apply(root, next);
   }
 
+  /** Tell the host what the page applied, so a flat strip can be traced. */
+  function report(root) {
+    if (typeof window === "undefined") return;
+    if (!window.chrome || !window.chrome.webview) return;
+    try {
+      window.chrome.webview.postMessage({
+        t: "barApplied",
+        native: root.dataset.barNative,
+        material: root.dataset.barMaterial,
+      });
+    } catch (_) {}
+  }
+
   const api = { state, apply, receive, heightPx };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
@@ -116,12 +129,15 @@
     apply(document.documentElement, state(window.__NEX_BAR_STATE__
       ? { t: "barState", v: window.__NEX_BAR_STATE__ }
       : null));
+    report(document.documentElement);
   }
 
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (event) => {
       try {
-        receive(document.documentElement, event.data);
+        if (receive(document.documentElement, event.data)) {
+          report(document.documentElement);
+        }
       } catch (_) {}
     });
   }

@@ -4672,10 +4672,12 @@ fn worker_main(
             // copies its own crop - the top strip - out of the frame taken above.
             // Present after the panel so the strip cannot hold a frame the panel
             // has moved on from.
-            // Opaque panel mode owns the strip and paints it solid. The glass
-            // window sits ABOVE the bar page in z-order, so a pane left presenting
-            // put the lens back over the user's black/white bar - dark and light
-            // read as glass. Park it and re-arm the reveal for the next glass show.
+            // Not showing: park the pane. Visibility is the DWM cloak alone,
+            // so the window keeps its last presented frame and a re-show is a
+            // cloak lift rather than a rebuild - a strip that came back empty
+            // for a frame read as paint in the wrong layer. The page is not the
+            // fallback here: WebView2 hides its child HWND on its own schedule,
+            // so only the pane can be relied on to have pixels.
             if !BAR_SHOWN.load(Ordering::SeqCst) {
                 if bar_revealed {
                     if let Some(bw) = bar_window.as_ref() {
@@ -4684,79 +4686,78 @@ fn worker_main(
                     bar_revealed = false;
                     set_bar_glass_live(false);
                 }
-            }
-            if BAR_SHOWN.load(Ordering::SeqCst) {
-            if let Some(bar_eng) = bar_engine.as_mut() {
-                // The strip's look, applied before this frame so a theme change
-                // cannot land as material-then-colour: the surface the user picked
-                // is the surface that paints, in the first frame after the save.
-                apply_bar_look(bar_eng);
-                // Sample the strip the way the panel samples its box: the desktop
-                // under the bar's own screen rect, padded by `BLUR_PAD` so the
-                // blur has real pixels to reach into, clamped at the screen's top
-                // edge. Copying `(0,0)` alone left the pad uninitialised and the
-                // pane presented transparent - the strip read as the raw desktop.
-                let mut bar_rect = windows_sys::Win32::Foundation::RECT::default();
-                let _ = unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(
-                        bar_sys as _,
-                        &mut bar_rect,
-                    )
-                };
-                let pad = BLUR_PAD as i32;
-                let want_x = bar_rect.left - cap.origin_x - pad;
-                let want_y = bar_rect.top - cap.origin_y - pad;
-                let (bx, by, bw, bh) = clamp_panel_box(
-                    want_x,
-                    want_y,
-                    bar_eng.panel_w + BLUR_PAD * 2,
-                    bar_eng.panel_h + BLUR_PAD * 2,
-                    0,
-                    0,
-                    cap.frame_w,
-                    cap.frame_h,
-                );
-                let dx = clamp_offset(bx, want_x);
-                let dy = clamp_offset(by, want_y);
-                let cropped = if bw == 0 || bh == 0 {
-                    Err("empty strip crop".to_string())
-                } else {
-                    bar_eng.copy_crop(&tex, bx, by, bw, bh, dx, dy)
-                };
-                if let Err(error) = cropped {
-                    crate::logging::warn(&format!("[nex][bar] strip crop failed: {error}"));
-                } else {
-                    let bar_sample = bar_eng.sample_backdrop();
-                    let bar_flipped = match &bar_sample {
-                        Some(pixels) => bar_material.update(pixels),
-                        None => false,
+            } else {
+                if let Some(bar_eng) = bar_engine.as_mut() {
+                    // The strip's look, applied before this frame so a theme change
+                    // cannot land as material-then-colour: the surface the user picked
+                    // is the surface that paints, in the first frame after the save.
+                    apply_bar_look(bar_eng);
+                    // Sample the strip the way the panel samples its box: the desktop
+                    // under the bar's own screen rect, padded by `BLUR_PAD` so the
+                    // blur has real pixels to reach into, clamped at the screen's top
+                    // edge. Copying `(0,0)` alone left the pad uninitialised and the
+                    // pane presented transparent - the strip read as the raw desktop.
+                    let mut bar_rect = windows_sys::Win32::Foundation::RECT::default();
+                    let _ = unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                            bar_sys as _,
+                            &mut bar_rect,
+                        )
                     };
-                    if let Some(pixels) = &bar_sample {
-                        bar_eng.update_local_tint(
-                            pixels, SAMPLE_W, SAMPLE_H, &bar_material,
-                        )?;
-                    }
-                    bar_eng.present(&bar_material, bend)?;
-                    // First presented frame: lift the cloak, so the strip shows
-                    // the material rather than the desktop through an empty hole.
-                    if !bar_revealed {
-                        if let Some(bw) = bar_window.as_ref() {
-                            bw.show(true);
+                    let pad = BLUR_PAD as i32;
+                    let want_x = bar_rect.left - cap.origin_x - pad;
+                    let want_y = bar_rect.top - cap.origin_y - pad;
+                    let (bx, by, bw, bh) = clamp_panel_box(
+                        want_x,
+                        want_y,
+                        bar_eng.panel_w + BLUR_PAD * 2,
+                        bar_eng.panel_h + BLUR_PAD * 2,
+                        0,
+                        0,
+                        cap.frame_w,
+                        cap.frame_h,
+                    );
+                    let dx = clamp_offset(bx, want_x);
+                    let dy = clamp_offset(by, want_y);
+                    let cropped = if bw == 0 || bh == 0 {
+                        Err("empty strip crop".to_string())
+                    } else {
+                        bar_eng.copy_crop(&tex, bx, by, bw, bh, dx, dy)
+                    };
+                    if let Err(error) = cropped {
+                        crate::logging::warn(&format!("[nex][bar] strip crop failed: {error}"));
+                    } else {
+                        let bar_sample = bar_eng.sample_backdrop();
+                        let bar_flipped = match &bar_sample {
+                            Some(pixels) => bar_material.update(pixels),
+                            None => false,
+                        };
+                        if let Some(pixels) = &bar_sample {
+                            bar_eng.update_local_tint(
+                                pixels, SAMPLE_W, SAMPLE_H, &bar_material,
+                            )?;
                         }
-                        bar_revealed = true;
-                    }
-                    n_bar += 1;
-                    // A frame is behind the pixels now: the page can drop its
-                    // surface and let the refracted strip show through.
-                    set_bar_glass_live(true);
-                    if bar_flipped || bar_palette_sent != Some(bar_material.light) {
-                        bar_palette_sent = Some(bar_material.light);
-                        crate::logging::info(&format!(
-                            "[nex][bar] strip palette {}",
-                            if bar_material.light { "light (dark text)" } else { "dark (light text)" }
-                        ));
-                    }
-                }
+                        bar_eng.present(&bar_material, bend)?;
+                        // First presented frame: lift the cloak, so the strip shows
+                        // the material rather than the desktop through an empty hole.
+                        if !bar_revealed {
+                            if let Some(bw) = bar_window.as_ref() {
+                                bw.show(true);
+                            }
+                            bar_revealed = true;
+                        }
+                        n_bar += 1;
+                        // A frame is behind the pixels now: the page can drop its
+                        // surface and let the refracted strip show through.
+                        set_bar_glass_live(true);
+                        if bar_flipped || bar_palette_sent != Some(bar_material.light) {
+                            bar_palette_sent = Some(bar_material.light);
+                            crate::logging::info(&format!(
+                                "[nex][bar] strip palette {}",
+                                if bar_material.light { "light (dark text)" } else { "dark (light text)" }
+                            ));
+                        }
+            }
             }
             }
             if flipped || palette_sent != Some(material.light) {

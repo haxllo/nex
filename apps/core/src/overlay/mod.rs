@@ -59,6 +59,22 @@ pub use model::{OverlayEvent, OverlayRow, OverlayRowRole};
 #[cfg(target_os = "windows")]
 pub use shim::NativeOverlayShell;
 
+/// Serialises every WebView2 environment creation in the process.
+///
+/// wry builds a separate environment per WebView on Windows, over one user-data
+/// folder. Two of them created concurrently from different threads fail the second
+/// controller with `ERROR_INVALID_STATE` (0x8007139F) - that is what took the app
+/// down when the settings window was opened. The lock keeps every creation
+/// sequential without forcing them all onto the host thread, which is what the bar
+/// needed: building its page there blocked the UI for 7.7 s.
+///
+/// Held across the whole `build()`, not just the environment call: the controller
+/// and the page load are part of the same creation.
+pub(crate) fn lock_webview_build() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(target_os = "windows")]
 pub use platform::{
     is_instance_window_present, signal_existing_instance_quit, signal_existing_instance_show,

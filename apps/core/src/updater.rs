@@ -53,6 +53,99 @@ pub fn check_jitter_ms(seed: u64, interval: std::time::Duration) -> u64 {
     mixed % span_ms
 }
 
+/// Shortest gap between two checks caused by opening the panel.
+///
+/// The scheduled check runs every 5 hours, so a release published just after one
+/// waited nearly the whole cycle before the Update button appeared - which is the
+/// complaint: the button should be there without restarting Nex. Opening the panel
+/// is the moment the button would be seen, so it is the moment worth asking at.
+///
+/// Thirty minutes bounds it at two extra requests an hour if someone opens the
+/// panel constantly, against the 60 an hour GitHub allows unauthenticated.
+pub const PANEL_OPEN_CHECK_MIN_GAP_MS: u64 = 30 * 60 * 1000;
+
+/// When the last check finished. Shared so opening the panel can tell whether one
+/// is due, rather than guessing from the schedule.
+static LAST_CHECK_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Is a check already running? Opening the panel twice in a second must not make
+/// two identical requests.
+static CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What the panel was last told, so the scheduled check and the open-time check
+/// cannot disagree or push the same answer twice.
+static LAST_PUSHED: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+pub fn note_check_finished(now: std::time::Instant) {
+    if let Ok(mut slot) = LAST_CHECK_AT.lock() {
+        *slot = Some(now);
+    }
+}
+
+pub fn last_check_at() -> Option<std::time::Instant> {
+    LAST_CHECK_AT.lock().ok().and_then(|slot| *slot)
+}
+
+/// Claim the right to run a check, or say one is already running.
+pub fn begin_check() -> bool {
+    CHECK_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+}
+
+pub fn end_check() {
+    CHECK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn last_pushed() -> Option<bool> {
+    match LAST_PUSHED.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+pub fn note_pushed(available: bool) {
+    LAST_PUSHED.store(
+        if available { 1 } else { 0 },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+/// The gap actually in force.
+///
+/// `NEX_PANEL_CHECK_SECS` shortens it, so the "checks when due" and "does not
+/// check twice" halves can both be watched in a minute instead of half an hour.
+pub fn panel_open_check_gap() -> std::time::Duration {
+    std::env::var("NEX_PANEL_CHECK_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_millis(PANEL_OPEN_CHECK_MIN_GAP_MS))
+}
+
+/// Should opening the panel cause a check?
+///
+/// Never checked yet counts as due: the startup check may still be in flight, and
+/// `begin_check` is what stops that from becoming a duplicate.
+pub fn panel_open_check_due(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    gap: std::time::Duration,
+) -> bool {
+    match last {
+        None => true,
+        Some(last) => now.duration_since(last) >= gap,
+    }
+}
+
 /// Should this result be pushed to the panel?
 ///
 /// The first answer of a session always is - it seeds the state. After that only a
@@ -437,9 +530,10 @@ pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
 mod tests {
     use super::{
         check_jitter_ms, compare_versions, newest_release, normalize_version, select_release,
-        should_push, ReleaseAsset, ReleaseTag, UpdateChannel, UpdateCheck,
-        UPDATE_CHECK_INTERVAL, UPDATE_CHECK_JITTER_DIVISOR,
+        panel_open_check_due, panel_open_check_gap, should_push, ReleaseAsset, ReleaseTag, UpdateChannel, UpdateCheck,
+        PANEL_OPEN_CHECK_MIN_GAP_MS, UPDATE_CHECK_INTERVAL, UPDATE_CHECK_JITTER_DIVISOR,
     };
+    use std::time::{Duration, Instant};
 
     fn release(tag: &str, prerelease: bool) -> ReleaseTag {
         ReleaseTag {
@@ -675,5 +769,22 @@ mod tests {
         // A release appearing, or one being withdrawn, is a change.
         assert!(should_push(Some(false), true));
         assert!(should_push(Some(true), false));
+    }
+
+    #[test]
+    fn opening_the_panel_asks_so_the_button_appears_without_a_restart() {
+        // The scheduled check is every 5 hours, so a release published just after
+        // one waited nearly the whole cycle before the Update button appeared.
+        // Opening the panel is when the button would be seen, so it is when to ask.
+        let now = Instant::now();
+        let gap = Duration::from_millis(PANEL_OPEN_CHECK_MIN_GAP_MS);
+        assert!(panel_open_check_due(None, now, gap), "never checked is due");
+        assert!(panel_open_check_due(Some(now), now + gap, gap));
+        assert!(!panel_open_check_due(Some(now), now + gap - Duration::from_millis(1), gap));
+        // Opening the panel twice in a minute is one check, not two. Two extra
+        // requests an hour against the 60 GitHub allows is the whole budget rule.
+        assert!(!panel_open_check_due(Some(now), now + Duration::from_secs(5), gap));
+        assert!(PANEL_OPEN_CHECK_MIN_GAP_MS >= 15 * 60 * 1000);
+        assert!(60 * 60 * 1000 / PANEL_OPEN_CHECK_MIN_GAP_MS <= 2);
     }
 }

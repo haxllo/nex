@@ -86,10 +86,15 @@ installed tree would leave you looking at a different build.
 ## Being told about a new release
 
 Nex asks GitHub for the newest release while it runs, not only when it starts:
-once at launch and then every five hours, so a session left open for days still
-learns about a release instead of waiting for the next restart. The tray's
-**Check for Updates** does the same thing on demand and works while an instance
-is already running.
+once at launch, then every five hours, and again when you open the panel if the
+last check is more than half an hour old. Opening the panel is when the Update
+button would be seen, so it is the moment worth asking at — a release published
+just after a scheduled check used to wait nearly the whole five hours before the
+button appeared. Opening the panel repeatedly does not check repeatedly: half an
+hour is the floor, two extra requests an hour against the sixty GitHub allows.
+
+The tray's **Check for Updates** does the same thing on demand and works while an
+instance is already running.
 
 Finding a release does not install it. The panel's **Update** button is the
 install, and it is the only thing that stops Nex and replaces it. Before this,

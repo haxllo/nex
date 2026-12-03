@@ -224,7 +224,6 @@ fn lens_range(panel_w: u32, panel_h: u32, scale: f32) -> f32 {
 /// whatever the mirror holds beyond the frame instead of the edge the bar hangs from.
 /// The clamp is the strip's own height in the same units, so the bend never reaches
 /// further than the surface it bends.
-#[allow(dead_code)] // the strip draw consumes it in step 4b
 fn bar_lens_range(strip_w: u32, strip_h: u32, scale: f32) -> f32 {
     let band = lens_range(strip_w, strip_h, scale);
     band.min(strip_h as f32 / scale.max(0.01)).max(1.0)
@@ -236,7 +235,6 @@ fn bar_lens_range(strip_w: u32, strip_h: u32, scale: f32) -> f32 {
 /// show the desktop through the pane at the very place the reserve exists to cover.
 /// Only the bottom rounds, and never more than half the strip or the silhouette
 /// disappears into the band.
-#[allow(dead_code)] // the strip draw consumes it in step 4b
 fn bar_corner_radius(strip_h: u32) -> f32 {
     CORNER_RADIUS.min(strip_h as f32 / 2.0)
 }
@@ -5050,7 +5048,7 @@ fn main_rect(main_sys: isize) -> Option<(i32, i32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_panel_box, desktop_recent, display_frame_cap_ms, frame_stats, glass_region_size,
+        bar_corner_radius, bar_lens_range, clamp_panel_box, desktop_recent, display_frame_cap_ms, frame_stats, glass_region_size,
         ink_ramp, palette_scores, pass_plan, refresh_wait_ms, swell_bend,
         swell_pass_due, swell_wants_mirror, GeometryCache, Material, PanelMaterial, Pass, ShowCycle,
         capture_retry_backoff_ms, contrast_ratio, fallback_due, recovery_complete,
@@ -5073,6 +5071,30 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn the_strip_lens_never_reaches_past_its_own_height() {
+        // A 1920x30 strip: `lens_range` sizes the bezel off min(w, h), so without
+        // the clamp the bend samples past the top of the desktop instead of the
+        // edge the bar hangs from.
+        let range = bar_lens_range(1920, 30, 1.0);
+        assert!(range <= 30.0, "strip lens reaches {range}px past a 30px band");
+        assert!(range >= 1.0, "a zero band bends nothing");
+        // Fractional scaling must not let it grow past the strip either.
+        let scaled = bar_lens_range(1920, 30, 1.5);
+        assert!(scaled <= 30.0 / 1.5 + 0.01, "scale changed the clamp: {scaled}");
+    }
+
+    #[test]
+    fn the_strip_rounds_only_its_bottom_edge() {
+        // The top is the screen edge: rounding it would show the desktop through
+        // the pane where the reserve exists to cover it. Only the bottom rounds,
+        // and never more than half the strip.
+        let r = bar_corner_radius(30);
+        assert!(r <= 15.0, "radius {r} eats a 30px strip");
+        assert!(r <= super::CORNER_RADIUS, "the strip rounds more than the panel");
+        assert!(bar_corner_radius(4) > 0.0, "a thin strip must not go unrounded");
+    }
+
     fn optics_keep_center_neutral_and_bend_the_rim_at_the_edge() {
         // Wide enough that the band ends before the middle (the map is built
         // for the real 760x520 panel, not for this size).

@@ -208,7 +208,6 @@ pub(crate) fn run_windows_runtime(
     std::thread::Builder::new()
         .name("nex-update-watch".into())
         .spawn(move || {
-            let mut previous: Option<bool> = None;
             loop {
                 // A failed check is not "up to date". At startup that is worth
                 // reporting (the state has to be seeded); afterwards it is not,
@@ -216,29 +215,29 @@ pub(crate) fn run_windows_runtime(
                 // over one unreachable minute.
                 match crate::updater::check_update_available(crate::updater::UpdateChannel::Stable) {
                     crate::updater::UpdateCheck::Available { version } => {
-                        if crate::updater::should_push(previous, true) {
+                        if crate::updater::should_push(crate::updater::last_pushed(), true) {
                             let _ = event_tx_for_update
                                 .send(OverlayEvent::UpdateAvailable { available: true, latest: Some(version.clone()) });
+                            crate::updater::note_pushed(true);
                             crate::runtime::log_info(&format!("[nex] update available: v{version}"));
                         }
-                        previous = Some(true);
                     }
                     crate::updater::UpdateCheck::UpToDate { latest } => {
-                        if crate::updater::should_push(previous, false) {
+                        if crate::updater::should_push(crate::updater::last_pushed(), false) {
                             let _ = event_tx_for_update
                                 .send(OverlayEvent::UpdateAvailable { available: false, latest: Some(latest.clone()) });
+                            crate::updater::note_pushed(false);
                             crate::runtime::log_info(&format!("[nex] up to date (v{latest})"));
                         }
-                        previous = Some(false);
                     }
                     crate::updater::UpdateCheck::Failed { reason } => {
-                        if previous.is_none() {
+                        if crate::updater::last_pushed().is_none() {
                             // Nothing has been reported yet, so say the truth
                             // rather than letting a broken updater look current.
                             crate::runtime::log_warn(&format!("[nex] update check failed: {reason}"));
                             let _ = event_tx_for_update
                                 .send(OverlayEvent::UpdateAvailable { available: false, latest: None });
-                            previous = Some(false);
+                            crate::updater::note_pushed(false);
                         } else {
                             crate::runtime::log_warn(&format!(
                                 "[nex] update check failed, keeping the last answer: {reason}"
@@ -246,6 +245,7 @@ pub(crate) fn run_windows_runtime(
                         }
                     }
                 }
+                crate::updater::note_check_finished(Instant::now());
                 let interval = crate::updater::check_interval();
                 let jitter = crate::updater::check_jitter_ms(std::process::id() as u64, interval);
                 std::thread::sleep(interval + Duration::from_millis(jitter));
@@ -2187,6 +2187,61 @@ impl RuntimeWorker {
                 crate::overlay::hotkey::finish_bare_win_press();
             }
             OverlayEvent::ExternalShow => {
+                // The scheduled check runs every 5 hours, so a release published
+                // just after one waited nearly the whole cycle before the Update
+                // button appeared - which is the complaint: the button should be
+                // there without restarting Nex. Opening the panel is the moment it
+                // would be seen, so it is the moment worth asking at. Throttled,
+                // and skipped when a check is already running.
+                if crate::updater::panel_open_check_due(
+                    crate::updater::last_check_at(),
+                    Instant::now(),
+                    crate::updater::panel_open_check_gap(),
+                ) && crate::updater::begin_check()
+                {
+                    let event_tx_o = self.event_tx.clone();
+                    std::thread::Builder::new()
+                        .name("nex-update-check-on-show".into())
+                        .spawn(move || {
+                            let result = crate::updater::check_update_available(
+                                crate::updater::UpdateChannel::Stable,
+                            );
+                            crate::updater::end_check();
+                            crate::updater::note_check_finished(Instant::now());
+                            let answer = match result {
+                                crate::updater::UpdateCheck::Available { version } => {
+                                    crate::runtime::log_info(&format!(
+                                        "[nex] update available on open: v{version}"
+                                    ));
+                                    Some((true, Some(version)))
+                                }
+                                crate::updater::UpdateCheck::UpToDate { latest } => {
+                                    Some((false, Some(latest)))
+                                }
+                                // The scheduled check owns failure reporting; one
+                                // unreachable minute here must not clear the pill.
+                                crate::updater::UpdateCheck::Failed { reason } => {
+                                    crate::runtime::log_warn(&format!(
+                                        "[nex] update check on open failed: {reason}"
+                                    ));
+                                    None
+                                }
+                            };
+                            if let Some((available, latest)) = answer {
+                                if crate::updater::should_push(
+                                    crate::updater::last_pushed(),
+                                    available,
+                                ) {
+                                    crate::updater::note_pushed(available);
+                                    let _ = event_tx_o.send(OverlayEvent::UpdateAvailable {
+                                        available,
+                                        latest,
+                                    });
+                                }
+                            }
+                        })
+                        .ok();
+                }
                 spawn_recent_documents_refresh(&self.service);
                 reconcile_suppressed_uninstall_titles(&mut self.suppressed_uninstall_titles);
                 // Same order as the hotkey show: reveal from memory, then load.

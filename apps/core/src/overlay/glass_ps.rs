@@ -157,6 +157,42 @@ impl Look {
 /// small to carry it.
 pub const ACRYLIC_BLUR: f32 = 18.0;
 
+impl Look {
+    /// A solid surface: the strip's own colour, no backdrop at all.
+    ///
+    /// The opaque panel modes (black, white) must paint flat. The bar used to
+    /// paint those from its page and park the pane, but the page's WebView2 child
+    /// HWND is hidden by the browser itself whenever it syncs, so a strip that
+    /// relied on the page being visible came back a transparent hole. The pane is
+    /// the one painter that always works, so opaque modes are a material here:
+    /// every optic term is zero (`depth` kills the bend and its rim), the frost is
+    /// zero, and the tint is opaque, so the fragment comes out exactly `tint` at
+    /// full alpha - a flat fill with the same silhouette and the same present path
+    /// as the glass.
+    pub fn solid(tint: [f32; 4]) -> Look {
+        Look {
+            depth: 0.0,
+            bezel: 0.421,
+            max_bezel: 44.0,
+            zoom: 1.0,
+            dispersion: 0.0,
+            blur: 0.0,
+            saturate: 1.0,
+            lum: 1.0,
+            contrast: 1.0,
+            rim: 0.0,
+            rim_width: 0.0,
+            shade: 0.0,
+            light: -135.0,
+            rim_frost: 0.0,
+            tint,
+            // A solid strip casts nothing: the band below it is the app's own
+            // title bar, and a shadow there was the CIQ-327 complaint.
+            shadow: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
 /// The constant buffer, field for field with `cbuffer CB` in the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

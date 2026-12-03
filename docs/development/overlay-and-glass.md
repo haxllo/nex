@@ -341,17 +341,20 @@ So: one capture feeds two presentations. The split is:
 | Piece | Owns | Count | State |
 |---|---|---|---|
 | `Capture` | DXGI duplication + the full-frame desktop mirror | one per monitor | exists, unchanged |
-| `Gpu` | `ID3D11Device`, `ID3D11DeviceContext`, adapter LUID | one per process | not yet extracted - `Engine::build` still creates these |
-| `Engine` | D2D context, effect graph, geometry, one `Presenter` | one per surface | exists; still creates its own device |
+| `Gpu` | `ID3D11Device`, `ID3D11DeviceContext`, adapter LUID | one per process | extracted: `Gpu::acquire`, held at worker scope |
+| `Engine` | D2D context, effect graph, geometry, one `Presenter` | one per surface | built over `&Gpu`; panel and bar each own one |
 | `Presenter` | swapchain + DirectComposition tree for one HWND | one per surface | extracted (#487) |
 
-What remains, in order:
+What shipped, in order:
 
-1. **Extract `Gpu` from `Engine::build`** (`refraction.rs`, the `D3D11CreateDevice` block around line 1540). Both engines must share one device, or the captured mirror texture cannot be read by the second one without shared-handle plumbing that costs more than it saves.
-2. **Create the bar's glass window + second `Engine`** in `worker_main`. Same worker thread, same capture, second `Presenter` bound to the bar's glass HWND.
-3. **Sample the strip, not the pane.** The engine picks its crop from the glass window's on-screen position, so positioning the bar's glass window at the top strip is what makes the top of the desktop the source. Do not add a parallel "bar rect" path through the renderer until the position-driven one proves wrong.
-4. **Strip geometry.** A 30 px band at the screen edge has no bottom corners to round and no pane to bevel. `lens_range` / `BLUR_PAD` / `CORNER_RADIUS` are panel-shaped: the bar needs its own so the rim does not read as a squashed panel.
-5. **Page transparent in glass mode.** Same contract as the panel: `bar.css` drops `--bar-surface` when native glass is live, keeps the opaque token when it is not, so a device loss leaves a legible strip rather than a hole.
+1. **`Gpu` extracted from `Engine::build`** (`Gpu::acquire`). Both engines are built over one device, so the captured mirror texture is readable by the bar without shared-handle plumbing. `worker_main` acquires a fresh `Gpu` per rebuild, so a device reset still recovers.
+2. **The bar's glass window + second `Engine`** in `worker_main`. Same worker thread, same capture, second `Presenter` bound to the bar's glass HWND. The bar thread publishes its HWND through `refraction::set_bar_window`; the worker reads it per pass and logs `[nex][refract] bar window published hwnd=...`.
+3. **The strip, not the pane.** The engine picks its crop from the glass window's on-screen position, so the bar's glass window sits at the top strip and the top of the desktop is the source. There is no parallel "bar rect" path through the renderer.
+4. **Strip geometry.** The strip has its own `bar_lens_range`: a 30 px band at the screen edge has no bottom corners to round, and the panel-shaped `lens_range` would read as a squashed panel. The corner radius is per-engine (`Engine::corner_radius`): the panel keeps `CORNER_RADIUS`, the bar passes `0.0`, so the strip is **square** — the rounded silhouette was reading as a second artefact at the strip's own edge. Rounded can come back per-surface later; `bar_corner_radius` is kept for it.
+5. **The strip's window is clipped to the strip.** The glass window is grown by `SHADOW_MARGIN` on every side for the contact shadow, but on a full-width bar that band lies over the app's own title bar: the shader paints the shadow slab over it and the band hit-tests in front of it, so the app's controls below the bar cannot be clicked. `clip_bar_glass_region` trims the bar's glass window (via `SetWindowRgn`) to `SHADOW_MARGIN + strip_h` — exactly the strip's bottom edge — so the band is neither painted over nor hit-tested in front of the app, and a click there falls through. The worker also pumps its message queue (`pump_thread_messages`) at the top of each pass and while it blocks for the next frame: without that the strip's `WM_SETCURSOR`/`WM_NCHITTEST` go unanswered, which is the busy cursor and the "not responding" dialog. The panel's own margin still needs the same treatment — that is CIQ-327.
+6. **The pane paints every look, including opaque.** The strip used to paint its opaque modes from the page and park the glass pane under them. That cannot work: WebView2 hides its `WRY_WEBVIEW` child HWND on its own schedule, so the page applied `native=false` while the child sat hidden and the strip was a transparent hole showing the app behind it. `ShowWindow(SW_SHOWNA)` on that child does not survive the browser re-hiding it. So opaque is a material, not a page: `PanelMaterial::Opaque` with `glass_ps::Look::solid(fill)` — every optic term zero (depth 0 kills the bend and its rim), frost 0, tint at alpha 1, no contact shadow — so the fragment is a flat fill with the panel's own silhouette on the same present path as the glass. The pane therefore presents in all three modes and is never parked, and the page is only the fallback for a lost device (`native == false`).
+7. **One look per change, applied before the frame.** `set_bar_look(material, fill)` hands the strip's whole appearance over as one decision, read by the worker at the top of each pass; splitting it into material-then-colour let a theme change paint the previous surface for a frame or two — the visible hop between themes. `bar_panel_material` is the single mapping from `panel_background` to material, used by the bar thread and by the page's `data-bar-material`, so the two cannot disagree about what "black" means.
+8. **Page transparent in glass mode.** `bar.css` drops `--bar-surface` under `html[data-bar-native="true"]` so the refracted strip shows through, and keeps the opaque token otherwise. The worker publishes `BAR_GLASS_LIVE` only after a strip present succeeds and clears it when the pane or device goes, so a lost device leaves a legible strip, not a hole. The bar thread polls it and pushes `native` with every state change.
 
 Invariants a later change must not break:
 
@@ -376,19 +379,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File /g/sample.ps1
 - Refracted desktop means the strip's pixels move when a window behind the bar moves. That is the pass condition, and it is measured, not eyeballed.
 - Ask the user for a phone photo only to judge whether it *looks* right; a photo is the only capture of the material itself.
 
-State when this was written: reserve ships, the page paints the palette, `bar_enabled`
-stays false. `#487` holds the `Presenter` split and is unmerged. Steps 1-2 are done in
-the working tree and **not pushed**:
-
-- `Gpu::acquire` owns the device, `Engine::build` takes `&Gpu`, and `worker_main`
-  acquires a fresh `Gpu` per rebuild so a device reset still recovers.
-- The bar thread publishes its HWND through `refraction::set_bar_window`; the worker
-  reads it per pass and logs `[nex][refract] bar window published hwnd=...`. **That
-  log line is the check for this step** - it means the handle reaches the thread that
-  owns every D3D object.
-
-Measured after step 2: strip still flat `#202020`, which is correct - no pane exists
-yet. Steps 3-5 are what change a pixel.
+State now: steps 1-5 ship on this branch; the reserve, the strip pane and the
+palette all exist. The strip is still flat `#202020` in a last-measured session,
+which is correct only if the pane is not presenting - so the pass condition is a
+pixel sample of the strip with a window moving behind it, not a screenshot. The
+`native` flag is what tells the page to drop its surface; a page that stays opaque
+over a presenting pane is exactly the "flat `#202020`" symptom above.
 
 ## The warm release
 

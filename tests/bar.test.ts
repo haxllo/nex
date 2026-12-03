@@ -10,6 +10,7 @@ const { state, apply, receive, heightPx } = (globalThis as typeof globalThis & {
       foreground: string | null;
       border: string | null;
       height: number;
+      native: boolean;
     } | null;
     apply: (root: FakeRoot, next: unknown) => boolean;
     receive: (root: FakeRoot, message: unknown) => boolean;
@@ -81,6 +82,28 @@ describe("bar page state", () => {
 
     expect(root.dataset.theme).toBe("light");
     expect(root.vars.get("--bar-surface")).toBe("#121212");
+  });
+
+  it("drops the surface only when a refracted pane is live", () => {
+    // The page's whole part in the material: the host says whether the glass
+    // worker's pane is behind the strip, and the page obeys. True drops the
+    // painted surface so refracted pixels show through; false paints the opaque
+    // token, which is the fallback for the frame before the pane lands and for a
+    // device that went away after it did.
+    const live = fakeRoot();
+    receive(live, barState({ theme: "dark", material: "glass", native: true }));
+    expect(live.dataset.barNative).toBe("true");
+
+    const fallback = fakeRoot();
+    receive(fallback, barState({ theme: "dark", material: "glass", native: false }));
+    expect(fallback.dataset.barNative).toBe("false");
+
+    // A message with no `native` field is the fallback too, not a stale true: an
+    // older host or a lost pane must not leave the strip transparent over nothing.
+    expect(state(barState({}))!.native).toBe(false);
+    const absent = fakeRoot();
+    receive(absent, barState({}));
+    expect(absent.dataset.barNative).toBe("false");
   });
 
   it("sets the height in device-independent pixels", () => {

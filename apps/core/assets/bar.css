@@ -52,6 +52,16 @@ html[data-bar-material="glass"] #bar {
   box-shadow: inset 0 1px 0 var(--panel-highlight);
 }
 
+/* A live refracted layer sits below the page: drop the painted surface so its
+   pixels show through, exactly as the panel drops `#panel`'s background under
+   `html.glass-native`. The token stays as the fallback for the frame before the
+   pane lands and for a lost device afterwards - a device reset must leave a
+   legible strip, not a hole. This is the page's whole part in the material: the
+   host decides `native` from the worker, and the page only obeys. */
+html[data-bar-native="true"] #bar {
+  background: transparent;
+}
+
 /* Painted and inert: nothing to see and nothing to click until phase 3 puts
    contents in, and a strip that swallows a click it does not use is worse than
    one that does not. `:empty` ignores comments, so the shell above still counts

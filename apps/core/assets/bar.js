@@ -15,7 +15,14 @@
  *       "surface": "#121212",
  *       "foreground": "#c8c8c8",
  *       "border": "rgba(255, 255, 255, 0.08)",
- *       "height": 30 } }
+ *       "height": 30,
+ *       "native": true } }
+ *
+ * `native` is whether the glass worker's pane is behind the strip right now. True
+ * means drop `--bar-surface` so the refracted pixels show through; false means
+ * paint it, which is the legible fallback before the pane lands and after a lost
+ * device. The page does not decide this: a device that went away is not something
+ * JavaScript can see, so the host tells it.
  *
  * `height` is in device-independent pixels: bar_height_px(dpi) / dpi, so CSS
  * works in DIPs and a 125% monitor gets a 30px strip, not a 37.5px one.
@@ -71,6 +78,7 @@
       foreground: colour(raw.foreground),
       border: colour(raw.border),
       height: heightPx(raw.height),
+      native: raw.native === true,
     };
   }
 
@@ -79,6 +87,10 @@
     if (!root || !next) return false;
     if (next.theme) root.dataset.theme = next.theme;
     if (next.material) root.dataset.barMaterial = next.material;
+    // Always written, never left stale: a message that omits `native` means the
+    // pane is not presenting, and the strip has to go back to its opaque token
+    // rather than keep a transparent surface over nothing.
+    root.dataset.barNative = next.native ? "true" : "false";
     for (const key of Object.keys(COLOUR_VARS)) {
       if (next[key]) root.style.setProperty(COLOUR_VARS[key], next[key]);
     }
@@ -93,6 +105,19 @@
     return apply(root, next);
   }
 
+  /** Tell the host what the page applied, so a flat strip can be traced. */
+  function report(root) {
+    if (typeof window === "undefined") return;
+    if (!window.chrome || !window.chrome.webview) return;
+    try {
+      window.chrome.webview.postMessage({
+        t: "barApplied",
+        native: root.dataset.barNative,
+        material: root.dataset.barMaterial,
+      });
+    } catch (_) {}
+  }
+
   const api = { state, apply, receive, heightPx };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
@@ -104,12 +129,15 @@
     apply(document.documentElement, state(window.__NEX_BAR_STATE__
       ? { t: "barState", v: window.__NEX_BAR_STATE__ }
       : null));
+    report(document.documentElement);
   }
 
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (event) => {
       try {
-        receive(document.documentElement, event.data);
+        if (receive(document.documentElement, event.data)) {
+          report(document.documentElement);
+        }
       } catch (_) {}
     });
   }

@@ -4,6 +4,65 @@ use std::path::{Path, PathBuf};
 const RELEASES_API: &str = "https://api.github.com/repos/haxllo/nex/releases?per_page=40";
 const RELEASES_USER_AGENT: &str = "Nex-Updater";
 
+/// How often a running Nex asks GitHub whether a release exists.
+///
+/// The check used to happen once, at startup, so a session that lives for days -
+/// which is how a background hotkey app is actually used - never learned about a
+/// release until the process was restarted. Every comparable app rechecks while it
+/// runs: Chrome and Brave settle on 5 hours, Firefox on 7. Five is the low end of
+/// that and costs about 5 requests a day, against GitHub's 60 per hour per address
+/// for an unauthenticated client. Checking on every panel open was the other
+/// option and is not affordable: twenty opens in an hour is twenty requests.
+pub const UPDATE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60 * 60);
+
+/// Longest random delay added to a scheduled check: a third of a percent is too
+/// tight to spread instances, so the spread is a fixed fraction of the interval.
+///
+/// It used to be a flat ten minutes against a 5 hour cycle, which is the right
+/// size for production and wrong everywhere else: a shortened interval for a
+/// diagnostic run did not shorten the jitter with it, so `NEX_UPDATE_CHECK_SECS=8`
+/// slept 8 s plus up to ten minutes and the repeat could not be observed at all.
+/// A fraction of the interval keeps the production spread (about 9 minutes at 5
+/// hours) and scales with whatever the interval actually is.
+const UPDATE_CHECK_JITTER_DIVISOR: u64 = 33;
+
+/// Resolved interval between checks.
+///
+/// `NEX_UPDATE_CHECK_SECS` shortens it, so the repeat and the "only on change"
+/// rule can be watched in a minute instead of five hours. Five hours of waiting is
+/// not something a person verifying this will do twice.
+pub fn check_interval() -> std::time::Duration {
+    std::env::var("NEX_UPDATE_CHECK_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(UPDATE_CHECK_INTERVAL)
+}
+
+/// Spread for the next check, derived from the process so instances on the same
+/// machine do not share a phase.
+pub fn check_jitter_ms(seed: u64, interval: std::time::Duration) -> u64 {
+    let span_ms = interval.as_millis() as u64 / UPDATE_CHECK_JITTER_DIVISOR;
+    if span_ms == 0 {
+        return 0;
+    }
+    // A cheap mix: the exact distribution does not matter, only that it is stable
+    // per process and not the same for every one.
+    let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+    mixed % span_ms
+}
+
+/// Should this result be pushed to the panel?
+///
+/// The first answer of a session always is - it seeds the state. After that only a
+/// change is: a 5 hour cycle that repeats "still up to date" twenty times a day is
+/// state churn for the page and one log line each time, and the user learns
+/// nothing from it.
+pub fn should_push(previous: Option<bool>, current: bool) -> bool {
+    previous != Some(current)
+}
+
 /// What an update check can answer.
 ///
 /// A failed check is its own answer. The previous shape returned
@@ -377,8 +436,9 @@ pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::{
-        compare_versions, newest_release, normalize_version, select_release, ReleaseAsset,
-        ReleaseTag, UpdateChannel, UpdateCheck,
+        check_jitter_ms, compare_versions, newest_release, normalize_version, select_release,
+        should_push, ReleaseAsset, ReleaseTag, UpdateChannel, UpdateCheck,
+        UPDATE_CHECK_INTERVAL, UPDATE_CHECK_JITTER_DIVISOR,
     };
 
     fn release(tag: &str, prerelease: bool) -> ReleaseTag {
@@ -554,5 +614,66 @@ mod tests {
         assert!(!crate::updater_apply::RUNTIME_IMAGES
             .iter()
             .any(|image| image.eq_ignore_ascii_case(name)));
+    }
+
+    #[test]
+    fn a_check_runs_on_a_schedule_that_fits_the_api_budget() {
+        // Unauthenticated GitHub allows 60 requests an hour per address, shared
+        // with everything else on it. Chrome, Brave and Firefox settle on 5 to 7
+        // hours; a session that lasts days needs the check to repeat at all, and
+        // one every 5 hours is 5 requests a day.
+        let per_day = (24 * 60 * 60) / UPDATE_CHECK_INTERVAL.as_secs();
+        assert_eq!(per_day, 4, "a 5 hour cycle should be about 4-5 checks a day, got {per_day}");
+        assert!(UPDATE_CHECK_INTERVAL.as_secs() >= 60 * 60, "never more than hourly");
+        // The budget is per hour, so the hourly requirement is that one instance
+        // cannot come close to it on its own.
+        assert!(60 / UPDATE_CHECK_INTERVAL.as_secs().max(1) <= 1);
+    }
+
+    #[test]
+    fn checks_are_spread_so_instances_do_not_synchronise() {
+        // Several Nexes behind one address checking in lockstep would spend the
+        // hourly budget in bursts and get refused for everyone.
+        let offsets: Vec<u64> = (0..64)
+            .map(|seed| check_jitter_ms(seed, UPDATE_CHECK_INTERVAL))
+            .collect();
+        let span_ms = UPDATE_CHECK_INTERVAL.as_millis() as u64 / UPDATE_CHECK_JITTER_DIVISOR;
+        assert!(offsets.iter().all(|offset| *offset < span_ms));
+        let distinct = {
+            let mut sorted = offsets.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            sorted.len()
+        };
+        assert!(distinct > 50, "jitter should spread seeds, got {distinct} distinct of 64");
+        // Stable per seed: two instances on one machine must not drift into the
+        // same phase by accident, but one instance must not jitter per call.
+        assert_eq!(
+            check_jitter_ms(7, UPDATE_CHECK_INTERVAL),
+            check_jitter_ms(7, UPDATE_CHECK_INTERVAL)
+        );
+        // The spread scales with the interval. It used to be a flat ten minutes,
+        // which swallowed a shortened interval whole and made the repeat
+        // unobservable; production still gets the same ~9 minutes at 5 hours.
+        let short = std::time::Duration::from_secs(8);
+        assert!(
+            (0..64).all(|seed| check_jitter_ms(seed, short) < 1_000),
+            "a short interval must not sleep out a long jitter"
+        );
+        assert!(span_ms >= 8 * 60 * 1000, "5 hours should spread by about 9 minutes");
+    }
+
+    #[test]
+    fn the_panel_is_told_once_per_change_not_once_per_check() {
+        // The first answer of a session seeds the state, so it always goes out.
+        assert!(should_push(None, true));
+        assert!(should_push(None, false));
+        // Then only changes do. A 5 hour cycle repeating "still up to date" all
+        // day is state churn for the page and one log line each time.
+        assert!(!should_push(Some(false), false));
+        assert!(!should_push(Some(true), true));
+        // A release appearing, or one being withdrawn, is a change.
+        assert!(should_push(Some(false), true));
+        assert!(should_push(Some(true), false));
     }
 }

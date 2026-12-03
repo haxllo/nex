@@ -83,6 +83,24 @@ The command line is not needed for daily use. Every flag belongs to
 when the copy you are running is older than the installed one — updating the
 installed tree would leave you looking at a different build.
 
+## Being told about a new release
+
+Nex asks GitHub for the newest release while it runs, not only when it starts:
+once at launch and then every five hours, so a session left open for days still
+learns about a release instead of waiting for the next restart. The tray's
+**Check for Updates** does the same thing on demand and works while an instance
+is already running.
+
+Finding a release does not install it. The panel's **Update** button is the
+install, and it is the only thing that stops Nex and replaces it. Before this,
+both the tray item and the button installed the moment they found a release,
+which made the check unsafe to repeat on a timer.
+
+A check that fails leaves the last answer alone, so one unreachable minute does
+not remove the notice. The first answer of a session is always reported; after
+that only a change is, which is why a long session does not repeat "still up to
+date" all day.
+
 Running `NexUIProcess.exe` with no arguments when an instance is already running
 does not start a second copy. The existing instance is brought forward.
 

@@ -440,18 +440,13 @@ pub(crate) fn run_windows_runtime(
     // the window's lifetime is easier to be sure of than a thread started later
     // from somewhere else, and it idles on the channel until it is wanted.
     //
-    // It also gets the event-loop proxy slot: the bar thread owns the window and
-    // this thread builds the page inside it, so the bar has to be able to hand the
-    // HWND over. The slot may still be empty here - the event loop is created a
-    // few lines below - which is why `publish_window` retries.
-    let bar = crate::overlay::bar::spawn(
-        crate::overlay::bar::BarConfig {
-            enabled: runtime_config.bar_enabled,
-            background: runtime_config.panel_background,
-            theme: crate::overlay::platform::detect_system_theme(),
-        },
-        overlay.proxy_slot(),
-    );
+    // The bar builds its own page, on its own thread, under the process-wide
+    // environment lock: creating it here blocked the UI for 7.7 s on the first bar.
+    let bar = crate::overlay::bar::spawn(crate::overlay::bar::BarConfig {
+        enabled: runtime_config.bar_enabled,
+        background: runtime_config.panel_background,
+        theme: crate::overlay::platform::detect_system_theme(),
+    });
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),

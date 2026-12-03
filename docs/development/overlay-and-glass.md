@@ -46,11 +46,17 @@ a hidden window and an unpainted one both come back as wallpaper.
 
 The bar is served by the same `nexasset://` environment as the panel - a path
 filter on the page name, not a second registration - because environment creation
-is not concurrency-safe across threads sharing a user-data folder. The window
-belongs to the bar thread; the page is built on the host thread, into that HWND,
-joined by a `UiCommand` carrying the handle. The publish is retried: a bar enabled
-at launch creates its window before the host's event loop exists, and a handle
-nobody took is the transparent strip again. Its palette
+is not concurrency-safe across threads sharing a user-data folder. The page is
+built on the bar thread, where its window is, and `overlay::lock_webview_build` is
+what makes that safe: the hazard is *concurrent* creation over one folder, not
+creation from another thread, so every creation in the process takes the lock and
+they run one at a time.
+
+It was built on the host thread first, because the panel's environment is built
+there. On hardware that blocked the UI for 7.7 s on the first bar
+(`ui_cmd_slow cmd=BarWindow ms=7753`) - the whole reveal path frozen behind a
+second environment. Keeping the handle-publish-and-retry shape was not enough; the
+cost had to leave the thread that pumps the hotkey. Its palette
 arrives as CSS custom properties (`--bar-surface`, `--bar-foreground`,
 `--bar-border`, `--bar-height`) from the same config the panel reads, and it
 scores contrast over its own top strip rather than the panel's rect: a bright

@@ -36,10 +36,10 @@
 //! the calls below are written from the Win32 API and this crate's own shape.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
-use super::host::UiCommand;
-use tao::event_loop::EventLoopProxy;
+use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
+
+use super::host::{DISABLE_NATIVE_CONTEXT_MENU, WEBVIEW_BROWSER_ARGS};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
@@ -262,53 +262,62 @@ fn screen_owner() -> ScreenOwner {
     }
 }
 
-/// Where the host thread is reachable from this one.
+/// The strip's palette as the page reads it - the `v` of a `barState` message.
 ///
-/// The bar thread creates the window and owns its edge; the host thread builds the
-/// page inside it, because WebView2 environment creation is not concurrency-safe
-/// across threads sharing a user-data folder. The slot is the join between the two
-/// - it is filled by the host when its event loop starts, which can be after this
-/// thread has already created a window (the bar is spawned first).
-pub type BarProxySlot = Arc<Mutex<Option<EventLoopProxy<UiCommand>>>>;
+/// The page does not decide any of this: the material, the surface from
+/// [`bar_colour`], and a foreground and border chosen against the surface. Keeping
+/// it here means the bar and the panel cannot disagree about what "black" or
+/// "light" means, and the contrast rule has one implementation, tested in this
+/// module, rather than a second one in JavaScript that drifts from it.
+fn bar_state_value(config: &BarConfig) -> serde_json::Value {
+    let theme = bar_theme(config);
+    serde_json::json!({
+        "theme": theme.theme,
+        "material": theme.material,
+        "surface": theme.surface,
+        "foreground": theme.foreground,
+        "border": theme.border,
+        "height": theme.height,
+    })
+}
+
+/// The same state as a message for `PostWebMessageAsJson`.
+fn bar_state_json(config: &BarConfig) -> String {
+    serde_json::json!({
+        "t": "barState",
+        "v": bar_state_value(config),
+    })
+    .to_string()
+}
+
+/// Send one message to the page, fire-and-forget.
+fn post_json(webview: &WebView, json: impl std::fmt::Display) {
+    let json = json.to_string();
+    let wv2 = webview.webview();
+    let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = wv2.PostWebMessageAsJson(windows_core::PCWSTR::from_raw(wide.as_ptr()));
+    }
+}
 
 /// Spawn the bar and return the channel that changes it.
 ///
 /// Started even when the setting is off at launch, and idle until it is turned on:
 /// one owner of the window's lifetime is easier to be sure of than a thread that is
 /// started later from somewhere else.
-pub fn spawn(config: BarConfig, proxy_slot: BarProxySlot) -> Sender<BarConfig> {
+pub fn spawn(config: BarConfig) -> Sender<BarConfig> {
     let (tx, rx) = channel::<BarConfig>();
     let _ = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx, proxy_slot));
+        .spawn(move || run(config, rx));
     tx
 }
 
-/// Hand the window to the host thread, which builds the page inside it.
-///
-/// Retried until it lands: the host's event loop may not exist yet when a bar
-/// enabled at launch creates its window, and a HWND nobody builds a page into is
-/// exactly the transparent strip this phase deletes.
-///
-/// Returns whether the host took it. `false` means the event loop does not exist
-/// yet - the bar is spawned before it - and the caller retries next tick.
-fn publish_window(slot: &BarProxySlot, hwnd: HWND) -> bool {
-    let Ok(slot) = slot.lock() else { return false };
-    let Some(proxy) = slot.as_ref() else { return false };
-    proxy
-        .send_event(UiCommand::BarWindow(hwnd.0 as isize))
-        .is_ok()
-}
-
-fn run(initial: BarConfig, rx: Receiver<BarConfig>, proxy_slot: BarProxySlot) {
+fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
     let mut owner = screen_owner();
     let mut shown = false;
-    // Whether the host thread has the HWND and is building the page. Retried every
-    // tick until it takes it: a bar enabled at launch creates its window before the
-    // host's event loop exists, and that race is the transparent strip.
-    let mut published = false;
 
     loop {
         pump_messages();
@@ -347,9 +356,6 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>, proxy_slot: BarProxySlot) {
         }
 
         if let Some(w) = window.as_mut() {
-            if !published {
-                published = publish_window(&proxy_slot, w.hwnd);
-            }
             if restyle {
                 w.restyle(config);
             }
@@ -402,13 +408,42 @@ struct BarWindow {
     hwnd: HWND,
     /// Whether the shell currently reserves the edge for us.
     registered: bool,
+    /// The page inside the reserved edge, built here on this thread.
+    ///
+    /// Not on the host thread: that is where the panel's environment is built, and
+    /// putting the bar's page beside it blocked the UI thread for 7.7 s on the first
+    /// bar (`ui_cmd_slow cmd=BarWindow ms=7753`). The hazard the host thread was
+    /// avoiding is *concurrent* creation over one user-data folder, not creation
+    /// from another thread, so `overlay::lock_webview_build` serialises every
+    /// creation in the process and the bar's page can be built where its window is.
+    page: Option<WebView>,
+}
+
+/// The bar's own HWND, wearing the handle trait `wry` asks for.
+///
+/// The window is created by this thread and lives for the life of the process:
+/// hiding is `ShowWindow(SW_HIDE)`, and nothing but the process ending destroys it
+/// - which takes the page with it.
+struct BarParent(isize);
+
+impl wry::raw_window_handle::HasWindowHandle for BarParent {
+    fn window_handle(
+        &self,
+    ) -> Result<wry::raw_window_handle::WindowHandle<'_>, wry::raw_window_handle::HandleError> {
+        use wry::raw_window_handle::{
+            HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle,
+        };
+        let Some(hwnd) = std::num::NonZeroIsize::new(self.0) else {
+            return Err(HandleError::Unavailable);
+        };
+        let handle = Win32WindowHandle::new(hwnd);
+        // SAFETY: see `BarParent` - the HWND outlives the page.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
 }
 
 impl BarWindow {
-    /// `_config` is taken now so the signature does not change when phase 2 builds
-    /// the bar's WebView2 here and hands it the theme; the window itself no longer
-    /// keeps a copy of anything in it.
-    fn create(_config: BarConfig) -> Result<Self, String> {
+    fn create(config: BarConfig) -> Result<Self, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -463,10 +498,49 @@ impl BarWindow {
         let mut window = Self {
             hwnd,
             registered: false,
+            page: None,
         };
         window.reserve()?;
         window.apply_position()?;
+        window.build_page(config)?;
         Ok(window)
+    }
+
+    /// Build the page inside the window, and seed it with the strip's palette.
+    ///
+    /// The palette is injected as an initialization script rather than waiting for
+    /// the first `PostWebMessageAsJson`, because the first paint is exactly the one
+    /// a pixel test reads: a strip that shows transparent and corrects itself one
+    /// message later is the gap, not the fix.
+    fn build_page(&mut self, config: BarConfig) -> Result<(), String> {
+        let init = format!(
+            "window.__NEX_BAR_STATE__ = {};",
+            bar_state_value(&config)
+        );
+        // Serialised across the process: the panel and the settings window create
+        // their environments on the host thread, and two creations over one
+        // user-data folder at once is `ERROR_INVALID_STATE`.
+        let _env = crate::overlay::lock_webview_build();
+        let page = WebViewBuilder::new()
+            .with_initialization_script(DISABLE_NATIVE_CONTEXT_MENU)
+            .with_initialization_script(init)
+            .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
+            .with_background_color((0, 0, 0, 0))
+            .with_url("nexasset://localhost/bar.html")
+            .with_custom_protocol("nexasset".into(), move |_id, request| {
+                crate::overlay::host::serve_asset(request, false)
+            })
+            .build(&BarParent(self.hwnd.0 as isize))
+            .map_err(|e| format!("CreateWebView(bar) failed: {e}"))?;
+        self.page = Some(page);
+        Ok(())
+    }
+
+    /// Push the strip's palette to the page.
+    fn push_state(&self, config: BarConfig) {
+        if let Some(page) = self.page.as_ref() {
+            post_json(page, bar_state_json(&config));
+        }
     }
 
     /// Register with the shell so the edge is reserved.
@@ -561,8 +635,11 @@ impl BarWindow {
     /// The window no longer holds a palette: `theme` and `background` reach the bar
     /// as CSS custom properties on its page, so nothing here needs repainting. The
     /// argument stays so the caller's shape does not change when the page arrives.
-    fn restyle(&mut self, _config: BarConfig) {
+    fn restyle(&mut self, config: BarConfig) {
         let _ = self.apply_position();
+        // The window no longer holds a palette: the page does, as CSS custom
+        // properties, so a theme flip is one message rather than a repaint.
+        self.push_state(config);
     }
 
     fn monitor_rect(&self) -> RECT {

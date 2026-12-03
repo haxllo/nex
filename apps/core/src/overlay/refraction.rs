@@ -1220,6 +1220,22 @@ impl<T: Clone> GeometryCache<T> {
 /// Worker-owned renderer: every D3D/D2D object. Built once at max
 /// panel size; panel-size changes rebuild content bitmaps only — the
 /// buffers (and HWND) never resize, so presents never invalidate.
+/// The bar's window, published by its thread once the reserve is live.
+///
+/// The bar thread creates the window after this worker has already started, and the
+/// strip's glass has to be created against it - so the handle arrives late and the
+/// worker reads it per pass rather than taking it at startup. Zero means "no bar",
+/// which is the steady state while `bar_enabled` is false.
+static BAR_SYS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Publish the bar's window so the glass worker can put a strip behind it.
+///
+/// Called from the host thread when the bar thread hands the handle over. The
+/// worker owns every D3D object; this is only the address it needs.
+pub(crate) fn set_bar_window(hwnd: isize) {
+    BAR_SYS.store(hwnd, Ordering::SeqCst);
+}
+
 /// The composition swapchain for one surface.
 ///
 /// A surface is a window: the panel's, and - in phase 4 - the bar's. What belongs
@@ -3614,6 +3630,12 @@ fn worker_main(
     // playing*. The swell asks this and the answer has to mean "the
     // desktop is producing frames", not "one happened to land just now".
     let mut last_desktop_frame: Option<Instant> = None;
+    // Last bar window this worker saw published. The handle arrives after the
+    // worker starts - the bar thread creates its window on its own schedule - so
+    // it is polled here rather than taken at startup. The pane itself is not built
+    // yet: this only proves the handle reaches the thread that owns every D3D
+    // object, which is the thing step 3 needs and the thing that cannot be faked.
+    let mut last_bar_sys: isize = 0;
     // Backdrop-driven material (surface appearance + page palette).
     // Seeded dark; the host sends the text theme on create and on each
     // show, and every captured frame re-decides from the backdrop.
@@ -4132,6 +4154,18 @@ fn worker_main(
                     std::thread::sleep(Duration::from_millis(delay));
                     continue;
                 }
+            }
+        }
+        // The bar's window, when it has one. Logged once on arrival: a strip that
+        // never reaches the worker is a lens nobody can build, and the log is how
+        // that is told apart from a lens that builds and does not paint.
+        let bar_sys = BAR_SYS.load(Ordering::SeqCst);
+        if bar_sys != last_bar_sys {
+            last_bar_sys = bar_sys;
+            if bar_sys != 0 {
+                crate::logging::info(&format!(
+                    "[nex][refract] bar window published hwnd={bar_sys:x} - strip pane is step 3"
+                ));
             }
         }
         let cap = match capture.as_mut() {

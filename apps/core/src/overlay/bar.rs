@@ -342,6 +342,12 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
                     // the tick that made the reveal unreachable. The strip held
                     // the edge and painted the desktop, which reads as paint in
                     // the wrong layer and is actually no show at all.
+                    //
+                    // Publish before showing: the glass worker puts the pane
+                    // behind this window, and it reads the slot per pass. A handle
+                    // nobody has is the flat strip again - the lens cannot be
+                    // built against a window that does not exist.
+                    crate::overlay::refraction::set_bar_window(w.hwnd.0 as isize);
                     window = Some(w);
                 }
                 Err(error) => {

@@ -377,11 +377,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File /g/sample.ps1
 - Ask the user for a phone photo only to judge whether it *looks* right; a photo is the only capture of the material itself.
 
 State when this was written: reserve ships, the page paints the palette, `bar_enabled`
-stays false. `#487` holds the `Presenter` split and is unmerged. Step 1 is done in the
-working tree and **not pushed**: `Gpu::acquire` owns the device, `Engine::build`
-takes `&Gpu`, and `worker_main` acquires a fresh `Gpu` per rebuild so a device reset
-still recovers. Nothing about the material is visible yet, by design - steps 2-5 are
-what change a pixel.
+stays false. `#487` holds the `Presenter` split and is unmerged. Steps 1-2 are done in
+the working tree and **not pushed**:
+
+- `Gpu::acquire` owns the device, `Engine::build` takes `&Gpu`, and `worker_main`
+  acquires a fresh `Gpu` per rebuild so a device reset still recovers.
+- The bar thread publishes its HWND through `refraction::set_bar_window`; the worker
+  reads it per pass and logs `[nex][refract] bar window published hwnd=...`. **That
+  log line is the check for this step** - it means the handle reaches the thread that
+  owns every D3D object.
+
+Measured after step 2: strip still flat `#202020`, which is correct - no pane exists
+yet. Steps 3-5 are what change a pixel.
 
 ## The warm release
 

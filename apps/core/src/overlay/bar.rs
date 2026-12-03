@@ -262,6 +262,22 @@ fn screen_owner() -> ScreenOwner {
     }
 }
 
+/// Whether the strip has native glass behind it right now.
+///
+/// The pane is built by the glass worker after this thread's window exists, so the
+/// live flag is read per poll rather than latched at creation. An opaque panel mode
+/// wins over the lens exactly as it does for the page's surface: a black bar beside
+/// a black panel is a choice, and a bar that went transparent under it would show
+/// the desktop through a surface the user asked to be solid.
+fn bar_native(config: &BarConfig, live: bool) -> bool {
+    live && !config.background.is_opaque()
+}
+
+/// The live reading of [`bar_native`].
+fn glass_native(config: &BarConfig) -> bool {
+    bar_native(config, crate::overlay::refraction::bar_glass_live())
+}
+
 /// The strip's palette as the page reads it - the `v` of a `barState` message.
 ///
 /// The page does not decide any of this: the material, the surface from
@@ -269,7 +285,11 @@ fn screen_owner() -> ScreenOwner {
 /// it here means the bar and the panel cannot disagree about what "black" or
 /// "light" means, and the contrast rule has one implementation, tested in this
 /// module, rather than a second one in JavaScript that drifts from it.
-fn bar_state_value(config: &BarConfig) -> serde_json::Value {
+///
+/// `native` is the one fact the page cannot derive: whether the worker's pane is
+/// behind it. True means drop `--bar-surface`; false means paint it, so a lost
+/// device leaves a legible strip rather than a hole.
+fn bar_state_value(config: &BarConfig, native: bool) -> serde_json::Value {
     let theme = bar_theme(config);
     serde_json::json!({
         "theme": theme.theme,
@@ -278,14 +298,15 @@ fn bar_state_value(config: &BarConfig) -> serde_json::Value {
         "foreground": theme.foreground,
         "border": theme.border,
         "height": theme.height,
+        "native": native,
     })
 }
 
 /// The same state as a message for `PostWebMessageAsJson`.
-fn bar_state_json(config: &BarConfig) -> String {
+fn bar_state_json(config: &BarConfig, native: bool) -> String {
     serde_json::json!({
         "t": "barState",
-        "v": bar_state_value(config),
+        "v": bar_state_value(config, native),
     })
     .to_string()
 }
@@ -318,6 +339,11 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
     let mut window: Option<BarWindow> = None;
     let mut owner = screen_owner();
     let mut shown = false;
+    // Last native reading pushed to the page. None forces the first push after the
+    // window appears, so a bar whose pane landed before the window did still drops
+    // its surface. The pane is built on the worker's schedule, not this thread's,
+    // so the flip is polled here rather than decided once at creation.
+    let mut last_native: Option<bool> = None;
 
     loop {
         pump_messages();
@@ -363,7 +389,9 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
 
         if let Some(w) = window.as_mut() {
             if restyle {
-                w.restyle(config);
+                let native = glass_native(&config);
+                w.restyle(config, native);
+                last_native = Some(native);
             }
             if wanted && !shown {
                 w.show();
@@ -380,6 +408,14 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
                 } else {
                     crate::logging::info("[nex][bar] hidden: turned off in settings");
                 }
+            }
+            // The worker tells us when its pane is behind the strip - or stops. A
+            // flip is one message: the page drops `--bar-surface` when there is
+            // glass, and paints the opaque token again when there is not.
+            let native = glass_native(&config);
+            if last_native != Some(native) {
+                last_native = Some(native);
+                w.push_state(config, native);
             }
         }
 
@@ -521,7 +557,7 @@ impl BarWindow {
     fn build_page(&mut self, config: BarConfig) -> Result<(), String> {
         let init = format!(
             "window.__NEX_BAR_STATE__ = {};",
-            bar_state_value(&config)
+            bar_state_value(&config, glass_native(&config))
         );
         // Serialised across the process: the panel and the settings window create
         // their environments on the host thread, and two creations over one
@@ -543,9 +579,9 @@ impl BarWindow {
     }
 
     /// Push the strip's palette to the page.
-    fn push_state(&self, config: BarConfig) {
+    fn push_state(&self, config: BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
-            post_json(page, bar_state_json(&config));
+            post_json(page, bar_state_json(&config, native));
         }
     }
 
@@ -641,11 +677,11 @@ impl BarWindow {
     /// The window no longer holds a palette: `theme` and `background` reach the bar
     /// as CSS custom properties on its page, so nothing here needs repainting. The
     /// argument stays so the caller's shape does not change when the page arrives.
-    fn restyle(&mut self, config: BarConfig) {
+    fn restyle(&mut self, config: BarConfig, native: bool) {
         let _ = self.apply_position();
         // The window no longer holds a palette: the page does, as CSS custom
         // properties, so a theme flip is one message rather than a repaint.
-        self.push_state(config);
+        self.push_state(config, native);
     }
 
     fn monitor_rect(&self) -> RECT {

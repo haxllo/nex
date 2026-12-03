@@ -1258,6 +1258,23 @@ pub(crate) fn set_bar_window(hwnd: isize) {
     BAR_SYS.store(hwnd, Ordering::SeqCst);
 }
 
+/// Whether the bar's strip pane is presenting right now.
+///
+/// The bar thread reads this per poll and pushes it to the page as `native`, so
+/// the page drops its painted surface exactly when there is glass behind it and
+/// keeps the opaque token when there is not. Set only after a present succeeds,
+/// and cleared when the pane is dropped or the device goes with it: a lost device
+/// has to leave a legible strip rather than a hole, so the page must be told.
+static BAR_GLASS_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a bar pane has presented a frame since the device was last (re)built.
+///
+/// One order: the bar thread polls it a second apart and a flip is a state push,
+/// so this only has to be as fresh as the next tick.
+pub(crate) fn bar_glass_live() -> bool {
+    BAR_GLASS_LIVE.load(Ordering::SeqCst)
+}
+
 /// The composition swapchain for one surface.
 ///
 /// A surface is a window: the panel's, and - in phase 4 - the bar's. What belongs
@@ -3933,8 +3950,10 @@ fn worker_main(
             expire_engine = false;
             engine = None;
             // The device is dropped with the last surface built over it, so the
-            // next pass acquires a live one for both.
+            // next pass acquires a live one for both. The strip has no pane until
+            // the next present, so the page is told to paint its fallback.
             bar_engine = None;
+            BAR_GLASS_LIVE.store(false, Ordering::SeqCst);
             gpu = None;
         }
         if engine.is_none() {
@@ -4239,6 +4258,7 @@ fn worker_main(
             if bar_sys == 0 {
                 bar_window = None;
                 bar_engine = None;
+                BAR_GLASS_LIVE.store(false, Ordering::SeqCst);
             } else if let Some(gpu) = gpu.as_ref() {
                 // The strip's surface: same construction as the panel's, one
                 // window wide as the monitor it hangs from and as tall as the
@@ -4413,6 +4433,9 @@ fn worker_main(
                             )?;
                         }
                         bar_eng.present(&bar_material, bend)?;
+                        // A frame is behind the pixels now: the page can drop its
+                        // surface and let the refracted strip show through.
+                        BAR_GLASS_LIVE.store(true, Ordering::SeqCst);
                         if bar_flipped || bar_palette_sent != Some(bar_material.light) {
                             bar_palette_sent = Some(bar_material.light);
                             crate::logging::info(&format!(

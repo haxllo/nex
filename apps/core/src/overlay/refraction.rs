@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
@@ -1220,6 +1220,127 @@ impl<T: Clone> GeometryCache<T> {
 /// Worker-owned renderer: every D3D/D2D object. Built once at max
 /// panel size; panel-size changes rebuild content bitmaps only — the
 /// buffers (and HWND) never resize, so presents never invalidate.
+/// The bar's window, published by its thread once the reserve is live.
+///
+/// The bar thread creates the window after this worker has already started, and the
+/// strip's glass has to be created against it - so the handle arrives late and the
+/// worker reads it per pass rather than taking it at startup. Zero means "no bar",
+/// which is the steady state while `bar_enabled` is false.
+static BAR_SYS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Publish the bar's window so the glass worker can put a strip behind it.
+///
+/// Called from the host thread when the bar thread hands the handle over. The
+/// worker owns every D3D object; this is only the address it needs.
+pub(crate) fn set_bar_window(hwnd: isize) {
+    BAR_SYS.store(hwnd, Ordering::SeqCst);
+}
+
+/// The composition swapchain for one surface.
+///
+/// A surface is a window: the panel's, and - in phase 4 - the bar's. What belongs
+/// here is everything that is per-window rather than per-desktop: the swapchain
+/// DirectComposition presents and the composition tree that ties it to the window.
+///
+/// The desktop capture does *not* live here. DXGI allows one duplicator per
+/// output - a second `DuplicateOutput` on the same monitor fails
+/// `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`, which is why the bar cannot simply be a
+/// second `GlassLayer`. A second surface is a second `Presenter` over one shared
+/// feed, never a second capture.
+struct Presenter {
+    swapchain: IDXGISwapChain1,
+    /// Composition tree: the backbuffer alpha carries the rounded silhouette.
+    /// DirectComposition composes in device pixels, so the visual keeps its
+    /// identity transform and the buffer maps 1:1.
+    ///
+    /// Held, not read: dropping the device/target/visual would tear the tree
+    /// down and blank the layer.
+    #[allow(dead_code)]
+    dcomp: IDCompositionDevice,
+    #[allow(dead_code)]
+    target: IDCompositionTarget,
+    #[allow(dead_code)]
+    visual: IDCompositionVisual,
+}
+
+impl Presenter {
+    fn create(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+        let factory: IDXGIFactory2 =
+            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+                .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        // Composition, not HWND presentation: the backbuffer alpha is the
+        // surface silhouette, so the rounded edge is antialiased by the
+        // compositor instead of quantised by a GDI window region.
+        let swapchain: IDXGISwapChain1 =
+            unsafe { factory.CreateSwapChainForComposition(device, &desc, None) }
+                .map_err(|e| format!("composition swapchain failed: {e:?}"))?;
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
+        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
+            .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
+        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
+            .map_err(|e| format!("composition target failed: {e:?}"))?;
+        let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
+            .map_err(|e| format!("composition visual failed: {e:?}"))?;
+        unsafe {
+            visual
+                .SetContent(&swapchain)
+                .map_err(|e| format!("composition content failed: {e:?}"))?;
+            target
+                .SetRoot(&visual)
+                .map_err(|e| format!("composition root failed: {e:?}"))?;
+            dcomp
+                .Commit()
+                .map_err(|e| format!("composition commit failed: {e:?}"))?;
+        }
+        Ok(Self {
+            swapchain,
+            dcomp,
+            target,
+            visual,
+        })
+    }
+
+    /// Present the backbuffer. `Present(0)` avoids the extra vblank wait that
+    /// throttled the glass to ~20 FPS while the desktop was also presenting.
+    fn present(&self) -> Result<(), String> {
+        unsafe {
+            self.swapchain
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+        }
+        .ok()
+        .map_err(|e| format!("Present failed: {e:?}"))?;
+        Ok(())
+    }
+
+    fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+        unsafe {
+            self.swapchain.ResizeBuffers(
+                0,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        }
+        .map_err(|e| format!("ResizeBuffers failed: {e:?}"))
+    }
+}
+
 struct Engine {
     scale: f64,
     /// Adapter the device was created on. Compared against the adapter that owns
@@ -1229,19 +1350,9 @@ struct Engine {
     adapter_luid: Option<i64>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swapchain: IDXGISwapChain1,
-    /// Composition tree: the backbuffer alpha carries the rounded panel
-    /// silhouette. DirectComposition composes in device pixels, so the
-    /// visual keeps its identity transform and the buffer maps 1:1.
-    ///
-    /// Held, not read: dropping the device/target/visual would tear the
-    /// tree down and blank the layer.
-    #[allow(dead_code)]
-    dcomp: IDCompositionDevice,
-    #[allow(dead_code)]
-    target: IDCompositionTarget,
-    #[allow(dead_code)]
-    visual: IDCompositionVisual,
+    /// Where the rendered frame goes. Per window; the capture below is per
+    /// desktop. See `Presenter` for why those are separate.
+    presenter: Presenter,
     d2d: ID2D1DeviceContext,
     /// Size-agnostic effect graph, built once. Resizes replace source,
     /// geometry and lighting bitmaps without rebuilding the graph.
@@ -1459,17 +1570,32 @@ fn forced_device_loss() -> Option<String> {
     None
 }
 
-impl Engine {
-    /// Build everything at max-panel buffers with the current panel
-    /// content size: device, swapchain (first working desc wins), D2D
-    /// graph, and effect resources.
-    fn build(hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+/// The one Direct3D device the overlay draws from.
+///
+/// DXGI allows one `DuplicateOutput` per output, so the bar and the panel have to
+/// read one capture. They have to share its *device* too: a texture created on one
+/// device is not readable by another without shared handles, and two devices over
+/// one monitor is exactly the cost the strip does not justify. So the device is
+/// acquired once and every surface's [`Engine`] is built over it.
+///
+/// Acquired again, not kept, across a capture rebuild: a removed device is the
+/// thing the rebuild exists to recover from, and holding a dead one would make the
+/// recovery a no-op.
+struct Gpu {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    adapter_luid: Option<i64>,
+    feature_level: D3D_FEATURE_LEVEL,
+}
+
+impl Gpu {
+    fn acquire(hwnd: HWND) -> Result<Gpu, String> {
         use windows::Win32::Graphics::Direct3D11::D3D11CreateDevice;
         let monitor = unsafe {
             windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
         };
-        // Remembered on the engine so a later capture failure can ask whether this
-        // device is still the one that owns the panel's monitor.
+        // Remembered so a later capture failure can ask whether this device is
+        // still the one that owns the monitor.
         let mut built_luid: Option<i64> = None;
         let (device, context, feature_level) = if let Some(adapter) = adapter_for_monitor(monitor) {
             built_luid = adapter_luid(&adapter);
@@ -1519,49 +1645,35 @@ impl Engine {
                 feature_level,
             )
         };
+        Ok(Gpu {
+            device,
+            context,
+            adapter_luid: built_luid,
+            feature_level,
+        })
+    }
+}
 
-        let factory: IDXGIFactory2 =
-            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-                .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: buf_w,
-            Height: buf_h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
-        };
-        // Composition, not HWND presentation: the backbuffer alpha is the
-        // panel silhouette, so the rounded edge is antialiased by the
-        // compositor instead of quantised by a GDI window region.
-        let swapchain: IDXGISwapChain1 =
-            unsafe { factory.CreateSwapChainForComposition(&device, &desc, None) }
-                .map_err(|e| format!("composition swapchain failed: {e:?}"))?;
-        let dxgi_device: IDXGIDevice = device
-            .cast()
-            .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
-        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
-        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
-            .map_err(|e| format!("composition target failed: {e:?}"))?;
-        let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
-            .map_err(|e| format!("composition visual failed: {e:?}"))?;
-        unsafe {
-            visual
-                .SetContent(&swapchain)
-                .map_err(|e| format!("composition content failed: {e:?}"))?;
-            target
-                .SetRoot(&visual)
-                .map_err(|e| format!("composition root failed: {e:?}"))?;
-            dcomp
-                .Commit()
-                .map_err(|e| format!("composition commit failed: {e:?}"))?;
-        }
+impl Engine {
+    /// Acquire a device and build the engine over it, for the probe tests.
+    #[cfg(test)]
+    fn build_for_test(hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+        let gpu = Gpu::acquire(hwnd)?;
+        Engine::build(&gpu, hwnd, buf_w, buf_h, panel_w, panel_h)
+    }
+
+    /// Build everything at max-panel buffers with the current panel
+    /// content size: device, swapchain (first working desc wins), D2D
+    /// graph, and effect resources.
+    fn build(gpu: &Gpu, hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+        // COM refs clone as the same object, so the engine can own its handles
+        // while every surface still draws from one device.
+        let device = gpu.device.clone();
+        let context = gpu.context.clone();
+        let built_luid = gpu.adapter_luid;
+        let feature_level = gpu.feature_level;
+
+        let presenter = Presenter::create(&device, hwnd, buf_w, buf_h)?;
         // The adapter is named because it is the thing a later `DuplicateOutput`
         // refusal is measured against: without it, a log from a user's machine
         // cannot say which GPU the glass was built on when the output went away.
@@ -1715,10 +1827,7 @@ impl Engine {
             wash: std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)),
             device,
             context,
-            swapchain,
-            dcomp,
-            target,
-            visual,
+            presenter,
             d2d,
             source: None,
             source_tex: None,
@@ -2251,7 +2360,7 @@ impl Engine {
             return Ok(());
         }
         let texture: ID3D11Texture2D = unsafe {
-            self.swapchain
+            self.presenter.swapchain
                 .GetBuffer(0)
                 .map_err(|e| format!("swapchain GetBuffer failed: {e:?}"))?
         };
@@ -2283,12 +2392,7 @@ impl Engine {
         // Keep the newest desktop frame flowing. In a composed window,
         // Present(0) avoids the extra vblank wait that was throttling the
         // glass to ~20 FPS when the desktop was also presenting video.
-        unsafe {
-            self.swapchain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
-        }
-        .ok()
-        .map_err(|e| format!("Present failed: {e:?}"))?;
+        self.presenter.present()?;
         Ok(())
     }
 
@@ -2303,7 +2407,7 @@ impl Engine {
             .as_ref()
             .ok_or("no source texture for the shader path")?;
         let texture: ID3D11Texture2D = unsafe {
-            self.swapchain
+            self.presenter.swapchain
                 .GetBuffer(0)
                 .map_err(|e| format!("swapchain GetBuffer failed: {e:?}"))?
         };
@@ -2344,12 +2448,7 @@ impl Engine {
             &rtv,
         )?;
         ps.unbind();
-        unsafe {
-            self.swapchain
-                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
-        }
-        .ok()
-        .map_err(|e| format!("Present failed: {e:?}"))?;
+        self.presenter.present()?;
         Ok(())
     }
 
@@ -2459,15 +2558,7 @@ impl Engine {
         // point at the buffers being replaced, so they go too.
         unsafe { self.d2d.SetTarget(None) };
         self.targets.borrow_mut().clear();
-        let result = unsafe {
-            self.swapchain.ResizeBuffers(
-                0,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-            )
-        };
+        let result = self.presenter.resize(width, height);
         match result {
             Ok(()) => {
                 self.width = width;
@@ -3539,6 +3630,12 @@ fn worker_main(
     // playing*. The swell asks this and the answer has to mean "the
     // desktop is producing frames", not "one happened to land just now".
     let mut last_desktop_frame: Option<Instant> = None;
+    // Last bar window this worker saw published. The handle arrives after the
+    // worker starts - the bar thread creates its window on its own schedule - so
+    // it is polled here rather than taken at startup. The pane itself is not built
+    // yet: this only proves the handle reaches the thread that owns every D3D
+    // object, which is the thing step 3 needs and the thing that cannot be faked.
+    let mut last_bar_sys: isize = 0;
     // Backdrop-driven material (surface appearance + page palette).
     // Seeded dark; the host sends the text theme on create and on each
     // show, and every captured frame re-decides from the backdrop.
@@ -3793,7 +3890,9 @@ fn worker_main(
             engine = None;
         }
         if engine.is_none() {
-            match Engine::build(hwnd, buf_w, buf_h, pw, ph) {
+            // A fresh device per build: a removed device is what this rebuild
+            // exists to recover from.
+            match Gpu::acquire(hwnd).and_then(|gpu| Engine::build(&gpu, hwnd, buf_w, buf_h, pw, ph)) {
                 Ok(mut e) => {
                     if e.scale != scale {
                         e.scale = scale;
@@ -4055,6 +4154,18 @@ fn worker_main(
                     std::thread::sleep(Duration::from_millis(delay));
                     continue;
                 }
+            }
+        }
+        // The bar's window, when it has one. Logged once on arrival: a strip that
+        // never reaches the worker is a lens nobody can build, and the log is how
+        // that is told apart from a lens that builds and does not paint.
+        let bar_sys = BAR_SYS.load(Ordering::SeqCst);
+        if bar_sys != last_bar_sys {
+            last_bar_sys = bar_sys;
+            if bar_sys != 0 {
+                crate::logging::info(&format!(
+                    "[nex][refract] bar window published hwnd={bar_sys:x} - strip pane is step 3"
+                ));
             }
         }
         let cap = match capture.as_mut() {
@@ -4909,7 +5020,7 @@ mod tests {
         use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ};
         let window = GlassWindow::create(0, 160, 96).expect("cloaked probe window");
         let result = (|| -> Result<(), String> {
-            let mut engine = Engine::build(
+            let mut engine = Engine::build_for_test(
                 window.hwnd(),
                 160 + SHADOW_MARGIN * 2,
                 96 + SHADOW_MARGIN * 2,
@@ -5171,7 +5282,7 @@ mod tests {
             let window = GlassWindow::create(0, pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2)
                 .expect("cloaked perf window");
             let result = (|| -> Result<(), String> {
-                let mut engine = Engine::build(
+                let mut engine = Engine::build_for_test(
                     window.hwnd(),
                     pw + SHADOW_MARGIN * 2,
                     ph + SHADOW_MARGIN * 2,
@@ -6431,7 +6542,7 @@ mod tests {
         let (pw, ph) = (760u32, 417u32);
         let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
         let window = GlassWindow::create(0, bw, bh).expect("cloaked probe window");
-        let mut engine = Engine::build(window.hwnd(), bw, bh, pw, ph).expect("engine");
+        let mut engine = Engine::build_for_test(window.hwnd(), bw, bh, pw, ph).expect("engine");
         // Real desktop behind the panel: a monotone source would hide a slice.
         let monitor = unsafe {
             MonitorFromWindow(
@@ -6518,7 +6629,7 @@ mod tests {
         for (pw, ph) in [(760u32, 60u32), (760, 120), (760, 417), (760, 520)] {
             let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
             let window = GlassWindow::create(0, bw, bh).expect("cloaked probe window");
-            let mut engine = Engine::build(window.hwnd(), bw, bh, pw, ph).expect("engine");
+            let mut engine = Engine::build_for_test(window.hwnd(), bw, bh, pw, ph).expect("engine");
             let (sw, sh) = (pw + BLUR_PAD * 2, ph + BLUR_PAD * 2);
             let mut stripes = Vec::with_capacity((sw * sh * 4) as usize);
             for _ in 0..sh {
@@ -6619,7 +6730,7 @@ mod tests {
         let (pw, ph) = (760u32, 417u32);
         let window = GlassWindow::create(0, pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2)
             .expect("cloaked probe window");
-        let mut engine = Engine::build(
+        let mut engine = Engine::build_for_test(
             window.hwnd(),
             pw + SHADOW_MARGIN * 2,
             ph + SHADOW_MARGIN * 2,

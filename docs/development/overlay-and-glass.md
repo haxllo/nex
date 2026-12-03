@@ -71,6 +71,19 @@ strip that reserves space and paints nothing is not shippable.
 The renderer captures the desktop behind the panel, blurs it, and then displaces
 it toward the edges so the background appears to bend into the pane.
 
+Two things are deliberately separate here, and the split is what makes a second
+surface possible:
+
+| Piece | Owns | Count |
+|---|---|---|
+| `Capture` | the DXGI output duplication and the full-frame desktop mirror | one per monitor |
+| `Presenter` | the composition swapchain and the DirectComposition tree for one window | one per surface |
+
+So it is not one per window. A second surface cannot be a second `GlassLayer`: DXGI allows
+exactly one duplicator per output, and a second `DuplicateOutput` on the same monitor
+fails `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`. The bar is therefore a second `Presenter`
+over the panel's feed, never a second capture.
+
 The capture comes from DXGI Desktop Duplication. The composition is a chain of
 Direct2D effects (a Gaussian blur, an alpha mask, a displacement map, colour
 matrices, and a composite), plus an HLSL pixel shader that carries the per-pixel
@@ -312,6 +325,70 @@ which is why the second show is cheap.
 
 Shortcut files are resolved to their targets so the icon comes from the real
 executable rather than from a low-resolution embedded copy.
+
+## Glass on the bar: one capture, two presenters
+
+Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.
+
+**The constraint.** DXGI allows exactly one `DuplicateOutput` per output. A second one on the same monitor fails `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`, and an abandoned
+duplicator leaves the output refusing until it settles (see the note near
+`refraction.rs:542`). The bar and the panel are live at the same time, so the bar
+**cannot** be a second `GlassLayer` and it cannot own a second capture. Duplication of
+effort here is not a style question - it does not work.
+
+So: one capture feeds two presentations. The split is:
+
+| Piece | Owns | Count | State |
+|---|---|---|---|
+| `Capture` | DXGI duplication + the full-frame desktop mirror | one per monitor | exists, unchanged |
+| `Gpu` | `ID3D11Device`, `ID3D11DeviceContext`, adapter LUID | one per process | not yet extracted - `Engine::build` still creates these |
+| `Engine` | D2D context, effect graph, geometry, one `Presenter` | one per surface | exists; still creates its own device |
+| `Presenter` | swapchain + DirectComposition tree for one HWND | one per surface | extracted (#487) |
+
+What remains, in order:
+
+1. **Extract `Gpu` from `Engine::build`** (`refraction.rs`, the `D3D11CreateDevice` block around line 1540). Both engines must share one device, or the captured mirror texture cannot be read by the second one without shared-handle plumbing that costs more than it saves.
+2. **Create the bar's glass window + second `Engine`** in `worker_main`. Same worker thread, same capture, second `Presenter` bound to the bar's glass HWND.
+3. **Sample the strip, not the pane.** The engine picks its crop from the glass window's on-screen position, so positioning the bar's glass window at the top strip is what makes the top of the desktop the source. Do not add a parallel "bar rect" path through the renderer until the position-driven one proves wrong.
+4. **Strip geometry.** A 30 px band at the screen edge has no bottom corners to round and no pane to bevel. `lens_range` / `BLUR_PAD` / `CORNER_RADIUS` are panel-shaped: the bar needs its own so the rim does not read as a squashed panel.
+5. **Page transparent in glass mode.** Same contract as the panel: `bar.css` drops `--bar-surface` when native glass is live, keeps the opaque token when it is not, so a device loss leaves a legible strip rather than a hole.
+
+Invariants a later change must not break:
+
+- **Never** set capture exclusion on the bar window. Only the panel is
+  `WDA_EXCLUDEFROMCAPTURE`; that is what makes the strip's pixels readable by a test.
+- **Never** build a second `DuplicateOutput`. One feed, N presenters.
+- **Never** build a WebView2 environment without `overlay::lock_webview_build`. Two
+  concurrent creations over one user-data folder fail `ERROR_INVALID_STATE`.
+- **Never** build the bar's page on the host thread: it blocked the UI for 7.7 s
+  (`ui_cmd_slow cmd=BarWindow ms=7753`).
+
+**How to verify it, because a screenshot cannot show glass.** The panel is
+excluded from capture; the bar is not. So sample the strip's pixels and make the
+desktop behind it change:
+
+```powershell
+# top strip, in device pixels; x across the monitor, y inside the bar
+powershell -NoProfile -ExecutionPolicy Bypass -File /g/sample.ps1
+```
+
+- A flat `#202020` (dark) or `#f3f3f3` (light) means the page is painting its token and there is no lens, or the lens is not presenting.
+- Refracted desktop means the strip's pixels move when a window behind the bar moves. That is the pass condition, and it is measured, not eyeballed.
+- Ask the user for a phone photo only to judge whether it *looks* right; a photo is the only capture of the material itself.
+
+State when this was written: reserve ships, the page paints the palette, `bar_enabled`
+stays false. `#487` holds the `Presenter` split and is unmerged. Steps 1-2 are done in
+the working tree and **not pushed**:
+
+- `Gpu::acquire` owns the device, `Engine::build` takes `&Gpu`, and `worker_main`
+  acquires a fresh `Gpu` per rebuild so a device reset still recovers.
+- The bar thread publishes its HWND through `refraction::set_bar_window`; the worker
+  reads it per pass and logs `[nex][refract] bar window published hwnd=...`. **That
+  log line is the check for this step** - it means the handle reaches the thread that
+  owns every D3D object.
+
+Measured after step 2: strip still flat `#202020`, which is correct - no pane exists
+yet. Steps 3-5 are what change a pixel.
 
 ## The warm release
 

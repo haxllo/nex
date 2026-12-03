@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
@@ -1554,17 +1554,32 @@ fn forced_device_loss() -> Option<String> {
     None
 }
 
-impl Engine {
-    /// Build everything at max-panel buffers with the current panel
-    /// content size: device, swapchain (first working desc wins), D2D
-    /// graph, and effect resources.
-    fn build(hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+/// The one Direct3D device the overlay draws from.
+///
+/// DXGI allows one `DuplicateOutput` per output, so the bar and the panel have to
+/// read one capture. They have to share its *device* too: a texture created on one
+/// device is not readable by another without shared handles, and two devices over
+/// one monitor is exactly the cost the strip does not justify. So the device is
+/// acquired once and every surface's [`Engine`] is built over it.
+///
+/// Acquired again, not kept, across a capture rebuild: a removed device is the
+/// thing the rebuild exists to recover from, and holding a dead one would make the
+/// recovery a no-op.
+struct Gpu {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    adapter_luid: Option<i64>,
+    feature_level: D3D_FEATURE_LEVEL,
+}
+
+impl Gpu {
+    fn acquire(hwnd: HWND) -> Result<Gpu, String> {
         use windows::Win32::Graphics::Direct3D11::D3D11CreateDevice;
         let monitor = unsafe {
             windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
         };
-        // Remembered on the engine so a later capture failure can ask whether this
-        // device is still the one that owns the panel's monitor.
+        // Remembered so a later capture failure can ask whether this device is
+        // still the one that owns the monitor.
         let mut built_luid: Option<i64> = None;
         let (device, context, feature_level) = if let Some(adapter) = adapter_for_monitor(monitor) {
             built_luid = adapter_luid(&adapter);
@@ -1614,6 +1629,33 @@ impl Engine {
                 feature_level,
             )
         };
+        Ok(Gpu {
+            device,
+            context,
+            adapter_luid: built_luid,
+            feature_level,
+        })
+    }
+}
+
+impl Engine {
+    /// Acquire a device and build the engine over it, for the probe tests.
+    #[cfg(test)]
+    fn build_for_test(hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+        let gpu = Gpu::acquire(hwnd)?;
+        Engine::build(&gpu, hwnd, buf_w, buf_h, panel_w, panel_h)
+    }
+
+    /// Build everything at max-panel buffers with the current panel
+    /// content size: device, swapchain (first working desc wins), D2D
+    /// graph, and effect resources.
+    fn build(gpu: &Gpu, hwnd: HWND, buf_w: u32, buf_h: u32, panel_w: u32, panel_h: u32) -> Result<Engine, String> {
+        // COM refs clone as the same object, so the engine can own its handles
+        // while every surface still draws from one device.
+        let device = gpu.device.clone();
+        let context = gpu.context.clone();
+        let built_luid = gpu.adapter_luid;
+        let feature_level = gpu.feature_level;
 
         let presenter = Presenter::create(&device, hwnd, buf_w, buf_h)?;
         // The adapter is named because it is the thing a later `DuplicateOutput`
@@ -3826,7 +3868,9 @@ fn worker_main(
             engine = None;
         }
         if engine.is_none() {
-            match Engine::build(hwnd, buf_w, buf_h, pw, ph) {
+            // A fresh device per build: a removed device is what this rebuild
+            // exists to recover from.
+            match Gpu::acquire(hwnd).and_then(|gpu| Engine::build(&gpu, hwnd, buf_w, buf_h, pw, ph)) {
                 Ok(mut e) => {
                     if e.scale != scale {
                         e.scale = scale;
@@ -4942,7 +4986,7 @@ mod tests {
         use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ};
         let window = GlassWindow::create(0, 160, 96).expect("cloaked probe window");
         let result = (|| -> Result<(), String> {
-            let mut engine = Engine::build(
+            let mut engine = Engine::build_for_test(
                 window.hwnd(),
                 160 + SHADOW_MARGIN * 2,
                 96 + SHADOW_MARGIN * 2,
@@ -5204,7 +5248,7 @@ mod tests {
             let window = GlassWindow::create(0, pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2)
                 .expect("cloaked perf window");
             let result = (|| -> Result<(), String> {
-                let mut engine = Engine::build(
+                let mut engine = Engine::build_for_test(
                     window.hwnd(),
                     pw + SHADOW_MARGIN * 2,
                     ph + SHADOW_MARGIN * 2,
@@ -6464,7 +6508,7 @@ mod tests {
         let (pw, ph) = (760u32, 417u32);
         let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
         let window = GlassWindow::create(0, bw, bh).expect("cloaked probe window");
-        let mut engine = Engine::build(window.hwnd(), bw, bh, pw, ph).expect("engine");
+        let mut engine = Engine::build_for_test(window.hwnd(), bw, bh, pw, ph).expect("engine");
         // Real desktop behind the panel: a monotone source would hide a slice.
         let monitor = unsafe {
             MonitorFromWindow(
@@ -6551,7 +6595,7 @@ mod tests {
         for (pw, ph) in [(760u32, 60u32), (760, 120), (760, 417), (760, 520)] {
             let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
             let window = GlassWindow::create(0, bw, bh).expect("cloaked probe window");
-            let mut engine = Engine::build(window.hwnd(), bw, bh, pw, ph).expect("engine");
+            let mut engine = Engine::build_for_test(window.hwnd(), bw, bh, pw, ph).expect("engine");
             let (sw, sh) = (pw + BLUR_PAD * 2, ph + BLUR_PAD * 2);
             let mut stripes = Vec::with_capacity((sw * sh * 4) as usize);
             for _ in 0..sh {
@@ -6652,7 +6696,7 @@ mod tests {
         let (pw, ph) = (760u32, 417u32);
         let window = GlassWindow::create(0, pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2)
             .expect("cloaked probe window");
-        let mut engine = Engine::build(
+        let mut engine = Engine::build_for_test(
             window.hwnd(),
             pw + SHADOW_MARGIN * 2,
             ph + SHADOW_MARGIN * 2,

@@ -62,7 +62,8 @@ nohup cargo build --release --bin NexUIProcess --bin NexHelper --bin NexIndexerP
 
 ## The web assets are compiled in
 
-`index.html`, `style.css`, `app.js`, `settings.html`, and `settings.js` under
+`index.html`, `style.css`, `app.js`, `settings.html`, `settings.js`,
+`bar.html`, `bar.css`, and `bar.js` under
 `apps/core/assets/` are embedded in the binary with `include_str!`, and
 `docs/whats-new.md` is baked the same way by `apps/core/build.rs`.
 
@@ -107,7 +108,8 @@ apps/
       chat/        assistant loop, tool catalog, approval predicate
       chat.rs, chat_tools.rs, chat_eval.rs
       ...          search, config, calculator, clipboard, media, updater
-    assets/    index.html, style.css, app.js, settings.html, settings.js
+    assets/    index.html, style.css, app.js, settings.html, settings.js,
+               bar.html, bar.css, bar.js
   ui/        NexUIProcess, the user-facing entry point
   indexer/   NexIndexerProcess, discovery and index writer
   helper/    NexHelper, the elevated input broker

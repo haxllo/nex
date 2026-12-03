@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-bar-material="glass">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Nex bar</title>
+    <!-- style.css first: the bar draws from the same tokens as the panel, so a
+         second neutral ramp cannot drift into existence here. -->
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="bar.css">
+  </head>
+  <body>
+    <div id="bar" role="toolbar" aria-label="Nex bar" aria-orientation="horizontal">
+      <!-- Contents - pinned apps, the search entry point, the update indicator
+           and the clock - arrive in phase 3. Until then this element is the
+           strip's surface and nothing else: the window owns the reserved edge,
+           this page owns the pixels. -->
+    </div>
+    <script src="bar.js"></script>
+  </body>
+</html>

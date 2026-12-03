@@ -1,0 +1,61 @@
+/* The bar's own page.
+ *
+ * The strip used to be painted with GDI from the window procedure, and it was
+ * never visible: the reserve was correct and the pixels were in the wrong layer.
+ * This page is that layer. The window keeps the reserved edge; everything drawn
+ * inside it is here.
+ *
+ * The palette is not decided in this file. The host pushes --bar-surface,
+ * --bar-foreground, --bar-border and --bar-height from the same config the panel
+ * reads - panel_background, the theme, and the palette scored over the bar's own
+ * strip rather than the panel's rect - so a bar beside a black panel is black,
+ * and a glass bar over a bright title bar still gets legible text. The fallbacks
+ * below are the dark glass strip: what the page shows in the frame or two before
+ * the host's first state push lands, so the reserve never holds an empty surface.
+ *
+ * Tokens come from style.css. Nothing here invents a ramp, a radius scale or a
+ * motion curve of its own. */
+
+:root {
+  --bar-height-fallback: 30px;
+}
+
+html,
+body {
+  overflow: hidden;
+  background: transparent;
+}
+
+#bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--bar-height, var(--bar-height-fallback));
+  color: var(--bar-foreground, var(--text));
+  background: var(--bar-surface, var(--panel-surface));
+  border-bottom: 1px solid var(--bar-border, var(--border));
+  /* No transform, no filter, no gradient of its own: the strip is the surface,
+     not a layer above it. A transform here costs the text subpixel
+     antialiasing, the same way it would in the panel, and a filter would
+     sample whatever is behind the window instead of the material. */
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Glass and acrylic take their rim from the same token family the panel uses.
+   The bar keeps square corners: a rounded corner at the top edge of the screen
+   would show the desktop through it, which is the gap this phase exists to
+   remove. */
+html[data-bar-material="acrylic"] #bar,
+html[data-bar-material="glass"] #bar {
+  box-shadow: inset 0 1px 0 var(--panel-highlight);
+}
+
+/* Painted and inert: nothing to see and nothing to click until phase 3 puts
+   contents in, and a strip that swallows a click it does not use is worse than
+   one that does not. `:empty` ignores comments, so the shell above still counts
+   as empty. */
+#bar:empty {
+  pointer-events: none;
+}

@@ -1,0 +1,107 @@
+/* The bar's page: it paints the strip and nothing else.
+ *
+ * The host owns the edge (SHAppBarMessage) and the palette decision. This file
+ * only applies what the host pushes, as CSS custom properties, the same way the
+ * panel's state is applied. Keeping the decision in Rust means the bar and the
+ * panel cannot disagree about what "black" or "light" means, and the contrast
+ * rule - the bar scores its own top strip, not the panel's rect - has one
+ * implementation, in bar.rs, where it is already tested.
+ *
+ * Contract (PostWebMessageAsJson):
+ *
+ *   { "t": "barState", "v": {
+ *       "theme": "dark" | "light",
+ *       "material": "glass" | "acrylic" | "opaque",
+ *       "surface": "#121212",
+ *       "foreground": "#c8c8c8",
+ *       "border": "rgba(255, 255, 255, 0.08)",
+ *       "height": 30 } }
+ *
+ * `height` is in device-independent pixels: bar_height_px(dpi) / dpi, so CSS
+ * works in DIPs and a 125% monitor gets a 30px strip, not a 37.5px one.
+ *
+ * Opaque wins over light/dark. The page does not enforce that rule, it obeys it:
+ * an opaque black panel sends `theme: "light", material: "opaque", surface:
+ * "#121212"` and the strip is black. The theme attribute is still set, because
+ * the tokens around the strip - the text ramp, the focus ring - are the theme's
+ * and only the surface is overridden. */
+
+(function () {
+  "use strict";
+
+  const DEFAULT_HEIGHT_PX = 30;
+  const THEMES = new Set(["dark", "light"]);
+  const MATERIALS = new Set(["glass", "acrylic", "opaque"]);
+  const COLOUR_VARS = {
+    surface: "--bar-surface",
+    foreground: "--bar-foreground",
+    border: "--bar-border",
+  };
+
+  /** A height the page can draw a row in, rounded to whole DIPs. */
+  function heightPx(value) {
+    const height = Number(value);
+    if (!Number.isFinite(height) || height <= 0) return DEFAULT_HEIGHT_PX;
+    return Math.round(height);
+  }
+
+  /** A colour string the host meant to send, or null. */
+  function colour(value) {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  }
+
+  /**
+   * Read one message, if it is a bar state.
+   *
+   * Anything else is ignored. The panel and the bar are served by one WebView2
+   * environment, so this page will see traffic that was not meant for it; a
+   * message type it does not know is not an error and must not clear the strip.
+   */
+  function state(message) {
+    if (!message || typeof message !== "object") return null;
+    if (message.t !== "barState") return null;
+    const raw = message.v;
+    if (!raw || typeof raw !== "object") return null;
+    return {
+      theme: THEMES.has(raw.theme) ? raw.theme : null,
+      material: MATERIALS.has(raw.material) ? raw.material : null,
+      surface: colour(raw.surface),
+      foreground: colour(raw.foreground),
+      border: colour(raw.border),
+      height: heightPx(raw.height),
+    };
+  }
+
+  /** Apply a state to an element, usually document.documentElement. */
+  function apply(root, next) {
+    if (!root || !next) return false;
+    if (next.theme) root.dataset.theme = next.theme;
+    if (next.material) root.dataset.barMaterial = next.material;
+    for (const key of Object.keys(COLOUR_VARS)) {
+      if (next[key]) root.style.setProperty(COLOUR_VARS[key], next[key]);
+    }
+    root.style.setProperty("--bar-height", `${next.height}px`);
+    return true;
+  }
+
+  /** Parse and apply in one step; false when the message was not a bar state. */
+  function receive(root, message) {
+    const next = state(message);
+    if (!next) return false;
+    return apply(root, next);
+  }
+
+  const api = { state, apply, receive, heightPx };
+
+  if (typeof globalThis !== "undefined") globalThis.NexBar = api;
+
+  if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener("message", (event) => {
+      try {
+        receive(document.documentElement, event.data);
+      } catch (_) {}
+    });
+  }
+})();

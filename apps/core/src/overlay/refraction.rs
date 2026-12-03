@@ -3599,6 +3599,20 @@ fn worker_main(
     // shared device. Both exist only while the bar does.
     let mut bar_window: Option<GlassWindow> = None;
     let mut bar_engine: Option<Engine> = None;
+    // The strip's own palette decision, scored over the strip and not the panel's
+    // rect: a bright title bar at the top edge is exactly the CIQ-322 failure.
+    let mut bar_material = Material {
+        luma: None,
+        floor: None,
+        material: PanelMaterial::Lens,
+        worst_dark: 0.0,
+        worst_light: 0.0,
+        light: false,
+        pending: None,
+        flipped_at: None,
+        fresh: false,
+    };
+    let mut bar_palette_sent: Option<bool> = None;
     let mut capture: Option<Capture> = None;
     let mut visible = false;
     let mut main_sys: isize = initial_main_sys;
@@ -4355,6 +4369,37 @@ fn worker_main(
                     eng.update_local_tint(pixels, SAMPLE_W, SAMPLE_H, &material)?;
                 }
                 eng.present(&material, bend)?;
+                // The strip draws from the same frame, not a second capture: one
+                // duplicator per output is all DXGI allows, so the bar's engine
+                // copies its own crop - the top strip - out of the frame the panel
+                // just took. Present after the panel so the strip cannot hold a
+                // frame the panel has moved on from.
+                if let Some(bar_eng) = bar_engine.as_mut() {
+                    if let Err(error) =
+                        bar_eng.copy_crop(&tex, 0, 0, bar_eng.panel_w, bar_eng.panel_h, 0, 0)
+                    {
+                        crate::logging::warn(&format!("[nex][bar] strip crop failed: {error}"));
+                    } else {
+                        let bar_sample = bar_eng.sample_backdrop();
+                        let bar_flipped = match &bar_sample {
+                            Some(pixels) => bar_material.update(pixels),
+                            None => false,
+                        };
+                        if let Some(pixels) = &bar_sample {
+                            bar_eng.update_local_tint(
+                                pixels, SAMPLE_W, SAMPLE_H, &bar_material,
+                            )?;
+                        }
+                        bar_eng.present(&bar_material, bend)?;
+                        if bar_flipped || bar_palette_sent != Some(bar_material.light) {
+                            bar_palette_sent = Some(bar_material.light);
+                            crate::logging::info(&format!(
+                                "[nex][bar] strip palette {}",
+                                if bar_material.light { "light (dark text)" } else { "dark (light text)" }
+                            ));
+                        }
+                    }
+                }
                 // Reveal handshake: the host lifts the glass cloak only on a
                 // frame that matches the panel size it is about to show, so
                 // the first thing seen is this backdrop rather than the last

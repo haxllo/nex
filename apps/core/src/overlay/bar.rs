@@ -37,13 +37,12 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, HGDIOBJ,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, HDC, HGDIOBJ,
     PAINTSTRUCT,
 };
 use windows::Win32::UI::Shell::{
@@ -57,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_PAINT, WNDCLASSW,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -277,6 +276,10 @@ struct BarWindow {
     hwnd: HWND,
     /// Whether the shell currently reserves the edge for us.
     registered: bool,
+    /// The colour this window paints. Kept here as well as on the window because
+    /// `paint_now` runs outside a paint message, where there is no window to read
+    /// it back from.
+    colour: u32,
 }
 
 impl BarWindow {
@@ -285,7 +288,6 @@ impl BarWindow {
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
-        PAINT_COLOUR.store(bar_colour(&config), Ordering::SeqCst);
 
         let instance: HINSTANCE =
             unsafe { GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e:?}"))? }
@@ -300,6 +302,10 @@ impl BarWindow {
             lpfnWndProc: Some(bar_proc),
             hInstance: instance,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            // The class brush is what the shell erases the window with. Without
+            // it the strip is whatever was behind it until the first paint lands,
+            // which is the transparent gap this phase shipped with.
+            hbrBackground: unsafe { CreateSolidBrush(COLORREF(bar_colour(&config))) },
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -332,7 +338,12 @@ impl BarWindow {
         let mut window = Self {
             hwnd,
             registered: false,
+            colour: bar_colour(&config),
         };
+        // Stored before anything can paint. `WM_PAINT` reads the colour from here,
+        // and leaving it unset is how this phase shipped a black strip: the window
+        // held 0, and 0 is a valid colour, so nothing complained.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, bar_colour(&config) as isize) };
         window.reserve()?;
         window.apply_position()?;
         Ok(window)
@@ -401,6 +412,34 @@ impl BarWindow {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
+        // Painted here as well as from `WM_PAINT`. Waiting for the message loop to
+        // deliver the paint left the reserved strip showing the wallpaper: the
+        // window held the edge and drew nothing, which is the transparent gap at the
+        // top of the screen. Measured, not assumed - the pixels at y=2..28 were the
+        // desktop colour, not this bar's.
+        self.paint_now();
+    }
+
+    /// Paint without waiting for a message.
+    fn paint_now(&mut self) {
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+        unsafe {
+            let mut rect = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut rect);
+            if rect.right <= 0 || rect.bottom <= 0 {
+                return;
+            }
+            let hdc = GetDC(Some(self.hwnd));
+            if hdc.is_invalid() {
+                return;
+            }
+            let brush = CreateSolidBrush(COLORREF(self.colour));
+            if !brush.is_invalid() {
+                FillRect(hdc, &rect, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            let _ = ReleaseDC(Some(self.hwnd), hdc);
+        }
     }
 
     /// Hide and hand the reserved space back.
@@ -424,11 +463,16 @@ impl BarWindow {
     }
 
     fn restyle(&mut self, config: BarConfig) {
-        PAINT_COLOUR.store(bar_colour(&config), Ordering::SeqCst);
+        // The window is the only store of its own colour. A second copy beside it is
+        // how this phase shipped a black strip: the paint read the window, the
+        // restyle wrote the static, and 0 is a valid colour so nothing complained.
+        self.colour = bar_colour(&config);
+        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.colour as isize) };
         let _ = self.apply_position();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
+        self.paint_now();
     }
 
     fn monitor_rect(&self) -> RECT {
@@ -455,9 +499,8 @@ impl BarWindow {
     }
 }
 
-/// Colour the window procedure paints with. Set before the window exists, so a
-/// paint arriving between creation and the first show already has a value.
-static PAINT_COLOUR: AtomicU32 = AtomicU32::new(0x0020_2020);
+/// The colour lives on the window (`GWLP_USERDATA`), not in a static beside it.
+/// Two stores for one value is exactly the drift that made the strip black.
 
 unsafe extern "system" fn bar_proc(
     hwnd: HWND,
@@ -465,6 +508,23 @@ unsafe extern "system" fn bar_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        // Painted here rather than left to the shell's class brush so a resize or a
+        // theme change cannot leave a band of whatever was behind the bar showing
+        // through between the steady-state paints.
+        let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+        let mut rect = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+        let colour = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as u32;
+        let brush = unsafe { CreateSolidBrush(COLORREF(colour)) };
+        if !brush.is_invalid() {
+            unsafe {
+                FillRect(hdc, &rect, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+        }
+        return LRESULT(1);
+    }
     if msg == WM_PAINT {
         let mut paint = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &mut paint) };

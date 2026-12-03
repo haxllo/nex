@@ -642,9 +642,14 @@ pub struct Config {
     /// Reserve the top edge of the screen for a bar, the way the Windows taskbar
     /// reserves the bottom one.
     ///
-    /// On by default because that is the point of it - a bar that has to be found
-    /// in a settings file is a bar nobody sees. Off hands the edge back: the bar
-    /// unregisters itself, so maximised windows cover the whole display again.
+    /// Off by default **until the bar has contents**. Phase 1 reserves the edge
+    /// correctly and paints nothing, so switching it on today buys a transparent
+    /// gap at the top of the screen - the reserve is visible, the bar is not. The
+    /// default flips when the bar gets its own WebView page; see the milestone
+    /// "Top bar and dock".
+    ///
+    /// Off hands the edge back: the bar unregisters itself, so maximised windows
+    /// cover the whole display again.
     pub bar_enabled: bool,
     pub panel_background: PanelBackground,
     /// Compact (bar-only when idle) or expanded (idle app feed).
@@ -731,7 +736,7 @@ impl Default for Config {
             plugins_safe_mode: true,
             game_mode_enabled: false,
             grid_view: false,
-            bar_enabled: true,
+            bar_enabled: false,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
             idle_cache_trim_ms: 900,

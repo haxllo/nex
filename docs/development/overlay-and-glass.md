@@ -23,6 +23,32 @@ presented without error and never reached the screen, under flip presentation,
 bitblt, and GDI alike. Input reached it; pixels did not. Moving the material to a
 top-level window is what made it visible.
 
+### The bar
+
+The bar along the top edge is the same split at a different edge, and it was only
+learned once the hard way. `overlay::bar` registers with `SHAppBarMessage` so the
+shell reserves the strip, and the page at `bar.html` paints what is inside it.
+
+The phase that built the reserve painted the strip with GDI from the window
+procedure - a class brush, `WM_ERASEBKGND` and `WM_PAINT` - and it never appeared:
+a maximised Chrome started at y≈30, proving the reservation, while the pixels at
+y=2..28 stayed the wallpaper. The paint was in the wrong layer, which is the same
+mistake as painting the panel with GDI. The scaffolding is gone: no class brush,
+no paint arms, no colour on the window, so the strip is transparent until the bar's
+page paints it. The window owns the edge; the page owns the pixels.
+
+The bar is served by the same `nexasset://` environment as the panel - a path
+filter on the page name, not a second registration - because environment creation
+is not concurrency-safe across threads sharing a user-data folder. Its palette
+arrives as CSS custom properties (`--bar-surface`, `--bar-foreground`,
+`--bar-border`, `--bar-height`) from the same config the panel reads, and it
+scores contrast over its own top strip rather than the panel's rect: a bright
+title bar at the top edge is exactly what the worst-tile rule exists for.
+
+Contents - pinned apps, the search entry point, the update indicator and the
+clock - come after the page paints. Until they do, `bar_enabled` stays false: a
+strip that reserves space and paints nothing is not shippable.
+
 ## How the material is built
 
 The renderer captures the desktop behind the panel, blurs it, and then displaces

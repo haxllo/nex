@@ -252,6 +252,13 @@ pub(crate) const STYLE_CSS: &str = include_str!("../../assets/style.css");
 const APP_JS: &str = include_str!("../../assets/app.js");
 const MEDIA_CLOCK_JS: &str = include_str!("../../assets/media_clock.js");
 
+/// The bar's page. The window owns the reserved edge; this is the strip's
+/// pixels, served by the same environment as the panel so there is one
+/// `nexasset://` registration and one palette.
+const BAR_HTML: &str = include_str!("../../assets/bar.html");
+const BAR_CSS: &str = include_str!("../../assets/bar.css");
+const BAR_JS: &str = include_str!("../../assets/bar.js");
+
 /// Opaque WebView surfaces. Must equal `--bg-opaque` in style.css (dark and
 /// light palettes) so the native surface and the painted panel never differ
 /// at the rounded corners.
@@ -2592,6 +2599,13 @@ fn serve_asset(
         "/media_clock.js" => ("text/javascript", MEDIA_CLOCK_JS.as_bytes().into()),
         "/settings.html" => ("text/html", SETTINGS_HTML.as_bytes().into()),
         "/settings.js" => ("text/javascript", SETTINGS_JS.as_bytes().into()),
+        // The bar is a separate page in the same environment: a path filter on
+        // the page name, not a second registration. Sharing the environment is
+        // what keeps environment creation off the bar thread (it is not
+        // concurrency-safe across threads sharing a user-data folder).
+        "/bar.html" => ("text/html", BAR_HTML.as_bytes().into()),
+        "/bar.css" => ("text/css", BAR_CSS.as_bytes().into()),
+        "/bar.js" => ("text/javascript", BAR_JS.as_bytes().into()),
         _ => return not_found(),
     };
     Response::builder()

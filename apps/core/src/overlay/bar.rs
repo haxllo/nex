@@ -156,8 +156,13 @@ pub fn bar_colour(config: &BarConfig) -> u32 {
     use crate::config::PanelBackground as B;
     use crate::overlay::model::Theme as T;
     match config.background {
-        B::Black => 0x0000_0000,
-        B::White => 0x00FF_FFFF,
+        // The panel's own opaque tokens, not pure black and white: an opaque panel
+        // paints --bg-opaque (#121212 graphite, #fafafa paper) and the bar has to
+        // match it, or the two surfaces read as two different apps at the same
+        // edge. These are the same numbers as OPAQUE_DARK_RGBA/OPAQUE_LIGHT_RGBA
+        // in host.rs, which the native WebView surface is created with.
+        B::Black => 0x0012_1212,
+        B::White => 0x00fa_fafa,
         // Glass and Acrylic have no page behind them here yet, so they take the
         // theme's own surface rather than pretending to be something they are not.
         _ => match config.theme {
@@ -321,12 +326,14 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>, proxy_slot: BarProxySlot) {
         if wanted && window.is_none() {
             match BarWindow::create(config) {
                 Ok(w) => {
+                    // `shown` stays false until `show()` runs below. Setting it
+                    // here is how this phase shipped a window that was created,
+                    // reserved its edge and was never shown: `show()` is guarded
+                    // on `!shown`, so the tick that created the window was also
+                    // the tick that made the reveal unreachable. The strip held
+                    // the edge and painted the desktop, which reads as paint in
+                    // the wrong layer and is actually no show at all.
                     window = Some(w);
-                    crate::logging::info(&format!(
-                        "[nex][bar] shown, top edge reserved ({}px)",
-                        bar_height_px(w_dpi())
-                    ));
-                    shown = true;
                 }
                 Err(error) => {
                     // Once per attempt, not once per tick: the poll below is a
@@ -349,7 +356,10 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>, proxy_slot: BarProxySlot) {
             if wanted && !shown {
                 w.show();
                 shown = true;
-                crate::logging::info("[nex][bar] shown again, top edge reserved");
+                crate::logging::info(&format!(
+                    "[nex][bar] shown, top edge reserved ({}px)",
+                    bar_height_px(w_dpi())
+                ));
             } else if !wanted && shown {
                 w.release();
                 shown = false;
@@ -703,8 +713,11 @@ mod tests {
             background: B::White,
             theme: T::Dark,
         };
-        assert_eq!(bar_colour(&black), 0x0000_0000);
-        assert_eq!(bar_colour(&white), 0x00FF_FFFF);
+        // The panel's --bg-opaque, not pure black/white: the native surface the
+        // page is created with is 0x121212 / 0xfafafa, and a bar that went pure
+        // black beside it would show the seam.
+        assert_eq!(bar_colour(&black), 0x0012_1212);
+        assert_eq!(bar_colour(&white), 0x00fa_fafa);
         // Glass and Acrylic take the theme's own surface until they have a page, so
         // they do follow light and dark.
         let glass_light = BarConfig {

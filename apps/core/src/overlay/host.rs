@@ -755,7 +755,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // window hit: ERROR_INVALID_STATE, controller creation
                         // refused, the app taken down with it.
                         if bar_webview.is_none() {
-                            match build_bar_webview(raw, &bar_state_json(&state)) {
+                            match build_bar_webview(raw, bar_state_value(&state)) {
                                 Ok(wv) => {
                                     push_bar_state(&wv, &state);
                                     bar_webview = Some(wv);
@@ -3132,20 +3132,33 @@ fn bar_theme_for_state(
 /// `bar_colour` already applied that, and the foreground follows the surface the
 /// colour resolves to - so an opaque white strip under a dark theme still gets dark
 /// text.
+fn bar_state_value(
+    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+) -> serde_json::Value {
+    let theme = bar_theme_for_state(state);
+    serde_json::json!({
+        "theme": theme.theme,
+        "material": theme.material,
+        "surface": theme.surface,
+        "foreground": theme.foreground,
+        "border": theme.border,
+        "height": theme.height,
+    })
+}
+
+/// The same state as a message for `PostWebMessageAsJson`.
+///
+/// The initialization script takes [`bar_state_value`] instead: `bar.js` wraps the
+/// seeded value when it applies it, so handing the page a whole message there put
+/// the state one level too deep and the strip fell back to its CSS token. A strip
+/// that paints the token instead of the host's palette is the right colour in one
+/// mode and wrong in every other, which is the drift this split exists to stop.
 fn bar_state_json(
     state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
 ) -> String {
-    let theme = bar_theme_for_state(state);
     serde_json::json!({
         "t": "barState",
-        "v": {
-            "theme": theme.theme,
-            "material": theme.material,
-            "surface": theme.surface,
-            "foreground": theme.foreground,
-            "border": theme.border,
-            "height": theme.height,
-        }
+        "v": bar_state_value(state),
     })
     .to_string()
 }
@@ -3170,7 +3183,7 @@ fn push_bar_state(
 /// for the first `PostWebMessageAsJson`, because the first paint is exactly the
 /// one the pixel test reads: a strip that shows transparent and then corrects
 /// itself is the gap, not the fix.
-fn build_bar_webview(hwnd: isize, initial_state: &str) -> Result<WebView, String> {
+fn build_bar_webview(hwnd: isize, initial_state: serde_json::Value) -> Result<WebView, String> {
     use wry::raw_window_handle::{
         HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
     };
@@ -3191,7 +3204,7 @@ fn build_bar_webview(hwnd: isize, initial_state: &str) -> Result<WebView, String
         }
     }
 
-    let init = format!("window.__NEX_BAR_STATE__ = {initial_state};");
+    let init = format!("window.__NEX_BAR_STATE__ = {initial_state};", initial_state = initial_state);
     let webview = WebViewBuilder::new()
         .with_initialization_script(DISABLE_NATIVE_CONTEXT_MENU)
         .with_initialization_script(init)

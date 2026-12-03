@@ -37,6 +37,13 @@ mistake as painting the panel with GDI. The scaffolding is gone: no class brush,
 no paint arms, no colour on the window, so the strip is transparent until the bar's
 page paints it. The window owns the edge; the page owns the pixels.
 
+The same strip also turned out never to be *shown*. The reveal was gated on
+`!shown` and the tick that created the window set `shown = true` itself, so
+`ShowWindow` was unreachable and a created window reserved its edge while painting
+the desktop. A window that holds an edge and is never shown reads exactly like a
+window that paints with the wrong layer, which is why the pixel test is the check:
+a hidden window and an unpainted one both come back as wallpaper.
+
 The bar is served by the same `nexasset://` environment as the panel - a path
 filter on the page name, not a second registration - because environment creation
 is not concurrency-safe across threads sharing a user-data folder. The window

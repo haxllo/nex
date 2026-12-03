@@ -4203,6 +4203,49 @@ fn worker_main(
             if bar_sys == 0 {
                 bar_window = None;
                 bar_engine = None;
+            } else if let Some(gpu) = gpu.as_ref() {
+                // The strip's surface: same construction as the panel's, one
+                // window wide as the monitor it hangs from and as tall as the
+                // reserve. Positioning is the window's own job (it reads the bar's
+                // rect), which is also what makes the engine's position-driven
+                // crop sample the top of the desktop rather than the panel's rect.
+                let strip_h = super::bar::bar_height_px(96).max(1) as u32;
+                let strip_w = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                        windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+                    )
+                }
+                .max(1) as u32;
+                if bar_window.is_none() {
+                    match GlassWindow::create(bar_sys, strip_w, strip_h) {
+                        Ok(w) => bar_window = Some(w),
+                        Err(error) => {
+                            crate::logging::warn(&format!(
+                                "[nex][bar] strip surface failed: {error}"
+                            ));
+                        }
+                    }
+                }
+                if bar_engine.is_none() && bar_window.is_some() {
+                    match Engine::build(
+                        gpu,
+                        HWND(bar_sys as *mut std::ffi::c_void),
+                        strip_w,
+                        strip_h,
+                        strip_w,
+                        strip_h,
+                    ) {
+                        Ok(engine) => {
+                            bar_engine = Some(engine);
+                            crate::logging::info(&format!(
+                                "[nex][bar] strip pane ready {strip_w}x{strip_h}px"
+                            ));
+                        }
+                        Err(error) => crate::logging::warn(&format!(
+                            "[nex][bar] strip pane failed: {error}"
+                        )),
+                    }
+                }
             }
         }
         let cap = match capture.as_mut() {

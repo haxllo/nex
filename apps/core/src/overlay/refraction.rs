@@ -3591,6 +3591,14 @@ fn worker_main(
     let hwnd = HWND(glass_sys as *mut std::ffi::c_void);
     crate::logging::info("[nex][refract] worker alive (D3D11/DXGI/D2D need no COM init here)");
     let mut engine: Option<Engine> = None;
+    // Held at worker scope, not inside the panel's engine: the bar's pane draws
+    // from the same device and the same capture, so the device has to outlive one
+    // surface's engine and be shared by both.
+    let mut gpu: Option<Gpu> = None;
+    // The bar's surface: its own top-level glass window and its own engine over the
+    // shared device. Both exist only while the bar does.
+    let mut bar_window: Option<GlassWindow> = None;
+    let mut bar_engine: Option<Engine> = None;
     let mut capture: Option<Capture> = None;
     let mut visible = false;
     let mut main_sys: isize = initial_main_sys;
@@ -3888,11 +3896,32 @@ fn worker_main(
         if expire_engine {
             expire_engine = false;
             engine = None;
+            // The device is dropped with the last surface built over it, so the
+            // next pass acquires a live one for both.
+            bar_engine = None;
+            gpu = None;
         }
         if engine.is_none() {
             // A fresh device per build: a removed device is what this rebuild
-            // exists to recover from.
-            match Gpu::acquire(hwnd).and_then(|gpu| Engine::build(&gpu, hwnd, buf_w, buf_h, pw, ph)) {
+            // exists to recover from. Every surface's engine is built over it, so a
+            // rebuild that keeps a dead device would leave the bar unable to draw
+            // for a reason nothing else would report.
+            if gpu.is_none() {
+                match Gpu::acquire(hwnd) {
+                    Ok(acquired) => gpu = Some(acquired),
+                    Err(error) => {
+                        crate::logging::warn(&format!("[nex][refract] gpu acquire failed: {error}"));
+                        note_engine_failure(&mut n_engine_fail, &proxy);
+                        std::thread::sleep(Duration::from_millis(1000));
+                        continue;
+                    }
+                }
+            }
+            let built = match gpu.as_ref() {
+                Some(gpu) => Engine::build(gpu, hwnd, buf_w, buf_h, pw, ph),
+                None => Err("no device for the panel engine".to_string()),
+            };
+            match built {
                 Ok(mut e) => {
                     if e.scale != scale {
                         e.scale = scale;
@@ -4166,6 +4195,14 @@ fn worker_main(
                 crate::logging::info(&format!(
                     "[nex][refract] bar window published hwnd={bar_sys:x} - strip pane is step 3"
                 ));
+            }
+            // The pane itself comes next: a glass window at the strip and an engine
+            // over the shared device. Dropped with the bar so a disabled or
+            // fullscreen-release strip leaves nothing behind. The device lives at
+            // worker scope for it.
+            if bar_sys == 0 {
+                bar_window = None;
+                bar_engine = None;
             }
         }
         let cap = match capture.as_mut() {

@@ -198,24 +198,58 @@ pub(crate) fn run_windows_runtime(
     // worker thread reads from.
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<OverlayEvent>();
 
-    // Check for updates on startup
+    // Watch for releases for as long as this process lives, not once at startup.
+    //
+    // Nex is a background app: a user can run it for a week without restarting,
+    // and a check that only runs at startup means a release published on day one
+    // is not seen until day seven. The thread below asks once now, then every
+    // UPDATE_CHECK_INTERVAL, and pushes only when the answer changes.
     let event_tx_for_update = event_tx.clone();
     std::thread::Builder::new()
-        .name("nex-startup-update-check".into())
+        .name("nex-update-watch".into())
         .spawn(move || {
-            // A failed check is not "up to date". Say so in the log rather
-            // than letting a broken updater look like a current one.
-            let (available, latest) = match crate::updater::check_update_available(
-                crate::updater::UpdateChannel::Stable,
-            ) {
-                crate::updater::UpdateCheck::Available { version } => (true, Some(version)),
-                crate::updater::UpdateCheck::UpToDate { latest } => (false, Some(latest)),
-                crate::updater::UpdateCheck::Failed { reason } => {
-                    crate::runtime::log_warn(&format!("[nex] update check failed: {reason}"));
-                    (false, None)
+            let mut previous: Option<bool> = None;
+            loop {
+                // A failed check is not "up to date". At startup that is worth
+                // reporting (the state has to be seeded); afterwards it is not,
+                // because the last known answer is better than clearing the pill
+                // over one unreachable minute.
+                match crate::updater::check_update_available(crate::updater::UpdateChannel::Stable) {
+                    crate::updater::UpdateCheck::Available { version } => {
+                        if crate::updater::should_push(previous, true) {
+                            let _ = event_tx_for_update
+                                .send(OverlayEvent::UpdateAvailable { available: true, latest: Some(version.clone()) });
+                            crate::runtime::log_info(&format!("[nex] update available: v{version}"));
+                        }
+                        previous = Some(true);
+                    }
+                    crate::updater::UpdateCheck::UpToDate { latest } => {
+                        if crate::updater::should_push(previous, false) {
+                            let _ = event_tx_for_update
+                                .send(OverlayEvent::UpdateAvailable { available: false, latest: Some(latest.clone()) });
+                            crate::runtime::log_info(&format!("[nex] up to date (v{latest})"));
+                        }
+                        previous = Some(false);
+                    }
+                    crate::updater::UpdateCheck::Failed { reason } => {
+                        if previous.is_none() {
+                            // Nothing has been reported yet, so say the truth
+                            // rather than letting a broken updater look current.
+                            crate::runtime::log_warn(&format!("[nex] update check failed: {reason}"));
+                            let _ = event_tx_for_update
+                                .send(OverlayEvent::UpdateAvailable { available: false, latest: None });
+                            previous = Some(false);
+                        } else {
+                            crate::runtime::log_warn(&format!(
+                                "[nex] update check failed, keeping the last answer: {reason}"
+                            ));
+                        }
+                    }
                 }
-            };
-            let _ = event_tx_for_update.send(OverlayEvent::UpdateAvailable { available, latest });
+                let interval = crate::updater::check_interval();
+                let jitter = crate::updater::check_jitter_ms(std::process::id() as u64, interval);
+                std::thread::sleep(interval + Duration::from_millis(jitter));
+            }
         })
         .ok();
 
@@ -2460,6 +2494,12 @@ impl RuntimeWorker {
             }
 
             OverlayEvent::TrayCheckForUpdates => {
+                // The menu item is called "Check for Updates", so it checks. It
+                // used to start installing the moment it found a release, which
+                // made it unsafe to run on a schedule: a background check would
+                // have been able to stop Nex and replace it while the user was
+                // typing. Installing is now only ever the panel's Update button,
+                // which the user presses.
                 self.overlay.set_status_text("Checking for updates...");
                 let event_tx = self.event_tx.clone();
                 std::thread::Builder::new()
@@ -2472,12 +2512,11 @@ impl RuntimeWorker {
                                 format!("Up to date (v{latest})")
                             }
                             crate::updater::UpdateCheck::Available { version } => {
-                                match crate::updater::launch_native_updater() {
-                                    Ok(_) => format!("Updating to v{version}..."),
-                                    Err(error) => {
-                                        format!("Could not start the update: {error}")
-                                    }
-                                }
+                                let _ = event_tx.send(OverlayEvent::UpdateAvailable {
+                                    available: true,
+                                    latest: Some(version.clone()),
+                                });
+                                format!("v{version} is available")
                             }
                             crate::updater::UpdateCheck::Failed { reason } => {
                                 format!("Update check failed: {reason}")

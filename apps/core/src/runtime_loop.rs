@@ -436,6 +436,15 @@ pub(crate) fn run_windows_runtime(
     // Bundle the runtime's mutable state into a struct that the
     // worker thread owns. The worker thread runs the message pump
     // loop and calls `on_event` for every event from the channel.
+    // The bar is spawned whether or not the setting starts out on: one owner of
+    // the window's lifetime is easier to be sure of than a thread started later
+    // from somewhere else, and it idles on the channel until it is wanted.
+    let bar = crate::overlay::bar::spawn(crate::overlay::bar::BarConfig {
+        enabled: runtime_config.bar_enabled,
+        background: runtime_config.panel_background,
+        theme: crate::overlay::platform::detect_system_theme(),
+    });
+
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),
@@ -479,6 +488,7 @@ pub(crate) fn run_windows_runtime(
         settings_open: false,
         pending_show_all: None,
         bento_query: None,
+        bar,
     };
 
     let worker_overlay_for_panic = overlay.clone();
@@ -736,6 +746,9 @@ struct RuntimeWorker {
     bento_query: Option<String>,
     /// Set while the settings window is open — hotkey toggles are ignored.
     settings_open: bool,
+    /// The bar's channel. A settings save sends here rather than stopping and
+    /// starting the thread, so turning the bar off hands the edge back at once.
+    bar: std::sync::mpsc::Sender<crate::overlay::bar::BarConfig>,
 }
 
 /// Pins whose target is gone are not rendered.
@@ -2515,6 +2528,11 @@ impl RuntimeWorker {
                                 self.overlay.set_panel_background(
                                     self.runtime_config.panel_background,
                                 );
+                                let _ = self.bar.send(crate::overlay::bar::BarConfig {
+                                    enabled: self.runtime_config.bar_enabled,
+                                    background: self.runtime_config.panel_background,
+                                    theme: crate::overlay::platform::detect_system_theme(),
+                                });
                                 // Switching between compact and expanded
                                 // changes the idle panel, so repaint it now
                                 // instead of waiting for the next show.

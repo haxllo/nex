@@ -51,6 +51,7 @@ These are the keys people change first.
 | `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` refracts the desktop behind the panel and bends at its edges; `acrylic` frosts the same backdrop with no lens — a tinted, evenly blurred sheet; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
+| `bar_enabled` | `true` | A bar along the top edge, with that edge reserved from the shell so maximised windows stop below it instead of sliding under. It hides itself while an application owns the screen — a game, a fullscreen video, a presentation — and comes back when that app exits, handing the reserved space back while it is gone. `false` removes it entirely. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
 ## What is indexed

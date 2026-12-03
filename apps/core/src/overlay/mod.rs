@@ -49,6 +49,7 @@ pub(crate) mod shim;
 #[cfg(target_os = "windows")]
 pub(crate) mod tray;
 #[cfg(target_os = "windows")]
+pub(crate) mod bar;
 pub(crate) mod refraction;
 pub(crate) mod glass_ps;
 

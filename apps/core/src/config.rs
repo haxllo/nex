@@ -639,6 +639,13 @@ pub struct Config {
     pub plugins_safe_mode: bool,
     pub game_mode_enabled: bool,
     pub grid_view: bool,
+    /// Reserve the top edge of the screen for a bar, the way the Windows taskbar
+    /// reserves the bottom one.
+    ///
+    /// On by default because that is the point of it - a bar that has to be found
+    /// in a settings file is a bar nobody sees. Off hands the edge back: the bar
+    /// unregisters itself, so maximised windows cover the whole display again.
+    pub bar_enabled: bool,
     pub panel_background: PanelBackground,
     /// Compact (bar-only when idle) or expanded (idle app feed).
     pub view_mode: ViewMode,
@@ -724,6 +731,7 @@ impl Default for Config {
             plugins_safe_mode: true,
             game_mode_enabled: false,
             grid_view: false,
+            bar_enabled: true,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
             idle_cache_trim_ms: 900,
@@ -1281,6 +1289,12 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     );
     text.push_str("grid_view = ");
     text.push_str(if cfg.grid_view { "true" } else { "false" });
+    text.push('\n');
+    text.push_str(
+        "# Top bar: reserve the top edge of the screen for a bar. false hands the edge\n# back, so maximised windows cover the whole display again.\n",
+    );
+    text.push_str("bar_enabled = ");
+    text.push_str(if cfg.bar_enabled { "true" } else { "false" });
     text.push('\n');
     text.push_str("# Panel background: glass (live refraction) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
     text.push_str("panel_background = ");

@@ -217,6 +217,30 @@ fn lens_range(panel_w: u32, panel_h: u32, scale: f32) -> f32 {
     bezel_band(panel_w.min(panel_h) as f32 / scale.max(0.01)).max(1.0)
 }
 
+/// Lens range for the strip: the bezel band, clamped to the strip's height.
+///
+/// The panel's band is sized off `min(w, h)`, which on a 1920x30 strip is wider than
+/// the strip itself - the lens would sample past the top of the desktop and show
+/// whatever the mirror holds beyond the frame instead of the edge the bar hangs from.
+/// The clamp is the strip's own height in the same units, so the bend never reaches
+/// further than the surface it bends.
+#[allow(dead_code)] // the strip draw consumes it in step 4b
+fn bar_lens_range(strip_w: u32, strip_h: u32, scale: f32) -> f32 {
+    let band = lens_range(strip_w, strip_h, scale);
+    band.min(strip_h as f32 / scale.max(0.01)).max(1.0)
+}
+
+/// Corner radius the strip rounds with.
+///
+/// The top edge is the screen edge: it has no corner to round, and rounding it would
+/// show the desktop through the pane at the very place the reserve exists to cover.
+/// Only the bottom rounds, and never more than half the strip or the silhouette
+/// disappears into the band.
+#[allow(dead_code)] // the strip draw consumes it in step 4b
+fn bar_corner_radius(strip_h: u32) -> f32 {
+    CORNER_RADIUS.min(strip_h as f32 / 2.0)
+}
+
 /// `D2D1DisplacementMap` scale that turns the encoded share back into px: the
 /// effect samples at `x + 0.4979 * scale * value`.
 fn bend_scale(range: f32) -> f32 {

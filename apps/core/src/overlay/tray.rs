@@ -548,6 +548,28 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_row_carries_the_game_mode_state_as_content() {
+        // The strip draws this row from the pushed state, not from the config, so a
+        // row that did not change here would stay stale on the bar until a restart -
+        // which is exactly what happened: the toggle worked and the row did not.
+        let on = menu_entries(true);
+        let off = menu_entries(false);
+        let row = |entries: &[super::MenuEntry]| {
+            entries
+                .iter()
+                .find(|entry| entry.id == "game-mode")
+                .map(|entry| (entry.label.clone(), entry.checked))
+                .unwrap()
+        };
+        assert_eq!(row(&on), ("Game Mode: On".to_string(), true));
+        assert_eq!(row(&off), ("Game Mode: Off".to_string(), false));
+        // Everything else is state-independent: ids are what the page sends back, and
+        // a row whose id moved would dispatch to the wrong event.
+        let ids: Vec<_> = off.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, on.iter().map(|entry| entry.id).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn hotkey_issue_outranks_game_mode_in_the_tooltip() {
         // A hotkey that does not work is more urgent than the mode state, and
         // hiding it behind "(Game Mode)" would leave the user with no clue why

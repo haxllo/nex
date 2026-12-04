@@ -1011,7 +1011,7 @@ impl RuntimeWorker {
     }
 
     /// Tell the strip its pins changed.
-    fn push_bar_pins(&mut self) {
+    fn push_bar_config(&mut self) {
         let _ = self.bar.send(crate::overlay::bar::BarConfig {
             enabled: self.runtime_config.bar_enabled,
             game_mode: self.runtime_config.game_mode_enabled,
@@ -1063,7 +1063,7 @@ impl RuntimeWorker {
             self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
             // The strip's pins are this list's pinned entries, so they land with it
             // rather than on a timer of their own.
-            self.push_bar_pins();
+            self.push_bar_config();
             Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
         }
     }
@@ -2391,6 +2391,11 @@ impl RuntimeWorker {
             OverlayEvent::TrayToggleGameMode => {
                 toggle_game_mode_from_tray(&self.overlay, &mut self.runtime_config);
                 let _ = self.tray_gm_tx.send(self.runtime_config.game_mode_enabled);
+                // The strip's menu row spells the state out ("Game Mode: Off" and a
+                // tick), so it is *content*, not a style: without this push the row
+                // kept the state it was sent at spawn until a restart, which made a
+                // working toggle look like a dead one.
+                self.push_bar_config();
             }
             OverlayEvent::OpenSettings => {
                 self.overlay.hide_now();
@@ -2616,7 +2621,7 @@ impl RuntimeWorker {
                                 self.overlay.set_panel_background(
                                     self.runtime_config.panel_background,
                                 );
-                                self.push_bar_pins();
+                                self.push_bar_config();
                                 // Switching between compact and expanded
                                 // changes the idle panel, so repaint it now
                                 // instead of waiting for the next show.

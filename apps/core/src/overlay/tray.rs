@@ -219,6 +219,73 @@ struct TrayState {
     hotkey_issue_active: bool,
 }
 
+/// What the tray needs to exist, and the one place that decides whether it does.
+///
+/// The tray and the strip draw the same menu from `menu_entries`, so showing both is
+/// showing the same list twice. The rule is: the tray is the fallback, on screen only
+/// while the strip is switched off - a user who turns the bar off must still be able
+/// to reach settings and quit. Held in one struct so the "create it" decision and the
+/// "bring it back" decision cannot disagree about which surface is on.
+pub(crate) struct TrayClient {
+    pub event_tx: Sender<OverlayEvent>,
+    pub config_path: String,
+    pub game_mode_enabled: bool,
+    /// Whether the tray should be on screen right now.
+    pub visible: bool,
+}
+
+impl TrayClient {
+    /// Create the icon if it should be visible, and remember the state either way.
+    pub(crate) fn start(&self) -> Option<TrayIcon> {
+        if !self.visible {
+            crate::runtime::log_info("[nex] tray icon retired: the strip carries its menu");
+            return None;
+        }
+        match TrayIcon::create(
+            self.event_tx.clone(),
+            self.config_path.as_str(),
+            self.game_mode_enabled,
+        ) {
+            Ok(icon) => {
+                crate::runtime::log_info("[nex] system tray icon created (no strip to carry its menu)");
+                Some(icon)
+            }
+            Err(error) => {
+                // A tray that cannot be created is worth knowing about, but it is not
+                // worth ending the runtime over: the hotkey still works.
+                crate::runtime::log_warn(&format!("[nex] tray icon unavailable: {error}"));
+                None
+            }
+        }
+    }
+
+    /// Keep the state the menu would draw from, for a tray created later.
+    pub(crate) fn remember_game_mode(&mut self, enabled: bool) {
+        self.game_mode_enabled = enabled;
+    }
+
+    /// Bring the icon back or take it away, following the strip.
+    pub(crate) fn set_visible(&mut self, tray: &mut Option<TrayIcon>, visible: bool) {
+        if visible == self.visible {
+            // Already in the right state. Said explicitly because a create/drop pair
+            // per settings save would flash the notification area for nothing.
+            if let Some(icon) = tray.as_ref() {
+                icon.set_game_mode(self.game_mode_enabled);
+            }
+            return;
+        }
+        self.visible = visible;
+        if !visible {
+            // Dropped, not hidden: an icon left in the notification area is still a
+            // second presenter of the same menu.
+            *tray = None;
+            crate::runtime::log_info("[nex] tray icon retired: the strip carries its menu");
+            return;
+        }
+        *tray = self.start();
+    }
+}
+
 pub(crate) struct TrayIcon {
     message_hwnd: HWND,
     icon_handle: isize,

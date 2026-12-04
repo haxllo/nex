@@ -295,35 +295,53 @@ pub(crate) fn run_windows_runtime(
     // is present (AttachConsole succeeded in main.rs).
     crate::console_signal::install(event_tx.clone());
 
-    // Create the system tray icon with context menu. The tray uses
-    // the same event channel so menu selections are delivered as
-    // OverlayEvent variants to the worker thread.
-    let tray_icon = TrayIcon::create(
-        event_tx.clone(),
-        runtime_config.config_path.to_string_lossy().as_ref(),
-        runtime_config.game_mode_enabled,
-    )
-    .map_err(|e| RuntimeError::Overlay(format!("tray icon: {e}")))?;
-    log_info("[nex] system tray icon created");
+    // The strip and the tray are two presenters of one menu, and only one of them
+    // should be on screen. The tray is the fallback: it stays while the strip is
+    // switched off, because a user who turned the bar off would otherwise have no way
+    // back to settings or quit. The choice is made per launch and re-made when the
+    // setting changes, so it can never leave both surfaces off.
+    let mut tray_client = crate::overlay::tray::TrayClient {
+        event_tx: event_tx.clone(),
+        config_path: runtime_config.config_path.to_string_lossy().to_string(),
+        game_mode_enabled: runtime_config.game_mode_enabled,
+        // On screen only when there is no strip to carry the same menu.
+        visible: !runtime_config.bar_enabled,
+    };
 
-    // Channels for updating tray state (game mode, hotkey issue)
-    // from the worker thread. A dedicated updater thread owns the
-    // tray_icon and applies state changes.
+    // Channels for updating tray state (game mode, visibility) from the worker
+    // thread. A dedicated updater thread owns the tray icon, creating and dropping
+    // it as the strip comes and goes.
     let (tray_gm_tx, tray_gm_rx) = crossbeam_channel::unbounded::<bool>();
+    let (tray_visible_tx, tray_visible_rx) = crossbeam_channel::unbounded::<bool>();
     let _tray_updater = std::thread::Builder::new()
         .name("nex-tray-updater".into())
         .spawn(move || {
+            let mut tray = tray_client.start();
             loop {
                 crossbeam_channel::select! {
                     recv(tray_gm_rx) -> msg => {
                         match msg {
-                            Ok(enabled) => tray_icon.set_game_mode(enabled),
+                            Ok(enabled) => {
+                                if let Some(icon) = tray.as_ref() {
+                                    icon.set_game_mode(enabled);
+                                }
+                                // Remembered even while the tray is off screen: a bar
+                                // that is switched back on later must not resurrect a
+                                // stale game mode state.
+                                tray_client.remember_game_mode(enabled);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    recv(tray_visible_rx) -> msg => {
+                        match msg {
+                            Ok(visible) => tray_client.set_visible(&mut tray, visible),
                             Err(_) => break,
                         }
                     }
                 }
             }
-            // tray_icon is dropped here, cleaning up the tray
+            // `tray` is dropped here, removing the icon from the notification area.
         })
         .map_err(|e| RuntimeError::Overlay(format!("tray updater thread: {e}")))?;
 
@@ -554,6 +572,8 @@ fn pinned_bar_items(
         current_results: Vec::new(),
         current_rows: Vec::new(),
         bar_update: None,
+        last_bar_enabled: None,
+        tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
         pending_confirmation: None,
@@ -809,6 +829,15 @@ struct RuntimeWorker {
     config_watcher: RuntimeConfigWatcher,
     current_results: Vec<crate::model::SearchItem>,
     current_rows: Vec<crate::overlay::OverlayRow>,
+    /// The `bar_enabled` the tray was last told about, so a config reload is noticed
+    /// once instead of on every tick.
+    last_bar_enabled: Option<bool>,
+    /// Whether the tray should be on screen: the fallback for when the strip is off.
+    ///
+    /// A channel rather than a flag, because the tray icon lives on the updater thread
+    /// that owns it - creating and dropping it from here would move it across threads
+    /// and take the notification area with it.
+    tray_visible: crossbeam_channel::Sender<bool>,
     /// The version an update check found, when it found one.
     ///
     /// Held here rather than read back out of the overlay's snapshot: the strip is
@@ -2845,6 +2874,15 @@ impl RuntimeWorker {
                 self.overlay.focus_search_input();
             }
             OverlayEvent::Tick => {
+                // The strip and the tray are one menu with two presenters, and the
+                // config can change under us from a file edit as easily as from a
+                // settings save. Comparing here rather than pushing at each write site
+                // means an external `bar_enabled` edit cannot leave the user with
+                // neither surface: whichever way it moves, the fallback follows.
+                if self.last_bar_enabled != Some(self.runtime_config.bar_enabled) {
+                    self.last_bar_enabled = Some(self.runtime_config.bar_enabled);
+                    let _ = self.tray_visible.send(!self.runtime_config.bar_enabled);
+                }
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen
                 // drops the game out of it, and game mode exists to prevent

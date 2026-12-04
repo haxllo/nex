@@ -100,6 +100,8 @@ const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarConfig {
     pub enabled: bool,
+    /// Game mode, so the menu's row reads the same on the strip as in the tray.
+    pub game_mode: bool,
     /// This build's palette, so the bar matches the panel rather than guessing.
     pub background: crate::config::PanelBackground,
     pub theme: crate::overlay::model::Theme,
@@ -366,6 +368,20 @@ fn bar_state_value(
         // that pushes it rather than remembered, so unplugging the mains shows up
         // on the next push instead of whenever a cache expired.
         "status": crate::status::read().json(),
+        // The system menu, as data. The tray's popup draws the same table: a Win32
+        // menu cannot be rendered in a DOM, so the rows are the unit the two
+        // presenters share, and a row added to the table cannot appear in one
+        // surface and not the other.
+        "menu": crate::overlay::tray::menu_entries(config.game_mode)
+            .into_iter()
+            .filter(|entry| entry.on_bar)
+            .map(|entry| serde_json::json!({
+                "id": entry.id,
+                "label": entry.label,
+                "separator": entry.separator_before,
+                "checked": entry.checked,
+            }))
+            .collect::<Vec<_>>(),
         // Pins, in config order, with the icon the search rows already use. The
         // cache is the same one: a pin and a result for the same app are one decode
         // and one disk entry, not two. `icon` is absent rather than empty when the
@@ -1128,6 +1144,17 @@ fn dispatch_bar_action(
             // code whether it was clicked on the strip or in the overlay.
             crate::logging::info(&format!("[nex][bar] action launch {path}"));
             let _ = actions.send(crate::overlay::model::OverlayEvent::LaunchQuickLaunch(path));
+        }
+        BarAction::Menu(id) => {
+            match crate::overlay::tray::menu_event(&id) {
+                Some(event) => {
+                    crate::logging::info(&format!("[nex][bar] action menu {id}"));
+                    let _ = actions.send(event());
+                }
+                // A row the table does not carry is refused here rather than
+                // guessed at: the page can only name a row, never invent one.
+                None => crate::logging::warn(&format!("[nex][bar] unknown menu row '{id}'")),
+            }
         }
         BarAction::Unknown(what) => {
             crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));

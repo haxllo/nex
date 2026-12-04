@@ -260,3 +260,70 @@ html[data-bar-native="true"] #bar {
   font-feature-settings: "tnum" 1;
   white-space: nowrap;
 }
+
+/* The system menu: the tray's rows, drawn on the strip's material.
+   Anchored to the right end and hanging below the strip, because that is where the
+   button that opened it is - a menu that appears somewhere else reads as a second
+   window. */
+.bar-menu {
+  position: absolute;
+  top: calc(var(--bar-height, var(--bar-height-fallback)) + 4px);
+  right: 6px;
+  z-index: 10;
+  min-width: 168px;
+  padding: 4px;
+  border-radius: var(--r-md, 10px);
+  background: var(--menu-surface, var(--bg-raised));
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  /* The strip is a transparent window: a menu with no backdrop of its own would be
+     text floating over whatever the app beneath happens to be. */
+  backdrop-filter: blur(18px) saturate(1.1);
+}
+
+.bar-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-sm, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bar-menu-item:hover,
+.bar-menu-item:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+/* Check state reads as a leading mark rather than a trailing glyph: the rows are
+   left-aligned labels, and a mark before the word is the shape a menu reader
+   already knows. */
+.bar-menu-item[data-checked="true"]::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--accent, #4c8dff);
+  flex: none;
+}
+
+.bar-menu-item:not([data-checked="true"])::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+
+.bar-menu-separator {
+  height: 1px;
+  margin: 4px 8px;
+  background: var(--border);
+}

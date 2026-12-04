@@ -57,6 +57,17 @@
           </svg>
         </button>
         <span id="bar-battery" class="bar-battery" hidden></span>
+        <!-- The system menu: the tray's rows, on the strip. The gear stays, because
+             settings is the one row people reach for often enough that two clicks
+             is a tax. The popup is a child of the bar so it draws on the same
+             material and moves with the strip. -->
+        <button id="bar-menu" class="bar-icon bar-menu-toggle" type="button"
+                title="System menu" aria-label="System menu" aria-haspopup="menu" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
+            <path fill="currentColor" d="M3 6.2 8 11l5-4.8-1.2-1.2L8 8.6 4.2 5 3 6.2Z"/>
+          </svg>
+        </button>
+        <div id="bar-menu-popup" class="bar-menu" role="menu" aria-label="System menu" hidden></div>
         <!-- The clock is the first live content: no host data, so it proves the
              page paints over the pane before any plumbing exists. -->
         <time id="bar-clock" class="bar-clock" aria-label="Clock">--:--</time>

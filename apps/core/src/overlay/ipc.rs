@@ -733,6 +733,11 @@ pub(crate) enum BarAction {
     /// The path is the pin's identity - the same string `quick_launch.pinned`
     /// stores - so the strip cannot launch something the panel would not.
     Launch(String),
+    /// Choose a row of the system menu by its id.
+    ///
+    /// The strip sends the id, not the label: a label is a word in one language and
+    /// can be reworded, and the host must still know which row was chosen.
+    Menu(String),
     /// A type the page sent that this build does not know. Reported, never acted on.
     Unknown(String),
 }
@@ -777,6 +782,13 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
     let name = name.trim();
     if name.len() > MAX_LAUNCH_PATH && !name.starts_with("launch|") {
         return BarAction::Unknown(name[..MAX_NAME].to_string());
+    }
+    if let Some(id) = name.strip_prefix("menu|") {
+        let id = id.trim();
+        if id.is_empty() || id.len() > MAX_NAME || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return BarAction::Unknown(name.to_string());
+        }
+        return BarAction::Menu(id.to_string());
     }
     if let Some(path) = name.strip_prefix("launch|") {
         let path = path.trim();

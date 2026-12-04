@@ -87,6 +87,7 @@
       glassInk: typeof raw.glassInk === "number" ? raw.glassInk : null,
       pins: pinList(raw.pins),
       status: statusValue(raw.status),
+      menu: menuList(raw.menu),
     };
   }
 
@@ -162,6 +163,122 @@
     return true;
   }
 
+  /** The system menu rows, as the host sent them. */
+  function menuList(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const raw of value) {
+      if (!raw || typeof raw !== "object") continue;
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      const label = typeof raw.label === "string" ? raw.label.trim() : "";
+      if (!id || !label) continue;
+      out.push({
+        id,
+        label,
+        separator: raw.separator === true,
+        checked: raw.checked === true,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Draw the menu's rows once, hidden.
+   *
+   * Rebuilt only when the list changed: game mode's label and tick change with the
+   * config, and rebuilding an open popup on every state push would close it under
+   * the cursor - the one thing a menu must not do.
+   */
+  function applyMenu(root, list) {
+    const popup = root.querySelector("#bar-menu-popup");
+    if (!popup) return false;
+    const key = JSON.stringify(list.map((row) => [row.id, row.label, row.separator, row.checked]));
+    if (popup.dataset.barMenu === key) return false;
+    popup.dataset.barMenu = key;
+    const open = !popup.hidden;
+    popup.replaceChildren();
+    for (const row of list) {
+      if (row.separator) {
+        const rule = document.createElement("div");
+        rule.className = "bar-menu-separator";
+        rule.setAttribute("role", "separator");
+        popup.appendChild(rule);
+      }
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "bar-menu-item";
+      item.dataset.barMenuRow = row.id;
+      item.setAttribute("role", "menuitem");
+      if (row.checked) item.dataset.checked = "true";
+      item.textContent = row.label;
+      popup.appendChild(item);
+    }
+    popup.hidden = !open;
+    return true;
+  }
+
+  /**
+   * Open and close the popup, and send the chosen row.
+   *
+   * Closing on anything else is the whole of a menu's contract: a popup that stays
+   * with the cursor is a popup that swallows the next click. Escape and a click
+   * anywhere outside both close it, and the rows are handled by delegation so a
+   * rebuild cannot leave a row unwired.
+   */
+  function startMenu(root) {
+    const toggle = root.querySelector("#bar-menu");
+    const popup = root.querySelector("#bar-menu-popup");
+    if (!toggle || !popup) return null;
+
+    function close(focusToggle) {
+      if (popup.hidden) return;
+      popup.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+      if (focusToggle) toggle.focus();
+    }
+
+    function open() {
+      popup.hidden = false;
+      toggle.setAttribute("aria-expanded", "true");
+      const first = popup.querySelector(".bar-menu-item");
+      if (first) first.focus();
+    }
+
+    toggle.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (popup.hidden) {
+        open();
+      } else {
+        close(false);
+      }
+    });
+
+    popup.addEventListener("click", (event) => {
+      const row = event.target.closest("[data-bar-menu-row]");
+      if (!row) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const id = row.dataset.barMenuRow;
+      close(false);
+      send(root, `menu|${id}`);
+    });
+
+    const doc = root.ownerDocument || document;
+    doc.addEventListener("click", (event) => {
+      if (popup.hidden) return;
+      if (popup.contains(event.target) || toggle.contains(event.target)) return;
+      close(false);
+    });
+    doc.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !popup.hidden) {
+        event.preventDefault();
+        close(true);
+      }
+    });
+    return { open, close };
+  }
+
   /**
    * Draw the pins into the left region.
    *
@@ -234,6 +351,7 @@
     root.style.setProperty("--bar-height", `${next.height}px`);
     applyPins(root, next.pins);
     applyStatus(root, next.status);
+    applyMenu(root, next.menu);
     return true;
   }
 
@@ -351,6 +469,9 @@
     applyPins,
     statusValue,
     applyStatus,
+    menuList,
+    applyMenu,
+    startMenu,
   };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
@@ -367,6 +488,7 @@
     // revealed on a presented frame and must already read as a bar.
     startClock(document);
     startActions(document);
+    startMenu(document);
     // Diagnostic: one unknown action at init, so the host's handler either logs it
     // (the bridge works) or stays silent (it does not) without needing a click.
     // Diagnostic: the window title is the one channel the host reads without IPC,
@@ -376,7 +498,8 @@
       document.title = "NexBar " + bridge + " acts=" + document.querySelectorAll("[data-bar-action]").length +
         " pins=" + document.querySelectorAll(".bar-pin").length +
         " bat=" + (document.querySelector("#bar-battery").hidden ? "none"
-          : document.querySelector("#bar-battery").textContent);
+          : document.querySelector("#bar-battery").textContent) +
+        " menu=" + document.querySelectorAll("#bar-menu-popup .bar-menu-item").length;
     } catch (_) {}
   }
 

@@ -475,6 +475,7 @@ fn pinned_bar_items(
     let bar = crate::overlay::bar::spawn(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
+            game_mode: runtime_config.game_mode_enabled,
             background: runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
             // Read the pinned list now, at spawn, rather than waiting for the panel's
@@ -1013,6 +1014,7 @@ impl RuntimeWorker {
     fn push_bar_pins(&mut self) {
         let _ = self.bar.send(crate::overlay::bar::BarConfig {
             enabled: self.runtime_config.bar_enabled,
+            game_mode: self.runtime_config.game_mode_enabled,
             background: self.runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
             pins: self.bar_pins(),
@@ -2614,12 +2616,7 @@ impl RuntimeWorker {
                                 self.overlay.set_panel_background(
                                     self.runtime_config.panel_background,
                                 );
-                                let _ = self.bar.send(crate::overlay::bar::BarConfig {
-                                    enabled: self.runtime_config.bar_enabled,
-                                    background: self.runtime_config.panel_background,
-                                    theme: crate::overlay::platform::detect_system_theme(),
-                                    pins: self.bar_pins(),
-                                });
+                                self.push_bar_pins();
                                 // Switching between compact and expanded
                                 // changes the idle panel, so repaint it now
                                 // instead of waiting for the next show.

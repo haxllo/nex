@@ -23,16 +23,165 @@ const NEX_WM_TRAY_ICON: u32 = WM_APP + 18;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_MESSAGE_CLASS: &str = "NexTrayMessageWindow";
 
-const TRAY_MENU_SHOW: u32 = 41001;
-const TRAY_MENU_CHECK_UPDATES: u32 = 41003;
-const TRAY_MENU_GAME_MODE: u32 = 41004;
-const TRAY_MENU_QUIT: u32 = 41005;
-const TRAY_MENU_LOCK: u32 = 41006;
-const TRAY_MENU_SLEEP: u32 = 41007;
-const TRAY_MENU_SHUTDOWN: u32 = 41008;
-const TRAY_MENU_RESTART: u32 = 41009;
-const TRAY_MENU_SIGN_OUT: u32 = 41010;
-const TRAY_MENU_SETTINGS: u32 = 41011;
+/// One row of the system menu, as data.
+///
+/// The tray's popup and the strip's menu are the same list read by two presenters:
+/// a Win32 menu cannot be rendered in a DOM, so the rows are the unit they share
+/// rather than the menu itself. Keeping them in one place is what stops the two
+/// surfaces drifting into different item sets - which is exactly what would happen
+/// if the strip carried its own copy of this list while the tray icon was retired.
+pub(crate) struct MenuEntry {
+    /// Stable name the page sends back. Not the code: the code is Win32's.
+    pub id: &'static str,
+    pub label: String,
+    /// The `AppendMenuW` id. Kept in the same numeric range it always used, so
+    /// `WM_COMMAND` values already in the wild still mean what they meant.
+    pub code: u32,
+    pub separator_before: bool,
+    pub checked: bool,
+    /// What choosing the row sends. One function per row, in the table, so there is
+    /// no second `match` to forget an item in.
+    pub event: fn() -> OverlayEvent,
+    /// Whether the strip carries it. "Open Nex" does not: the strip is already
+    /// there, and its search entry is that path.
+    pub on_bar: bool,
+}
+
+fn ev_show() -> OverlayEvent {
+    OverlayEvent::ExternalShow
+}
+fn ev_settings() -> OverlayEvent {
+    OverlayEvent::OpenSettings
+}
+fn ev_updates() -> OverlayEvent {
+    OverlayEvent::TrayCheckForUpdates
+}
+fn ev_game_mode() -> OverlayEvent {
+    OverlayEvent::TrayToggleGameMode
+}
+fn ev_lock() -> OverlayEvent {
+    OverlayEvent::TrayLock
+}
+fn ev_sleep() -> OverlayEvent {
+    OverlayEvent::TraySleep
+}
+fn ev_shutdown() -> OverlayEvent {
+    OverlayEvent::TrayShutdown
+}
+fn ev_restart() -> OverlayEvent {
+    OverlayEvent::TrayRestart
+}
+fn ev_sign_out() -> OverlayEvent {
+    OverlayEvent::TraySignOut
+}
+fn ev_quit() -> OverlayEvent {
+    OverlayEvent::ExternalQuit
+}
+
+/// The system menu, in the order it is shown.
+pub(crate) fn menu_entries(game_mode_enabled: bool) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry {
+            id: "open",
+            label: "Open Nex".to_string(),
+            code: 41001,
+            separator_before: false,
+            checked: false,
+            event: ev_show,
+            on_bar: false,
+        },
+        MenuEntry {
+            id: "settings",
+            label: "Settings".to_string(),
+            code: 41011,
+            separator_before: false,
+            checked: false,
+            event: ev_settings,
+            on_bar: true,
+        },
+        MenuEntry {
+            id: "updates",
+            label: "Check for Updates".to_string(),
+            code: 41003,
+            separator_before: false,
+            checked: false,
+            event: ev_updates,
+            on_bar: true,
+        },
+        MenuEntry {
+            // Spell the state out rather than relying on a tick alone: a checkmark
+            // is easy to miss, and game mode silently suppressing the hotkey is
+            // exactly the kind of thing a user needs to see at a glance.
+            id: "game-mode",
+            label: if game_mode_enabled {
+                "Game Mode: On".to_string()
+            } else {
+                "Game Mode: Off".to_string()
+            },
+            code: 41004,
+            separator_before: true,
+            checked: game_mode_enabled,
+            event: ev_game_mode,
+            on_bar: true,
+        },
+        MenuEntry {
+            id: "lock",
+            label: "Lock screen".to_string(),
+            code: 41006,
+            separator_before: true,
+            checked: false,
+            event: ev_lock,
+            on_bar: true,
+        },
+        MenuEntry {
+            id: "sleep",
+            label: "Sleep PC".to_string(),
+            code: 41007,
+            separator_before: false,
+            checked: false,
+            event: ev_sleep,
+            on_bar: true,
+        },
+        MenuEntry {
+            // "PC" in the label, because bare "Shutdown"/"Restart" next to an app
+            // icon read as "restart Nex" - and this one ends the Windows session.
+            id: "shutdown",
+            label: "Shut down PC".to_string(),
+            code: 41008,
+            separator_before: true,
+            checked: false,
+            event: ev_shutdown,
+            on_bar: true,
+        },
+        MenuEntry {
+            id: "restart",
+            label: "Restart PC".to_string(),
+            code: 41009,
+            separator_before: false,
+            checked: false,
+            event: ev_restart,
+            on_bar: true,
+        },
+        MenuEntry {
+            id: "sign-out",
+            label: "Sign out".to_string(),
+            code: 41010,
+            separator_before: false,
+            checked: false,
+            event: ev_sign_out,
+            on_bar: true,
+        },
+        MenuEntry {
+            id: "quit",
+            label: "Quit".to_string(),
+            code: 41005,
+            separator_before: true,
+            checked: false,
+            event: ev_quit,
+            on_bar: true,
+        },
+    ]
+}
 fn to_wide(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = s.encode_utf16().collect();
     wide.push(0);
@@ -322,82 +471,24 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
         return;
     }
 
-    let open_text = to_wide("Open Nex");
-    let settings_text = to_wide("Settings");
-    let updates_text = to_wide("Check for Updates");
-    // Spell the state out rather than relying on the tick alone: a checkmark
-    // is easy to miss, and game mode silently suppressing the hotkey is
-    // exactly the kind of thing a user needs to be able to see at a glance.
-    let game_mode_text = to_wide(if s.game_mode_enabled {
-        "Game Mode: On"
-    } else {
-        "Game Mode: Off"
-    });
-    let lock_text = to_wide("Lock screen");
-    let sleep_text = to_wide("Sleep PC");
-    // "PC" in the label, because bare "Shutdown"/"Restart" next to an app icon
-    // read as "restart Nex" - and this one ends the Windows session.
-    let shutdown_text = to_wide("Shut down PC");
-    let restart_text = to_wide("Restart PC");
-    let sign_out_text = to_wide("Sign out");
-    let quit_text = to_wide("Quit");
-
+    // The rows are the table, not a second list written out here: the strip draws
+    // the same entries, and the labels - including the one that spells out game
+    // mode's state - are decided once.
+    let entries = menu_entries(s.game_mode_enabled);
+    let labels: Vec<Vec<u16>> = entries.iter().map(|entry| to_wide(&entry.label)).collect();
     unsafe {
-        AppendMenuW(menu, MF_STRING, TRAY_MENU_SHOW as usize, open_text.as_ptr());
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_SETTINGS as usize,
-            settings_text.as_ptr(),
-        );
-        
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_CHECK_UPDATES as usize,
-            updates_text.as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(
-            menu,
-            MF_STRING
-                | if s.game_mode_enabled {
+        for (entry, label) in entries.iter().zip(&labels) {
+            if entry.separator_before {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+            let flags = MF_STRING
+                | if entry.checked {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
-                },
-            TRAY_MENU_GAME_MODE as usize,
-            game_mode_text.as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, TRAY_MENU_LOCK as usize, lock_text.as_ptr());
-        AppendMenuW(menu, MF_STRING, TRAY_MENU_SLEEP as usize, sleep_text.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_SHUTDOWN as usize,
-            shutdown_text.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_RESTART as usize,
-            restart_text.as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_SIGN_OUT as usize,
-            sign_out_text.as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_QUIT as usize,
-            quit_text.as_ptr(),
-        );
+                };
+            AppendMenuW(menu, flags, entry.code as usize, label.as_ptr());
+        }
     }
 
     let mut cursor = POINT { x: 0, y: 0 };
@@ -424,44 +515,26 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
         windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, 0, 0, 0);
     }
 
-    match selected {
-        0 => {}
-        TRAY_MENU_SHOW => {
-            let _ = s.event_tx.send(OverlayEvent::ExternalShow);
-        }
-        TRAY_MENU_SETTINGS => {
-            let _ = s.event_tx.send(OverlayEvent::OpenSettings);
-        }
-        TRAY_MENU_CHECK_UPDATES => {
-            let _ = s.event_tx.send(OverlayEvent::TrayCheckForUpdates);
-        }
-        TRAY_MENU_GAME_MODE => {
-            let _ = s.event_tx.send(OverlayEvent::TrayToggleGameMode);
-        }
-        TRAY_MENU_LOCK => {
-            let _ = s.event_tx.send(OverlayEvent::TrayLock);
-        }
-        TRAY_MENU_SLEEP => {
-            let _ = s.event_tx.send(OverlayEvent::TraySleep);
-        }
-        TRAY_MENU_SHUTDOWN => {
-            let _ = s.event_tx.send(OverlayEvent::TrayShutdown);
-        }
-        TRAY_MENU_RESTART => {
-            let _ = s.event_tx.send(OverlayEvent::TrayRestart);
-        }
-        TRAY_MENU_SIGN_OUT => {
-            let _ = s.event_tx.send(OverlayEvent::TraySignOut);
-        }
-        TRAY_MENU_QUIT => {
-            let _ = s.event_tx.send(OverlayEvent::ExternalQuit);
-        }
-        _ => {}
+    // One lookup, one send: the table says what a row means, so a row added there
+    // cannot arrive in the menu and then do nothing.
+    if let Some(entry) = entries.iter().find(|entry| entry.code == selected) {
+        let _ = s.event_tx.send((entry.event)());
     }
-
     unsafe {
         DestroyMenu(menu);
     }
+}
+
+/// What a row with this id sends, if there is one.
+///
+/// Ids are state-independent - only `game-mode`'s label and tick depend on the
+/// config - so a lookup does not need the live snapshot, and a strip that answers a
+/// click cannot read a stale menu.
+pub(crate) fn menu_event(id: &str) -> Option<fn() -> OverlayEvent> {
+    menu_entries(false)
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.event)
 }
 
 #[cfg(test)]

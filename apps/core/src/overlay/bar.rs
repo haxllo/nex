@@ -87,6 +87,13 @@ const HOVER_POLL_MS: u64 = 16;
 /// landing on the strip is noticed, and the hover interval only starts then.
 const VISIBLE_POLL_MS: u64 = 120;
 
+/// How often the strip's status readings are refreshed.
+///
+/// A battery percentage and a network flag do not change faster than this, and a
+/// push is a JSON encode plus a `PostWebMessageAsJson` - cheap, but not something
+/// to do on every frame of a pointer that is merely hovering.
+const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Where the bar sits, and what it looks like.
 ///
 /// Sent to the worker so a setting change does not need a restart.
@@ -355,6 +362,10 @@ fn bar_state_value(
         // token to speak for itself.
         "glassLight": native && crate::overlay::refraction::bar_glass_light(),
         "glassInk": if native { crate::overlay::refraction::bar_glass_ink() } else { 0 },
+        // The machine's own state: battery, network, Bluetooth. Read on the frame
+        // that pushes it rather than remembered, so unplugging the mains shows up
+        // on the next push instead of whenever a cache expired.
+        "status": crate::status::read().json(),
         // Pins, in config order, with the icon the search rows already use. The
         // cache is the same one: a pin and a result for the same app are one decode
         // and one disk entry, not two. `icon` is absent rather than empty when the
@@ -421,6 +432,7 @@ fn run(
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
     let mut pointer_on_strip = false;
+    let mut last_status = std::time::Instant::now();
     let mut owner = screen_owner();
     let mut shown = false;
     // Last native reading pushed to the page. None forces the first push after the
@@ -519,6 +531,14 @@ fn run(
             pointer_on_strip = w.pointer_on_strip();
             if pointer_on_strip {
                 w.take_page_command(w.actions.clone());
+            }
+            // Status is not an event: it changes when the cable moves, not when a
+            // message arrives, so it is re-read on its own slow clock rather than
+            // waiting for something else to force a push.
+            if shown && last_status.elapsed() >= STATUS_POLL {
+                last_status = std::time::Instant::now();
+                let native = glass_native(&config);
+                w.push_state(&config, native);
             }
             // The worker tells us when its pane is behind the strip - or stops. A
             // flip is one message: the page drops `--bar-surface` when there is

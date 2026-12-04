@@ -86,6 +86,7 @@
       glassLight: typeof raw.glassLight === "boolean" ? raw.glassLight : null,
       glassInk: typeof raw.glassInk === "number" ? raw.glassInk : null,
       pins: pinList(raw.pins),
+      status: statusValue(raw.status),
     };
   }
 
@@ -114,6 +115,51 @@
       });
     }
     return out;
+  }
+
+  /** The machine's state, or nulls when the host sent none this build. */
+  function statusValue(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    let battery = null;
+    if (raw.battery && typeof raw.battery === "object") {
+      const percent = Number(raw.battery.percent);
+      if (Number.isFinite(percent) && percent >= 0 && percent <= 100) {
+        battery = { percent: Math.round(percent), charging: raw.battery.charging === true };
+      }
+    }
+    return {
+      battery,
+      network: raw.network === true,
+      bluetooth: raw.bluetooth === true,
+    };
+  }
+
+  /**
+   * Paint the status icons.
+   *
+   * Off is not absent: a radio that is switched off is drawn dimmed rather than
+   * removed, because "no Bluetooth" and "Bluetooth off" are different answers and
+   * a strip that hides one of them makes the other unreadable. A machine with no
+   * battery draws no battery at all - zero would be a lie.
+   */
+  function applyStatus(root, status) {
+    if (!status) return false;
+    const network = root.querySelector('[data-bar-status="network"]');
+    const bluetooth = root.querySelector('[data-bar-status="bluetooth"]');
+    const battery = root.querySelector("#bar-battery");
+    if (network) network.dataset.on = status.network ? "true" : "false";
+    if (bluetooth) bluetooth.dataset.on = status.bluetooth ? "true" : "false";
+    if (battery) {
+      if (status.battery) {
+        battery.hidden = false;
+        battery.textContent = `${status.battery.percent}%`;
+        battery.dataset.charging = status.battery.charging ? "true" : "false";
+        battery.dataset.low = status.battery.percent <= 20 && !status.battery.charging ? "true" : "false";
+      } else {
+        battery.hidden = true;
+      }
+    }
+    return true;
   }
 
   /**
@@ -187,6 +233,7 @@
     }
     root.style.setProperty("--bar-height", `${next.height}px`);
     applyPins(root, next.pins);
+    applyStatus(root, next.status);
     return true;
   }
 
@@ -302,6 +349,8 @@
     startActions,
     pinList,
     applyPins,
+    statusValue,
+    applyStatus,
   };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
@@ -325,7 +374,9 @@
     try {
       const bridge = window.chrome && window.chrome.webview ? "ipc" : "noipc";
       document.title = "NexBar " + bridge + " acts=" + document.querySelectorAll("[data-bar-action]").length +
-        " pins=" + document.querySelectorAll(".bar-pin").length;
+        " pins=" + document.querySelectorAll(".bar-pin").length +
+        " bat=" + (document.querySelector("#bar-battery").hidden ? "none"
+          : document.querySelector("#bar-battery").textContent);
     } catch (_) {}
   }
 

@@ -138,6 +138,59 @@ html[data-bar-native="true"] #bar {
   outline-offset: -1px;
 }
 
+/* Status: a glance, not a control surface. Off is dimmed, never hidden - the
+   difference between "no radio" and "radio off" is the whole answer. */
+.bar-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  height: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm, 8px);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.9;
+}
+
+.bar-status[data-on="false"] {
+  opacity: 0.35;
+}
+
+.bar-status:hover {
+  background: var(--hover);
+  opacity: 1;
+}
+
+.bar-status svg {
+  pointer-events: none;
+}
+
+.bar-battery {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+  padding: 0 2px;
+}
+
+.bar-battery[data-low="true"] {
+  /* Low is the one status that has to be seen without reading it. */
+  color: #ff8a65;
+  opacity: 1;
+}
+
+.bar-battery[data-charging="true"]::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 8px;
+  margin-right: 3px;
+  border-radius: 1px;
+  background: currentColor;
+}
+
 /* Pins: the target is the whole square, the icon is drawn inside it. Kept to the
    same 18 px band as the entry, so nothing reaches into the rim. */
 .bar-pin {

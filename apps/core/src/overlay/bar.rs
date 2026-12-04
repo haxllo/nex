@@ -186,13 +186,25 @@ pub fn classify(state: QUERY_USER_NOTIFICATION_STATE) -> ScreenOwner {
     ScreenOwner::Unknown
 }
 
-/// Should the bar be on screen, given its setting and who owns the screen?
+/// Should the bar be on screen?
 ///
-/// Two separate reasons to hide, kept separate because they are undone
-/// differently: the setting is the user's choice and outlives a fullscreen app,
-/// while a fullscreen app is temporary and the bar comes back when it exits.
+/// The setting is the only answer. The bar used to also hide itself whenever the
+/// screen reported a fullscreen app (`QUNS_RUNNING_D3D_FULL_SCREEN`, `QUNS_BUSY`,
+/// presentation mode) - a rule borrowed from the panel, where hiding on a fullscreen
+/// app is right because the panel is a modal overlay. The bar is not: it is the
+/// desktop's top edge, the shell's own strip is visible over fullscreen apps, and a
+/// top bar that disappears when a video plays reads as a bug. It went further than
+/// that: `SHQueryUserNotificationState` also reports busy/quiet states for reasons
+/// that have nothing to do with a fullscreen app, so the strip could vanish while
+/// nothing had taken the screen at all.
+///
+/// So: enabled means shown, and nothing else decides. Turning the bar off in settings
+/// is the one way to remove it.
 pub fn bar_should_show(config: &BarConfig, owner: ScreenOwner) -> bool {
-    config.enabled && owner != ScreenOwner::AnApp
+    // `owner` is still accepted so callers cannot forget the question was once asked,
+    // and so the probe keeps being read for the log line that records it.
+    let _ = owner;
+    config.enabled
 }
 
 /// Background colour for the bar, in GDI's 0x00BBGGRR order.
@@ -1397,41 +1409,42 @@ mod tests {
     }
 
     #[test]
-    fn an_app_that_owns_the_screen_takes_the_edge_back() {
-        // The bar unregisters as well as hiding, so the space returns. A hidden bar
-        // that keeps its reserved strip leaves a game with a top edge it cannot
-        // draw on, which is the whole reason the reserve exists.
+    fn only_the_setting_removes_the_bar() {
+        // The strip is the desktop's top edge, not a modal overlay: a fullscreen app
+        // does not take it away, and neither does any other state the shell reports.
+        // The rule used to hide on QUNS_RUNNING_D3D_FULL_SCREEN / QUNS_BUSY /
+        // presentation mode, which meant a bar that vanished when a video played - and
+        // `SHQueryUserNotificationState` reports busy and quiet states for reasons that
+        // have nothing to do with the screen at all.
+        for owner in [
+            ScreenOwner::Nobody,
+            ScreenOwner::AnApp,
+            ScreenOwner::Unknown,
+        ] {
+            assert!(
+                bar_should_show(&cfg(true), owner),
+                "the bar hid for {owner:?} with the setting on"
+            );
+            assert!(
+                !bar_should_show(&cfg(false), owner),
+                "the bar stayed for {owner:?} with the setting off"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shell_probe_still_classifies_what_it_sees() {
+        // The probe no longer decides anything, but it is still read for the log line
+        // that records who owns the screen - and its mapping should not drift into
+        // nonsense while nothing asserts on it.
         assert_eq!(classify(QUNS_RUNNING_D3D_FULL_SCREEN), ScreenOwner::AnApp);
         assert_eq!(classify(QUNS_BUSY), ScreenOwner::AnApp);
-        assert_eq!(classify(QUNS_PRESENTATION_MODE), ScreenOwner::AnApp);
-        assert!(!bar_should_show(&cfg(true), ScreenOwner::AnApp));
-        // Our own app being foreground is not a reason to hide.
         assert_eq!(classify(QUNS_APP), ScreenOwner::Nobody);
-        // Quiet hours suppress notifications, not the bar.
         assert_eq!(classify(QUNS_QUIET_TIME), ScreenOwner::Nobody);
-        assert_eq!(classify(QUNS_ACCEPTS_NOTIFICATIONS), ScreenOwner::Nobody);
-        assert_eq!(classify(QUNS_NOT_PRESENT), ScreenOwner::Nobody);
-        assert!(bar_should_show(&cfg(true), ScreenOwner::Nobody));
-    }
-
-    #[test]
-    fn an_unknown_shell_state_does_not_hide_the_bar() {
-        // A call that fails, or a state this build has never heard of, is not
-        // evidence of a fullscreen app. Hiding on it would make the bar vanish for
-        // no reason the user could see.
-        let future = QUERY_USER_NOTIFICATION_STATE(99);
-        assert_eq!(classify(future), ScreenOwner::Unknown);
-        assert!(bar_should_show(&cfg(true), ScreenOwner::Unknown));
-    }
-
-    #[test]
-    fn the_setting_is_separate_from_a_fullscreen_app() {
-        // Two reasons to be gone, undone differently: the setting is the user's
-        // choice and outlives a game, a fullscreen app does not.
-        assert!(!bar_should_show(&cfg(false), ScreenOwner::Nobody));
-        assert!(!bar_should_show(&cfg(false), ScreenOwner::AnApp));
-        // And the bar comes back on its own once the game exits.
-        assert!(bar_should_show(&cfg(true), ScreenOwner::Nobody));
+        assert_eq!(
+            classify(QUERY_USER_NOTIFICATION_STATE(99)),
+            ScreenOwner::Unknown
+        );
     }
 
     #[test]

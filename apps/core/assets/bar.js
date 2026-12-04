@@ -716,15 +716,14 @@
     }
 
     tick();
-    const doc = root.ownerDocument || document;
-    doc.addEventListener("visibilitychange", () => {
-      if (doc.hidden) {
-        stop();
-      } else {
-        stop();
-        tick();
-      }
-    });
+    // No `visibilitychange` gate. It used to stop the timer while the document was
+    // hidden, which is right for a page nobody can see - but a strip is a window the
+    // browser can decide is occluded while it is perfectly visible on screen, and the
+    // transition back is not guaranteed to arrive. The clock then froze at the minute
+    // it went quiet and stayed there, which reads as "the bar went to sleep".
+    //
+    // One `setTimeout` a second is nothing next to the frame the strip already
+    // renders, and a clock that keeps time is the whole point of a clock.
     return { stop };
   }
 

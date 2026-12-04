@@ -21,7 +21,7 @@ const CONFIG_FILE_NAME: &str = "config.toml";
 const CONFIG_INVALID_FILE_NAME: &str = "config.toml.invalid";
 const LEGACY_CONFIG_FILE_NAME: &str = "config.json";
 
-pub const CURRENT_CONFIG_VERSION: u32 = 28;
+pub const CURRENT_CONFIG_VERSION: u32 = 29;
 const LEGACY_IDLE_CACHE_TRIM_MS_V1: u32 = 1200;
 const LEGACY_ACTIVE_MEMORY_TARGET_MB_V1: u16 = 80;
 const TEMPLATE_REQUIRED_KEYS: &[&str] = &[
@@ -639,6 +639,12 @@ pub struct Config {
     pub plugins_safe_mode: bool,
     pub game_mode_enabled: bool,
     pub grid_view: bool,
+    /// Keep every Windows taskbar hidden while Nex is running.
+    ///
+    /// This is deliberately independent from `bar_enabled`: a top bar can be
+    /// useful while retaining the Windows taskbar, and hiding Explorer's bar is
+    /// a much stronger, opt-in shell change that also hides it during shell use.
+    pub taskbar_gate_enabled: bool,
     /// Reserve the top edge of the screen for a bar, the way the Windows taskbar
     /// reserves the bottom one.
     ///
@@ -736,6 +742,7 @@ impl Default for Config {
             plugins_safe_mode: true,
             game_mode_enabled: false,
             grid_view: false,
+            taskbar_gate_enabled: false,
             bar_enabled: false,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
@@ -1296,6 +1303,12 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str(if cfg.grid_view { "true" } else { "false" });
     text.push('\n');
     text.push_str(
+        "# Taskbar gate: hide the Windows taskbar completely. The pointer at the bottom\n# edge will not reveal it. Nex restores the previous auto-hide setting when disabled.\n",
+    );
+    text.push_str("taskbar_gate_enabled = ");
+    text.push_str(if cfg.taskbar_gate_enabled { "true" } else { "false" });
+    text.push('\n');
+    text.push_str(
         "# Top bar: reserve the top edge of the screen for a bar. false hands the edge\n# back, so maximised windows cover the whole display again.\n",
     );
     text.push_str("bar_enabled = ");
@@ -1726,6 +1739,11 @@ fn apply_migrations(cfg: &mut Config, raw: &str) -> bool {
 
     if source_version < 16 && !raw_has_key(raw, "ui_warm_release_ms") {
         cfg.ui_warm_release_ms = Config::default().ui_warm_release_ms;
+        changed = true;
+    }
+
+    if source_version < 29 && !raw_has_key(raw, "taskbar_gate_enabled") {
+        cfg.taskbar_gate_enabled = Config::default().taskbar_gate_enabled;
         changed = true;
     }
 

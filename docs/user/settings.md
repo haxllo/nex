@@ -52,6 +52,7 @@ These are the keys people change first.
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | A bar along the top edge, with that edge reserved from the shell so maximised windows stop below it instead of sliding under. It hides itself while an application owns the screen — a game, a fullscreen video, a presentation — and comes back when that app exits, handing the reserved space back while it is gone. **Off by default until the bar has contents**: the reserve works, the bar currently paints nothing, so switching it on buys a transparent gap at the top of the screen. |
+| `taskbar_gate_enabled` | `false` | Keep the Windows taskbar hidden, including during bottom-edge hover and Windows shell interactions, while Nex runs. Nex restores your previous auto-hide setting when you turn this off or quit normally. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
 ## What is indexed

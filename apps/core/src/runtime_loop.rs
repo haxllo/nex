@@ -447,6 +447,18 @@ pub(crate) fn run_windows_runtime(
         background: runtime_config.panel_background,
         theme: crate::overlay::platform::detect_system_theme(),
     });
+    let (taskbar, taskbar_join) =
+        match crate::overlay::taskbar::spawn(crate::overlay::taskbar::TaskbarGateConfig {
+            enabled: runtime_config.taskbar_gate_enabled,
+        }) {
+            Ok((sender, join)) => (Some(sender), Some(join)),
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "[nex][taskbar] worker thread unavailable; taskbar gate is inactive: {error}"
+                ));
+                (None, None)
+            }
+        };
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),
@@ -491,6 +503,7 @@ pub(crate) fn run_windows_runtime(
         pending_show_all: None,
         bento_query: None,
         bar,
+        taskbar,
     };
 
     let worker_overlay_for_panic = overlay.clone();
@@ -518,8 +531,20 @@ pub(crate) fn run_windows_runtime(
                     worker_overlay_for_panic.stop();
                 }
             }
-        })
-        .map_err(|e| RuntimeError::Overlay(format!("failed to spawn runtime thread: {e}")))?;
+        });
+    let worker_join = match worker_join {
+        Ok(join) => join,
+        Err(error) => {
+            // The failed spawn drops its closure and the worker-owned sender,
+            // which asks the taskbar thread to restore Explorer before exit.
+            if let Some(taskbar_join) = taskbar_join {
+                let _ = taskbar_join.join();
+            }
+            return Err(RuntimeError::Overlay(format!(
+                "failed to spawn runtime thread: {error}"
+            )));
+        }
+    };
 
     // Run the WebView host event loop on the main thread (blocking).
     // tao, like winit, panics if the EventLoop is created on a
@@ -585,6 +610,11 @@ pub(crate) fn run_windows_runtime(
     log_info("[nex] shutdown: joining worker thread");
     let _ = worker_join.join();
     mark("worker thread joined", &mut step_at);
+    if let Some(taskbar_join) = taskbar_join {
+        log_info("[nex] shutdown: joining taskbar gate thread");
+        let _ = taskbar_join.join();
+        mark("taskbar gate restored", &mut step_at);
+    }
     // Commit watcher writes and wait for merges so the next launch does
     // not find a half-merged index.
     if let Ok(guard) = service.read() {
@@ -751,6 +781,8 @@ struct RuntimeWorker {
     /// The bar's channel. A settings save sends here rather than stopping and
     /// starting the thread, so turning the bar off hands the edge back at once.
     bar: std::sync::mpsc::Sender<crate::overlay::bar::BarConfig>,
+    /// Owns Explorer taskbar calls outside the UI event loop.
+    taskbar: Option<std::sync::mpsc::Sender<crate::overlay::taskbar::TaskbarGateConfig>>,
 }
 
 /// Pins whose target is gone are not rendered.
@@ -2535,6 +2567,13 @@ impl RuntimeWorker {
                                     background: self.runtime_config.panel_background,
                                     theme: crate::overlay::platform::detect_system_theme(),
                                 });
+                                if let Some(taskbar) = &self.taskbar {
+                                    let _ = taskbar.send(
+                                        crate::overlay::taskbar::TaskbarGateConfig {
+                                            enabled: self.runtime_config.taskbar_gate_enabled,
+                                        },
+                                    );
+                                }
                                 // Switching between compact and expanded
                                 // changes the idle panel, so repaint it now
                                 // instead of waiting for the next show.

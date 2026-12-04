@@ -988,6 +988,31 @@ impl BarWindow {
                 let native = glass_native(config);
                 self.push_state(config, native);
             }
+            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Radio {
+                kind,
+                on,
+            }) => {
+                // Switched on the worker that owns the WinRT apartment; the page is
+                // repainted from the next read, not from what it just asked for.
+                crate::logging::info(&format!("[nex][bar] radio {kind} -> {on}"));
+                crate::status::set_radio(&kind, on);
+            }
+            crate::overlay::ipc::BarCommand::Action(
+                crate::overlay::ipc::BarAction::Brightness(percent),
+            ) => {
+                if let Err(error) = crate::status::set_brightness(percent) {
+                    crate::logging::warn(&format!("[nex][bar] brightness: {error}"));
+                }
+                let native = glass_native(config);
+                self.push_state(config, native);
+            }
+            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Dnd(on)) => {
+                if let Err(error) = crate::status::set_dnd(on) {
+                    crate::logging::warn(&format!("[nex][bar] do not disturb: {error}"));
+                }
+                let native = glass_native(config);
+                self.push_state(config, native);
+            }
             crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
                 crate::status::set_muted(muted);
                 let native = glass_native(config);
@@ -1020,10 +1045,23 @@ impl BarWindow {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            // The machine state, on the line a support report already carries: an empty
+            // Control Center is answered here without asking anyone to open it.
+            let machine = crate::status::read();
+            let radios = machine
+                .radios
+                .iter()
+                .map(|radio| format!("{}:{}", radio.kind, if radio.on { "on" } else { "off" }))
+                .collect::<Vec<_>>()
+                .join(",");
             crate::logging::info(&format!(
-                "[nex][bar] push native={native} bytes={} pins={} net=\"{networks}\"",
+                "[nex][bar] push native={native} bytes={} pins={} net=\"{networks}\" radios=[{radios}] bright={:?} dnd={} priv=mic:{} cam:{}",
                 json.len(),
-                config.pins.len()
+                config.pins.len(),
+                machine.brightness,
+                machine.dnd,
+                machine.privacy.microphone,
+                machine.privacy.camera,
             ));
             post_json(page, json);
             let js = format!(
@@ -1323,7 +1361,11 @@ fn dispatch_bar_action(
         }
         // Applied by `drain_page_command`, which owns the config a repaint needs;
         // reaching this from anywhere else means a second path lost the volume.
-        BarAction::Volume(_) | BarAction::Mute(_) => {
+        BarAction::Volume(_)
+        | BarAction::Mute(_)
+        | BarAction::Radio { .. }
+        | BarAction::Brightness(_)
+        | BarAction::Dnd(_) => {
             crate::logging::warn("[nex][bar] volume action reached the event path");
         }
         BarAction::Unknown(what) => {

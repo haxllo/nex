@@ -737,6 +737,12 @@ pub(crate) enum BarAction {
     Volume(u8),
     /// Set output mute.
     Mute(bool),
+    /// Switch a radio on or off: `radio|wifi|1`.
+    Radio { kind: String, on: bool },
+    /// Set the primary display's brightness, 0-100.
+    Brightness(u8),
+    /// Turn Windows' notification suppression on or off.
+    Dnd(bool),
     /// Choose a row of the system menu by its id.
     ///
     /// The strip sends the id, not the label: a label is a word in one language and
@@ -852,6 +858,40 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
         return match muted.trim() {
             "1" => BarAction::Mute(true),
             "0" => BarAction::Mute(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(rest) = name.strip_prefix("radio|") {
+        // `kind|on`: the kind is one of two words, and the state is one bit. Anything
+        // else is refused rather than coerced, because a radio switched by a typo is a
+        // network that disappears.
+        let mut parts = rest.split('|');
+        let kind = parts.next().unwrap_or("").trim();
+        let on = parts.next().unwrap_or("").trim();
+        let known = matches!(kind, "wifi" | "bluetooth");
+        let state = match on {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        return match (known, state, parts.next()) {
+            (true, Some(on), None) => BarAction::Radio {
+                kind: kind.to_string(),
+                on,
+            },
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(level) = name.strip_prefix("brightness|") {
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::Brightness(percent),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(value) = name.strip_prefix("dnd|") {
+        return match value.trim() {
+            "1" => BarAction::Dnd(true),
+            "0" => BarAction::Dnd(false),
             _ => BarAction::Unknown(name.to_string()),
         };
     }

@@ -18,6 +18,23 @@
 
 :root {
   --bar-height-fallback: 30px;
+
+  /* The bar's rhythm. Every value below is used through these names, so a control
+     height, a panel padding or a row's inset is decided once: the earlier stylesheet
+     had 22px, 7px 8px, 6px 10px and 10px side by side, which is how a panel ends up
+     looking assembled rather than designed. Radii, easing and shadows come from
+     style.css - the bar is a surface of the same app, not a second one. */
+  --bar-control: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  --bar-pad: 10px;
+  --bar-gap: 8px;
+  --bar-row-y: 5px;
+  --bar-row-x: 8px;
+  --bar-fs: 11.5px;
+  --bar-fs-sm: 10.5px;
+  /* Two steps of surface inside a panel: the panel itself, and a control laid on it. */
+  --bar-fill: color-mix(in srgb, var(--bar-foreground, var(--text)) 8%, transparent);
+  --bar-fill-hover: color-mix(in srgb, var(--bar-foreground, var(--text)) 14%, transparent);
+  --bar-hairline: color-mix(in srgb, var(--bar-foreground, var(--text)) 12%, transparent);
 }
 
 html,
@@ -269,130 +286,193 @@ html[data-bar-native="true"] #bar {
   white-space: nowrap;
 }
 
-/* The system menu: the tray's rows, drawn on the strip's material.
-   Anchored to the right end and hanging below the strip, because that is where the
-   button that opened it is - a menu that appears somewhere else reads as a second
-   window. */
+/* The system menu and the Control Center.
+   One surface, two contents. Anchored under the strip's right end because that is
+   where every button that opens it lives - a panel that appears somewhere else reads
+   as a second window. */
 .bar-menu {
   position: absolute;
-  top: calc(var(--bar-height, var(--bar-height-fallback)) + 4px);
-  right: 6px;
+  top: calc(var(--bar-height, var(--bar-height-fallback)) + var(--bar-gap));
+  right: var(--bar-gap);
   z-index: 10;
-  min-width: 168px;
-  padding: 4px;
-  border-radius: var(--r-md, 10px);
-  background: var(--menu-surface, var(--bg-raised));
+  box-sizing: border-box;
+  min-width: 200px;
+  padding: var(--bar-row-y);
+  border-radius: var(--r-lg);
+  background: var(--bg-raised);
   border: 1px solid var(--border);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-  /* The strip is a transparent window: a menu with no backdrop of its own would be
-     text floating over whatever the app beneath happens to be. */
-  backdrop-filter: blur(18px) saturate(1.1);
+  /* The panel is opaque on purpose: the strip's window is transparent below the
+     row, so a translucent panel would show the app beneath it unblurred. */
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  font-size: var(--bar-fs);
+  text-align: left;
 }
 
+.bar-menu[hidden] {
+  display: none;
+}
+
+/* Rows: one line of type, one inset, one hover. The property list is shared by the
+   menu's rows and the panels' actions so they cannot drift apart. */
 .bar-menu-item {
   display: flex;
   width: 100%;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: var(--bar-gap);
+  box-sizing: border-box;
+  padding: var(--bar-row-y) var(--bar-row-x);
   border: 0;
-  border-radius: var(--r-sm, 8px);
+  border-radius: var(--r-sm);
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--bar-fs);
   text-align: left;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
 }
 
-.bar-menu-item:hover,
+.bar-menu-item:hover {
+  background: var(--bar-fill-hover);
+}
+
 .bar-menu-item:focus-visible {
-  background: var(--hover);
   outline: none;
+  background: var(--bar-fill-hover);
+  box-shadow: var(--ring);
 }
 
-/* Check state reads as a leading mark rather than a trailing glyph: the rows are
-   left-aligned labels, and a mark before the word is the shape a menu reader
-   already knows. */
+/* A tick mark, not a filled square: the row already carries its state in words. */
 .bar-menu-item[data-checked="true"]::before {
   content: "";
-  width: 10px;
-  height: 10px;
-  border-radius: 3px;
+  flex: none;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
   background: var(--accent, #4c8dff);
-  flex: none;
-}
-
-.bar-menu-item:not([data-checked="true"])::before {
-  content: "";
-  width: 10px;
-  height: 10px;
-  flex: none;
 }
 
 .bar-menu-separator {
   height: 1px;
-  margin: 4px 8px;
+  margin: var(--bar-row-y) var(--bar-row-x);
   background: var(--border);
 }
 
-/* The status panels reuse the menu's surface and its one-at-a-time rule, and add
-   the shape a panel needs: a title, a line of prose, a control. */
-.bar-panel {
-  padding: 10px;
-  min-width: 208px;
+/* --- control centre ------------------------------------------------------ */
+
+.bar-cc {
+  min-width: 236px;
+  padding: var(--bar-pad);
 }
 
-.bar-panel[hidden] {
-  display: none;
+.bar-cc-toggles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--bar-gap);
 }
 
-.bar-panel-title {
-  margin: 0 0 2px;
-  font-size: 12px;
+/* A toggle is a small card, not a row: the icon and the state sit together and the
+   whole card is the target, which is what makes it hit-able at 30 px. */
+.bar-cc-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 1px solid var(--bar-hairline);
+  border-radius: var(--r-md);
+  background: var(--bar-fill);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.bar-cc-toggle:hover {
+  background: var(--bar-fill-hover);
+}
+
+.bar-cc-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+/* On is a filled card: at this size a tick is a smudge, and colour is the fastest
+   thing to read. */
+.bar-cc-toggle[data-on="true"] {
+  background: var(--accent, #4c8dff);
+  border-color: transparent;
+  color: #fff;
+}
+
+/* A radio the machine does not have is dimmed and inert: "no Bluetooth" is
+   information, and a row that vanishes makes the panel look half-built. */
+.bar-cc-toggle[data-present="false"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.bar-cc-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.bar-cc-name {
+  font-size: var(--bar-fs);
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.005em;
 }
 
-.bar-panel-note {
-  margin: 0 0 8px;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--text-dim);
-  /* Two lines, not one: "No route to the internet" is not a sentence worth
-     truncating, and a panel that grows a line is still a panel. */
-  max-width: 26ch;
+.bar-cc-state {
+  font-size: var(--bar-fs-sm);
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
 }
 
-.bar-panel-action {
-  /* The action sits flush with the panel's padding, not inset like a menu row. */
-  margin: 0 -4px -4px;
-  width: calc(100% + 8px);
+.bar-cc-toggle[data-on="true"] .bar-cc-state {
+  opacity: 0.85;
 }
 
-.bar-panel-action::before {
-  /* Override the menu row's check mark slot: an action row has no tick. */
-  display: none;
+/* One row per level: the name on the left, the number on the right, the slider
+   under both. The number is tabular so it does not shuffle while it is dragged. */
+.bar-cc-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--bar-gap);
+  margin: var(--bar-pad) 0 2px;
 }
 
-.bar-panel[data-no-audio="true"] .bar-slider {
+.bar-cc-row[hidden] {
   display: none;
 }
 
 .bar-slider {
   -webkit-appearance: none;
   appearance: none;
+  display: block;
   width: 100%;
-  height: 14px;
-  margin: 0 0 8px;
+  height: 16px;
+  margin: 0;
   background: transparent;
   cursor: pointer;
 }
 
+.bar-slider[hidden] {
+  display: none;
+}
+
 .bar-slider::-webkit-slider-runnable-track {
   height: 4px;
-  border-radius: 2px;
-  background: color-mix(in srgb, var(--bar-foreground, var(--text)) 22%, transparent);
+  border-radius: var(--r-xs);
+  background: var(--bar-hairline);
 }
 
 .bar-slider::-webkit-slider-thumb {
@@ -401,47 +481,70 @@ html[data-bar-native="true"] #bar {
   width: 12px;
   height: 12px;
   margin-top: -4px;
+  border: 0;
   border-radius: 50%;
   background: var(--bar-foreground, var(--text));
-  border: 0;
 }
 
 .bar-slider:focus-visible {
-  outline: 2px solid var(--accent, #4c8dff);
-  outline-offset: 2px;
-  border-radius: 4px;
+  outline: none;
+  box-shadow: var(--ring);
+  border-radius: var(--r-xs);
 }
 
-/* The adapter and device lists.
-   A row is a name and, where it means something, what kind of link it is - the
-   right-hand word is dimmed so the eye starts on the name. */
+.bar-slider:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* The lists live under a hairline, so the panel reads as sections rather than one
+   run of rows. */
+.bar-cc-lists {
+  margin-top: var(--bar-pad);
+  padding-top: var(--bar-gap);
+  border-top: 1px solid var(--border);
+}
+
+.bar-cc-lists .bar-list:empty {
+  display: none;
+}
+
+.bar-panel-note {
+  margin: 0 0 var(--bar-row-y);
+  font-size: var(--bar-fs-sm);
+  line-height: 1.45;
+  color: var(--text-dim);
+  max-width: 26ch;
+}
+
 .bar-list {
   list-style: none;
-  margin: 0 0 8px;
+  margin: 0;
   padding: 0;
   max-height: 132px;
   overflow-y: auto;
 }
 
 .bar-list:empty {
-  margin: 0;
+  display: none;
 }
 
 .bar-list-item {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
-  padding: 3px 6px;
-  border-radius: var(--r-sm, 8px);
-  font-size: 11px;
+  gap: var(--bar-gap);
+  padding: 3px var(--bar-row-x);
+  border-radius: var(--r-sm);
+  font-size: var(--bar-fs-sm);
 }
 
 .bar-list-item:hover {
-  background: var(--hover);
+  background: var(--bar-fill);
 }
 
 .bar-list-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -449,29 +552,30 @@ html[data-bar-native="true"] #bar {
 
 .bar-list-kind {
   flex: none;
-  font-size: 10px;
+  font-size: var(--bar-fs-sm);
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
 
-/* The update indicator: a dot that is seen before it is read, and a version that
-   answers "is it worth stopping for". Hidden entirely when there is nothing to
-   install - "up to date" is the state that needs no ink. */
+/* The update pill: a dot that is seen before it is read, and a version that answers
+   "is it worth stopping for". Removed entirely when there is nothing to install -
+   unlike a radio, "up to date" is the state that needs no ink. */
 .bar-update {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  height: var(--bar-control);
   padding: 0 7px;
   border: 0;
-  border-radius: var(--r-sm, 8px);
+  border-radius: var(--r-sm);
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 10px;
+  font-size: var(--bar-fs-sm);
   font-variant-numeric: tabular-nums;
   opacity: 0.85;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
 }
 
 .bar-update[hidden] {
@@ -479,8 +583,13 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-update:hover {
-  background: var(--hover);
+  background: var(--bar-fill-hover);
   opacity: 1;
+}
+
+.bar-update:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
 }
 
 .bar-update-dot {
@@ -493,4 +602,43 @@ html[data-bar-native="true"] #bar {
 
 .bar-update-label {
   white-space: nowrap;
+}
+
+/* Privacy dots: orange for the microphone, green for the camera - the convention
+   people already know, so the colour carries the meaning. Removed entirely when
+   nothing is in use; a dot that is always present teaches people to ignore the one
+   that matters. */
+.bar-privacy {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 2px;
+}
+
+.bar-privacy[hidden] {
+  display: none;
+}
+
+.bar-privacy-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.bar-privacy-dot[data-dot="microphone"] {
+  background: #ff9f0a;
+}
+
+.bar-privacy-dot[data-dot="camera"] {
+  background: #30d158;
+}
+
+/* The action at the foot of a panel sits flush with its padding, separated from the
+   content above by a hairline rather than by a gap alone. */
+.bar-panel-action {
+  margin-top: var(--bar-gap);
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--r-sm) var(--r-sm);
 }

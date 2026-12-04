@@ -45,15 +45,24 @@
              Icons are drawn here rather than fetched, so a status that is off
              cannot arrive as a broken image. -->
         <button id="bar-network" class="bar-status" type="button" data-bar-status="network"
-                title="Network" aria-label="Network">
+                data-bar-open="#bar-cc-popup" title="Network" aria-label="Network">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path fill="currentColor" d="M8 12.6 6.1 10.4a2.7 2.7 0 0 1 3.8 0L8 12.6Zm-3.1-3.3-1.4-1.6a7.4 7.4 0 0 1 9 0l-1.4 1.6a5.3 5.3 0 0 0-6.2 0ZM1.3 6.5 0 5a11.9 11.9 0 0 1 16 0l-1.3 1.5a9.8 9.8 0 0 0-13.4 0Z"/>
           </svg>
         </button>
         <button id="bar-bluetooth" class="bar-status" type="button" data-bar-status="bluetooth"
-                title="Bluetooth" aria-label="Bluetooth">
+                data-bar-open="#bar-cc-popup" title="Bluetooth" aria-label="Bluetooth">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path fill="currentColor" d="M6.2 1.3v4.5L3.6 3.9 2.5 5l3.4 3-3.4 3 1.1 1.1 2.6-1.9v4.5L12 9.8 8.9 8 12 6.2 6.2 1.3Zm1.6 2.6 1.4 1-1.4 1.3V3.9Zm0 5 1.4 1.3-1.4 1V8.9Z"/>
+          </svg>
+        </button>
+        <!-- One Control Center, the shape macOS taught: radios and levels in a single
+             panel rather than one popup per status. The status icons open it too, so
+             the icon a person reaches for is the one that answers. -->
+        <button id="bar-cc" class="bar-icon" type="button" data-bar-open="#bar-cc-popup"
+                title="Control Center" aria-label="Control Center" aria-haspopup="dialog" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
+            <path fill="currentColor" d="M2 4.6h5.1a2.2 2.2 0 0 0 4.2 0H14v1.3h-2.7a3.5 3.5 0 0 1-6.6 0H2V4.6Zm2.7 5.5H2v1.3h2.7a3.5 3.5 0 0 0 6.6 0H14V10.1h-2.7a2.2 2.2 0 0 0-4.2 0 2.2 2.2 0 0 0-2.4 0Z"/>
           </svg>
         </button>
         <!-- The update indicator: absent until a check finds a release, because a
@@ -64,44 +73,77 @@
           <span id="bar-update-label" class="bar-update-label">Update</span>
         </button>
         <button id="bar-sound" class="bar-status" type="button" data-bar-status="sound"
-                title="Sound" aria-label="Sound">
+                data-bar-open="#bar-cc-popup" title="Sound" aria-label="Sound">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path fill="currentColor" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/>
             <path fill="currentColor" d="M11.2 5.2a1 1 0 0 0-.1 1.4 2.6 2.6 0 0 1 0 3.2 1 1 0 0 0 .1 1.4 1 1 0 0 0 1.4-.1 4.6 4.6 0 0 0 0-6 1 1 0 0 0-1.4.1Z"/>
           </svg>
         </button>
+        <!-- Privacy dots: the macOS indicator, drawn only while something holds the
+             microphone or the camera. Orange for the mic, green for the camera, so the
+             colour alone says which - the same convention, so it reads without a legend. -->
+        <span id="bar-privacy" class="bar-privacy" hidden>
+          <span class="bar-privacy-dot" data-dot="microphone"></span>
+          <span class="bar-privacy-dot" data-dot="camera"></span>
+        </span>
         <span id="bar-battery" class="bar-battery" hidden></span>
         <!-- The system menu: the tray's rows, on the strip. The gear stays, because
              settings is the one row people reach for often enough that two clicks
              is a tax. The popup is a child of the bar so it draws on the same
              material and moves with the strip. -->
         <button id="bar-menu" class="bar-icon bar-menu-toggle" type="button"
+                data-bar-open="#bar-menu-popup"
                 title="System menu" aria-label="System menu" aria-haspopup="menu" aria-expanded="false">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path fill="currentColor" d="M3 6.2 8 11l5-4.8-1.2-1.2L8 8.6 4.2 5 3 6.2Z"/>
           </svg>
         </button>
         <div id="bar-menu-popup" class="bar-menu" role="menu" aria-label="System menu" hidden></div>
-        <!-- Per-status panels. Same surface and same one-at-a-time rule as the
-             system menu: a strip with two popups open is a strip that has to be
-             dismissed twice to get out of. -->
-        <div id="bar-net-popup" class="bar-menu bar-panel" role="dialog" aria-label="Network" hidden>
-          <p class="bar-panel-title" id="bar-net-state">Network</p>
-          <p class="bar-panel-note" id="bar-net-note"></p>
-          <ul class="bar-list" id="bar-net-list" aria-label="Adapters"></ul>
-          <button class="bar-menu-item bar-panel-action" type="button" data-bar-action="settings">Network settings</button>
-        </div>
-        <div id="bar-bt-popup" class="bar-menu bar-panel" role="dialog" aria-label="Bluetooth" hidden>
-          <p class="bar-panel-title" id="bar-bt-state">Bluetooth</p>
-          <p class="bar-panel-note" id="bar-bt-note"></p>
-          <ul class="bar-list" id="bar-bt-list" aria-label="Bluetooth devices"></ul>
-          <button class="bar-menu-item bar-panel-action" type="button" data-bar-action="settings">Bluetooth settings</button>
-        </div>
-        <div id="bar-sound-popup" class="bar-menu bar-panel" role="dialog" aria-label="Sound" hidden>
-          <p class="bar-panel-title">Volume <span id="bar-sound-level">--</span></p>
-          <input id="bar-sound-slider" class="bar-slider" type="range" min="0" max="100" step="1"
+        <div id="bar-cc-popup" class="bar-menu bar-panel bar-cc" role="dialog"
+             aria-label="Control Center" hidden>
+          <div class="bar-cc-toggles">
+            <button class="bar-cc-toggle" type="button" data-bar-radio="wifi">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+                <path fill="currentColor" d="M8 12.6 6.1 10.4a2.7 2.7 0 0 1 3.8 0L8 12.6Zm-3.1-3.3-1.4-1.6a7.4 7.4 0 0 1 9 0l-1.4 1.6a5.3 5.3 0 0 0-6.2 0ZM1.3 6.5 0 5a11.9 11.9 0 0 1 16 0l-1.3 1.5a9.8 9.8 0 0 0-13.4 0Z"/>
+              </svg>
+              <span class="bar-cc-text">
+                <span class="bar-cc-name">Wi-Fi</span>
+                <span class="bar-cc-state" data-radio-state="wifi">Off</span>
+              </span>
+            </button>
+            <button class="bar-cc-toggle" type="button" data-bar-radio="bluetooth">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+                <path fill="currentColor" d="M6.2 1.3v4.5L3.6 3.9 2.5 5l3.4 3-3.4 3 1.1 1.1 2.6-1.9v4.5L12 9.8 8.9 8 12 6.2 6.2 1.3Zm1.6 2.6 1.4 1-1.4 1.3V3.9Zm0 5 1.4 1.3-1.4 1V8.9Z"/>
+              </svg>
+              <span class="bar-cc-text">
+                <span class="bar-cc-name">Bluetooth</span>
+                <span class="bar-cc-state" data-radio-state="bluetooth">Off</span>
+              </span>
+            </button>
+          </div>
+
+          <div class="bar-cc-row">
+            <span class="bar-cc-name">Volume</span>
+            <span class="bar-cc-state" id="bar-cc-volume-value">--</span>
+          </div>
+          <input id="bar-cc-volume" class="bar-slider" type="range" min="0" max="100" step="1"
                  value="50" aria-label="Volume">
-          <button id="bar-sound-mute" class="bar-menu-item bar-panel-action" type="button">Mute</button>
+
+          <div class="bar-cc-row" id="bar-cc-brightness-row">
+            <span class="bar-cc-name">Brightness</span>
+            <span class="bar-cc-state" id="bar-cc-brightness-value">--</span>
+          </div>
+          <input id="bar-cc-brightness" class="bar-slider" type="range" min="0" max="100" step="1"
+                 value="50" aria-label="Brightness">
+
+          <button class="bar-menu-item" id="bar-cc-dnd" type="button">Focus</button>
+
+          <div class="bar-cc-lists">
+            <p class="bar-panel-note" id="bar-cc-net"></p>
+            <ul class="bar-list" id="bar-cc-net-list" aria-label="Adapters"></ul>
+            <ul class="bar-list" id="bar-cc-bt-list" aria-label="Bluetooth devices"></ul>
+          </div>
+          <button class="bar-menu-item bar-panel-action" type="button" data-bar-action="settings">Settings</button>
         </div>
         <!-- The clock is the first live content: no host data, so it proves the
              page paints over the pane before any plumbing exists. -->

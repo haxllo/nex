@@ -170,6 +170,30 @@
         if (name) bluetoothDevices.push(name);
       }
     }
+    // Radios: kind, state and the radio's own name, so a machine with two of one kind
+    // still says which one the toggle is.
+    const radios = [];
+    if (Array.isArray(raw.radios)) {
+      for (const entry of raw.radios) {
+        if (!entry || typeof entry !== "object") continue;
+        const kind = typeof entry.kind === "string" ? entry.kind : "";
+        if (kind !== "wifi" && kind !== "bluetooth") continue;
+        radios.push({
+          kind,
+          on: entry.on === true,
+          name: typeof entry.name === "string" ? entry.name : "",
+        });
+      }
+    }
+
+    let brightness = null;
+    const brightnessRaw = Number(raw.brightness);
+    if (Number.isFinite(brightnessRaw) && brightnessRaw >= 0 && brightnessRaw <= 100) {
+      brightness = Math.round(brightnessRaw);
+    }
+
+    const privacyRaw = raw.privacy && typeof raw.privacy === "object" ? raw.privacy : {};
+
     return {
       battery,
       network: raw.network === true,
@@ -177,6 +201,13 @@
       networks: names,
       bluetoothDevices,
       audio: audioValue(raw.audio),
+      radios,
+      brightness,
+      dnd: raw.dnd === true,
+      privacy: {
+        microphone: privacyRaw.microphone === true,
+        camera: privacyRaw.camera === true,
+      },
     };
   }
 
@@ -212,6 +243,21 @@
    */
   function applyStatus(root, status) {
     if (!status) return false;
+
+    // Privacy dots: shown only while something holds the capability, and coloured by
+    // which one it is. A dot that is always there, in grey, teaches people to ignore
+    // the one that matters.
+    const privacy = find(root, "#bar-privacy");
+    if (privacy) {
+      const mic = status.privacy.microphone;
+      const cam = status.privacy.camera;
+      privacy.hidden = !mic && !cam;
+      for (const dot of privacy.querySelectorAll("[data-dot]")) {
+        const active = dot.dataset.dot === "microphone" ? mic : cam;
+        dot.dataset.active = active ? "true" : "false";
+        dot.hidden = !active;
+      }
+    }
     const network = find(root, '[data-bar-status="network"]');
     const bluetooth = find(root, '[data-bar-status="bluetooth"]');
     const battery = find(root, "#bar-battery");
@@ -319,77 +365,95 @@
    * the host to union is a window region nobody can reason about.
    */
   function startPopups(root) {
-    const PANELS = [
-      { toggle: "#bar-menu", panel: "#bar-menu-popup" },
-      { toggle: '[data-bar-status="network"]', panel: "#bar-net-popup" },
-      { toggle: '[data-bar-status="bluetooth"]', panel: "#bar-bt-popup" },
-      { toggle: "#bar-sound", panel: "#bar-sound-popup" },
-    ];
-
-    const pairs = [];
-    for (const entry of PANELS) {
-      const toggle = find(root, entry.toggle);
-      const panel = find(root, entry.panel);
-      if (toggle && panel) pairs.push({ toggle, panel });
+    // One Control Center, opened by any of the status buttons and by its own icon.
+    // A panel per status was three popups that each answered a quarter of the
+    // question, and macOS settled this shape years ago: radios and levels together.
+    const panels = [];
+    for (const panel of root.querySelectorAll(".bar-menu")) {
+      if (panel.id) panels.push(panel);
     }
-    if (!pairs.length) return null;
+    const toggles = [];
+    for (const toggle of root.querySelectorAll("[data-bar-open]")) {
+      const panel = root.querySelector(toggle.dataset.barOpen);
+      if (panel) toggles.push({ toggle, panel });
+    }
+    if (!panels.length || !toggles.length) return null;
+
+    function openPanel() {
+      return panels.find((panel) => !panel.hidden) || null;
+    }
 
     /**
-     * Tell the host where the open popup is.
+     * Tell the host where the open panel is.
      *
-     * The strip's window reserves 30 px and draws a popup that hangs below it, so
-     * the window is taller than what the shell reserved and the *region* decides
-     * what is clickable. Only the page knows how tall the rows came out, so the
-     * page measures and the host trims - a host that guessed would either clip the
-     * last row or leave dead screen where an app's title bar should be.
+     * The strip's window reserves 30 px and draws a panel that hangs below it, so the
+     * window is taller than what the shell reserved and the *region* decides what is
+     * clickable. Only the page knows how tall the panel came out.
      */
     function announce() {
-      const openPair = pairs.find((pair) => !pair.panel.hidden);
-      if (!openPair) {
+      const open = openPanel();
+      if (!open) {
         send(root, "menuclosed");
         return;
       }
-      const rect = openPair.panel.getBoundingClientRect();
+      const rect = open.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const round = Math.round;
       send(root, `menuopen|${round(rect.left)},${round(rect.top)},${round(rect.width)},${round(rect.height)}`);
     }
 
     function close(focusToggle) {
-      const openPair = pairs.find((pair) => !pair.panel.hidden);
-      if (!openPair) return;
-      openPair.panel.hidden = true;
-      openPair.toggle.setAttribute("aria-expanded", "false");
+      const open = openPanel();
+      if (!open) return;
+      open.hidden = true;
+      for (const entry of toggles) {
+        if (entry.panel === open) entry.toggle.setAttribute("aria-expanded", "false");
+      }
       announce();
-      if (focusToggle) openPair.toggle.focus();
+      if (focusToggle) {
+        const entry = toggles.find((candidate) => candidate.panel === open);
+        if (entry) entry.toggle.focus();
+      }
     }
 
-    function open(pair) {
-      for (const other of pairs) {
-        if (other === pair) continue;
-        other.panel.hidden = true;
-        other.toggle.setAttribute("aria-expanded", "false");
+    function openEntry(entry) {
+      for (const panel of panels) {
+        if (panel !== entry.panel) panel.hidden = true;
       }
-      pair.panel.hidden = false;
-      pair.toggle.setAttribute("aria-expanded", "true");
+      for (const other of toggles) {
+        other.toggle.setAttribute("aria-expanded", other.panel === entry.panel ? "true" : "false");
+      }
+      entry.panel.hidden = false;
       announce();
-      const first = pair.panel.querySelector("button, input");
+      const first = entry.panel.querySelector("button, input");
       if (first) first.focus();
     }
 
-    for (const pair of pairs) {
-      pair.toggle.addEventListener("click", (event) => {
+    for (const entry of toggles) {
+      entry.toggle.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (pair.panel.hidden) {
-          open(pair);
+        if (entry.panel.hidden) {
+          openEntry(entry);
         } else {
           close(false);
         }
       });
-      // A row inside a panel is a request, and the panel closes behind it: an
-      // action that left the popup up would need a second click to get back.
-      pair.panel.addEventListener("click", (event) => {
+    }
+
+    // The menu and the control centre both act by delegation, so a rebuild of either
+    // cannot leave a row unwired.
+    for (const panel of panels) {
+      panel.addEventListener("click", (event) => {
+        const radio = event.target.closest("[data-bar-radio]");
+        if (radio) {
+          event.preventDefault();
+          event.stopPropagation();
+          const kind = radio.dataset.barRadio;
+          const on = radio.dataset.on === "true";
+          send(root, `radio|${kind}|${on ? 0 : 1}`);
+          return;
+        }
         const row = event.target.closest("[data-bar-menu-row]");
         if (row) {
           event.preventDefault();
@@ -408,78 +472,73 @@
       });
     }
 
+    const dnd = root.querySelector("#bar-cc-dnd");
+    if (dnd) {
+      dnd.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        send(root, `dnd|${dnd.dataset.on === "true" ? 0 : 1}`);
+      });
+    }
+
+    // Sliders are the one control that changes the machine while being dragged. A call
+    // per input event would be a system call per pixel of travel, so the value is
+    // coalesced to one per pause, and the label follows the thumb because the host's
+    // echo is a round trip and a label that lags reads as a slider that is broken.
+    function wireSlider(id, valueId, command, isLive) {
+      const slider = root.querySelector(id);
+      if (!slider) return;
+      let pending = null;
+      let timer = null;
+
+      function flush() {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (pending === null) return;
+        const level = pending;
+        pending = null;
+        send(root, `${command}|${level}`);
+      }
+
+      slider.addEventListener("input", () => {
+        const level = Math.round(Number(slider.value));
+        if (!Number.isFinite(level)) return;
+        pending = Math.max(0, Math.min(100, level));
+        const label = root.querySelector(valueId);
+        if (label) label.textContent = `${pending}%`;
+        if (isLive()) {
+          if (timer === null) timer = setTimeout(flush, 80);
+        }
+      });
+      slider.addEventListener("change", flush);
+      slider.addEventListener("blur", flush);
+    }
+
+    wireSlider("#bar-cc-volume", "#bar-cc-volume-value", "volume", () => true);
+    wireSlider("#bar-cc-brightness", "#bar-cc-brightness-value", "brightness", () => true);
+
     const doc = root.ownerDocument || document;
     doc.addEventListener("click", (event) => {
-      const openPair = pairs.find((pair) => !pair.panel.hidden);
-      if (!openPair) return;
-      if (openPair.panel.contains(event.target) || openPair.toggle.contains(event.target)) return;
+      const open = openPanel();
+      if (!open) return;
+      for (const entry of toggles) {
+        if (entry.panel !== open) continue;
+        if (open.contains(event.target) || entry.toggle.contains(event.target)) return;
+      }
       close(false);
     });
     doc.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
-      const openPair = pairs.find((pair) => !pair.panel.hidden);
-      if (!openPair) return;
+      if (!openPanel()) return;
       event.preventDefault();
       close(true);
     });
 
-    // The slider is the one control on the strip that changes the machine while it
-    // is being dragged. Sending per input event would be a Core Audio call per pixel
-    // of travel; the value is coalesced to the last one per tick and sent once the
-    // hand pauses or lifts.
-    const slider = find(root, "#bar-sound-slider");
-    const mute = find(root, "#bar-sound-mute");
-    let pendingVolume = null;
-    let volumeTimer = null;
-
-    function flushVolume() {
-      if (volumeTimer !== null) {
-        clearTimeout(volumeTimer);
-        volumeTimer = null;
-      }
-      if (pendingVolume === null) return;
-      const level = pendingVolume;
-      pendingVolume = null;
-      send(root, `volume|${level}`);
-    }
-
-    if (slider) {
-      slider.addEventListener("input", () => {
-        const level = Math.round(Number(slider.value));
-        if (!Number.isFinite(level)) return;
-        pendingVolume = Math.max(0, Math.min(100, level));
-        // Draw the number as it moves: the host's echo is a round trip, and a
-        // slider whose label lags the thumb reads as a slider that is not working.
-        const label = find(root, "#bar-sound-level");
-        if (label) label.textContent = `${pendingVolume}%`;
-        if (volumeTimer === null) {
-          volumeTimer = setTimeout(flushVolume, 80);
-        }
-      });
-      slider.addEventListener("change", flushVolume);
-      // A drag can end outside the strip; without this the last value would be
-      // dropped exactly when the user let go.
-      slider.addEventListener("blur", flushVolume);
-    }
-
-    if (mute) {
-      mute.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        send(root, `mute|${mute.dataset.muted === "true" ? 0 : 1}`);
-      });
-    }
-
-    return { announce, close, flushVolume };
+    return { announce, close };
   }
 
-  /**
-   * Fill the status panels from the state.
-   *
-   * Text only, no rebuild: these panels are three fixed rows of prose, and replacing
-   * their children on every status push (which is once per 10 s, and once per volume
-   * change) would throw away the focus the user has on the mute button.
-   */
   /**
    * One list of rows, rebuilt only when the rows changed.
    *
@@ -509,24 +568,66 @@
     }
   }
 
-  function renderPanels(root, status) {
+  function renderControlCenter(root, status) {
     if (!status) return false;
-    const net = find(root, "#bar-net-state");
-    const netNote = find(root, "#bar-net-note");
-    if (net) net.textContent = status.network ? "Connected" : "Offline";
-    if (netNote) {
-      netNote.textContent = status.network
-        ? "This machine has a route to the internet."
-        : "No route to the internet. Wi-Fi and cable are both down.";
+
+    // Radios: a toggle shows its own state, and pressing it asks for the opposite.
+    for (const kind of ["wifi", "bluetooth"]) {
+      const button = find(root, `[data-bar-radio="${kind}"]`);
+      const label = find(root, `[data-radio-state="${kind}"]`);
+      const radio = status.radios.find((entry) => entry.kind === kind);
+      // A radio the machine does not have is dimmed rather than hidden: "no Bluetooth"
+      // is information, and a row that vanishes makes the panel look half-built.
+      const on = radio ? radio.on : false;
+      if (button) {
+        button.dataset.on = on ? "true" : "false";
+        button.dataset.present = radio ? "true" : "false";
+        button.title = radio ? (radio.name || kind) : `No ${kind} radio on this machine`;
+      }
+      if (label) label.textContent = on ? "On" : radio ? "Off" : "Not available";
     }
 
-    // The kind is the word a person uses, not the API's: "wifi" is a field name and
-    // "Wi-Fi" is what the adapter is called on the box.
+    const volumeLabel = find(root, "#bar-cc-volume-value");
+    const volumeSlider = find(root, "#bar-cc-volume");
+    if (status.audio) {
+      if (volumeLabel) volumeLabel.textContent = `${status.audio.percent}%`;
+      if (volumeSlider) {
+        volumeSlider.disabled = false;
+        if ((root.ownerDocument || document).activeElement !== volumeSlider) {
+          volumeSlider.value = String(status.audio.percent);
+        }
+      }
+    } else if (volumeLabel) {
+      volumeLabel.textContent = "unavailable";
+      if (volumeSlider) volumeSlider.disabled = true;
+    }
+
+    const brightnessRow = find(root, "#bar-cc-brightness-row");
+    const brightnessLabel = find(root, "#bar-cc-brightness-value");
+    const brightnessSlider = find(root, "#bar-cc-brightness");
+    // Hidden, not disabled, when the display cannot report it: a dead slider invites a
+    // drag that does nothing.
+    const hasBrightness = typeof status.brightness === "number";
+    if (brightnessRow) brightnessRow.hidden = !hasBrightness;
+    if (brightnessSlider) {
+      brightnessSlider.hidden = !hasBrightness;
+      brightnessSlider.disabled = !hasBrightness;
+      if (hasBrightness && (root.ownerDocument || document).activeElement !== brightnessSlider) {
+        brightnessSlider.value = String(status.brightness);
+      }
+    }
+    if (brightnessLabel && hasBrightness) brightnessLabel.textContent = `${status.brightness}%`;
+
+    const dnd = find(root, "#bar-cc-dnd");
+    if (dnd) {
+      dnd.dataset.on = status.dnd ? "true" : "false";
+      // Named for what the platform actually does. "Focus" would promise schedules and
+      // app rules that Windows has no API for.
+      dnd.textContent = status.dnd ? "Focus: on (notifications off)" : "Focus: off";
+    }
+
     renderList(
-      find(root, "#bar-net-list"),
-      // The right-hand word is the network when there is one: "Wi-Fi  HOME-5G" says
-      // more than "Wi-Fi  Wi-Fi", and a joined adapter with no SSID read back says
-      // "Wi-Fi" rather than a blank.
+      find(root, "#bar-cc-net-list"),
       status.networks.map((adapter) => ({
         name: adapter.name,
         kind:
@@ -537,50 +638,15 @@
               : "Other",
       })),
     );
-
-    const bt = find(root, "#bar-bt-state");
-    const btNote = find(root, "#bar-bt-note");
-    if (bt) bt.textContent = status.bluetooth ? "Bluetooth on" : "Bluetooth off";
-    if (btNote) {
-      btNote.textContent = status.bluetooth
-        ? "A radio is present and switched on."
-        : "No radio, or it is switched off. Devices cannot connect.";
-    }
-
     renderList(
-      find(root, "#bar-bt-list"),
+      find(root, "#bar-cc-bt-list"),
       status.bluetoothDevices.map((name) => ({ name, kind: "" })),
     );
-
-    const level = find(root, "#bar-sound-level");
-    const slider = find(root, "#bar-sound-slider");
-    const mute = find(root, "#bar-sound-mute");
-    const panel = find(root, "#bar-sound-popup");
-    if (panel) {
-      // No endpoint is not 0%: the panel says so and offers nothing, rather than
-      // showing a slider that would move a level that does not exist.
-      if (!status.audio) {
-        panel.dataset.noAudio = "true";
-        if (level) level.textContent = "unavailable";
-        if (slider) slider.disabled = true;
-        if (mute) mute.hidden = true;
-        return true;
-      }
-      delete panel.dataset.noAudio;
-      if (level) level.textContent = `${status.audio.percent}%`;
-      if (slider) {
-        slider.disabled = false;
-        // Not while dragging: the host's echo would fight the thumb under the
-        // cursor, which is the classic jittering-slider bug.
-        if (root.ownerDocument.activeElement !== slider) {
-          slider.value = String(status.audio.percent);
-        }
-      }
-      if (mute) {
-        mute.hidden = false;
-        mute.dataset.muted = status.audio.muted ? "true" : "false";
-        mute.textContent = status.audio.muted ? "Unmute" : "Mute";
-      }
+    const netNote = find(root, "#bar-cc-net");
+    if (netNote) {
+      netNote.textContent = status.network
+        ? "Connected to the internet"
+        : "No route to the internet";
     }
     return true;
   }
@@ -657,7 +723,7 @@
     root.style.setProperty("--bar-height", `${next.height}px`);
     applyPins(root, next.pins);
     applyStatus(root, next.status);
-    renderPanels(root, next.status);
+    renderControlCenter(root, next.status);
     applyMenu(root, next.menu);
     applyUpdate(root, next.update);
     return true;
@@ -781,7 +847,7 @@
     applyMenu,
     applyUpdate,
     startPopups,
-    renderPanels,
+    renderControlCenter,
   };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;

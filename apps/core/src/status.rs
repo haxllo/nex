@@ -355,6 +355,27 @@ fn bluetooth_devices() -> Vec<String> {
     Vec::new()
 }
 
+/// A radio the strip can switch, and whether it is on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RadioSwitch {
+    /// "wifi" or "bluetooth" - what the row is, not what the API calls it.
+    pub kind: &'static str,
+    pub on: bool,
+    /// The radio's own name, for a machine with two of one kind.
+    pub name: String,
+}
+
+/// Whether the microphone and camera are in use right now.
+///
+/// The macOS privacy dots, in the place a Windows app can actually read them: the
+/// per-app `LastUsedTimeStop` in `CapabilityAccessManager`. A zero stop time means the
+/// capability is held open at this instant, which is exactly what the dot means.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Privacy {
+    pub microphone: bool,
+    pub camera: bool,
+}
+
 /// The default output device's volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Audio {
@@ -382,6 +403,16 @@ pub struct Status {
     pub bluetooth_devices: Vec<String>,
     /// The default output device's level, when Core Audio answers.
     pub audio: Option<Audio>,
+    /// Microphone and camera in use, as the privacy dots show.
+    pub privacy: Privacy,
+    /// The radios the strip can switch: Wi-Fi, Bluetooth.
+    pub radios: Vec<RadioSwitch>,
+    /// Monitor brightness 0-100, when the panel answers. `None` on a display that
+    /// cannot report it, so the row is hidden rather than shown dead.
+    pub brightness: Option<u8>,
+    /// Do Not Disturb: Windows' toast suppression, which is the closest thing the
+    /// platform offers to a focus mode.
+    pub dnd: bool,
 }
 
 impl Status {
@@ -402,6 +433,10 @@ impl Status {
                 "percent": audio.percent,
                 "muted": audio.muted,
             })),
+            "privacy": self.privacy,
+            "radios": self.radios,
+            "brightness": self.brightness,
+            "dnd": self.dnd,
         })
     }
 }
@@ -415,6 +450,10 @@ pub fn read() -> Status {
         bluetooth: bluetooth(),
         bluetooth_devices: bluetooth_devices(),
         audio: audio(),
+        privacy: privacy(),
+        radios: radios(),
+        brightness: brightness(),
+        dnd: dnd(),
     }
 }
 
@@ -508,6 +547,471 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
         }
         tx
     })
+}
+
+/// The radios last read by the machine worker.
+static RADIOS: std::sync::OnceLock<std::sync::Mutex<Vec<RadioSwitch>>> = std::sync::OnceLock::new();
+
+/// What the page can ask a radio to do.
+#[cfg(windows)]
+enum RadioCmd {
+    Set { kind: String, on: bool },
+}
+
+#[cfg(windows)]
+static RADIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<RadioCmd>> = std::sync::OnceLock::new();
+
+fn radios_slot() -> &'static std::sync::Mutex<Vec<RadioSwitch>> {
+    RADIOS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// The radios the strip can switch, from the worker's last pass.
+fn radios() -> Vec<RadioSwitch> {
+    #[cfg(windows)]
+    let _ = radio_worker();
+    radios_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Switch a radio on or off.
+///
+/// `Windows.Devices.Radios` and not the Win32 APIs: the radio APIs that predate it all
+/// require elevation, which would make a Wi-Fi button on the strip ask for a UAC prompt.
+/// The WinRT path switches the same radios the Settings app does, unelevated.
+pub fn set_radio(kind: &str, on: bool) {
+    #[cfg(windows)]
+    {
+        let sender = radio_worker();
+        let _ = sender.send(RadioCmd::Set {
+            kind: kind.to_string(),
+            on,
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (kind, on);
+}
+
+/// Start the radio worker, once per process, and hand back its command channel.
+///
+/// On its own thread for the same reason as the volume reader: WinRT needs an
+/// apartment, and the bar's thread is WebView2's STA. Blocking on `IAsyncOperation`
+/// there is what made WebView2 refuse to create its environment once already.
+#[cfg(windows)]
+fn radio_worker() -> &'static std::sync::mpsc::Sender<RadioCmd> {
+    RADIO_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<RadioCmd>();
+        let worker = std::thread::Builder::new()
+            .name("nex-radio-status".into())
+            .spawn(move || {
+                // WinRT needs an apartment on this thread. Multithreaded, because this
+                // worker blocks on `IAsyncOperation::get()` and a single-threaded
+                // apartment would deadlock waiting on itself.
+                if let Err(error) = unsafe {
+                    windows::Win32::System::WinRT::RoInitialize(
+                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                    )
+                } {
+                    crate::logging::warn(&format!("[nex][status] RoInitialize: {error}"));
+                }
+                loop {
+                    // Apply what the strip asked for first: a radio that was just
+                    // switched off must be read back as off, not as the state it had a
+                    // second ago.
+                    while let Ok(RadioCmd::Set { kind, on }) = rx.try_recv() {
+                        if let Err(error) = apply_radio(&kind, on) {
+                            crate::logging::warn(&format!(
+                                "[nex][status] radio {kind} -> {on}: {error}"
+                            ));
+                        }
+                    }
+                    match read_radios() {
+                        Ok(found) => {
+                            if let Ok(mut slot) = radios_slot().lock() {
+                                *slot = found;
+                            }
+                        }
+                        Err(error) => {
+                            crate::logging::warn(&format!("[nex][status] radios: {error}"));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            });
+        if let Err(error) = worker {
+            crate::logging::warn(&format!("[nex][status] radio thread: {error}"));
+        }
+        tx
+    })
+}
+
+/// Every radio the platform reports, with its own name and state.
+#[cfg(windows)]
+fn read_radios() -> Result<Vec<RadioSwitch>, String> {
+    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+
+    let selector = Radio::GetDeviceSelector().map_err(|e| format!("selector: {e}"))?;
+    let infos = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+        .map_err(|e| format!("find radios: {e}"))?
+        .get()
+        .map_err(|e| format!("find radios (wait): {e}"))?;
+
+    let mut out = Vec::new();
+    for info in infos {
+        let Ok(id) = info.Id() else { continue };
+        let Ok(radio) = Radio::FromIdAsync(&id).map_err(|e| e.to_string()) else {
+            continue;
+        };
+        let Ok(radio) = radio.get() else { continue };
+        let Ok(kind) = radio.Kind() else { continue };
+        let kind = match kind {
+            RadioKind::WiFi => "wifi",
+            RadioKind::Bluetooth => "bluetooth",
+            // Mobile broadband and FM are radios too, and neither belongs on a strip
+            // that has one button per kind.
+            _ => continue,
+        };
+        let on = matches!(radio.State(), Ok(RadioState::On));
+        let name = radio
+            .Name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        out.push(RadioSwitch { kind, on, name });
+    }
+    Ok(out)
+}
+
+/// Switch one radio by kind.
+#[cfg(windows)]
+fn apply_radio(kind: &str, on: bool) -> Result<(), String> {
+    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+
+    let selector = Radio::GetDeviceSelector().map_err(|e| format!("selector: {e}"))?;
+    let infos = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+        .map_err(|e| format!("find radios: {e}"))?
+        .get()
+        .map_err(|e| format!("find radios (wait): {e}"))?;
+
+    let wanted = if on { RadioState::On } else { RadioState::Off };
+    for info in infos {
+        let Ok(id) = info.Id() else { continue };
+        let Ok(pending) = Radio::FromIdAsync(&id) else { continue };
+        let Ok(radio) = pending.get() else { continue };
+        let matched = match (radio.Kind(), kind) {
+            (Ok(RadioKind::WiFi), "wifi") => true,
+            (Ok(RadioKind::Bluetooth), "bluetooth") => true,
+            _ => false,
+        };
+        if !matched {
+            continue;
+        }
+        radio
+            .SetStateAsync(wanted)
+            .map_err(|e| format!("set state: {e}"))?
+            .get()
+            .map_err(|e| format!("set state (wait): {e}"))?;
+        return Ok(());
+    }
+    Err(format!("no {kind} radio found"))
+}
+
+/// Whether the microphone and camera are in use, from the consent store.
+///
+/// Windows records `LastUsedTimeStop` per app for each capability, and a zero means
+/// "still open". Reading it is per-user, needs no elevation, and is the same signal
+/// the privacy indicators in Settings are drawn from - so the strip and Settings
+/// cannot disagree about whether something is watching.
+#[cfg(windows)]
+fn privacy() -> Privacy {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    /// The privacy store, under HKCU: no admin, and per user, which is the right
+    /// scope for "is anything using my microphone".
+    const ROOT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore";
+
+    /// Is any app holding this capability open?
+    ///
+    /// Bounded: the store has one subkey per app that has ever asked, which runs to
+    /// hundreds, and this is read on a ten-second clock.
+    fn any_in_use(capability: &str) -> bool {
+        const MAX_APPS: u32 = 512;
+
+        let path = format!("{ROOT}\\{capability}");
+        let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut root: HKEY = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated UTF-16 and `root` is a live out parameter;
+        // the key is closed before return.
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut root) } != 0 {
+            return false;
+        }
+
+        let mut in_use = false;
+        let mut index = 0u32;
+        while !in_use && index < MAX_APPS {
+            let mut name = [0u16; 256];
+            let mut name_len = name.len() as u32;
+            // SAFETY: the buffer and its length describe the same array; every other
+            // out parameter is optional and passed as null.
+            let opened = unsafe {
+                RegEnumKeyExW(
+                    root,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if opened != 0 {
+                break;
+            }
+            index += 1;
+            let sub: Vec<u16> = name[..name_len as usize]
+                .iter()
+                .copied()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut child: HKEY = std::ptr::null_mut();
+            // SAFETY: as above, with the child key closed below.
+            if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut child) } != 0 {
+                continue;
+            }
+            let mut value_name: Vec<u16> = "LastUsedTimeStop"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut kind = 0u32;
+            let mut data = [0u8; 8];
+            let mut size = data.len() as u32;
+            // SAFETY: buffers and their sizes describe the same arrays.
+            let read = unsafe {
+                RegQueryValueExW(
+                    child,
+                    value_name.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+            // SAFETY: `child` came from `RegOpenKeyExW` and is closed once.
+            unsafe { RegCloseKey(child) };
+            if read == 0 {
+                // REG_QWORD, little endian: zero means the app still holds it.
+                if u64::from_le_bytes(data) == 0 {
+                    in_use = true;
+                }
+            }
+        }
+        // SAFETY: `root` came from `RegOpenKeyExW` and is closed once.
+        unsafe { RegCloseKey(root) };
+        in_use
+    }
+
+    Privacy {
+        microphone: any_in_use("microphone"),
+        camera: any_in_use("webcam"),
+    }
+}
+
+#[cfg(not(windows))]
+fn privacy() -> Privacy {
+    Privacy::default()
+}
+
+/// Monitor brightness, 0-100, when the display can report it.
+///
+/// `GetMonitorBrightness` through dxva2 rather than WMI: it is the documented call for
+/// a display's own brightness, needs no COM, and answers `FALSE` on the many desktops
+/// whose monitors do not expose DDC/CI - which is the answer the panel needs in order
+/// to hide the row instead of showing a slider that does nothing.
+#[cfg(windows)]
+fn brightness() -> Option<u8> {
+    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
+    use windows_sys::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+
+    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: the point is a value; the monitor handle is only read from.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+    if monitor.is_null() {
+        return None;
+    }
+    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
+    // SAFETY: three live out parameters; a FALSE answer leaves them untouched.
+    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
+        return None;
+    }
+    if maximum <= minimum {
+        return None;
+    }
+    let span = maximum - minimum;
+    // A display can answer the query and still refuse to change: external monitors over
+    // DisplayPort/HDMI usually do exactly that, and the first version of this reported
+    // them as "0%" - a level that looked real and could not be moved. Asking it to hold
+    // the level it already has costs nothing and settles the question, so the row is
+    // hidden instead of lying.
+    // SAFETY: the handle and the level both came from the call above.
+    if unsafe { SetMonitorBrightness(monitor, current) } == 0 {
+        return None;
+    }
+    Some(
+        ((current.saturating_sub(minimum) as f32 / span as f32) * 100.0).round() as u8,
+    )
+}
+
+#[cfg(not(windows))]
+fn brightness() -> Option<u8> {
+    None
+}
+
+/// Set the primary monitor's brightness, 0-100.
+#[cfg(windows)]
+pub fn set_brightness(percent: u8) -> Result<(), String> {
+    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+
+    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: as in `brightness`.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+    if monitor.is_null() {
+        return Err("no primary monitor".to_string());
+    }
+    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
+    // SAFETY: three live out parameters.
+    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
+        return Err("this display does not report brightness".to_string());
+    }
+    if maximum <= minimum {
+        return Err("this display has one brightness level".to_string());
+    }
+    let span = maximum - minimum;
+    let wanted = minimum + ((percent.min(100) as f32 / 100.0) * span as f32).round() as u32;
+    // SAFETY: the handle came from `MonitorFromPoint` and the level is inside the
+    // range the display reported.
+    if unsafe { SetMonitorBrightness(monitor, wanted) } == 0 {
+        return Err("the display refused the level".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_brightness(_percent: u8) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+/// Where Windows stores the global toast switch.
+#[cfg(windows)]
+const TOASTS_ENABLED_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
+
+/// Whether Windows is suppressing notifications - the closest thing on this platform
+/// to a focus mode.
+#[cfg(windows)]
+fn dnd() -> bool {
+    registry_dword(TOASTS_ENABLED_PATH, "NOC_GLOBAL_SETTING_TOASTS_ENABLED").unwrap_or(1) == 0
+}
+
+#[cfg(not(windows))]
+fn dnd() -> bool {
+    false
+}
+
+/// Turn Windows' notification suppression on or off.
+///
+/// Said plainly because it is not the same thing macOS calls Focus: this is the global
+/// "do not disturb" toast switch. A focus mode with schedules and app rules has no
+/// public API on Windows 11, so shipping a button that claimed to be one would be a lie.
+#[cfg(windows)]
+pub fn set_dnd(enabled: bool) -> Result<(), String> {
+    registry_write_dword(
+        TOASTS_ENABLED_PATH,
+        "NOC_GLOBAL_SETTING_TOASTS_ENABLED",
+        u32::from(!enabled),
+    )
+}
+
+#[cfg(not(windows))]
+pub fn set_dnd(_enabled: bool) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+/// Read one REG_DWORD, or `None` when it is missing.
+#[cfg(windows)]
+fn registry_dword(path: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL-terminated path, live out parameter, key closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return None;
+    }
+    let mut value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut kind = 0u32;
+    let mut data = [0u8; 4];
+    let mut size = data.len() as u32;
+    // SAFETY: buffers and their sizes describe the same arrays.
+    let read = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_mut_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    // SAFETY: key came from `RegOpenKeyExW`.
+    unsafe { RegCloseKey(key) };
+    if read != 0 || size < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(data))
+}
+
+/// Write one REG_DWORD, creating the value if it is missing.
+#[cfg(windows)]
+fn registry_write_dword(path: &str, name: &str, value: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    };
+
+    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: as in `registry_dword`, with write access this time.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) } != 0 {
+        return Err("the notifications key is not writable".to_string());
+    }
+    let mut value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = value.to_le_bytes();
+    // SAFETY: the value name is NUL-terminated and the data slice matches its length.
+    let written = unsafe {
+        RegSetValueExW(
+            key,
+            value_name.as_mut_ptr(),
+            0,
+            windows_sys::Win32::System::Registry::REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    // SAFETY: key came from `RegOpenKeyExW`.
+    unsafe { RegCloseKey(key) };
+    if written != 0 {
+        return Err(format!("registry write failed: {written}"));
+    }
+    Ok(())
 }
 
 /// The default output device's volume, from the reader's last pass.

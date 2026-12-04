@@ -111,6 +111,19 @@ impl Look {
         }
     }
 
+    /// The strip's lens: the panel's glass with a rim that a 30 px band can hold.
+    ///
+    /// `bezel` is a fraction of the shape's short side, so the panel's 0.421 - a
+    /// band that is right on a 417 px panel - covers 21 of a strip's 30 px and
+    /// bends the strip's own text. 0.15 is 4.5 px, which leaves a centred row
+    /// clear of the bend on both edges and still reads as an edge.
+    pub fn bar(tint: [f32; 4]) -> Look {
+        Look {
+            bezel: 0.15,
+            ..Look::clear(tint)
+        }
+    }
+
     /// Acrylic: the same backdrop, the same silhouette, no lens.
     ///
     /// The bend (`depth`), the colour split (`dispersion`) and the middle zoom

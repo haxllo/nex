@@ -2627,6 +2627,14 @@ impl Engine {
         let rtv = rtv.ok_or("shader target came back empty")?;
         let (r, g, b, a) = self.wash.get();
         let look = match self.material.get() {
+            // A strip has no room for a panel-sized rim. The band is a fraction of
+            // the short side and the panel's short side is 417 px, so its ~12 px
+            // band never touches text; at 30 px the same rule put 21 of the strip's
+            // 30 px inside the bend, and the strip's own text came out smeared at
+            // the rim. Radius 0 is this surface's own signal that it is a strip.
+            PanelMaterial::Lens if self.corner_radius == 0.0 => {
+                glass_ps::Look::bar([r, g, b, a])
+            }
             PanelMaterial::Lens => glass_ps::Look::clear([r, g, b, a]),
             // Acrylic carries more tint than the lens does: with the bend and
             // the rim gone there is nothing else holding the rows off the
@@ -7318,6 +7326,109 @@ mod tests {
             assert_eq!(
                 answer.0 as i32, HTTRANSPARENT as i32,
                 "{label} must pass the click through"
+            );
+        }
+    }
+
+    /// Probe: is the strip's own text in the frame the pane reads?
+    ///
+    /// The rim can only bend our text if our text is in the duplicator's output,
+    /// and a GDI screenshot is not that output: `WDA_EXCLUDEFROMCAPTURE` can hide a
+    /// window from `CopyFromScreen` while a child HWND still reaches the
+    /// duplication. So this asks the duplication itself - the same `cap.mirror`
+    /// the pane samples - and counts text-shaped pixels in the strip's clock box.
+    /// Run with the bar up: 0 means the rim has nothing of ours to read.
+    #[test]
+    #[ignore = "requires Windows GPU and a running bar; run explicitly with --ignored"]
+    fn probe_bar_text_is_not_in_the_pane_source() {
+        use super::*;
+        let (pw, ph) = (1920u32, 30u32);
+        let (bw, bh) = (pw + SHADOW_MARGIN * 2, ph + SHADOW_MARGIN * 2);
+        let window = GlassWindow::create(0, bw, bh).expect("cloaked probe window");
+        let gpu = Gpu::acquire(window.hwnd()).expect("gpu");
+        let mut engine =
+            Engine::build(&gpu, window.hwnd(), bw, bh, pw, ph, 0.0).expect("bar engine");
+        let monitor =
+            unsafe { MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST) };
+        let mut cap = Capture::start(&engine.device, monitor).expect("desktop duplication");
+        let ok = refresh_mirror(&mut cap, &engine.context, 500);
+        eprintln!("mirror refreshed: {ok}");
+        let pad = BLUR_PAD as i32;
+        let want_x = -pad;
+        let want_y = -pad;
+        let (bx, by, cw, ch) = clamp_panel_box(
+            want_x,
+            want_y,
+            pw + BLUR_PAD * 2,
+            ph + BLUR_PAD * 2,
+            0,
+            0,
+            cap.frame_w,
+            cap.frame_h,
+        );
+        let dx = clamp_offset(bx, want_x);
+        let dy = clamp_offset(by, want_y);
+        engine
+            .copy_crop(&cap.mirror, bx, by, cw, ch, dx, dy)
+            .expect("crop");
+        // Read the copy back and count text-shaped pixels where the clock sits.
+        let sample = engine.sample_backdrop().expect("sample");
+        let mut material = Material { fresh: true, ..settled(None, true) };
+        material.update(&sample);
+        engine
+            .update_local_tint(&sample, SAMPLE_W, SAMPLE_H, &material)
+            .expect("tint");
+        engine.set_tint(material.wash());
+        engine.set_bend(0.0);
+        let target = unsafe {
+            engine.d2d.CreateBitmap(
+                D2D_SIZE_U { width: bw, height: bh },
+                None,
+                0,
+                &bitmap_props(D2D1_BITMAP_OPTIONS_TARGET),
+            )
+        }
+        .expect("probe target");
+        let readback = unsafe {
+            engine.d2d.CreateBitmap(
+                D2D_SIZE_U { width: bw, height: bh },
+                None,
+                0,
+                &bitmap_props(
+                    windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                        | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ),
+            )
+        }
+        .expect("probe readback");
+        engine.draw_frame(&target).expect("draw");
+        unsafe {
+            readback.CopyFromBitmap(None, &target, None).expect("copy");
+            let mapped = readback.Map(
+                windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ,
+            )
+            .expect("map");
+            // The clock box in the strip: right end, the strip's own rows.
+            let x0 = SHADOW_MARGIN + 1700;
+            let x1 = SHADOW_MARGIN + 1920;
+            let y0 = SHADOW_MARGIN;
+            let y1 = SHADOW_MARGIN + ph;
+            let mut luma = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = mapped.bits.add(
+                        (y as usize * mapped.pitch as usize) + x as usize * 4,
+                    );
+                    luma.push(0.0722 * *p as f32 + 0.7152 * *p.add(1) as f32 + 0.2126 * *p.add(2) as f32);
+                }
+            }
+            readback.Unmap().expect("unmap");
+            luma.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = luma[luma.len() / 2];
+            let dark = luma.iter().filter(|v| **v < p50 - 40.0).count();
+            eprintln!(
+                "clock box in the pane's source: p50={:.0} dark_text_px={dark}",
+                p50
             );
         }
     }

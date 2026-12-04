@@ -18,6 +18,197 @@ pub struct Battery {
     pub charging: bool,
 }
 
+/// One adapter that is up, as the network panel lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NetworkAdapter {
+    pub name: String,
+    /// "wifi", "ethernet" or "other" - what the icon in the list is drawn from.
+    pub kind: &'static str,
+}
+
+/// Read a NUL-terminated UTF-16 string the API handed us.
+///
+/// Bounded at 1024 units: a malformed or unterminated pointer would otherwise walk
+/// off the allocation, and a name longer than this is not a name anyone reads.
+#[cfg(windows)]
+unsafe fn wide_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: the caller guarantees `ptr` is a NUL-terminated UTF-16 string; the
+    // bound is what keeps a missing terminator from becoming a page fault.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+        if len >= 1024 {
+            break;
+        }
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// The adapters that are up.
+///
+/// `GetAdaptersAddresses` rather than a registry scan: it reports the operational
+/// state and the link type together, which is the whole difference between "this
+/// machine has a Wi-Fi adapter" and "this machine is on Wi-Fi". Nothing here
+/// decides what the list looks like - the page does.
+#[cfg(windows)]
+fn networks() -> Vec<NetworkAdapter> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    // `IfOperStatusUp` belongs to Ndis, not IpHelper, and `IP_ADAPTER_ADDRESSES_LH`
+    // only exists when both the Ndis and WinSock features are on - hence the two
+    // extra features in Cargo.toml. Importing the constant from IpHelper would have
+    // looked reasonable and not compiled.
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    /// IPv4 and IPv6 in one list. Two passes would list one adapter twice.
+    const AF_UNSPEC: u32 = 0;
+    /// What the API answers when the buffer was too small.
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u8> = vec![0; size as usize];
+    // Two passes, as documented: the first reports the size the list needs, the
+    // second fills it. One guessed buffer silently truncates the list on a machine
+    // with more adapters than the guess.
+    let mut filled = false;
+    for _ in 0..2 {
+        // SAFETY: `buffer` is owned here and is `size` bytes; the API writes at most
+        // that many and reports the size it needs.
+        let result = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+        if result == 0 {
+            filled = true;
+            break;
+        }
+        if result != ERROR_BUFFER_OVERFLOW {
+            return Vec::new();
+        }
+        buffer = vec![0; size as usize];
+    }
+    if !filled {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut node = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    // SAFETY: the list lives in `buffer` for the whole walk and is NULL-terminated.
+    while let Some(adapter) = unsafe { node.as_ref() } {
+        node = adapter.Next;
+        if adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+        let name = unsafe { wide_string(adapter.FriendlyName) };
+        if name.is_empty() {
+            continue;
+        }
+        let kind = match adapter.IfType {
+            IF_TYPE_IEEE80211 => "wifi",
+            IF_TYPE_ETHERNET_CSMACD => "ethernet",
+            _ => "other",
+        };
+        out.push(NetworkAdapter { name, kind });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn networks() -> Vec<NetworkAdapter> {
+    Vec::new()
+}
+
+/// The devices the Bluetooth radio remembers, by name.
+///
+/// Remembered and authenticated, not scanning: `fIssueInquiry` is off, so this is
+/// the list Windows already holds and not a discovery pass that would spin the radio
+/// for seconds every ten seconds. A radio that is off reports nothing, and the panel
+/// says so rather than showing an empty list as "no devices".
+#[cfg(windows)]
+fn bluetooth_devices() -> Vec<String> {
+    use windows_sys::Win32::Devices::Bluetooth::{
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
+        BluetoothFindNextDevice, BluetoothFindRadioClose,
+    };
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    /// The panel is a glance, not a device manager.
+    const MAX_DEVICES: usize = 8;
+
+    let mut out = Vec::new();
+    let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+    };
+    let mut radio: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: the params are sized as the API requires and `radio` is a live out
+    // parameter. Every handle opened below is closed on this thread before return.
+    let find = unsafe { BluetoothFindFirstRadio(&radio_params, &mut radio) };
+    if find.is_null() {
+        return out;
+    }
+
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: 1,
+        fReturnRemembered: 1,
+        fReturnConnected: 1,
+        fReturnUnknown: 0,
+        fIssueInquiry: 0,
+        cTimeoutMultiplier: 0,
+        hRadio: radio,
+    };
+
+    let mut found = unsafe { BluetoothFindFirstDevice(&search, &mut info) };
+    if !found.is_null() {
+        loop {
+            let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(0);
+            if end > 0 {
+                out.push(String::from_utf16_lossy(&info.szName[..end]));
+            }
+            if out.len() >= MAX_DEVICES {
+                break;
+            }
+            info = BLUETOOTH_DEVICE_INFO {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `found` came from `BluetoothFindFirstDevice` and is closed below.
+            if unsafe { BluetoothFindNextDevice(found, &mut info) } == 0 {
+                break;
+            }
+        }
+        unsafe { BluetoothFindDeviceClose(found) };
+    }
+    unsafe {
+        BluetoothFindRadioClose(find);
+        let _ = CloseHandle(radio);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn bluetooth_devices() -> Vec<String> {
+    Vec::new()
+}
+
 /// The default output device's volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Audio {
@@ -26,15 +217,23 @@ pub struct Audio {
 }
 
 /// One reading of the machine.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Status {
     /// `None` on a desktop: no battery is not the same as an empty one, and a
     /// strip that paints 0% on a machine with no battery is a strip that lies.
     pub battery: Option<Battery>,
     /// Whether the machine has a working route to the internet.
     pub network: bool,
+    /// The adapters that are up, with the kind of link each one is.
+    ///
+    /// Up, not present: a disabled adapter and an unplugged cable are the same
+    /// answer to "can this machine reach the network", and a list that showed every
+    /// adapter would make the panel a device manager rather than a status.
+    pub networks: Vec<NetworkAdapter>,
     /// Whether a Bluetooth radio is present and switched on.
     pub bluetooth: bool,
+    /// Devices the radio remembers, by name. Empty when the radio is off.
+    pub bluetooth_devices: Vec<String>,
     /// The default output device's level, when Core Audio answers.
     pub audio: Option<Audio>,
 }
@@ -48,7 +247,9 @@ impl Status {
                 "charging": battery.charging,
             })),
             "network": self.network,
+            "networks": self.networks,
             "bluetooth": self.bluetooth,
+            "bluetoothDevices": self.bluetooth_devices,
             // Absent rather than zero when there is no endpoint: the panel hides
             // its slider instead of offering a control that would do nothing.
             "audio": self.audio.map(|audio| serde_json::json!({
@@ -64,7 +265,9 @@ pub fn read() -> Status {
     Status {
         battery: battery(),
         network: network(),
+        networks: networks(),
         bluetooth: bluetooth(),
+        bluetooth_devices: bluetooth_devices(),
         audio: audio(),
     }
 }
@@ -250,7 +453,7 @@ mod tests {
             battery: None,
             network: true,
             bluetooth: false,
-            audio: None,
+            ..Default::default()
         };
         let json = status.json();
         // A desktop with no battery must not read as an empty one: the page draws
@@ -258,6 +461,34 @@ mod tests {
         assert!(json["battery"].is_null());
         assert_eq!(json["network"], serde_json::json!(true));
         assert_eq!(json["bluetooth"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn json_carries_the_adapters_and_devices_as_lists() {
+        // The panels draw these as rows, so an adapter without a name is a row with
+        // nothing in it, and the page has no way to tell that from a blank line.
+        let status = Status {
+            networks: vec![
+                NetworkAdapter {
+                    name: "Wi-Fi".to_string(),
+                    kind: "wifi",
+                },
+                NetworkAdapter {
+                    name: "Ethernet".to_string(),
+                    kind: "ethernet",
+                },
+            ],
+            bluetooth_devices: vec!["Surface Headphones".to_string()],
+            ..Default::default()
+        };
+        let json = status.json();
+        assert_eq!(json["networks"][0]["name"], serde_json::json!("Wi-Fi"));
+        assert_eq!(json["networks"][0]["kind"], serde_json::json!("wifi"));
+        assert_eq!(json["networks"][1]["kind"], serde_json::json!("ethernet"));
+        assert_eq!(
+            json["bluetoothDevices"][0],
+            serde_json::json!("Surface Headphones")
+        );
     }
 
     #[test]
@@ -269,7 +500,7 @@ mod tests {
             }),
             network: false,
             bluetooth: true,
-            audio: None,
+            ..Default::default()
         };
         let json = status.json();
         assert_eq!(json["battery"]["percent"], serde_json::json!(82));

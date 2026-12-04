@@ -411,3 +411,45 @@ html[data-bar-native="true"] #bar {
   outline-offset: 2px;
   border-radius: 4px;
 }
+
+/* The adapter and device lists.
+   A row is a name and, where it means something, what kind of link it is - the
+   right-hand word is dimmed so the eye starts on the name. */
+.bar-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.bar-list:empty {
+  margin: 0;
+}
+
+.bar-list-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: var(--r-sm, 8px);
+  font-size: 11px;
+}
+
+.bar-list-item:hover {
+  background: var(--hover);
+}
+
+.bar-list-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar-list-kind {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}

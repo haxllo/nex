@@ -128,10 +128,33 @@
         battery = { percent: Math.round(percent), charging: raw.battery.charging === true };
       }
     }
+    // The adapter and device lists, as the host read them. A row without a name is
+    // dropped rather than drawn blank: an empty line in a list reads as a bug.
+    const names = [];
+    if (Array.isArray(raw.networks)) {
+      for (const entry of raw.networks) {
+        if (!entry || typeof entry !== "object") continue;
+        const name = typeof entry.name === "string" ? entry.name.trim() : "";
+        if (!name) continue;
+        const kind = typeof entry.kind === "string" ? entry.kind : "other";
+        names.push({ name, kind });
+      }
+    }
+    const bluetoothDevices = [];
+    if (Array.isArray(raw.bluetoothDevices)) {
+      for (const entry of raw.bluetoothDevices) {
+        if (typeof entry !== "string") continue;
+        const name = entry.trim();
+        if (name) bluetoothDevices.push(name);
+      }
+    }
     return {
       battery,
       network: raw.network === true,
       bluetooth: raw.bluetooth === true,
+      networks: names,
+      bluetoothDevices,
+      audio: audioValue(raw.audio),
     };
   }
 
@@ -161,6 +184,14 @@
       }
     }
     return true;
+  }
+
+  /** The output device's level, or null when Core Audio had no endpoint. */
+  function audioValue(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const percent = Number(raw.percent);
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) return null;
+    return { percent: Math.round(percent), muted: raw.muted === true };
   }
 
   /** The system menu rows, as the host sent them. */
@@ -405,6 +436,35 @@
    * their children on every status push (which is once per 10 s, and once per volume
    * change) would throw away the focus the user has on the mute button.
    */
+  /**
+   * One list of rows, rebuilt only when the rows changed.
+   *
+   * Rebuilding on every push would drop the hover and the scroll position of a list
+   * the user is reading - the same reason the clock does not recreate its own text.
+   */
+  function renderList(el, rows) {
+    if (!el) return;
+    const key = JSON.stringify(rows);
+    if (el.dataset.barRows === key) return;
+    el.dataset.barRows = key;
+    el.replaceChildren();
+    for (const row of rows) {
+      const item = document.createElement("li");
+      item.className = "bar-list-item";
+      const name = document.createElement("span");
+      name.className = "bar-list-name";
+      name.textContent = row.name;
+      item.appendChild(name);
+      if (row.kind) {
+        const kind = document.createElement("span");
+        kind.className = "bar-list-kind";
+        kind.textContent = row.kind;
+        item.appendChild(kind);
+      }
+      el.appendChild(item);
+    }
+  }
+
   function renderPanels(root, status) {
     if (!status) return false;
     const net = root.querySelector("#bar-net-state");
@@ -416,6 +476,16 @@
         : "No route to the internet. Wi-Fi and cable are both down.";
     }
 
+    // The kind is the word a person uses, not the API's: "wifi" is a field name and
+    // "Wi-Fi" is what the adapter is called on the box.
+    renderList(
+      root.querySelector("#bar-net-list"),
+      status.networks.map((adapter) => ({
+        name: adapter.name,
+        kind: adapter.kind === "wifi" ? "Wi-Fi" : adapter.kind === "ethernet" ? "Ethernet" : "Other",
+      })),
+    );
+
     const bt = root.querySelector("#bar-bt-state");
     const btNote = root.querySelector("#bar-bt-note");
     if (bt) bt.textContent = status.bluetooth ? "Bluetooth on" : "Bluetooth off";
@@ -424,6 +494,11 @@
         ? "A radio is present and switched on."
         : "No radio, or it is switched off. Devices cannot connect.";
     }
+
+    renderList(
+      root.querySelector("#bar-bt-list"),
+      status.bluetoothDevices.map((name) => ({ name, kind: "" })),
+    );
 
     const level = root.querySelector("#bar-sound-level");
     const slider = root.querySelector("#bar-sound-slider");

@@ -566,7 +566,7 @@ fn run(
             if pointer_on_strip || menu_open {
                 w.take_page_command(w.actions.clone());
             }
-            w.drain_page_command(w.actions.clone());
+            w.drain_page_command(&config, w.actions.clone());
             // Status is not an event: it changes when the cable moves, not when a
             // message arrives, so it is re-read on its own slow clock rather than
             // waiting for something else to force a push.
@@ -940,6 +940,7 @@ impl BarWindow {
     /// window cannot offer a popup that hangs below it.
     fn drain_page_command(
         &mut self,
+        config: &BarConfig,
         actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
     ) {
         let Some(command) = self.pending.lock().ok().and_then(|mut slot| slot.take()) else {
@@ -958,6 +959,20 @@ impl BarWindow {
                 crate::logging::info("[nex][bar] popup closed");
                 self.menu_rect = None;
                 self.apply_region();
+            }
+            // A volume change is not an event the runtime handles: it is the
+            // machine's state moving, so it is applied here and the strip is
+            // repainted from a fresh read rather than from what the page guesses the
+            // new level is.
+            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Volume(percent)) => {
+                crate::status::set_volume(percent);
+                let native = glass_native(config);
+                self.push_state(config, native);
+            }
+            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
+                crate::status::set_muted(muted);
+                let native = glass_native(config);
+                self.push_state(config, native);
             }
             crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
         }
@@ -1273,6 +1288,11 @@ fn dispatch_bar_action(
                 // guessed at: the page can only name a row, never invent one.
                 None => crate::logging::warn(&format!("[nex][bar] unknown menu row '{id}'")),
             }
+        }
+        // Applied by `drain_page_command`, which owns the config a repaint needs;
+        // reaching this from anywhere else means a second path lost the volume.
+        BarAction::Volume(_) | BarAction::Mute(_) => {
+            crate::logging::warn("[nex][bar] volume action reached the event path");
         }
         BarAction::Unknown(what) => {
             crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));

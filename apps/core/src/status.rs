@@ -18,6 +18,13 @@ pub struct Battery {
     pub charging: bool,
 }
 
+/// The default output device's volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Audio {
+    pub percent: u8,
+    pub muted: bool,
+}
+
 /// One reading of the machine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Status {
@@ -28,6 +35,8 @@ pub struct Status {
     pub network: bool,
     /// Whether a Bluetooth radio is present and switched on.
     pub bluetooth: bool,
+    /// The default output device's level, when Core Audio answers.
+    pub audio: Option<Audio>,
 }
 
 impl Status {
@@ -40,6 +49,12 @@ impl Status {
             })),
             "network": self.network,
             "bluetooth": self.bluetooth,
+            // Absent rather than zero when there is no endpoint: the panel hides
+            // its slider instead of offering a control that would do nothing.
+            "audio": self.audio.map(|audio| serde_json::json!({
+                "percent": audio.percent,
+                "muted": audio.muted,
+            })),
         })
     }
 }
@@ -50,6 +65,7 @@ pub fn read() -> Status {
         battery: battery(),
         network: network(),
         bluetooth: bluetooth(),
+        audio: audio(),
     }
 }
 
@@ -79,6 +95,94 @@ fn battery() -> Option<Battery> {
 #[cfg(not(windows))]
 fn battery() -> Option<Battery> {
     None
+}
+
+/// Unknown, as opposed to 0%: a machine with no output endpoint.
+const AUDIO_UNKNOWN: u8 = 255;
+
+static AUDIO_PERCENT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(AUDIO_UNKNOWN);
+static AUDIO_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<AudioCmd>> = std::sync::OnceLock::new();
+
+enum AudioCmd {
+    Set(u8),
+    Mute(bool),
+}
+
+/// Start the volume reader, once per process.
+///
+/// Core Audio is initialized on *this* thread and nowhere else. The bar's thread is
+/// WebView2's STA - calling `CoInitializeEx` there with the multimethod apartment
+/// made WebView2 refuse to create its environment ("Cannot change thread mode after
+/// it is set"), which cost the whole strip, not just the volume. So the reading
+/// happens on a thread of its own and the results land in atomics the bar can read
+/// without blocking, without COM, and without knowing any of this exists.
+fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
+    AUDIO_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
+        let worker = std::thread::Builder::new()
+            .name("nex-audio-status".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                loop {
+                    // Apply what the strip asked for before reading: a level pushed
+                    // by the slider must not be overwritten by the reading taken
+                    // before it landed.
+                    while let Ok(command) = rx.try_recv() {
+                        let _ = match command {
+                            AudioCmd::Set(percent) => {
+                                crate::media::set_volume(percent as f32 / 100.0)
+                            }
+                            AudioCmd::Mute(muted) => crate::media::set_muted(muted),
+                        };
+                    }
+                    match crate::media::volume_state() {
+                        Some((level, muted)) => {
+                            AUDIO_PERCENT.store(
+                                (level.clamp(0.0, 1.0) * 100.0).round() as u8,
+                                Ordering::Relaxed,
+                            );
+                            AUDIO_MUTED.store(muted, Ordering::Relaxed);
+                        }
+                        // No endpoint: unknown, not zero. The panel hides its slider
+                        // rather than offering a control that moves nothing.
+                        None => AUDIO_PERCENT.store(AUDIO_UNKNOWN, Ordering::Relaxed),
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                }
+            });
+        if let Err(error) = worker {
+            // A strip without a volume readout is worse than one with it, but not
+            // worth failing the bar over.
+            crate::logging::warn(&format!("[nex][status] audio thread: {error}"));
+        }
+        tx
+    })
+}
+
+/// The default output device's volume, from the reader's last pass.
+fn audio() -> Option<Audio> {
+    use std::sync::atomic::Ordering;
+    let _ = audio_thread();
+    let percent = AUDIO_PERCENT.load(Ordering::Relaxed);
+    if percent == AUDIO_UNKNOWN {
+        return None;
+    }
+    Some(Audio {
+        percent,
+        muted: AUDIO_MUTED.load(Ordering::Relaxed),
+    })
+}
+
+/// Set the default output device's level, 0-100.
+pub fn set_volume(percent: u8) {
+    let _ = audio_thread().send(AudioCmd::Set(percent));
+}
+
+/// Set the default output device's mute.
+pub fn set_muted(muted: bool) {
+    let _ = audio_thread().send(AudioCmd::Mute(muted));
 }
 
 /// Whether the machine has a route to the internet.
@@ -146,6 +250,7 @@ mod tests {
             battery: None,
             network: true,
             bluetooth: false,
+            audio: None,
         };
         let json = status.json();
         // A desktop with no battery must not read as an empty one: the page draws
@@ -164,6 +269,7 @@ mod tests {
             }),
             network: false,
             bluetooth: true,
+            audio: None,
         };
         let json = status.json();
         assert_eq!(json["battery"]["percent"], serde_json::json!(82));

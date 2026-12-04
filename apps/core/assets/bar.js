@@ -235,81 +235,227 @@
    * anywhere outside both close it, and the rows are handled by delegation so a
    * rebuild cannot leave a row unwired.
    */
-  function startMenu(root) {
-    const toggle = root.querySelector("#bar-menu");
-    const popup = root.querySelector("#bar-menu-popup");
-    if (!toggle || !popup) return null;
+  /**
+   * The popups, one open at a time.
+   *
+   * The system menu and the per-status panels are the same object with different
+   * contents: one surface, one announce, one close rule. A strip with two popups
+   * open is a strip you have to dismiss twice to get out of, and two rectangles for
+   * the host to union is a window region nobody can reason about.
+   */
+  function startPopups(root) {
+    const PANELS = [
+      { toggle: "#bar-menu", panel: "#bar-menu-popup" },
+      { toggle: '[data-bar-status="network"]', panel: "#bar-net-popup" },
+      { toggle: '[data-bar-status="bluetooth"]', panel: "#bar-bt-popup" },
+      { toggle: "#bar-sound", panel: "#bar-sound-popup" },
+    ];
+
+    const pairs = [];
+    for (const entry of PANELS) {
+      const toggle = root.querySelector(entry.toggle);
+      const panel = root.querySelector(entry.panel);
+      if (toggle && panel) pairs.push({ toggle, panel });
+    }
+    if (!pairs.length) return null;
 
     /**
-     * Tell the host where the popup is.
+     * Tell the host where the open popup is.
      *
      * The strip's window reserves 30 px and draws a popup that hangs below it, so
      * the window is taller than what the shell reserved and the *region* decides
      * what is clickable. Only the page knows how tall the rows came out, so the
      * page measures and the host trims - a host that guessed would either clip the
-     * last row or leave dead screen below the menu where an app's title bar should
-     * be.
+     * last row or leave dead screen where an app's title bar should be.
      */
     function announce() {
-      if (popup.hidden) {
+      const openPair = pairs.find((pair) => !pair.panel.hidden);
+      if (!openPair) {
         send(root, "menuclosed");
         return;
       }
-      const rect = popup.getBoundingClientRect();
+      const rect = openPair.panel.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const round = Math.round;
       send(root, `menuopen|${round(rect.left)},${round(rect.top)},${round(rect.width)},${round(rect.height)}`);
     }
 
     function close(focusToggle) {
-      if (popup.hidden) return;
-      popup.hidden = true;
-      toggle.setAttribute("aria-expanded", "false");
+      const openPair = pairs.find((pair) => !pair.panel.hidden);
+      if (!openPair) return;
+      openPair.panel.hidden = true;
+      openPair.toggle.setAttribute("aria-expanded", "false");
       announce();
-      if (focusToggle) toggle.focus();
+      if (focusToggle) openPair.toggle.focus();
     }
 
-    function open() {
-      popup.hidden = false;
-      toggle.setAttribute("aria-expanded", "true");
+    function open(pair) {
+      for (const other of pairs) {
+        if (other === pair) continue;
+        other.panel.hidden = true;
+        other.toggle.setAttribute("aria-expanded", "false");
+      }
+      pair.panel.hidden = false;
+      pair.toggle.setAttribute("aria-expanded", "true");
       announce();
-      const first = popup.querySelector(".bar-menu-item");
+      const first = pair.panel.querySelector("button, input");
       if (first) first.focus();
     }
 
-    toggle.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (popup.hidden) {
-        open();
-      } else {
+    for (const pair of pairs) {
+      pair.toggle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (pair.panel.hidden) {
+          open(pair);
+        } else {
+          close(false);
+        }
+      });
+      // A row inside a panel is a request, and the panel closes behind it: an
+      // action that left the popup up would need a second click to get back.
+      pair.panel.addEventListener("click", (event) => {
+        const row = event.target.closest("[data-bar-menu-row]");
+        if (row) {
+          event.preventDefault();
+          event.stopPropagation();
+          const id = row.dataset.barMenuRow;
+          close(false);
+          send(root, `menu|${id}`);
+          return;
+        }
+        const action = event.target.closest("[data-bar-action]");
+        if (!action) return;
+        event.preventDefault();
+        event.stopPropagation();
         close(false);
-      }
-    });
-
-    popup.addEventListener("click", (event) => {
-      const row = event.target.closest("[data-bar-menu-row]");
-      if (!row) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const id = row.dataset.barMenuRow;
-      close(false);
-      send(root, `menu|${id}`);
-    });
+        send(root, action.dataset.barAction);
+      });
+    }
 
     const doc = root.ownerDocument || document;
     doc.addEventListener("click", (event) => {
-      if (popup.hidden) return;
-      if (popup.contains(event.target) || toggle.contains(event.target)) return;
+      const openPair = pairs.find((pair) => !pair.panel.hidden);
+      if (!openPair) return;
+      if (openPair.panel.contains(event.target) || openPair.toggle.contains(event.target)) return;
       close(false);
     });
     doc.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !popup.hidden) {
-        event.preventDefault();
-        close(true);
-      }
+      if (event.key !== "Escape") return;
+      const openPair = pairs.find((pair) => !pair.panel.hidden);
+      if (!openPair) return;
+      event.preventDefault();
+      close(true);
     });
-    return { open, close };
+
+    // The slider is the one control on the strip that changes the machine while it
+    // is being dragged. Sending per input event would be a Core Audio call per pixel
+    // of travel; the value is coalesced to the last one per tick and sent once the
+    // hand pauses or lifts.
+    const slider = root.querySelector("#bar-sound-slider");
+    const mute = root.querySelector("#bar-sound-mute");
+    let pendingVolume = null;
+    let volumeTimer = null;
+
+    function flushVolume() {
+      if (volumeTimer !== null) {
+        clearTimeout(volumeTimer);
+        volumeTimer = null;
+      }
+      if (pendingVolume === null) return;
+      const level = pendingVolume;
+      pendingVolume = null;
+      send(root, `volume|${level}`);
+    }
+
+    if (slider) {
+      slider.addEventListener("input", () => {
+        const level = Math.round(Number(slider.value));
+        if (!Number.isFinite(level)) return;
+        pendingVolume = Math.max(0, Math.min(100, level));
+        // Draw the number as it moves: the host's echo is a round trip, and a
+        // slider whose label lags the thumb reads as a slider that is not working.
+        const label = root.querySelector("#bar-sound-level");
+        if (label) label.textContent = `${pendingVolume}%`;
+        if (volumeTimer === null) {
+          volumeTimer = setTimeout(flushVolume, 80);
+        }
+      });
+      slider.addEventListener("change", flushVolume);
+      // A drag can end outside the strip; without this the last value would be
+      // dropped exactly when the user let go.
+      slider.addEventListener("blur", flushVolume);
+    }
+
+    if (mute) {
+      mute.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        send(root, `mute|${mute.dataset.muted === "true" ? 0 : 1}`);
+      });
+    }
+
+    return { announce, close, flushVolume };
+  }
+
+  /**
+   * Fill the status panels from the state.
+   *
+   * Text only, no rebuild: these panels are three fixed rows of prose, and replacing
+   * their children on every status push (which is once per 10 s, and once per volume
+   * change) would throw away the focus the user has on the mute button.
+   */
+  function renderPanels(root, status) {
+    if (!status) return false;
+    const net = root.querySelector("#bar-net-state");
+    const netNote = root.querySelector("#bar-net-note");
+    if (net) net.textContent = status.network ? "Connected" : "Offline";
+    if (netNote) {
+      netNote.textContent = status.network
+        ? "This machine has a route to the internet."
+        : "No route to the internet. Wi-Fi and cable are both down.";
+    }
+
+    const bt = root.querySelector("#bar-bt-state");
+    const btNote = root.querySelector("#bar-bt-note");
+    if (bt) bt.textContent = status.bluetooth ? "Bluetooth on" : "Bluetooth off";
+    if (btNote) {
+      btNote.textContent = status.bluetooth
+        ? "A radio is present and switched on."
+        : "No radio, or it is switched off. Devices cannot connect.";
+    }
+
+    const level = root.querySelector("#bar-sound-level");
+    const slider = root.querySelector("#bar-sound-slider");
+    const mute = root.querySelector("#bar-sound-mute");
+    const panel = root.querySelector("#bar-sound-popup");
+    if (panel) {
+      // No endpoint is not 0%: the panel says so and offers nothing, rather than
+      // showing a slider that would move a level that does not exist.
+      if (!status.audio) {
+        panel.dataset.noAudio = "true";
+        if (level) level.textContent = "unavailable";
+        if (slider) slider.disabled = true;
+        if (mute) mute.hidden = true;
+        return true;
+      }
+      delete panel.dataset.noAudio;
+      if (level) level.textContent = `${status.audio.percent}%`;
+      if (slider) {
+        slider.disabled = false;
+        // Not while dragging: the host's echo would fight the thumb under the
+        // cursor, which is the classic jittering-slider bug.
+        if (root.ownerDocument.activeElement !== slider) {
+          slider.value = String(status.audio.percent);
+        }
+      }
+      if (mute) {
+        mute.hidden = false;
+        mute.dataset.muted = status.audio.muted ? "true" : "false";
+        mute.textContent = status.audio.muted ? "Unmute" : "Mute";
+      }
+    }
+    return true;
   }
 
   /**
@@ -384,6 +530,7 @@
     root.style.setProperty("--bar-height", `${next.height}px`);
     applyPins(root, next.pins);
     applyStatus(root, next.status);
+    renderPanels(root, next.status);
     applyMenu(root, next.menu);
     return true;
   }
@@ -504,7 +651,8 @@
     applyStatus,
     menuList,
     applyMenu,
-    startMenu,
+    startPopups,
+    renderPanels,
   };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
@@ -521,7 +669,7 @@
     // revealed on a presented frame and must already read as a bar.
     startClock(document);
     startActions(document);
-    startMenu(document);
+    startPopups(document);
     // Diagnostic: one unknown action at init, so the host's handler either logs it
     // (the bridge works) or stays silent (it does not) without needing a click.
     // Diagnostic: the window title is the one channel the host reads without IPC,

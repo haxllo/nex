@@ -56,6 +56,13 @@
             <path fill="currentColor" d="M6.2 1.3v4.5L3.6 3.9 2.5 5l3.4 3-3.4 3 1.1 1.1 2.6-1.9v4.5L12 9.8 8.9 8 12 6.2 6.2 1.3Zm1.6 2.6 1.4 1-1.4 1.3V3.9Zm0 5 1.4 1.3-1.4 1V8.9Z"/>
           </svg>
         </button>
+        <button id="bar-sound" class="bar-status" type="button" data-bar-status="sound"
+                title="Sound" aria-label="Sound">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
+            <path fill="currentColor" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/>
+            <path fill="currentColor" d="M11.2 5.2a1 1 0 0 0-.1 1.4 2.6 2.6 0 0 1 0 3.2 1 1 0 0 0 .1 1.4 1 1 0 0 0 1.4-.1 4.6 4.6 0 0 0 0-6 1 1 0 0 0-1.4.1Z"/>
+          </svg>
+        </button>
         <span id="bar-battery" class="bar-battery" hidden></span>
         <!-- The system menu: the tray's rows, on the strip. The gear stays, because
              settings is the one row people reach for often enough that two clicks
@@ -68,6 +75,25 @@
           </svg>
         </button>
         <div id="bar-menu-popup" class="bar-menu" role="menu" aria-label="System menu" hidden></div>
+        <!-- Per-status panels. Same surface and same one-at-a-time rule as the
+             system menu: a strip with two popups open is a strip that has to be
+             dismissed twice to get out of. -->
+        <div id="bar-net-popup" class="bar-menu bar-panel" role="dialog" aria-label="Network" hidden>
+          <p class="bar-panel-title" id="bar-net-state">Network</p>
+          <p class="bar-panel-note" id="bar-net-note"></p>
+          <button class="bar-menu-item bar-panel-action" type="button" data-bar-action="settings">Network settings</button>
+        </div>
+        <div id="bar-bt-popup" class="bar-menu bar-panel" role="dialog" aria-label="Bluetooth" hidden>
+          <p class="bar-panel-title" id="bar-bt-state">Bluetooth</p>
+          <p class="bar-panel-note" id="bar-bt-note"></p>
+          <button class="bar-menu-item bar-panel-action" type="button" data-bar-action="settings">Bluetooth settings</button>
+        </div>
+        <div id="bar-sound-popup" class="bar-menu bar-panel" role="dialog" aria-label="Sound" hidden>
+          <p class="bar-panel-title">Volume <span id="bar-sound-level">--</span></p>
+          <input id="bar-sound-slider" class="bar-slider" type="range" min="0" max="100" step="1"
+                 value="50" aria-label="Volume">
+          <button id="bar-sound-mute" class="bar-menu-item bar-panel-action" type="button">Mute</button>
+        </div>
         <!-- The clock is the first live content: no host data, so it proves the
              page paints over the pane before any plumbing exists. -->
         <time id="bar-clock" class="bar-clock" aria-label="Clock">--:--</time>

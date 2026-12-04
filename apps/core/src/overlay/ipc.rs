@@ -733,6 +733,10 @@ pub(crate) enum BarAction {
     /// The path is the pin's identity - the same string `quick_launch.pinned`
     /// stores - so the strip cannot launch something the panel would not.
     Launch(String),
+    /// Set the default output device's level, 0-100.
+    Volume(u8),
+    /// Set output mute.
+    Mute(bool),
     /// Choose a row of the system menu by its id.
     ///
     /// The strip sends the id, not the label: a label is a word in one language and
@@ -835,6 +839,21 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
     let name = name.trim();
     if name.len() > MAX_LAUNCH_PATH && !name.starts_with("launch|") {
         return BarAction::Unknown(name[..MAX_NAME].to_string());
+    }
+    if let Some(level) = name.strip_prefix("volume|") {
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::Volume(percent),
+            // A level the machine cannot hold is refused, not clamped: clamping
+            // would answer "150" with 100 and look like it worked.
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(muted) = name.strip_prefix("mute|") {
+        return match muted.trim() {
+            "1" => BarAction::Mute(true),
+            "0" => BarAction::Mute(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
     }
     if let Some(id) = name.strip_prefix("menu|") {
         let id = id.trim();

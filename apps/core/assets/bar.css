@@ -335,3 +335,79 @@ html[data-bar-native="true"] #bar {
   margin: 4px 8px;
   background: var(--border);
 }
+
+/* The status panels reuse the menu's surface and its one-at-a-time rule, and add
+   the shape a panel needs: a title, a line of prose, a control. */
+.bar-panel {
+  padding: 10px;
+  min-width: 208px;
+}
+
+.bar-panel[hidden] {
+  display: none;
+}
+
+.bar-panel-title {
+  margin: 0 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.bar-panel-note {
+  margin: 0 0 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  /* Two lines, not one: "No route to the internet" is not a sentence worth
+     truncating, and a panel that grows a line is still a panel. */
+  max-width: 26ch;
+}
+
+.bar-panel-action {
+  /* The action sits flush with the panel's padding, not inset like a menu row. */
+  margin: 0 -4px -4px;
+  width: calc(100% + 8px);
+}
+
+.bar-panel-action::before {
+  /* Override the menu row's check mark slot: an action row has no tick. */
+  display: none;
+}
+
+.bar-panel[data-no-audio="true"] .bar-slider {
+  display: none;
+}
+
+.bar-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 14px;
+  margin: 0 0 8px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.bar-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--bar-foreground, var(--text)) 22%, transparent);
+}
+
+.bar-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: var(--bar-foreground, var(--text));
+  border: 0;
+}
+
+.bar-slider:focus-visible {
+  outline: 2px solid var(--accent, #4c8dff);
+  outline-offset: 2px;
+  border-radius: 4px;
+}

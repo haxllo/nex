@@ -79,19 +79,40 @@
       border: colour(raw.border),
       height: heightPx(raw.height),
       native: raw.native === true,
+      // The backdrop's own palette, scored over the strip's rect. The config
+      // theme is the *surface token*; on glass the pixels under the text are
+      // the wallpaper, so these - not `theme` - decide what the text can be
+      // read against.
+      glassLight: typeof raw.glassLight === "boolean" ? raw.glassLight : null,
+      glassInk: typeof raw.glassInk === "number" ? raw.glassInk : null,
     };
   }
 
   /** Apply a state to an element, usually document.documentElement. */
   function apply(root, next) {
     if (!root || !next) return false;
-    if (next.theme) root.dataset.theme = next.theme;
     if (next.material) root.dataset.barMaterial = next.material;
     // Always written, never left stale: a message that omits `native` means the
     // pane is not presenting, and the strip has to go back to its opaque token
     // rather than keep a transparent surface over nothing.
     root.dataset.barNative = next.native ? "true" : "false";
+    // The material picks the palette, not the config theme. On glass the text
+    // sits on refracted wallpaper, so a mostly-bright strip needs dark text
+    // (`--text` on a light theme) and a mostly-dark one light text. Painting
+    // `--bar-foreground` from the config token here is what left light grey
+    // text on a pale backdrop at 1.4:1 - the CIQ-322 failure, on the bar.
+    const lit = next.native && next.glassLight !== null ? next.glassLight : null;
+    if (lit !== null) {
+      root.dataset.theme = lit ? "light" : "dark";
+      root.style.removeProperty(COLOUR_VARS.foreground);
+    } else if (next.theme) {
+      root.dataset.theme = next.theme;
+    }
+    if (lit !== null && next.glassInk !== null) {
+      root.style.setProperty("--glass-ink", `${next.glassInk}%`);
+    }
     for (const key of Object.keys(COLOUR_VARS)) {
+      if (key === "foreground" && lit !== null) continue;
       if (next[key]) root.style.setProperty(COLOUR_VARS[key], next[key]);
     }
     root.style.setProperty("--bar-height", `${next.height}px`);
@@ -118,7 +139,52 @@
     } catch (_) {}
   }
 
-  const api = { state, apply, receive, heightPx };
+  /**
+   * The clock, formatted in the user's own locale and 12/24-hour habit.
+   *
+   * `Intl.DateTimeFormat` with only hour and minute is the whole rule: it reads
+   * the system's short-time pattern, so a 24-hour locale gets "14:05" and a
+   * 12-hour one "2:05 PM" without this file deciding. The timer is re-armed at the
+   * next whole second rather than every 1000 ms from now, so the minute cannot
+   * drift a second later each hour, and it stops while the document is hidden -
+   * a strip nobody can see must not keep waking the page.
+   */
+  function startClock(root) {
+    const el = root.querySelector("#bar-clock");
+    if (!el) return null;
+    const format = new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    let timer = null;
+
+    function tick() {
+      const at = new Date();
+      el.textContent = format.format(at);
+      el.setAttribute("datetime", at.toISOString());
+      const delay = 1000 - (at.getTime() % 1000);
+      timer = setTimeout(tick, delay + 8);
+    }
+
+    function stop() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    }
+
+    tick();
+    const doc = root.ownerDocument || document;
+    doc.addEventListener("visibilitychange", () => {
+      if (doc.hidden) {
+        stop();
+      } else {
+        stop();
+        tick();
+      }
+    });
+    return { stop };
+  }
+
+  const api = { state, apply, receive, heightPx, startClock };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
 
@@ -130,6 +196,9 @@
       ? { t: "barState", v: window.__NEX_BAR_STATE__ }
       : null));
     report(document.documentElement);
+    // Contents start with the first paint, not one message later: the strip is
+    // revealed on a presented frame and must already read as a bar.
+    startClock(document);
   }
 
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {

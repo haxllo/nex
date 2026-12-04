@@ -21,7 +21,7 @@
 #![cfg(target_os = "windows")]
 
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1369,6 +1369,31 @@ fn bar_look_key(material: PanelMaterial, solid: u32) -> u32 {
 
 pub(crate) fn set_bar_look(material: PanelMaterial, solid: u32) {
     BAR_LOOK.store(bar_look_key(material, solid), Ordering::SeqCst);
+}
+
+/// The strip's backdrop palette, as the worker scored it over the strip's own
+/// rect rather than the panel's.
+///
+/// The bar's page draws its text on refracted wallpaper, so the config theme is
+/// the wrong answer for what the text can be read against: a mostly-bright strip
+/// needs dark text whatever the theme says. The panel's page already reads this
+/// from its snapshot; the bar's page could not, because `barState` did not carry
+/// it - and light grey on a pale wallpaper is the CIQ-322 failure at 1.4:1.
+static BAR_LIGHT: AtomicBool = AtomicBool::new(false);
+/// Adaptive ink: how far the text tokens move toward pure white/black, 0-100.
+static BAR_INK: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn bar_glass_light() -> bool {
+    BAR_LIGHT.load(Ordering::SeqCst)
+}
+
+pub(crate) fn bar_glass_ink() -> u8 {
+    BAR_INK.load(Ordering::SeqCst)
+}
+
+fn set_bar_palette(light: bool, ink: u8) {
+    BAR_LIGHT.store(light, Ordering::SeqCst);
+    BAR_INK.store(ink, Ordering::SeqCst);
 }
 
 /// Whether the bar's strip pane is presenting right now.
@@ -4750,6 +4775,7 @@ fn worker_main(
                         // A frame is behind the pixels now: the page can drop its
                         // surface and let the refracted strip show through.
                         set_bar_glass_live(true);
+                        set_bar_palette(bar_material.light, bar_material.ink());
                         if bar_flipped || bar_palette_sent != Some(bar_material.light) {
                             bar_palette_sent = Some(bar_material.light);
                             crate::logging::info(&format!(

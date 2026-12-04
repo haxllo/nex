@@ -52,9 +52,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
     PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Height of the bar at 100% scale, in device-independent pixels.
@@ -320,6 +320,14 @@ fn bar_state_value(config: &BarConfig, native: bool) -> serde_json::Value {
         "border": theme.border,
         "height": theme.height,
         "native": native,
+        // The backdrop's own palette, scored over the strip's rect. `theme` and
+        // `foreground` above are the surface *token*, which is the right answer
+        // only when the page is what paints the strip - for glass and acrylic the
+        // text sits on refracted wallpaper and these decide what it can be read
+        // against. Sent only while the pane is live; a parked pane leaves the
+        // token to speak for itself.
+        "glassLight": native && crate::overlay::refraction::bar_glass_light(),
+        "glassInk": if native { crate::overlay::refraction::bar_glass_ink() } else { 0 },
     })
 }
 
@@ -437,6 +445,7 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
             if wanted && !shown {
                 w.show();
                 shown = true;
+                w.raise_page();
                 crate::logging::info(&format!(
                     "[nex][bar] shown, top edge reserved ({}px)",
                     bar_height_px(w_dpi())
@@ -462,12 +471,14 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
                     config.background.is_opaque(),
                     config.enabled,
                 ));
-                // Show/hide the page's child FIRST, then push the token: a page
-                // revealed with the old `native="true"` from glass mode stays
-                // transparent until the next message repaints it, which is the
-                // "fully transparent bar" a switch to dark/light left behind.
-                w.set_page_visible(!native);
+                // The page is the chrome layer and stays up: it draws the strip's
+                // contents over the pane, so hiding it - then showing it again -
+                // is what made an opaque bar a transparent hole. WebView2 restores
+                // its child HWND on its own schedule, so visibility is not ours to
+                // toggle; only the pane's cloak is. Raising after the push keeps
+                // the surface from landing over the contents the push just set.
                 w.push_state(config, native);
+                w.raise_page();
                 // Read back what the page actually applied. "The host sent
                 // native=true" and "the page heard it" are the two halves a
                 // flat strip can fail between, and only the second is visible.
@@ -512,46 +523,6 @@ fn wait_pumping(total: std::time::Duration) {
     }
 }
 
-/// Show/hide the WRY_WEBVIEW child under `parent`.
-///
-/// The bar's page window is a child of `NexBar`, not `NexBar` itself. Hiding the
-/// parent does not hide the child, and the child is what a click lands on and what
-/// activates the parent - the black frame. `SW_SHOWNA` reveals without taking
-/// activation, matching the panel's own child toggle.
-unsafe fn set_webview_child_visible(parent: isize, visible: bool) {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, GetClassNameW, ShowWindow, SW_HIDE, SW_SHOWNA,
-    };
-
-    struct Ctx {
-        visible: bool,
-    }
-    unsafe extern "system" fn find_webview(hwnd: HWND, param: LPARAM) -> i32 {
-        let ctx = unsafe { &*(param as *const Ctx) };
-        const WRY_WEBVIEW: &[u16] = &[
-            b'W' as u16, b'R' as u16, b'Y' as u16, b'_' as u16, b'W' as u16, b'E' as u16,
-            b'B' as u16, b'V' as u16, b'I' as u16, b'E' as u16, b'W' as u16,
-        ];
-        let mut name = [0u16; 32];
-        let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
-        if len as usize == WRY_WEBVIEW.len() && name[..len as usize] == WRY_WEBVIEW[..] {
-            unsafe {
-                ShowWindow(hwnd, if ctx.visible { SW_SHOWNA } else { SW_HIDE });
-            }
-        }
-        1
-    }
-
-    let ctx = Ctx { visible };
-    unsafe {
-        EnumChildWindows(
-            parent as HWND,
-            Some(find_webview),
-            &ctx as *const Ctx as LPARAM,
-        );
-    }
-}
 
 /// The window belongs to this thread, so these messages arrive here and nowhere
 /// else; not pumping them means the shell's own messages (position changes, the
@@ -762,19 +733,27 @@ impl BarWindow {
         }
     }
 
-    /// Show or hide the page's WebView child.
+    /// Put the page above the pane.
     ///
-    /// Hidden while native glass presents: the page paints nothing then, and
-    /// its child HWND is the only thing a hover or a click can hit - the busy
-    /// cursor and the black frame a click left on the strip. Shown on a lost
-    /// device, where its opaque token is the fallback and must be legible.
-    fn set_page_visible(&self, visible: bool) {
-        // The controller is never made invisible: `put_IsVisible(false)` then
-        // `true` does not restore a visual-hosting page, and the strip came back
-        // a transparent hole in opaque mode. Only the WRY_WEBVIEW child HWND is
-        // toggled - hidden while the pane presents (nothing to hit), shown when
-        // the opaque page is what paints the strip.
-        unsafe { set_webview_child_visible(self.hwnd.0 as isize, visible) };
+    /// Two windows, two layers: the pane is the surface (the refracted desktop, or
+    /// a solid fill in the opaque modes) and the page is the chrome drawn on it.
+    /// Both are topmost, so ordering among them is by insertion, and the worker
+    /// inserts the pane's window when it builds it - which put the surface back
+    /// over the contents. Raising the page after every show and every native flip
+    /// keeps the strip composed in that order. `SWP_NOACTIVATE`: taking focus here
+    /// would deactivate the window the user is typing into.
+    fn raise_page(&self) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+        };
     }
 
     /// Tear the page down so nothing of it can take a click while the native
@@ -958,8 +937,8 @@ unsafe extern "system" fn bar_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SetCursor,
-        WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR,
+        HTCLIENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WM_SETCURSOR,
     };
     unsafe {
         match msg {

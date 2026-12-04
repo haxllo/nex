@@ -539,7 +539,7 @@ pub(crate) fn menu_event(id: &str) -> Option<fn() -> OverlayEvent> {
 
 #[cfg(test)]
 mod tests {
-    use super::tooltip_text;
+    use super::{menu_entries, tooltip_text};
 
     #[test]
     fn tooltip_reports_game_mode() {

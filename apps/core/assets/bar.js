@@ -45,6 +45,21 @@
     border: "--bar-border",
   };
 
+  /**
+   * Find one element under a root, or nothing.
+   *
+   * `apply()` and its parts are exported so the gate can run them in node, where the
+   * root is a bare object that records what was set - no DOM, no `querySelector`. A
+   * render path that assumed one made every one of those tests die on
+   * `root.querySelector is not a function`, which said "the page is broken" when the
+   * page was fine and the harness was. A missing querySelector means "there is
+   * nothing to draw into", which is the same answer as a missing element.
+   */
+  function find(root, selector) {
+    if (!root || typeof root.querySelector !== "function") return null;
+    return root.querySelector(selector);
+  }
+
   /** A height the page can draw a row in, rounded to whole DIPs. */
   function heightPx(value) {
     const height = Number(value);
@@ -137,7 +152,11 @@
         const name = typeof entry.name === "string" ? entry.name.trim() : "";
         if (!name) continue;
         const kind = typeof entry.kind === "string" ? entry.kind : "other";
-        names.push({ name, kind });
+        // The network a Wi-Fi adapter is joined to, when the host could ask. Absent
+        // is "not joined", not "unknown": the row says Wi-Fi and leaves the rest out
+        // rather than printing an empty word after it.
+        const ssid = typeof entry.ssid === "string" ? entry.ssid.trim() : "";
+        names.push({ name, kind, ssid: ssid || null });
       }
     }
     const bluetoothDevices = [];
@@ -168,9 +187,9 @@
    */
   function applyStatus(root, status) {
     if (!status) return false;
-    const network = root.querySelector('[data-bar-status="network"]');
-    const bluetooth = root.querySelector('[data-bar-status="bluetooth"]');
-    const battery = root.querySelector("#bar-battery");
+    const network = find(root, '[data-bar-status="network"]');
+    const bluetooth = find(root, '[data-bar-status="bluetooth"]');
+    const battery = find(root, "#bar-battery");
     if (network) network.dataset.on = status.network ? "true" : "false";
     if (bluetooth) bluetooth.dataset.on = status.bluetooth ? "true" : "false";
     if (battery) {
@@ -221,7 +240,7 @@
    * the cursor - the one thing a menu must not do.
    */
   function applyMenu(root, list) {
-    const popup = root.querySelector("#bar-menu-popup");
+    const popup = find(root, "#bar-menu-popup");
     if (!popup) return false;
     const key = JSON.stringify(list.map((row) => [row.id, row.label, row.separator, row.checked]));
     if (popup.dataset.barMenu === key) return false;
@@ -284,8 +303,8 @@
 
     const pairs = [];
     for (const entry of PANELS) {
-      const toggle = root.querySelector(entry.toggle);
-      const panel = root.querySelector(entry.panel);
+      const toggle = find(root, entry.toggle);
+      const panel = find(root, entry.panel);
       if (toggle && panel) pairs.push({ toggle, panel });
     }
     if (!pairs.length) return null;
@@ -383,8 +402,8 @@
     // is being dragged. Sending per input event would be a Core Audio call per pixel
     // of travel; the value is coalesced to the last one per tick and sent once the
     // hand pauses or lifts.
-    const slider = root.querySelector("#bar-sound-slider");
-    const mute = root.querySelector("#bar-sound-mute");
+    const slider = find(root, "#bar-sound-slider");
+    const mute = find(root, "#bar-sound-mute");
     let pendingVolume = null;
     let volumeTimer = null;
 
@@ -406,7 +425,7 @@
         pendingVolume = Math.max(0, Math.min(100, level));
         // Draw the number as it moves: the host's echo is a round trip, and a
         // slider whose label lags the thumb reads as a slider that is not working.
-        const label = root.querySelector("#bar-sound-level");
+        const label = find(root, "#bar-sound-level");
         if (label) label.textContent = `${pendingVolume}%`;
         if (volumeTimer === null) {
           volumeTimer = setTimeout(flushVolume, 80);
@@ -467,8 +486,8 @@
 
   function renderPanels(root, status) {
     if (!status) return false;
-    const net = root.querySelector("#bar-net-state");
-    const netNote = root.querySelector("#bar-net-note");
+    const net = find(root, "#bar-net-state");
+    const netNote = find(root, "#bar-net-note");
     if (net) net.textContent = status.network ? "Connected" : "Offline";
     if (netNote) {
       netNote.textContent = status.network
@@ -479,15 +498,23 @@
     // The kind is the word a person uses, not the API's: "wifi" is a field name and
     // "Wi-Fi" is what the adapter is called on the box.
     renderList(
-      root.querySelector("#bar-net-list"),
+      find(root, "#bar-net-list"),
+      // The right-hand word is the network when there is one: "Wi-Fi  HOME-5G" says
+      // more than "Wi-Fi  Wi-Fi", and a joined adapter with no SSID read back says
+      // "Wi-Fi" rather than a blank.
       status.networks.map((adapter) => ({
         name: adapter.name,
-        kind: adapter.kind === "wifi" ? "Wi-Fi" : adapter.kind === "ethernet" ? "Ethernet" : "Other",
+        kind:
+          adapter.kind === "wifi"
+            ? adapter.ssid || "Wi-Fi"
+            : adapter.kind === "ethernet"
+              ? "Ethernet"
+              : "Other",
       })),
     );
 
-    const bt = root.querySelector("#bar-bt-state");
-    const btNote = root.querySelector("#bar-bt-note");
+    const bt = find(root, "#bar-bt-state");
+    const btNote = find(root, "#bar-bt-note");
     if (bt) bt.textContent = status.bluetooth ? "Bluetooth on" : "Bluetooth off";
     if (btNote) {
       btNote.textContent = status.bluetooth
@@ -496,14 +523,14 @@
     }
 
     renderList(
-      root.querySelector("#bar-bt-list"),
+      find(root, "#bar-bt-list"),
       status.bluetoothDevices.map((name) => ({ name, kind: "" })),
     );
 
-    const level = root.querySelector("#bar-sound-level");
-    const slider = root.querySelector("#bar-sound-slider");
-    const mute = root.querySelector("#bar-sound-mute");
-    const panel = root.querySelector("#bar-sound-popup");
+    const level = find(root, "#bar-sound-level");
+    const slider = find(root, "#bar-sound-slider");
+    const mute = find(root, "#bar-sound-mute");
+    const panel = find(root, "#bar-sound-popup");
     if (panel) {
       // No endpoint is not 0%: the panel says so and offers nothing, rather than
       // showing a slider that would move a level that does not exist.
@@ -541,7 +568,7 @@
    * aiming with. The list is compared by value for that reason.
    */
   function applyPins(root, list) {
-    const region = root.querySelector('[data-bar-region="pins"]');
+    const region = find(root, '[data-bar-region="pins"]');
     if (!region) return false;
     const key = JSON.stringify(list.map((pin) => [pin.path, pin.title, pin.icon ? 1 : 0]));
     if (region.dataset.barPins === key) return false;
@@ -720,6 +747,7 @@
     startClock,
     send,
     startActions,
+    find,
     pinList,
     applyPins,
     statusValue,

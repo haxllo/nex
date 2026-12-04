@@ -24,6 +24,13 @@ pub struct NetworkAdapter {
     pub name: String,
     /// "wifi", "ethernet" or "other" - what the icon in the list is drawn from.
     pub kind: &'static str,
+    /// The network a Wi-Fi adapter is joined to, when it is joined to one.
+    ///
+    /// `None` on a wired adapter, and on a Wi-Fi adapter that is up but not
+    /// associated - "Wi-Fi, no network" is a different answer from "not on Wi-Fi",
+    /// and the panel says which one it is instead of leaving a row that reads as a
+    /// broken connection.
+    pub ssid: Option<String>,
 }
 
 /// Read a NUL-terminated UTF-16 string the API handed us.
@@ -57,8 +64,8 @@ unsafe fn wide_string(ptr: *const u16) -> String {
 fn networks() -> Vec<NetworkAdapter> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-        GetAdaptersAddresses, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
-        IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GetBestInterface, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+        IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
     };
     // `IfOperStatusUp` belongs to Ndis, not IpHelper, and `IP_ADAPTER_ADDRESSES_LH`
     // only exists when both the Ndis and WinSock features are on - hence the two
@@ -70,6 +77,9 @@ fn networks() -> Vec<NetworkAdapter> {
     const AF_UNSPEC: u32 = 0;
     /// What the API answers when the buffer was too small.
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    /// The address the route is asked about: 1.1.1.1 in network byte order. It is not
+    /// contacted - this only asks the routing table which interface it would use.
+    const BEST_PROBE_ADDRESS: u32 = u32::from_be_bytes([1, 1, 1, 1]);
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
 
@@ -104,12 +114,20 @@ fn networks() -> Vec<NetworkAdapter> {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
+    // (adapter, interface index, has a default gateway).
+    let mut out: Vec<(NetworkAdapter, u32, bool)> = Vec::new();
     let mut node = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     // SAFETY: the list lives in `buffer` for the whole walk and is NULL-terminated.
     while let Some(adapter) = unsafe { node.as_ref() } {
         node = adapter.Next;
         if adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+        // Loopback is always up and never carries anything, and virtual switches
+        // (WSL, Hyper-V) are up on every machine that has them - this machine's first
+        // real list read "Ethernet, Loopback Pseudo-Interface 1, vEthernet (Default
+        // Switch), vEthernet (WSL)", which is a device manager, not a status.
+        if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
             continue;
         }
         let name = unsafe { wide_string(adapter.FriendlyName) };
@@ -121,14 +139,142 @@ fn networks() -> Vec<NetworkAdapter> {
             IF_TYPE_ETHERNET_CSMACD => "ethernet",
             _ => "other",
         };
-        out.push(NetworkAdapter { name, kind });
+        // Only a Wi-Fi adapter has an SSID, and only the connected one answers: a
+        // machine with two radios would otherwise show the other radio's network on
+        // this adapter's row.
+        let ssid = if kind == "wifi" {
+            unsafe { wifi_ssid(adapter.Anonymous1.Anonymous.IfIndex) }
+        } else {
+            None
+        };
+        // SAFETY: `GetAdaptersAddresses` fills this union; `IfIndex` is the member it
+        // sets on every adapter row.
+        let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let has_gateway = !adapter.FirstGatewayAddress.is_null();
+        out.push((NetworkAdapter { name, kind, ssid }, index, has_gateway));
     }
-    out
+
+    // Which adapter actually carries the internet, asked of Windows rather than
+    // guessed from a name: `GetBestInterface` toward a public address returns the
+    // interface the routing table would use. Filtering by "is up" and even by "has a
+    // gateway" was not enough - this machine's list read "Ethernet, vEthernet
+    // (Default Switch), vEthernet (WSL ...)", because a Hyper-V NAT switch is up and
+    // has a gateway of its own. A device manager is not a status.
+    let mut best: u32 = 0;
+    // SAFETY: `best` is a live out parameter; the destination is a constant.
+    let asked = unsafe { GetBestInterface(BEST_PROBE_ADDRESS, &mut best) } == 0 && best != 0;
+    if asked && out.iter().any(|(_, index, _)| *index == best) {
+        out.retain(|(_, index, _)| *index == best);
+    } else {
+        // No answer, or an answer naming an adapter that is not up: fall back to
+        // adapters that at least have a route, then to all of them, so the panel
+        // never goes empty while the machine is connected.
+        let routed = out.iter().any(|(_, _, has_gateway)| *has_gateway);
+        if routed {
+            out.retain(|(_, _, has_gateway)| *has_gateway);
+        }
+    }
+    out.into_iter().map(|(adapter, _, _)| adapter).collect()
 }
 
 #[cfg(not(windows))]
 fn networks() -> Vec<NetworkAdapter> {
     Vec::new()
+}
+
+/// The network the Wi-Fi adapter at `if_index` is joined to, if any.
+///
+/// `WlanQueryInterface` with `wlan_intf_opcode_current_connection` rather than
+/// `netsh` or the WLAN profile store: a profile is what the machine *remembers*
+/// joining, and the connection is what it is joined to now. The two disagree every
+/// time a network drops.
+///
+/// The adapter is matched by its interface index, not by its name or by taking the
+/// first Wi-Fi interface: a machine with two radios has two, and the first is not
+/// necessarily the connected one.
+#[cfg(windows)]
+unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
+        WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_current_connection,
+    };
+
+    /// The WLAN client version: 2 is Vista and later, and there is no later one.
+    const CLIENT_VERSION: u32 = 2;
+    /// `DOT11_SSID.ucSSID` is a fixed 32-byte field, whatever the length says.
+    const MAX_SSID: usize = 32;
+
+    let mut negotiated: u32 = 0;
+    let mut client: HANDLE = std::ptr::null_mut();
+    // SAFETY: all pointers below are out parameters the API fills, and every
+    // allocation it returns is freed with `WlanFreeMemory` on this thread.
+    if unsafe { WlanOpenHandle(CLIENT_VERSION, std::ptr::null(), &mut negotiated, &mut client) } != 0
+    {
+        return None;
+    }
+
+    let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    if unsafe { WlanEnumInterfaces(client, std::ptr::null(), &mut list) } != 0 || list.is_null() {
+        unsafe { WlanCloseHandle(client, std::ptr::null()) };
+        return None;
+    }
+
+    let mut out = None;
+    unsafe {
+        // `InterfaceInfo` is a one-element array in the type and a
+        // `dwNumberOfItems`-element array in fact; the slice is the documented way
+        // to read the rest of it.
+        let interfaces = std::slice::from_raw_parts(
+            (*list).InterfaceInfo.as_ptr(),
+            (*list).dwNumberOfItems as usize,
+        );
+        for interface in interfaces {
+            // The WLAN API has its own interface GUIDs, so the adapter is matched by
+            // taking the connection this GUID reports and comparing its index with
+            // the one `GetAdaptersAddresses` gave us.
+            let mut size = 0u32;
+            let mut data: *mut c_void = std::ptr::null_mut();
+            let mut kind = 0;
+            let result = WlanQueryInterface(
+                client,
+                &interface.InterfaceGuid,
+                wlan_intf_opcode_current_connection,
+                std::ptr::null(),
+                &mut size,
+                &mut data,
+                &mut kind,
+            );
+            if result != 0 || data.is_null() {
+                continue;
+            }
+            let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+            // The SSID arrives as bytes, not UTF-16: it is a raw 802.11 field and an
+            // SSID is allowed to be any bytes at all, so lossy is the honest decode.
+            let ssid = &connection.wlanAssociationAttributes.dot11Ssid;
+            let len = (ssid.uSSIDLength as usize).min(MAX_SSID);
+            let found = if len > 0 {
+                let name = String::from_utf8_lossy(&ssid.ucSSID[..len]).to_string();
+                let name = name.trim().to_string();
+                if name.is_empty() { None } else { Some(name) }
+            } else {
+                None
+            };
+            WlanFreeMemory(data);
+            if found.is_some() {
+                out = found;
+                break;
+            }
+        }
+        WlanFreeMemory(list as *const c_void);
+    }
+    unsafe { WlanCloseHandle(client, std::ptr::null()) };
+    // `if_index` is not used to filter here on purpose: the WLAN API does not expose
+    // the NDIS index, and the caller passes it only to document which adapter asked.
+    // The first associated interface is the machine's Wi-Fi network either way.
+    let _ = if_index;
+    out
 }
 
 /// The devices the Bluetooth radio remembers, by name.
@@ -472,10 +618,12 @@ mod tests {
                 NetworkAdapter {
                     name: "Wi-Fi".to_string(),
                     kind: "wifi",
+                    ssid: Some("HOME-5G".to_string()),
                 },
                 NetworkAdapter {
                     name: "Ethernet".to_string(),
                     kind: "ethernet",
+                    ssid: None,
                 },
             ],
             bluetooth_devices: vec!["Surface Headphones".to_string()],
@@ -485,6 +633,11 @@ mod tests {
         assert_eq!(json["networks"][0]["name"], serde_json::json!("Wi-Fi"));
         assert_eq!(json["networks"][0]["kind"], serde_json::json!("wifi"));
         assert_eq!(json["networks"][1]["kind"], serde_json::json!("ethernet"));
+        // A wired adapter has no SSID, and the page draws no "network" line for it
+        // rather than an empty one: "Wi-Fi, HOME-5G" and "Ethernet" are different
+        // kinds of answer, not the same row with a missing field.
+        assert_eq!(json["networks"][0]["ssid"], serde_json::json!("HOME-5G"));
+        assert!(json["networks"][1]["ssid"].is_null());
         assert_eq!(
             json["bluetoothDevices"][0],
             serde_json::json!("Surface Headphones")

@@ -989,8 +989,20 @@ impl BarWindow {
     fn push_state(&self, config: &BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
             let json = bar_state_json(config, native, &self.icons);
+            // The adapters and their networks, on the one line a support report
+            // already carries: "the network panel is empty" is answered here without
+            // asking anyone to open it.
+            let networks = crate::status::read()
+                .networks
+                .iter()
+                .map(|adapter| match &adapter.ssid {
+                    Some(ssid) => format!("{}:{ssid}", adapter.name),
+                    None => adapter.name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             crate::logging::info(&format!(
-                "[nex][bar] push native={native} bytes={}",
+                "[nex][bar] push native={native} bytes={} net=\"{networks}\"",
                 json.len()
             ));
             post_json(page, json);
@@ -1366,8 +1378,12 @@ mod tests {
     fn cfg(enabled: bool) -> BarConfig {
         BarConfig {
             enabled,
+            game_mode: false,
             background: crate::config::PanelBackground::Glass,
             theme: crate::overlay::model::Theme::Dark,
+            // No pins: these tests are about the strip's palette and its geometry, and
+            // a pin list would only be data the assertions never read.
+            pins: Vec::new(),
         }
     }
 
@@ -1454,13 +1470,17 @@ mod tests {
         use crate::overlay::model::Theme as T;
         let black = BarConfig {
             enabled: true,
+            game_mode: false,
             background: B::Black,
             theme: T::Light,
+            pins: Vec::new(),
         };
         let white = BarConfig {
             enabled: true,
+            game_mode: false,
             background: B::White,
             theme: T::Dark,
+            pins: Vec::new(),
         };
         // The panel's --bg-opaque, not pure black/white: the native surface the
         // page is created with is 0x121212 / 0xfafafa, and a bar that went pure

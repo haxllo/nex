@@ -24,12 +24,20 @@ html,
 body {
   overflow: hidden;
   background: transparent;
+  /* The window is taller than the strip: the strip is the top `--bar-height`, and
+     everything below it is the popup's room. The window's region decides what is
+     clickable there, so this area costs no clicks while the menu is closed. */
+  height: 100%;
 }
 
 #bar {
   position: relative;
   width: 100%;
   height: var(--bar-height, var(--bar-height-fallback));
+  /* The strip paints its own height and nothing below it: the popup is a child of
+     this element, and it hangs into the window's spare room rather than being
+     clipped at the strip's bottom edge. */
+  overflow: visible;
   color: var(--bar-foreground, var(--text));
   background: var(--bar-surface, var(--panel-surface));
   border-bottom: 1px solid var(--bar-border, var(--border));

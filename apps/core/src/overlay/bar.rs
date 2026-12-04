@@ -49,8 +49,11 @@ use windows::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHAppBarMessage,
     SHQueryUserNotificationState,
 };
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
+    CreateWindowExW, DefWindowProcW, GetClientRect, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
     PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
@@ -62,6 +65,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Roughly the macOS menu bar at the same scale. Scaled by the monitor's DPI below,
 /// so this is a floor rather than a count of device pixels.
 pub const BAR_HEIGHT_DIP: i32 = 30;
+
+/// Room below the strip for the system menu, in device-independent pixels.
+///
+/// The window is taller than the space the shell reserves, and the region decides
+/// what is clickable: a 30 px window clips its own children, so a popup drawn
+/// inside it was cut off at the strip's bottom edge. The AppBar reservation still
+/// asks for the strip alone - the taller window is ours, not the shell's - and the
+/// region is trimmed back to the strip the moment the menu closes, so an app's
+/// title bar underneath cannot lose a click to invisible window space.
+pub const BAR_MENU_AREA_DIP: i32 = 300;
 
 /// How often the fullscreen state is re-read.
 ///
@@ -448,6 +461,7 @@ fn run(
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
     let mut pointer_on_strip = false;
+    let mut menu_open = false;
     let mut last_status = std::time::Instant::now();
     let mut owner = screen_owner();
     let mut shown = false;
@@ -545,9 +559,14 @@ fn run(
             // `evaluate_script` per second for a bar nobody is touching is a cost
             // with no answer at the other end.
             pointer_on_strip = w.pointer_on_strip();
-            if pointer_on_strip {
+            // Read while the pointer is on the strip - the only place a click can
+            // start from - and while a popup is open, because the menu hangs below
+            // the strip and choosing a row happens outside it.
+            menu_open = w.menu_rect.is_some();
+            if pointer_on_strip || menu_open {
                 w.take_page_command(w.actions.clone());
             }
+            w.drain_page_command(w.actions.clone());
             // Status is not an event: it changes when the cable moves, not when a
             // message arrives, so it is re-read on its own slow clock rather than
             // waiting for something else to force a push.
@@ -594,7 +613,7 @@ fn run(
         // `MsgWaitForMultipleObjects` blocks until a message arrives rather than
         // spinning, so this is a wakeup source only when there is work, not 250
         // wakeups a second of our own making.
-        let slice = if pointer_on_strip {
+        let slice = if pointer_on_strip || menu_open {
             HOVER_POLL_MS
         } else if shown {
             VISIBLE_POLL_MS
@@ -666,6 +685,18 @@ struct BarWindow {
     /// The overlay's icon cache, so a pin's icon is the same decode and the same
     /// disk entry as the same app's icon in a search row.
     icons: std::sync::Arc<crate::overlay::icons::IconCache>,
+    /// Where the open popup is, in device-independent pixels, or `None` when it is
+    /// closed. The page measures it; the host only converts it to device pixels for
+    /// the region, because only the page knows how tall its rows came out.
+    menu_rect: Option<crate::overlay::ipc::RectDips>,
+    /// The last command the page left behind.
+    ///
+    /// `evaluate_script_with_callback` answers on the page's clock, not this loop's,
+    /// so a command cannot be returned from the call that asked for it: the callback
+    /// parks it here and the next pass takes it. The loop runs at least once per
+    /// `HOVER_POLL_MS` while the pointer is on the strip, which is faster than a
+    /// person can see.
+    pending: std::sync::Arc<std::sync::Mutex<Option<crate::overlay::ipc::BarCommand>>>,
 }
 
 /// The bar's own HWND, wearing the handle trait `wry` asks for.
@@ -758,6 +789,8 @@ impl BarWindow {
             page: None,
             actions,
             icons,
+            menu_rect: None,
+            pending: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         window.reserve()?;
         window.apply_position()?;
@@ -870,9 +903,13 @@ impl BarWindow {
     /// the one channel proven to work both ways - the palette read-back crosses
     /// it - so the page leaves a command in `window.__NEX_BAR_CMD__` and this takes
     /// it, clearing it in the same script so a click cannot fire twice.
-    fn take_page_command(&self, actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>) {
+    fn take_page_command(
+        &mut self,
+        actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    ) {
         const JS: &str = "(function(){var c=window.__NEX_BAR_CMD__||'';window.__NEX_BAR_CMD__='';return c;})()";
         let Some(page) = self.page.as_ref() else { return };
+        let pending = self.pending.clone();
         let _ = page.evaluate_script_with_callback(JS, move |value| {
             // The callback hands back the *JSON text* of the result, not the
             // string: an empty command arrives as `""`, two quote characters,
@@ -888,8 +925,42 @@ impl BarWindow {
             if name.is_empty() {
                 return;
             }
-            dispatch_bar_action(&actions, crate::overlay::ipc::parse_bar_action_path(&name));
+            if let Some(command) = crate::overlay::ipc::parse_bar_command(&name) {
+                if let Ok(mut slot) = pending.lock() {
+                    *slot = Some(command);
+                }
+            }
         });
+    }
+
+    /// Take the command the page left, now that its callback has answered.
+    ///
+    /// The popup's rectangle is the only command that changes the window: it makes
+    /// the strip's window clickable below the strip, which is the one thing a 30 px
+    /// window cannot offer a popup that hangs below it.
+    fn drain_page_command(
+        &mut self,
+        actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    ) {
+        let Some(command) = self.pending.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        match command {
+            crate::overlay::ipc::BarCommand::Popup(rect) => {
+                crate::logging::info(&format!(
+                    "[nex][bar] popup {}x{} at {},{}",
+                    rect.width, rect.height, rect.x, rect.y
+                ));
+                self.menu_rect = Some(rect);
+                self.apply_region();
+            }
+            crate::overlay::ipc::BarCommand::PopupClosed => {
+                crate::logging::info("[nex][bar] popup closed");
+                self.menu_rect = None;
+                self.apply_region();
+            }
+            crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
+        }
     }
 
     /// Push the strip's palette to the page.
@@ -1022,7 +1093,13 @@ impl BarWindow {
         rect.bottom = rect.top + height;
         data.rc = rect;
         unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
-        let rect = data.rc;
+        let mut rect = data.rc;
+        // The reserved edge is the strip; the window is taller so the popup has
+        // somewhere to be drawn. `apply_region` trims the clickable area back to the
+        // strip whenever the menu is closed.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        let popup_room = (BAR_MENU_AREA_DIP * dpi + 48) / 96;
+        rect.bottom = rect.top + height + popup_room;
 
         unsafe {
             SetWindowPos(
@@ -1036,7 +1113,48 @@ impl BarWindow {
             )
             .map_err(|e| format!("SetWindowPos failed: {e:?}"))?;
         }
+        self.apply_region();
         Ok(())
+    }
+
+    /// Make only the strip - and the popup, while it is open - clickable.
+    ///
+    /// A window region is a hit-test, not a paint: the page still lays out its full
+    /// height, and the shell routes a click to whatever is under the region's
+    /// complement. That is what keeps a menu from eating the title bar of the app
+    /// beneath it, and it is the same mechanism that trimmed the glass pane's shadow
+    /// band.
+    fn apply_region(&self) {
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
+            return;
+        }
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        let strip_h = bar_height_px(dpi as u32);
+        let scale = |value: i32| (value * dpi + 48) / 96;
+
+        // SAFETY: both regions are created here and either combined into `strip`
+        // or deleted; `strip` is handed to the window on success, which owns it.
+        unsafe {
+            let strip = CreateRectRgn(0, 0, client.right, strip_h);
+            if strip.0.is_null() {
+                return;
+            }
+            if let Some(popup) = self.menu_rect {
+                let x = scale(popup.x);
+                let y = scale(popup.y);
+                let pane = CreateRectRgn(x, y, x + scale(popup.width), y + scale(popup.height));
+                if !pane.0.is_null() {
+                    let _ = CombineRgn(Some(strip), Some(strip), Some(pane), RGN_OR);
+                    let _ = DeleteObject(pane.into());
+                }
+            }
+            if SetWindowRgn(self.hwnd, Some(strip), true) == 0 {
+                let _ = DeleteObject(strip.into());
+            }
+        }
     }
 
     fn show(&mut self) {

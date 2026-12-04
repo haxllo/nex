@@ -214,6 +214,16 @@
       popup.appendChild(item);
     }
     popup.hidden = !open;
+    // The rows changed under an open popup - game mode's label is the one that
+    // moves - so its height did too, and the window's clickable region has to
+    // follow it rather than remember the old one.
+    if (open && typeof window !== "undefined") {
+      const rect = popup.getBoundingClientRect();
+      if (rect.width && rect.height) {
+        const round = Math.round;
+        send(root, `menuopen|${round(rect.left)},${round(rect.top)},${round(rect.width)},${round(rect.height)}`);
+      }
+    }
     return true;
   }
 
@@ -230,16 +240,39 @@
     const popup = root.querySelector("#bar-menu-popup");
     if (!toggle || !popup) return null;
 
+    /**
+     * Tell the host where the popup is.
+     *
+     * The strip's window reserves 30 px and draws a popup that hangs below it, so
+     * the window is taller than what the shell reserved and the *region* decides
+     * what is clickable. Only the page knows how tall the rows came out, so the
+     * page measures and the host trims - a host that guessed would either clip the
+     * last row or leave dead screen below the menu where an app's title bar should
+     * be.
+     */
+    function announce() {
+      if (popup.hidden) {
+        send(root, "menuclosed");
+        return;
+      }
+      const rect = popup.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const round = Math.round;
+      send(root, `menuopen|${round(rect.left)},${round(rect.top)},${round(rect.width)},${round(rect.height)}`);
+    }
+
     function close(focusToggle) {
       if (popup.hidden) return;
       popup.hidden = true;
       toggle.setAttribute("aria-expanded", "false");
+      announce();
       if (focusToggle) toggle.focus();
     }
 
     function open() {
       popup.hidden = false;
       toggle.setAttribute("aria-expanded", "true");
+      announce();
       const first = popup.querySelector(".bar-menu-item");
       if (first) first.focus();
     }

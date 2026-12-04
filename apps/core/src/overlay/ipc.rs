@@ -766,6 +766,59 @@ pub(crate) fn parse_bar_action(body: &str) -> Option<BarAction> {
     })
 }
 
+/// A rectangle in device-independent pixels, as the page measured it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RectDips {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Something the page asked for that is not a named action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BarCommand {
+    /// The popup is open and covers this rectangle. The host is being told where to
+    /// make the window clickable, because the window is taller than the strip and
+    /// the region is what decides where a click lands.
+    Popup(RectDips),
+    /// The popup closed: back to the strip alone.
+    PopupClosed,
+    Action(BarAction),
+}
+
+/// Parse one command from the page.
+///
+/// The popup's rectangle is measured in the page, because only the page knows how
+/// tall its rows came out - a host that guessed would either clip the last row or
+/// leave a strip of dead screen below the menu. The numbers are bounded and signed
+/// (a monitor to the left of the primary has negative coordinates), and anything
+/// out of range is refused rather than clamped into a plausible rectangle.
+pub(crate) fn parse_bar_command(name: &str) -> Option<BarCommand> {
+    const MAX_EDGE: i32 = 16_384;
+    if let Some(rest) = name.strip_prefix("menuopen|") {
+        let mut parts = rest.split(',');
+        let mut next = || parts.next().and_then(|part| part.trim().parse::<i32>().ok());
+        let (x, y, width, height) = (next()?, next()?, next()?, next()?);
+        if width <= 0 || height <= 0 || width > MAX_EDGE || height > MAX_EDGE {
+            return None;
+        }
+        if x.abs() > MAX_EDGE || y.abs() > MAX_EDGE {
+            return None;
+        }
+        return Some(BarCommand::Popup(RectDips {
+            x,
+            y,
+            width,
+            height,
+        }));
+    }
+    if name == "menuclosed" {
+        return Some(BarCommand::PopupClosed);
+    }
+    Some(BarCommand::Action(parse_bar_action_path(name)))
+}
+
 /// Parse a bar action out of the name the page left behind.
 ///
 /// The page cannot read this module and this module cannot read the page, so the

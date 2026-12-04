@@ -361,8 +361,17 @@ What shipped, in order:
 
 Invariants a later change must not break:
 
-- **Never** set capture exclusion on the bar window. Only the panel is
-  `WDA_EXCLUDEFROMCAPTURE`; that is what makes the strip's pixels readable by a test.
+- **The bar's page** *is* `WDA_EXCLUDEFROMCAPTURE`, and it has to be: the page
+  draws the strip's contents, and the pane's duplicator captures the whole desktop,
+  so an unexcluded page puts its own text into the pane's source and the rim bends
+  it - a crisp clock with a smeared copy shifted a few px inward, exactly at the
+  edge. Excluding the page is the only way to keep our pixels out of the one
+  capture DXGI allows. The consequence is that a screenshot no longer sees the
+  strip's text; verification runs read it with `NEX_BAR_CAPTURE_VISIBLE=1`, which
+  skips the exclusion and logs
+  `page left visible to capture ... (verification only)`. Production never sets it.
+  The default path logs `page excluded from capture`; if that line is missing or
+  says `NOT`, bent rim text is the failure to expect.
 - **Never** build a second `DuplicateOutput`. One feed, N presenters.
 - **Never** build a WebView2 environment without `overlay::lock_webview_build`. Two
   concurrent creations over one user-data folder fail `ERROR_INVALID_STATE`.

@@ -639,6 +639,33 @@ impl BarWindow {
             .map_err(|e| format!("CreateWindowExW(NexBar) failed: {e:?}"))?
         };
 
+        // The page draws the strip's contents, and the pane's duplicator captures
+        // the whole desktop - so without this the page's own text lands in the
+        // pane's source and the rim bends it: a crisp clock with a smeared copy
+        // shifted a few px inward, exactly at the edge. Excluding the page keeps
+        // our pixels out of the only capture DXGI allows.
+        //
+        // `NEX_BAR_CAPTURE_VISIBLE=1` skips it. That exists because excluding the
+        // page stops the strip's own pixels from being readable by a screenshot,
+        // which is the only way the contents can be checked on hardware; the pane
+        // is capture-excluded and cannot be seen any other way. Verification runs
+        // read the strip, production never does.
+        if std::env::var_os("NEX_BAR_CAPTURE_VISIBLE").is_none() {
+            // The shared helper logs "main window", which makes the bar's exclusion
+            // indistinguishable from the panel's in the log. Say whose it is here,
+            // so a strip that still shows bent text can be told apart from one that
+            // never got excluded.
+            let ok = crate::overlay::refraction::set_capture_exclusion(hwnd.0 as isize, true);
+            crate::logging::info(&format!(
+                "[nex][bar] page {} capture (bent rim text is the failure if this says NOT)",
+                if ok { "excluded from" } else { "NOT excluded from" }
+            ));
+        } else {
+            crate::logging::info(
+                "[nex][bar] page left visible to capture: NEX_BAR_CAPTURE_VISIBLE=1 (verification only)",
+            );
+        }
+
         let mut window = Self {
             hwnd,
             registered: false,

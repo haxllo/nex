@@ -71,15 +71,38 @@ pub const BAR_HEIGHT_DIP: i32 = 30;
 /// the same order as the existing idle probe.
 const FULLSCREEN_POLL_MS: u64 = 1000;
 
+/// How often a command is read while the pointer is on the strip.
+///
+/// A click is answered by reading a value back out of the page, and that read used
+/// to happen once per second - so the bar answered a click up to a second late
+/// while the hotkey, which sends an event, answered at once. The pointer being on
+/// the strip is the only thing a command can come from, so that is when the read
+/// runs: a frame's worth of wait, which is under the eye's notice, and not a
+/// wake-up per second when nobody is near it.
+const HOVER_POLL_MS: u64 = 16;
+
+/// How often the strip is polled for the fullscreen pass while it is visible.
+///
+/// Shorter than the hidden interval because this is also how soon the pointer
+/// landing on the strip is noticed, and the hover interval only starts then.
+const VISIBLE_POLL_MS: u64 = 120;
+
 /// Where the bar sits, and what it looks like.
 ///
 /// Sent to the worker so a setting change does not need a restart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarConfig {
     pub enabled: bool,
     /// This build's palette, so the bar matches the panel rather than guessing.
     pub background: crate::config::PanelBackground,
     pub theme: crate::overlay::model::Theme,
+    /// The pinned apps, in the config's order.
+    ///
+    /// The same `quick_launch.pinned` list the panel's Quick Launch reads, resolved
+    /// once by the runtime and handed over whole: a second pin list on the strip
+    /// would drift from the first the moment either is edited, and the user would
+    /// have two answers to "what is pinned".
+    pub pins: Vec<crate::overlay::model::QuickLaunchItem>,
 }
 
 /// Height in device pixels for a monitor's DPI.
@@ -310,7 +333,11 @@ fn glass_native(config: &BarConfig) -> bool {
 /// `native` is the one fact the page cannot derive: whether the worker's pane is
 /// behind it. True means drop `--bar-surface`; false means paint it, so a lost
 /// device leaves a legible strip rather than a hole.
-fn bar_state_value(config: &BarConfig, native: bool) -> serde_json::Value {
+fn bar_state_value(
+    config: &BarConfig,
+    native: bool,
+    icons: &crate::overlay::icons::IconCache,
+) -> serde_json::Value {
     let theme = bar_theme(config);
     serde_json::json!({
         "theme": theme.theme,
@@ -328,14 +355,28 @@ fn bar_state_value(config: &BarConfig, native: bool) -> serde_json::Value {
         // token to speak for itself.
         "glassLight": native && crate::overlay::refraction::bar_glass_light(),
         "glassInk": if native { crate::overlay::refraction::bar_glass_ink() } else { 0 },
+        // Pins, in config order, with the icon the search rows already use. The
+        // cache is the same one: a pin and a result for the same app are one decode
+        // and one disk entry, not two. `icon` is absent rather than empty when the
+        // cache has nothing, so the page can tell "no icon yet" from "no icon".
+        "pins": config.pins.iter().map(|pin| serde_json::json!({
+            "title": pin.title,
+            "path": pin.path,
+            "kind": pin.kind,
+            "icon": icons.data_uri_cached(&pin.icon_path).map(|uri| uri.to_string()),
+        })).collect::<Vec<_>>(),
     })
 }
 
 /// The same state as a message for `PostWebMessageAsJson`.
-fn bar_state_json(config: &BarConfig, native: bool) -> String {
+fn bar_state_json(
+    config: &BarConfig,
+    native: bool,
+    icons: &crate::overlay::icons::IconCache,
+) -> String {
     serde_json::json!({
         "t": "barState",
-        "v": bar_state_value(config, native),
+        "v": bar_state_value(config, native, icons),
     })
     .to_string()
 }
@@ -362,11 +403,12 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 pub fn spawn(
     config: BarConfig,
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
 ) -> Sender<BarConfig> {
     let (tx, rx) = channel::<BarConfig>();
     let _ = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx, actions));
+        .spawn(move || run(config, rx, actions, icons));
     tx
 }
 
@@ -374,9 +416,11 @@ fn run(
     initial: BarConfig,
     rx: Receiver<BarConfig>,
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
 ) {
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
+    let mut pointer_on_strip = false;
     let mut owner = screen_owner();
     let mut shown = false;
     // Last native reading pushed to the page. None forces the first push after the
@@ -415,7 +459,7 @@ fn run(
         }
 
         if wanted && window.is_none() {
-            match BarWindow::create(config, actions.clone()) {
+            match BarWindow::create(&config, actions.clone(), icons.clone()) {
                 Ok(w) => {
                     // `shown` stays false until `show()` runs below. Setting it
                     // here is how this phase shipped a window that was created,
@@ -446,7 +490,7 @@ fn run(
         if let Some(w) = window.as_mut() {
             if restyle {
                 let native = glass_native(&config);
-                w.restyle(config, native);
+                w.restyle(&config, native);
                 last_native = Some(native);
             }
             if wanted && !shown {
@@ -466,6 +510,16 @@ fn run(
                     crate::logging::info("[nex][bar] hidden: turned off in settings");
                 }
             }
+            // A click on the strip is a command the page leaves behind, taken
+            // here: the host owns what an action means, so the bar and the panel
+            // cannot disagree about it. Only read while the pointer is on the
+            // strip, which is the only place a click can start from - an
+            // `evaluate_script` per second for a bar nobody is touching is a cost
+            // with no answer at the other end.
+            pointer_on_strip = w.pointer_on_strip();
+            if pointer_on_strip {
+                w.take_page_command(w.actions.clone());
+            }
             // The worker tells us when its pane is behind the strip - or stops. A
             // flip is one message: the page drops `--bar-surface` when there is
             // glass, and paints the opaque token again when there is not.
@@ -484,7 +538,7 @@ fn run(
                 // its child HWND on its own schedule, so visibility is not ours to
                 // toggle; only the pane's cloak is. Raising after the push keeps
                 // the surface from landing over the contents the push just set.
-                w.push_state(config, native);
+                w.push_state(&config, native);
                 w.raise_page();
                 // Read back what the page actually applied. "The host sent
                 // native=true" and "the page heard it" are the two halves a
@@ -504,7 +558,14 @@ fn run(
         // `MsgWaitForMultipleObjects` blocks until a message arrives rather than
         // spinning, so this is a wakeup source only when there is work, not 250
         // wakeups a second of our own making.
-        wait_pumping(std::time::Duration::from_millis(FULLSCREEN_POLL_MS));
+        let slice = if pointer_on_strip {
+            HOVER_POLL_MS
+        } else if shown {
+            VISIBLE_POLL_MS
+        } else {
+            FULLSCREEN_POLL_MS
+        };
+        wait_pumping(std::time::Duration::from_millis(slice));
     }
 }
 
@@ -566,6 +627,9 @@ struct BarWindow {
     page: Option<WebView>,
     /// The runtime's event channel: what a bar action becomes.
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    /// The overlay's icon cache, so a pin's icon is the same decode and the same
+    /// disk entry as the same app's icon in a search row.
+    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
 }
 
 /// The bar's own HWND, wearing the handle trait `wry` asks for.
@@ -593,8 +657,9 @@ impl wry::raw_window_handle::HasWindowHandle for BarParent {
 
 impl BarWindow {
     fn create(
-        config: BarConfig,
+        config: &BarConfig,
         actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+        icons: std::sync::Arc<crate::overlay::icons::IconCache>,
     ) -> Result<Self, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HINSTANCE;
@@ -656,10 +721,11 @@ impl BarWindow {
             registered: false,
             page: None,
             actions,
+            icons,
         };
         window.reserve()?;
         window.apply_position()?;
-        window.build_page(config)?;
+        window.build_page(&config)?;
         Ok(window)
     }
 
@@ -669,9 +735,10 @@ impl BarWindow {
     /// the first `PostWebMessageAsJson`, because the first paint is exactly the one
     /// a pixel test reads: a strip that shows transparent and corrects itself one
     /// message later is the gap, not the fix.
-    fn build_page(&mut self, config: BarConfig) -> Result<(), String> {
+    fn build_page(&mut self, config: &BarConfig) -> Result<(), String> {
         let actions = self.actions.clone();
-        let native = glass_native(&config);
+        let icons = self.icons.clone();
+        let native = glass_native(config);
         crate::logging::info(&format!(
             "[nex][bar] page seeded native={native} (live={}, opaque={})",
             crate::overlay::refraction::bar_glass_live(),
@@ -679,7 +746,7 @@ impl BarWindow {
         ));
         let init = [
             "window.__NEX_BAR_STATE__ = ",
-            &bar_state_value(&config, native).to_string(),
+            &bar_state_value(config, native, &icons).to_string(),
             ";\n",
             // A page that never ran leaves a flat strip and says nothing. Report
             // the failure on the only channel the host can read.
@@ -703,22 +770,9 @@ impl BarWindow {
                 // an action the runtime does not know is logged rather than dropped
                 // silently.
                 let body = req.body();
+                crate::logging::info(&format!("[nex][bar] ipc received {body}"));
                 match crate::overlay::ipc::parse_bar_action(body) {
-                    Some(crate::overlay::ipc::BarAction::Settings) => {
-                        crate::logging::info("[nex][bar] action settings");
-                        let _ = actions.send(crate::overlay::model::OverlayEvent::OpenSettings);
-                    }
-                    Some(crate::overlay::ipc::BarAction::Search) => {
-                        // The same event a hotkey press sends: one toggle path, so
-                        // the bar cannot open the panel in a state the keyboard
-                        // would not, and the focus hand-off is the one already
-                        // tested.
-                        crate::logging::info("[nex][bar] action search");
-                        let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
-                    }
-                    Some(crate::overlay::ipc::BarAction::Unknown(what)) => {
-                        crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));
-                    }
+                    Some(action) => dispatch_bar_action(&actions, action),
                     None => {
                         // The page reports back what it applied, so a strip that is
                         // still painting its token can be told apart from one the
@@ -743,6 +797,65 @@ impl BarWindow {
         Ok(())
     }
 
+    /// Is the pointer on the strip?
+    ///
+    /// The strip's page is a child window, so the parent never sees the mouse
+    /// move over it and cannot track a hover. The cursor position can be asked
+    /// for directly, and against the strip's own rect it is the answer a hover
+    /// flag would have carried.
+    fn pointer_on_strip(&self) -> bool {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+            self.hwnd,
+            &mut rect,
+        ) }
+        .is_err()
+        {
+            return false;
+        }
+        point.x >= rect.left
+            && point.x < rect.right
+            && point.y >= rect.top
+            && point.y < rect.bottom
+    }
+
+    /// Take one pending command the page left behind.
+    ///
+    /// The transports that were supposed to carry this are both dead: the page's
+    /// `chrome.webview.postMessage` never reaches `with_ipc_handler`, and a
+    /// `fetch` to the custom scheme never reaches the protocol handler (no
+    /// `/bar/action` line in the asset log). `evaluate_script_with_callback` is
+    /// the one channel proven to work both ways - the palette read-back crosses
+    /// it - so the page leaves a command in `window.__NEX_BAR_CMD__` and this takes
+    /// it, clearing it in the same script so a click cannot fire twice.
+    fn take_page_command(&self, actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>) {
+        const JS: &str = "(function(){var c=window.__NEX_BAR_CMD__||'';window.__NEX_BAR_CMD__='';return c;})()";
+        let Some(page) = self.page.as_ref() else { return };
+        let _ = page.evaluate_script_with_callback(JS, move |value| {
+            // The callback hands back the *JSON text* of the result, not the
+            // string: an empty command arrives as `""`, two quote characters,
+            // which is not empty and was being dispatched as an action named
+            // `""` on every pass. Decode it, and fall back to the raw text only
+            // when it is not JSON at all.
+            let name = match serde_json::from_str::<serde_json::Value>(&value) {
+                Ok(serde_json::Value::String(s)) => s,
+                Ok(_) => return,
+                Err(_) => value.clone(),
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            dispatch_bar_action(&actions, crate::overlay::ipc::parse_bar_action_path(&name));
+        });
+    }
+
     /// Push the strip's palette to the page.
     ///
     /// Two carriers, because one of them is not reliable on this thread: the
@@ -751,9 +864,9 @@ impl BarWindow {
     /// so the surface stayed painted while the pane was live. `evaluate_script`
     /// runs even when messaging does not, so it writes the same attribute the
     /// page would, and the strip drops its surface either way.
-    fn push_state(&self, config: BarConfig, native: bool) {
+    fn push_state(&self, config: &BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
-            let json = bar_state_json(&config, native);
+            let json = bar_state_json(config, native, &self.icons);
             crate::logging::info(&format!(
                 "[nex][bar] push native={native} bytes={}",
                 json.len()
@@ -809,7 +922,7 @@ impl BarWindow {
     }
 
     /// Rebuild the page as the opaque fallback for a lost pane.
-    fn ensure_page(&mut self, config: BarConfig) -> Result<(), String> {
+    fn ensure_page(&mut self, config: &BarConfig) -> Result<(), String> {
         if self.page.is_none() {
             self.build_page(config)?;
             crate::logging::info("[nex][bar] page rebuilt for the lost-pane fallback");
@@ -928,7 +1041,7 @@ impl BarWindow {
     /// The window no longer holds a palette: `theme` and `background` reach the bar
     /// as CSS custom properties on its page, so nothing here needs repainting. The
     /// argument stays so the caller's shape does not change when the page arrives.
-    fn restyle(&mut self, config: BarConfig, native: bool) {
+    fn restyle(&mut self, config: &BarConfig, native: bool) {
         let _ = self.apply_position();
         // The window no longer holds a palette: the page does, as CSS custom
         // properties, so a theme flip is one message rather than a repaint.
@@ -966,6 +1079,38 @@ fn probe_once(tag: &str) {
         if g.map_or(true, |t| now.duration_since(t).as_millis() > 500) {
             *g = Some(now);
             crate::logging::info(&format!("[nex][bar] hover hits {tag}"));
+        }
+    }
+}
+
+/// Do what the user asked the strip to do.
+///
+/// One place, so the protocol path and anything later cannot disagree: a bar
+/// action becomes the same `OverlayEvent` the tray and the hotkey send.
+fn dispatch_bar_action(
+    actions: &crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    action: crate::overlay::ipc::BarAction,
+) {
+    use crate::overlay::ipc::BarAction;
+    match action {
+        BarAction::Settings => {
+            crate::logging::info("[nex][bar] action settings");
+            let _ = actions.send(crate::overlay::model::OverlayEvent::OpenSettings);
+        }
+        BarAction::Search => {
+            // The same event a hotkey press sends: one toggle path, so the bar
+            // cannot open the panel in a state the keyboard would not.
+            crate::logging::info("[nex][bar] action search");
+            let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
+        }
+        BarAction::Launch(path) => {
+            // The same event the panel's Quick Launch sends, so a pin runs the same
+            // code whether it was clicked on the strip or in the overlay.
+            crate::logging::info(&format!("[nex][bar] action launch {path}"));
+            let _ = actions.send(crate::overlay::model::OverlayEvent::LaunchQuickLaunch(path));
+        }
+        BarAction::Unknown(what) => {
+            crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));
         }
     }
 }

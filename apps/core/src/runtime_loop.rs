@@ -397,6 +397,36 @@ pub(crate) fn run_windows_runtime(
         dirty: config_dirty,
     };
 
+/// The pinned apps as the strip's pins, read once at spawn.
+///
+/// `try_read` on purpose: a cold index still holds the pinned rows, and a strip
+/// with no pins on its first frame is better than a spawn that blocks the worker
+/// behind the indexer. Whatever the panel's own load finds later is pushed over the
+/// bar's channel, so this is a seed and not a second source of truth.
+fn pinned_bar_items(
+    service: &std::sync::Arc<std::sync::RwLock<crate::core_service::CoreService>>,
+    config: &crate::config::Config,
+) -> Vec<crate::overlay::model::QuickLaunchItem> {
+    let pinned = pins_that_still_resolve(&config.quick_launch.pinned);
+    if pinned.is_empty() {
+        return Vec::new();
+    }
+    let Ok(guard) = service.try_read() else {
+        return Vec::new();
+    };
+    let db = guard.db_ref();
+    match crate::index_store::get_quick_launch_items(&db, &pinned, 0, false) {
+        Ok(items) => items
+            .into_iter()
+            .map(|row| quick_launch_item(row, config))
+            .collect(),
+        Err(error) => {
+            log_warn(&format!("[nex][bar] pinned seed failed: {error}"));
+            Vec::new()
+        }
+    }
+}
+
     // Build the WebView host. The tao event loop runs on the main
     // thread (it cannot be created off the main thread), reading from
     // the shared state and writing events to the `event_tx` channel.
@@ -408,7 +438,7 @@ pub(crate) fn run_windows_runtime(
     let host = Host {
         state: shared_state,
         proxy_slot,
-        icon_cache,
+        icon_cache: icon_cache.clone(),
         event_tx: event_tx.clone(),
         is_running: is_running.clone(),
     };
@@ -447,11 +477,18 @@ pub(crate) fn run_windows_runtime(
             enabled: runtime_config.bar_enabled,
             background: runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
+            // Read the pinned list now, at spawn, rather than waiting for the panel's
+            // first search: the strip's first frame is a painted frame, and a pins
+            // region that fills in seconds later is a bar that appeared empty. The
+            // same rows, mapped by the same rule, so the strip cannot show a pin the
+            // panel would not.
+            pins: pinned_bar_items(&service, &runtime_config),
         },
         // The strip's own channel back into the runtime: a bar action becomes the
         // same OverlayEvent the tray and the hotkey send, so the bar cannot invent
         // a second meaning for "open settings" or "show the panel".
         event_tx.clone(),
+        icon_cache.clone(),
     );
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
@@ -791,6 +828,48 @@ fn pins_that_still_resolve(pins: &[String]) -> Vec<String> {
     live
 }
 
+/// One index row as a Quick Launch item.
+///
+/// A bookmark's title and icon live in the config and the favicon cache, not in
+/// the index, so this is the one place that decides what a row looks like as an
+/// item - the panel's list and the strip's pins are the same row read by the same
+/// rule, rather than two mappings that agree until the first edit.
+fn quick_launch_item(
+    (_id, kind, title, path, subtitle, icon_path, is_pinned): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        bool,
+    ),
+    config: &crate::config::Config,
+) -> crate::overlay::model::QuickLaunchItem {
+    let (title, icon_path) = if kind.eq_ignore_ascii_case("bookmark") {
+        let title = config
+            .web_bookmarks
+            .iter()
+            .find(|bookmark| bookmark.url.eq_ignore_ascii_case(&path))
+            .map(|bookmark| bookmark.title.clone())
+            .unwrap_or_else(|| crate::bookmarks::display_title(&path));
+        let icon_path = crate::bookmarks::favicon_cache_path(&path)
+            .to_string_lossy()
+            .to_string();
+        (title, icon_path)
+    } else {
+        (title, icon_path)
+    };
+    crate::overlay::model::QuickLaunchItem {
+        kind,
+        title,
+        path,
+        subtitle,
+        icon_path,
+        is_pinned,
+    }
+}
+
 impl RuntimeWorker {
     /// Activate the "Show all apps" entry — synchronous, two-phase, and
     /// order-stable: the currently visible app rows are kept exactly as
@@ -916,10 +995,38 @@ impl RuntimeWorker {
             .ok();
     }
 
+    /// The strip's pins: the Quick Launch items the user pinned, in their order.
+    ///
+    /// Read from the runtime's own loaded list rather than the config, so the strip
+    /// shows the same icons and titles the panel's Quick Launch shows - a pin whose
+    /// app has gone still resolves the same way in both places, because it is one
+    /// list being read twice.
+    fn bar_pins(&self) -> Vec<crate::overlay::model::QuickLaunchItem> {
+        self.quick_launch_items
+            .iter()
+            .filter(|item| item.is_pinned)
+            .cloned()
+            .collect()
+    }
+
+    /// Tell the strip its pins changed.
+    fn push_bar_pins(&mut self) {
+        let _ = self.bar.send(crate::overlay::bar::BarConfig {
+            enabled: self.runtime_config.bar_enabled,
+            background: self.runtime_config.panel_background,
+            theme: crate::overlay::platform::detect_system_theme(),
+            pins: self.bar_pins(),
+        });
+    }
+
     fn load_quick_launch_items(&mut self) {
         let max_items = self.runtime_config.quick_launch.max_items as usize;
         let pinned = pins_that_still_resolve(&self.runtime_config.quick_launch.pinned);
         log_info(&format!("[nex] quick_launch loading pinned={:?}", pinned));
+        // What the guard found, published once the guard is gone: publishing needs
+        // `&mut self` (the overlay, the strip's channel, the snapshot file), and the
+        // service read guard is an immutable borrow of the same `self`.
+        let mut loaded = false;
 
         // Query the database for Quick Launch items. Use try_read so the
         // worker never blocks behind the background indexer; on contention
@@ -930,29 +1037,10 @@ impl RuntimeWorker {
                 Ok(items) => {
                     self.quick_launch_items = items
                         .into_iter()
-                        .map(|(_id, kind, title, path, subtitle, icon_path, is_pinned)| {
-                            let (title, icon_path) = if kind.eq_ignore_ascii_case("bookmark") {
-                                let title = self.runtime_config.web_bookmarks.iter()
-                                    .find(|bookmark| bookmark.url.eq_ignore_ascii_case(&path))
-                                    .map(|bookmark| bookmark.title.clone())
-                                    .unwrap_or_else(|| crate::bookmarks::display_title(&path));
-                                let icon_path = crate::bookmarks::favicon_cache_path(&path)
-                                    .to_string_lossy().to_string();
-                                (title, icon_path)
-                            } else { (title, icon_path) };
-                            crate::overlay::model::QuickLaunchItem {
-                                 kind,
-                                title,
-                                path,
-                                subtitle,
-                                icon_path,
-                                is_pinned,
-                            }
-                        })
+                        .map(|row| quick_launch_item(row, &self.runtime_config))
                         .collect();
                     self.quick_launch_loaded = true;
-                    self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
-                    Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
+                    loaded = true;
                     log_info(&format!(
                         "[nex] quick_launch loaded items={}",
                         self.quick_launch_items.len()
@@ -967,6 +1055,14 @@ impl RuntimeWorker {
             // Indexer busy — leave quick_launch_loaded false; the tick
             // retries the load once the service lock is free.
             log_info("[nex] quick_launch load deferred (index busy)");
+        }
+
+        if loaded {
+            self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
+            // The strip's pins are this list's pinned entries, so they land with it
+            // rather than on a timer of their own.
+            self.push_bar_pins();
+            Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
         }
     }
 
@@ -984,25 +1080,7 @@ impl RuntimeWorker {
                 Ok(items) => {
                     self.quick_launch_items = items
                         .into_iter()
-                        .map(|(_id, kind, title, path, subtitle, icon_path, is_pinned)| {
-                            let (title, icon_path) = if kind.eq_ignore_ascii_case("bookmark") {
-                                let title = self.runtime_config.web_bookmarks.iter()
-                                    .find(|bookmark| bookmark.url.eq_ignore_ascii_case(&path))
-                                    .map(|bookmark| bookmark.title.clone())
-                                    .unwrap_or_else(|| crate::bookmarks::display_title(&path));
-                                let icon_path = crate::bookmarks::favicon_cache_path(&path)
-                                    .to_string_lossy().to_string();
-                                (title, icon_path)
-                            } else { (title, icon_path) };
-                            crate::overlay::model::QuickLaunchItem {
-                                 kind,
-                                title,
-                                path,
-                                subtitle,
-                                icon_path,
-                                is_pinned,
-                            }
-                        })
+                        .map(|row| quick_launch_item(row, &self.runtime_config))
                         .collect();
                     self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
                     Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
@@ -2540,6 +2618,7 @@ impl RuntimeWorker {
                                     enabled: self.runtime_config.bar_enabled,
                                     background: self.runtime_config.panel_background,
                                     theme: crate::overlay::platform::detect_system_theme(),
+                                    pins: self.bar_pins(),
                                 });
                                 // Switching between compact and expanded
                                 // changes the idle panel, so repaint it now

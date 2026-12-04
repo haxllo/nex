@@ -85,7 +85,77 @@
       // read against.
       glassLight: typeof raw.glassLight === "boolean" ? raw.glassLight : null,
       glassInk: typeof raw.glassInk === "number" ? raw.glassInk : null,
+      pins: pinList(raw.pins),
     };
+  }
+
+  /**
+   * The pins, as the host sent them.
+   *
+   * A pin without a path is not a target, so it is dropped rather than drawn as a
+   * button that can do nothing. `icon` is absent rather than empty when the cache
+   * has not decoded one yet, which the page draws as the title's first letter: a
+   * pin that cannot be launched is a bug, a pin whose icon has not landed yet is
+   * just an icon arriving.
+   */
+  function pinList(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const raw of value) {
+      if (!raw || typeof raw !== "object") continue;
+      const path = typeof raw.path === "string" ? raw.path.trim() : "";
+      if (!path) continue;
+      const title = typeof raw.title === "string" ? raw.title.trim() : "";
+      out.push({
+        path,
+        title: title || path,
+        kind: typeof raw.kind === "string" ? raw.kind : "app",
+        icon: typeof raw.icon === "string" && raw.icon.startsWith("data:") ? raw.icon : null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Draw the pins into the left region.
+   *
+   * Rebuilt only when the list changed: the clock ticks every second, and a strip
+   * that recreates its buttons once a second would drop the hover the user is
+   * aiming with. The list is compared by value for that reason.
+   */
+  function applyPins(root, list) {
+    const region = root.querySelector('[data-bar-region="pins"]');
+    if (!region) return false;
+    const key = JSON.stringify(list.map((pin) => [pin.path, pin.title, pin.icon ? 1 : 0]));
+    if (region.dataset.barPins === key) return false;
+    region.dataset.barPins = key;
+    region.replaceChildren();
+    for (const pin of list) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "bar-pin";
+      button.dataset.barAction = `launch|${pin.path}`;
+      button.title = pin.title;
+      button.setAttribute("aria-label", pin.title);
+      if (pin.icon) {
+        const img = document.createElement("img");
+        img.className = "bar-pin-icon";
+        img.src = pin.icon;
+        img.alt = "";
+        img.draggable = false;
+        button.appendChild(img);
+      } else {
+        const letter = document.createElement("span");
+        letter.className = "bar-pin-letter";
+        letter.textContent = pin.title.slice(0, 1).toUpperCase();
+        button.appendChild(letter);
+      }
+      region.appendChild(button);
+    }
+    // A region that was rebuilt has fresh buttons: they need the click wiring, and
+    // the old ones are gone, so there is nothing to unbind.
+    startActions(region);
+    return true;
   }
 
   /** Apply a state to an element, usually document.documentElement. */
@@ -116,6 +186,7 @@
       if (next[key]) root.style.setProperty(COLOUR_VARS[key], next[key]);
     }
     root.style.setProperty("--bar-height", `${next.height}px`);
+    applyPins(root, next.pins);
     return true;
   }
 
@@ -194,8 +265,17 @@
   function send(root, action) {
     if (typeof window === "undefined") return false;
     if (!window.chrome || !window.chrome.webview) return false;
+    // Leave it where the host reads it. Neither transport that was supposed to
+    // carry this works: `chrome.webview.postMessage` never reaches the handler,
+    // and a `fetch` to the custom scheme never reaches the host. `evaluate_script`
+    // does cross - the palette read-back proves it - so the command is a value the
+    // host collects and the page does not clear (the host clears it as it takes
+    // it, so one click cannot fire twice).
     try {
-      window.chrome.webview.postMessage({ t: "barAction", action });
+      window.__NEX_BAR_CMD__ = String(action || "");
+      // Beacon: the window title is readable from outside the process, so a click
+      // that never reached the page can be told apart from one the host never read.
+      document.title = `NexBar cmd=${window.__NEX_BAR_CMD__}`;
       return true;
     } catch (_) {
       return false;
@@ -212,7 +292,17 @@
     }
   }
 
-  const api = { state, apply, receive, heightPx, startClock, send, startActions };
+  const api = {
+    state,
+    apply,
+    receive,
+    heightPx,
+    startClock,
+    send,
+    startActions,
+    pinList,
+    applyPins,
+  };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
 
@@ -228,6 +318,15 @@
     // revealed on a presented frame and must already read as a bar.
     startClock(document);
     startActions(document);
+    // Diagnostic: one unknown action at init, so the host's handler either logs it
+    // (the bridge works) or stays silent (it does not) without needing a click.
+    // Diagnostic: the window title is the one channel the host reads without IPC,
+    // so it says whether the page runs and whether the bridge exists at all.
+    try {
+      const bridge = window.chrome && window.chrome.webview ? "ipc" : "noipc";
+      document.title = "NexBar " + bridge + " acts=" + document.querySelectorAll("[data-bar-action]").length +
+        " pins=" + document.querySelectorAll(".bar-pin").length;
+    } catch (_) {}
   }
 
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {

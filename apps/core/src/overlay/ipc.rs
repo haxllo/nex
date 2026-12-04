@@ -728,6 +728,11 @@ pub(crate) enum BarAction {
     Settings,
     /// Summon the panel - the same event a hotkey press sends.
     Search,
+    /// Run the app or open the bookmark at this path.
+    ///
+    /// The path is the pin's identity - the same string `quick_launch.pinned`
+    /// stores - so the strip cannot launch something the panel would not.
+    Launch(String),
     /// A type the page sent that this build does not know. Reported, never acted on.
     Unknown(String),
 }
@@ -754,6 +759,37 @@ pub(crate) fn parse_bar_action(body: &str) -> Option<BarAction> {
         "search" => BarAction::Search,
         other => BarAction::Unknown(other.to_string()),
     })
+}
+
+/// Parse a bar action out of the name the page left behind.
+///
+/// The page cannot read this module and this module cannot read the page, so the
+/// name is the whole contract: bounded, and anything unrecognised comes back as
+/// `BarAction::Unknown` rather than being guessed at or silently dropped. The page
+/// leaves one name in `window.__NEX_BAR_CMD__` and the host clears it as it takes
+/// it, so a click cannot fire twice.
+pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
+    const MAX_NAME: usize = 64;
+    /// A pinned target is a path, so it is bounded by what a path can be rather
+    /// than by what an action name can be. Long enough for the deepest real path,
+    /// short enough that a page cannot post its way into an allocation.
+    const MAX_LAUNCH_PATH: usize = 1024;
+    let name = name.trim();
+    if name.len() > MAX_LAUNCH_PATH && !name.starts_with("launch|") {
+        return BarAction::Unknown(name[..MAX_NAME].to_string());
+    }
+    if let Some(path) = name.strip_prefix("launch|") {
+        let path = path.trim();
+        if path.is_empty() || path.len() > MAX_LAUNCH_PATH {
+            return BarAction::Unknown(name.to_string());
+        }
+        return BarAction::Launch(path.to_string());
+    }
+    match name {
+        "settings" => BarAction::Settings,
+        "search" => BarAction::Search,
+        other => BarAction::Unknown(other.to_string()),
+    }
 }
 
 /// Strictly parse one settings-window IPC body.

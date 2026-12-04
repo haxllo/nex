@@ -116,7 +116,10 @@ html[data-bar-native="true"] #bar {
   align-items: center;
   gap: 4px;
   padding: 0 6px;
-  height: calc(var(--bar-height, var(--bar-height-fallback)) - 8px);
+  /* 18 px inside a 30 px strip: 6 px clear at the top and bottom, which is
+     outside the 4.5 px rim - a control that reaches into the bend gets its own
+     edge smeared, which is what put the entry on the rim. */
+  height: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
   border: 0;
   border-radius: var(--r-sm, 8px);
   background: transparent;
@@ -135,20 +138,58 @@ html[data-bar-native="true"] #bar {
   outline-offset: -1px;
 }
 
-.bar-entry {
-  /* The entry reads as a field, not a button: same height as the strip allows,
-     a subtle raised surface, and the hint text inside it. */
-  background: var(--bg-raised);
-  padding: 0 10px;
+/* Pins: the target is the whole square, the icon is drawn inside it. Kept to the
+   same 18 px band as the entry, so nothing reaches into the rim. */
+.bar-pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  height: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm, 8px);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 
-.bar-entry:hover {
+.bar-pin:hover {
   background: var(--hover);
+}
+
+.bar-pin:focus-visible {
+  outline: 2px solid var(--accent, #4c8dff);
+  outline-offset: 1px;
+}
+
+.bar-pin-icon {
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+
+.bar-pin-letter {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.bar-entry {
+  /* No fill of its own. The strip is a translucent material, and a solid token
+     here reads as a black block floating on glass - the overlay has no such fill
+     on a row, only the hint text, so the entry matches it: the text is the
+     affordance and hover is the only surface. */
+  background: transparent;
+  padding: 0 10px;
 }
 
 .bar-icon {
   color: var(--bar-foreground, var(--text-dim));
   opacity: 0.8;
+  border-radius: var(--r-sm, 8px);
 }
 
 .bar-icon:hover {

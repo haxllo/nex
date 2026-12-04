@@ -442,11 +442,17 @@ pub(crate) fn run_windows_runtime(
     //
     // The bar builds its own page, on its own thread, under the process-wide
     // environment lock: creating it here blocked the UI for 7.7 s on the first bar.
-    let bar = crate::overlay::bar::spawn(crate::overlay::bar::BarConfig {
-        enabled: runtime_config.bar_enabled,
-        background: runtime_config.panel_background,
-        theme: crate::overlay::platform::detect_system_theme(),
-    });
+    let bar = crate::overlay::bar::spawn(
+        crate::overlay::bar::BarConfig {
+            enabled: runtime_config.bar_enabled,
+            background: runtime_config.panel_background,
+            theme: crate::overlay::platform::detect_system_theme(),
+        },
+        // The strip's own channel back into the runtime: a bar action becomes the
+        // same OverlayEvent the tray and the hotkey send, so the bar cannot invent
+        // a second meaning for "open settings" or "show the panel".
+        event_tx.clone(),
+    );
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),

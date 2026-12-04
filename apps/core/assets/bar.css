@@ -107,6 +107,54 @@ html[data-bar-native="true"] #bar {
   white-space: nowrap;
 }
 
+/* Actions: buttons that only look like what they are. No background of their own
+   until hovered - a bar is not a toolbar of buttons, and a control that shouts is
+   worse than one you find when you go looking. The focus ring is the panel's, so
+   a keyboard user sees the same affordance here as in the panel. */
+.bar-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  height: calc(var(--bar-height, var(--bar-height-fallback)) - 8px);
+  border: 0;
+  border-radius: var(--r-sm, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+  pointer-events: auto;
+}
+
+.bar-action:hover {
+  background: var(--hover);
+}
+
+.bar-action:focus-visible {
+  outline: 1px solid var(--focus, var(--accent));
+  outline-offset: -1px;
+}
+
+.bar-entry {
+  /* The entry reads as a field, not a button: same height as the strip allows,
+     a subtle raised surface, and the hint text inside it. */
+  background: var(--bg-raised);
+  padding: 0 10px;
+}
+
+.bar-entry:hover {
+  background: var(--hover);
+}
+
+.bar-icon {
+  color: var(--bar-foreground, var(--text-dim));
+  opacity: 0.8;
+}
+
+.bar-icon:hover {
+  opacity: 1;
+}
+
 /* The clock. Tabular figures so the minutes do not shuffle the right end of the
    strip as the digits change; no `min-width` trick needed once the figures are
    fixed pitch. */

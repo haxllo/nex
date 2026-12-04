@@ -184,7 +184,35 @@
     return { stop };
   }
 
-  const api = { state, apply, receive, heightPx, startClock };
+  /**
+   * Send one action to the host.
+   *
+   * The page never decides what an action means - the host maps it to a runtime
+   * event - so this is a request, not a command: an unknown action is refused on
+   * the other side rather than guessed at here.
+   */
+  function send(root, action) {
+    if (typeof window === "undefined") return false;
+    if (!window.chrome || !window.chrome.webview) return false;
+    try {
+      window.chrome.webview.postMessage({ t: "barAction", action });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** Wire every `data-bar-action` element to its action. */
+  function startActions(root) {
+    for (const el of root.querySelectorAll("[data-bar-action]")) {
+      el.addEventListener("click", (event) => {
+        event.preventDefault();
+        send(root, el.dataset.barAction);
+      });
+    }
+  }
+
+  const api = { state, apply, receive, heightPx, startClock, send, startActions };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;
 
@@ -199,6 +227,7 @@
     // Contents start with the first paint, not one message later: the strip is
     // revealed on a presented frame and must already read as a bar.
     startClock(document);
+    startActions(document);
   }
 
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {

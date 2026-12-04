@@ -359,15 +359,22 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 /// Started even when the setting is off at launch, and idle until it is turned on:
 /// one owner of the window's lifetime is easier to be sure of than a thread that is
 /// started later from somewhere else.
-pub fn spawn(config: BarConfig) -> Sender<BarConfig> {
+pub fn spawn(
+    config: BarConfig,
+    actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+) -> Sender<BarConfig> {
     let (tx, rx) = channel::<BarConfig>();
     let _ = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx));
+        .spawn(move || run(config, rx, actions));
     tx
 }
 
-fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
+fn run(
+    initial: BarConfig,
+    rx: Receiver<BarConfig>,
+    actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+) {
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
     let mut owner = screen_owner();
@@ -408,7 +415,7 @@ fn run(initial: BarConfig, rx: Receiver<BarConfig>) {
         }
 
         if wanted && window.is_none() {
-            match BarWindow::create(config) {
+            match BarWindow::create(config, actions.clone()) {
                 Ok(w) => {
                     // `shown` stays false until `show()` runs below. Setting it
                     // here is how this phase shipped a window that was created,
@@ -557,6 +564,8 @@ struct BarWindow {
     /// from another thread, so `overlay::lock_webview_build` serialises every
     /// creation in the process and the bar's page can be built where its window is.
     page: Option<WebView>,
+    /// The runtime's event channel: what a bar action becomes.
+    actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
 }
 
 /// The bar's own HWND, wearing the handle trait `wry` asks for.
@@ -583,7 +592,10 @@ impl wry::raw_window_handle::HasWindowHandle for BarParent {
 }
 
 impl BarWindow {
-    fn create(config: BarConfig) -> Result<Self, String> {
+    fn create(
+        config: BarConfig,
+        actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    ) -> Result<Self, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -643,6 +655,7 @@ impl BarWindow {
             hwnd,
             registered: false,
             page: None,
+            actions,
         };
         window.reserve()?;
         window.apply_position()?;
@@ -657,6 +670,7 @@ impl BarWindow {
     /// a pixel test reads: a strip that shows transparent and corrects itself one
     /// message later is the gap, not the fix.
     fn build_page(&mut self, config: BarConfig) -> Result<(), String> {
+        let actions = self.actions.clone();
         let native = glass_native(&config);
         crate::logging::info(&format!(
             "[nex][bar] page seeded native={native} (live={}, opaque={})",
@@ -682,10 +696,36 @@ impl BarWindow {
             .with_initialization_script(init)
             .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
             .with_ipc_handler(move |req| {
-                // The page reports back what it applied, so a strip that is still
-                // painting its token can be told apart from one the host never
-                // told to drop it. One line per state change.
-                crate::logging::info(&format!("[nex][bar] page applied {}", req.body()));
+                // Two kinds of traffic on one channel: what the page applied, and
+                // what the user asked the bar to do. The page owns neither decision
+                // - it reports the first and requests the second - so the strip
+                // cannot disagree with the panel about what "settings" means, and
+                // an action the runtime does not know is logged rather than dropped
+                // silently.
+                let body = req.body();
+                match crate::overlay::ipc::parse_bar_action(body) {
+                    Some(crate::overlay::ipc::BarAction::Settings) => {
+                        crate::logging::info("[nex][bar] action settings");
+                        let _ = actions.send(crate::overlay::model::OverlayEvent::OpenSettings);
+                    }
+                    Some(crate::overlay::ipc::BarAction::Search) => {
+                        // The same event a hotkey press sends: one toggle path, so
+                        // the bar cannot open the panel in a state the keyboard
+                        // would not, and the focus hand-off is the one already
+                        // tested.
+                        crate::logging::info("[nex][bar] action search");
+                        let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
+                    }
+                    Some(crate::overlay::ipc::BarAction::Unknown(what)) => {
+                        crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));
+                    }
+                    None => {
+                        // The page reports back what it applied, so a strip that is
+                        // still painting its token can be told apart from one the
+                        // host never told to drop it.
+                        crate::logging::info(&format!("[nex][bar] page applied {body}"));
+                    }
+                }
             })
             .with_background_color((0, 0, 0, 0))
             .with_url("nexasset://localhost/bar.html")

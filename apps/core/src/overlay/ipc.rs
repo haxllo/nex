@@ -721,6 +721,41 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
     Ok(msg)
 }
 
+/// Something the bar's page asks the runtime to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BarAction {
+    /// Open the Nex settings window.
+    Settings,
+    /// Summon the panel - the same event a hotkey press sends.
+    Search,
+    /// A type the page sent that this build does not know. Reported, never acted on.
+    Unknown(String),
+}
+
+/// Parse one bar-page IPC body as an action, or `None` when it is not one.
+///
+/// The bar's channel carries two kinds of traffic: the page reporting what it
+/// applied, and the user asking for something. Only the second has a `t` of
+/// `barAction`, so anything else returns `None` and the caller logs it as a
+/// report - the page cannot summon a window by sending a stray message, and a
+/// build that predates an action refuses it instead of guessing.
+pub(crate) fn parse_bar_action(body: &str) -> Option<BarAction> {
+    const MAX_BAR_IPC_BYTES: usize = 512;
+    if body.is_empty() || body.len() > MAX_BAR_IPC_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value.get("t").and_then(|t| t.as_str()) != Some("barAction") {
+        return None;
+    }
+    let action = value.get("action").and_then(|a| a.as_str())?;
+    Some(match action {
+        "settings" => BarAction::Settings,
+        "search" => BarAction::Search,
+        other => BarAction::Unknown(other.to_string()),
+    })
+}
+
 /// Strictly parse one settings-window IPC body.
 pub(crate) fn parse_settings(body: &str) -> Result<SettingsMessage, IpcReject> {
     if body.len() > MAX_IPC_BYTES {

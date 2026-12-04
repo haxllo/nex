@@ -21,12 +21,26 @@
              region is here so the layout is decided before the contents are. -->
       </div>
       <div id="bar-center" class="bar-section" data-bar-region="search">
-        <!-- The search entry point: the strip's reason to exist. It is drawn
-             labelled but inert in this slice - the host has no "open the panel"
-             message yet - and it says so rather than pretending a click works. -->
-        <span id="bar-search-hint" class="bar-hint">Search</span>
+        <!-- The search entry point: the strip's reason to exist. It is a real
+             button now - it sends the same event a hotkey press sends - so it
+             carries a button's role and its focus ring rather than looking like
+             one and doing nothing. -->
+        <button id="bar-search" class="bar-action bar-entry" type="button" data-bar-action="search"
+                title="Search (same as the hotkey)">
+          <span class="bar-hint">Search</span>
+        </button>
       </div>
       <div id="bar-right" class="bar-section" data-bar-region="status">
+        <!-- Settings lives on the strip because the tray will not: one path to
+             the same window, so retiring the tray icon does not take settings
+             with it. -->
+        <button id="bar-settings" class="bar-action bar-icon" type="button" data-bar-action="settings"
+                title="Nex settings" aria-label="Nex settings">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
+            <path fill="currentColor" d="M8 5.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Zm0 1.6a1.2 1.2 0 1 1 0 2.4 1.2 1.2 0 0 1 0-2.4Z"/>
+            <path fill="currentColor" d="M7.1 1.2h1.8l.26 1.5c.35.11.68.27.98.46l1.38-.64 1.27 1.27-.64 1.38c.19.3.35.63.46.98l1.5.26v1.8l-1.5.26c-.11.35-.27.68-.46.98l.64 1.38-1.27 1.27-1.38-.64c-.3.19-.63.35-.98.46l-.26 1.5H7.1l-.26-1.5a5.3 5.3 0 0 1-.98-.46l-1.38.64-1.27-1.27.64-1.38a5.3 5.3 0 0 1-.46-.98l-1.5-.26V6l1.5-.26c.11-.35.27-.68.46-.98l-.64-1.38 1.27-1.27 1.38.64c.3-.19.63-.35.98-.46l.26-1.5Zm.9 1.6h-.0l-.2 1.18-.55.15c-.32.09-.62.22-.9.4l-.49.31-1.08-.5-.34.34.5 1.08-.31.49c-.18.28-.31.58-.4.9l-.15.55-1.18.2v.0l1.18.2.15.55c.09.32.22.62.4.9l.31.49-.5 1.08.34.34 1.08-.5.49.31c.28.18.58.31.9.4l.55.15.2 1.18.0.0 1.18-.2.15-.55c.09-.32.22-.62.4-.9l.31-.49 1.08.5.34-.34-.5-1.08.31-.49c.18-.28.31-.58.4-.9l.15-.55 1.18-.2v0l-1.18-.2-.15-.55a4 4 0 0 0-.4-.9l-.31-.49.5-1.08-.34-.34-1.08.5-.49-.31a4 4 0 0 0-.9-.4l-.55-.15-.2-1.18Z"/>
+          </svg>
+        </button>
         <!-- The clock is the first live content: no host data, so it proves the
              page paints over the pane before any plumbing exists. -->
         <time id="bar-clock" class="bar-clock" aria-label="Clock">--:--</time>

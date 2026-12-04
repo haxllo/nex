@@ -208,7 +208,28 @@ pub(crate) fn run_windows_runtime(
     std::thread::Builder::new()
         .name("nex-update-watch".into())
         .spawn(move || {
+            // A test hook, in the style of `NEX_TEST_SHOW`: the strip's update button
+            // only exists while a release is actually pending, and waiting for one to
+            // be published is not a way to check a strip. `NEX_FORCE_UPDATE=<version>`
+            // reports that version and makes no network call at all.
+            let forced = std::env::var("NEX_FORCE_UPDATE")
+                .ok()
+                .map(|version| version.trim().to_string())
+                .filter(|version| !version.is_empty());
+            if let Some(version) = forced.as_deref() {
+                crate::runtime::log_warn(&format!(
+                    "[nex] NEX_FORCE_UPDATE={version}: the update watch is reporting a release that may not exist"
+                ));
+            }
             loop {
+                if let Some(version) = forced.clone() {
+                    let _ = event_tx_for_update.send(OverlayEvent::UpdateAvailable {
+                        available: true,
+                        latest: Some(version),
+                    });
+                    std::thread::sleep(crate::updater::check_interval());
+                    continue;
+                }
                 // A failed check is not "up to date". At startup that is worth
                 // reporting (the state has to be seeded); afterwards it is not,
                 // because the last known answer is better than clearing the pill
@@ -412,14 +433,22 @@ fn pinned_bar_items(
         return Vec::new();
     }
     let Ok(guard) = service.try_read() else {
+        // The index is busy this instant. The pins arrive with the panel's own load
+        // instead; said out loud because an empty pins row on the strip is otherwise
+        // indistinguishable from a pin list that failed to resolve.
+        crate::runtime::log_info("[nex][bar] pins seeded n=0 (index busy)");
         return Vec::new();
     };
     let db = guard.db_ref();
     match crate::index_store::get_quick_launch_items(&db, &pinned, 0, false) {
-        Ok(items) => items
-            .into_iter()
-            .map(|row| quick_launch_item(row, config))
-            .collect(),
+        Ok(items) => {
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|row| quick_launch_item(row, config))
+                .collect();
+            crate::runtime::log_info(&format!("[nex][bar] pins seeded n={}", items.len()));
+            items
+        }
         Err(error) => {
             log_warn(&format!("[nex][bar] pinned seed failed: {error}"));
             Vec::new()
@@ -472,10 +501,17 @@ fn pinned_bar_items(
     //
     // The bar builds its own page, on its own thread, under the process-wide
     // environment lock: creating it here blocked the UI for 7.7 s on the first bar.
+    // Read the pinned list once, and give the same rows to the strip and to the
+    // worker's own Quick Launch list. Two reads would be two answers: the worker's
+    // list is empty until the panel loads, so a push that happened in between (the
+    // startup update check does exactly that, ten seconds in) dropped every pin off
+    // the strip after it had already been drawn.
+    let seeded_pins = pinned_bar_items(&service, &runtime_config);
     let bar = crate::overlay::bar::spawn(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
             game_mode: runtime_config.game_mode_enabled,
+            update: None,
             background: runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
             // Read the pinned list now, at spawn, rather than waiting for the panel's
@@ -483,7 +519,7 @@ fn pinned_bar_items(
             // region that fills in seconds later is a bar that appeared empty. The
             // same rows, mapped by the same rule, so the strip cannot show a pin the
             // panel would not.
-            pins: pinned_bar_items(&service, &runtime_config),
+            pins: seeded_pins.clone(),
         },
         // The strip's own channel back into the runtime: a bar action becomes the
         // same OverlayEvent the tray and the hotkey send, so the bar cannot invent
@@ -517,6 +553,7 @@ fn pinned_bar_items(
         config_watcher,
         current_results: Vec::new(),
         current_rows: Vec::new(),
+        bar_update: None,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
         pending_confirmation: None,
@@ -540,7 +577,9 @@ fn pinned_bar_items(
         last_hotkey_liveness: Instant::now(),
         shared_config_generation: 0,
         housekeeping_us: Vec::with_capacity(HOUSEKEEPING_SAMPLE_WINDOW),
-        quick_launch_items: Vec::new(),
+        // The same rows the strip was seeded with. `quick_launch_loaded` stays false,
+        // so the real load still runs and can correct this.
+        quick_launch_items: seeded_pins,
         quick_launch_loaded: false,
         apps_expanded: None,
         settings_open: false,
@@ -770,6 +809,12 @@ struct RuntimeWorker {
     config_watcher: RuntimeConfigWatcher,
     current_results: Vec<crate::model::SearchItem>,
     current_rows: Vec<crate::overlay::OverlayRow>,
+    /// The version an update check found, when it found one.
+    ///
+    /// Held here rather than read back out of the overlay's snapshot: the strip is
+    /// pushed from this worker, and a second read of the same fact is a second answer
+    /// waiting to disagree.
+    bar_update: Option<String>,
     suppressed_uninstall_titles: Vec<String>,
     /// When the uninstall confirmation view was put up, for the latency line.
     pending_confirmation_shown_at: Option<std::time::Instant>,
@@ -1047,6 +1092,7 @@ impl RuntimeWorker {
         let _ = self.bar.send(crate::overlay::bar::BarConfig {
             enabled: self.runtime_config.bar_enabled,
             game_mode: self.runtime_config.game_mode_enabled,
+            update: self.bar_update.clone(),
             background: self.runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
             pins: self.bar_pins(),
@@ -2475,9 +2521,13 @@ impl RuntimeWorker {
                     })
                     .ok();
             }
-            OverlayEvent::UpdateAvailable { available, .. } => {
+            OverlayEvent::UpdateAvailable { available, latest } => {
                 self.overlay.set_update_available(available);
                 log_info(&format!("[nex] update_available={}", available));
+                // The strip says which release, when the check named one: a dot with
+                // no version is a nag, and the version is what makes it actionable.
+                self.bar_update = if available { latest } else { None };
+                self.push_bar_config();
                 // Detecting a release is not installing it. Setting the
                 // pending version here made the What's New pill appear while
                 // an older version was running, and the view then showed the

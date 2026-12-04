@@ -103,6 +103,9 @@
       pins: pinList(raw.pins),
       status: statusValue(raw.status),
       menu: menuList(raw.menu),
+      // The version string, or null. A strip that drew the badge for an empty string
+      // would show a button with no label.
+      update: typeof raw.update === "string" && raw.update.trim() ? raw.update.trim() : null,
     };
   }
 
@@ -175,6 +178,28 @@
       bluetoothDevices,
       audio: audioValue(raw.audio),
     };
+  }
+
+  /**
+   * Show or hide the update button.
+   *
+   * The version is the label, not a tooltip: an indicator that needs hovering to say
+   * what it is has not told anyone anything. Removed rather than dimmed when there is
+   * nothing to install - unlike a radio, "up to date" is the state that needs no ink.
+   */
+  function applyUpdate(root, version) {
+    const button = find(root, "#bar-update");
+    if (!button) return false;
+    const label = find(root, "#bar-update-label");
+    if (!version) {
+      button.hidden = true;
+      return false;
+    }
+    button.hidden = false;
+    button.title = `Nex ${version} is available - click to check for updates`;
+    button.setAttribute("aria-label", button.title);
+    if (label) label.textContent = version;
+    return true;
   }
 
   /**
@@ -634,6 +659,7 @@
     applyStatus(root, next.status);
     renderPanels(root, next.status);
     applyMenu(root, next.menu);
+    applyUpdate(root, next.update);
     return true;
   }
 
@@ -754,6 +780,7 @@
     applyStatus,
     menuList,
     applyMenu,
+    applyUpdate,
     startPopups,
     renderPanels,
   };
@@ -783,7 +810,9 @@
         " pins=" + document.querySelectorAll(".bar-pin").length +
         " bat=" + (document.querySelector("#bar-battery").hidden ? "none"
           : document.querySelector("#bar-battery").textContent) +
-        " menu=" + document.querySelectorAll("#bar-menu-popup .bar-menu-item").length;
+        " menu=" + document.querySelectorAll("#bar-menu-popup .bar-menu-item").length +
+        " upd=" + (document.querySelector("#bar-update").hidden ? "none"
+          : document.querySelector("#bar-update-label").textContent);
     } catch (_) {}
   }
 

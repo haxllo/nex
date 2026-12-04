@@ -453,3 +453,44 @@ html[data-bar-native="true"] #bar {
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
+
+/* The update indicator: a dot that is seen before it is read, and a version that
+   answers "is it worth stopping for". Hidden entirely when there is nothing to
+   install - "up to date" is the state that needs no ink. */
+.bar-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--r-sm, 8px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+  cursor: pointer;
+}
+
+.bar-update[hidden] {
+  display: none;
+}
+
+.bar-update:hover {
+  background: var(--hover);
+  opacity: 1;
+}
+
+.bar-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent, #4c8dff);
+  flex: none;
+}
+
+.bar-update-label {
+  white-space: nowrap;
+}

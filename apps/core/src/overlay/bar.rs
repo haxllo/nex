@@ -115,6 +115,12 @@ pub struct BarConfig {
     pub enabled: bool,
     /// Game mode, so the menu's row reads the same on the strip as in the tray.
     pub game_mode: bool,
+    /// The version an update check found, when one is waiting.
+    ///
+    /// `Some` draws the strip's update button; `None` removes it. The version is
+    /// carried because "an update is available" without a number is a nag - the
+    /// reader cannot tell whether it is worth interrupting what they are doing.
+    pub update: Option<String>,
     /// This build's palette, so the bar matches the panel rather than guessing.
     pub background: crate::config::PanelBackground,
     pub theme: crate::overlay::model::Theme,
@@ -381,6 +387,7 @@ fn bar_state_value(
         // that pushes it rather than remembered, so unplugging the mains shows up
         // on the next push instead of whenever a cache expired.
         "status": crate::status::read().json(),
+        "update": config.update.clone(),
         // The system menu, as data. The tray's popup draws the same table: a Win32
         // menu cannot be rendered in a DOM, so the rows are the unit the two
         // presenters share, and a row added to the table cannot appear in one
@@ -1002,8 +1009,9 @@ impl BarWindow {
                 .collect::<Vec<_>>()
                 .join(",");
             crate::logging::info(&format!(
-                "[nex][bar] push native={native} bytes={} net=\"{networks}\"",
-                json.len()
+                "[nex][bar] push native={native} bytes={} pins={} net=\"{networks}\"",
+                json.len(),
+                config.pins.len()
             ));
             post_json(page, json);
             let js = format!(
@@ -1379,6 +1387,7 @@ mod tests {
         BarConfig {
             enabled,
             game_mode: false,
+            update: None,
             background: crate::config::PanelBackground::Glass,
             theme: crate::overlay::model::Theme::Dark,
             // No pins: these tests are about the strip's palette and its geometry, and
@@ -1471,6 +1480,7 @@ mod tests {
         let black = BarConfig {
             enabled: true,
             game_mode: false,
+            update: None,
             background: B::Black,
             theme: T::Light,
             pins: Vec::new(),
@@ -1478,6 +1488,7 @@ mod tests {
         let white = BarConfig {
             enabled: true,
             game_mode: false,
+            update: None,
             background: B::White,
             theme: T::Dark,
             pins: Vec::new(),

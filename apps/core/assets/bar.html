@@ -56,6 +56,13 @@
             <path fill="currentColor" d="M6.2 1.3v4.5L3.6 3.9 2.5 5l3.4 3-3.4 3 1.1 1.1 2.6-1.9v4.5L12 9.8 8.9 8 12 6.2 6.2 1.3Zm1.6 2.6 1.4 1-1.4 1.3V3.9Zm0 5 1.4 1.3-1.4 1V8.9Z"/>
           </svg>
         </button>
+        <!-- The update indicator: absent until a check finds a release, because a
+             permanent "up to date" badge is a row of the strip spent saying nothing.
+             It carries the version, which is what makes it worth acting on. -->
+        <button id="bar-update" class="bar-update" type="button" data-bar-action="menu|updates" hidden>
+          <span class="bar-update-dot" aria-hidden="true"></span>
+          <span id="bar-update-label" class="bar-update-label">Update</span>
+        </button>
         <button id="bar-sound" class="bar-status" type="button" data-bar-status="sound"
                 title="Sound" aria-label="Sound">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">

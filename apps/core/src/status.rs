@@ -413,6 +413,10 @@ pub struct Status {
     /// Do Not Disturb: Windows' toast suppression, which is the closest thing the
     /// platform offers to a focus mode.
     pub dnd: bool,
+    /// Per-application levels, for the mixer under the volume panel.
+    pub app_volumes: Vec<crate::audio_mixer::AppVolume>,
+    /// Output devices, active first.
+    pub output_devices: Vec<crate::audio_mixer::OutputDevice>,
 }
 
 impl Status {
@@ -437,6 +441,8 @@ impl Status {
             "radios": self.radios,
             "brightness": self.brightness,
             "dnd": self.dnd,
+            "appVolumes": self.app_volumes,
+            "outputDevices": self.output_devices,
         })
     }
 }
@@ -454,6 +460,12 @@ pub fn read() -> Status {
         radios: radios(),
         brightness: brightness(),
         dnd: dnd(),
+        // Read from the worker's cache: `sessions()` and `devices()` are COM calls, and
+        // COM on the bar's thread is WebView2's STA - calling it there is what made
+        // WebView2 refuse its environment with "Cannot change thread mode after it is
+        // set". The worker owns the apartment and publishes the answers.
+        app_volumes: app_volumes(),
+        output_devices: output_devices(),
     }
 }
 
@@ -496,6 +508,48 @@ static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<AudioCmd>> = std::s
 enum AudioCmd {
     Set(u8),
     Mute(bool),
+    /// One application's level, by session identifier.
+    SetApp { id: String, percent: u8 },
+}
+
+/// The mixer and the device list, as the worker last saw them.
+static MIXER: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AppVolume>>> =
+    std::sync::OnceLock::new();
+static DEVICES: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::OutputDevice>>> =
+    std::sync::OnceLock::new();
+
+fn mixer_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AppVolume>> {
+    MIXER.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn devices_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::OutputDevice>> {
+    DEVICES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Per-application levels, from the worker's last pass.
+fn app_volumes() -> Vec<crate::audio_mixer::AppVolume> {
+    let _ = audio_thread();
+    mixer_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Output devices, from the worker's last pass.
+fn output_devices() -> Vec<crate::audio_mixer::OutputDevice> {
+    let _ = audio_thread();
+    devices_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Set one application's level, 0-100.
+pub fn set_app_volume(id: &str, percent: u8) {
+    let _ = audio_thread().send(AudioCmd::SetApp {
+        id: id.to_string(),
+        percent,
+    });
 }
 
 /// Start the volume reader, once per process.
@@ -523,6 +577,9 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                                 crate::media::set_volume(percent as f32 / 100.0)
                             }
                             AudioCmd::Mute(muted) => crate::media::set_muted(muted),
+                            AudioCmd::SetApp { id, percent } => {
+                                crate::audio_mixer::set_session_volume(&id, percent)
+                            }
                         };
                     }
                     match crate::media::volume_state() {
@@ -537,7 +594,19 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                         // rather than offering a control that moves nothing.
                         None => AUDIO_PERCENT.store(AUDIO_UNKNOWN, Ordering::Relaxed),
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    // The mixer and the device list: a COM enumerate plus a process
+                    // name per session, which is why it is not on the frame path. Two
+                    // seconds is faster than a person switches windows and slower than
+                    // the traffic of a machine with twenty sessions open.
+                    let found = crate::audio_mixer::sessions();
+                    if let Ok(mut slot) = mixer_slot().lock() {
+                        *slot = found;
+                    }
+                    if let Ok(mut slot) = devices_slot().lock() {
+                        *slot = crate::audio_mixer::devices();
+                    }
+
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
                 }
             });
         if let Err(error) = worker {

@@ -1,4 +1,5 @@
 pub mod action_executor;
+pub mod audio_mixer;
 pub mod action_registry;
 mod app_target;
 pub(crate) mod application_watcher;

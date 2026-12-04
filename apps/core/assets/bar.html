@@ -73,7 +73,7 @@
           <span id="bar-update-label" class="bar-update-label">Update</span>
         </button>
         <button id="bar-sound" class="bar-status" type="button" data-bar-status="sound"
-                data-bar-open="#bar-cc-popup" title="Sound" aria-label="Sound">
+                data-bar-open="#bar-volume-popup" title="Sound" aria-label="Sound">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path fill="currentColor" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/>
             <path fill="currentColor" d="M11.2 5.2a1 1 0 0 0-.1 1.4 2.6 2.6 0 0 1 0 3.2 1 1 0 0 0 .1 1.4 1 1 0 0 0 1.4-.1 4.6 4.6 0 0 0 0-6 1 1 0 0 0-1.4.1Z"/>
@@ -99,6 +99,34 @@
           </svg>
         </button>
         <div id="bar-menu-popup" class="bar-menu" role="menu" aria-label="System menu" hidden></div>
+        <!-- Sound gets its own panel, and it carries what a volume control actually
+             is: the output the sound comes out of, the master level, and every app
+             that is making noise. Three questions, one place. -->
+        <div id="bar-volume-popup" class="bar-menu bar-vol" role="dialog"
+             aria-label="Volume" hidden>
+          <section class="bar-vol-section" id="bar-vol-output-section">
+            <p class="bar-vol-heading">Output</p>
+            <ul class="bar-list" id="bar-vol-devices" aria-label="Output devices"></ul>
+            <button class="bar-menu-item bar-vol-link" type="button" data-bar-action="menu|settings">
+              Sound settings
+            </button>
+          </section>
+
+          <section class="bar-vol-section">
+            <div class="bar-vol-row">
+              <span class="bar-vol-heading">Volume</span>
+              <span class="bar-cc-state" id="bar-vol-master-value">--</span>
+            </div>
+            <input id="bar-vol-master" class="bar-slider" type="range" min="0" max="100" step="1"
+                   value="50" aria-label="Master volume">
+          </section>
+
+          <section class="bar-vol-section" id="bar-vol-apps-section">
+            <p class="bar-vol-heading">Apps</p>
+            <div id="bar-vol-apps" class="bar-vol-apps"></div>
+          </section>
+        </div>
+
         <div id="bar-cc-popup" class="bar-menu bar-panel bar-cc" role="dialog"
              aria-label="Control Center" hidden>
           <div class="bar-cc-toggles">
@@ -121,13 +149,6 @@
               </span>
             </button>
           </div>
-
-          <div class="bar-cc-row">
-            <span class="bar-cc-name">Volume</span>
-            <span class="bar-cc-state" id="bar-cc-volume-value">--</span>
-          </div>
-          <input id="bar-cc-volume" class="bar-slider" type="range" min="0" max="100" step="1"
-                 value="50" aria-label="Volume">
 
           <div class="bar-cc-row" id="bar-cc-brightness-row">
             <span class="bar-cc-name">Brightness</span>

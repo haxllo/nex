@@ -642,3 +642,89 @@ html[data-bar-native="true"] #bar {
   border-top: 1px solid var(--border);
   border-radius: 0 0 var(--r-sm) var(--r-sm);
 }
+
+/* --- volume panel -------------------------------------------------------- */
+
+/* Content-aware spacing: each section owns the space above it, so a section that is
+   hidden takes its spacing with it. Fixed gaps between fixed blocks leave a panel with
+   holes in it the moment one of them is empty. */
+.bar-vol {
+  min-width: 244px;
+  padding: var(--bar-pad);
+}
+
+.bar-vol-section + .bar-vol-section {
+  margin-top: var(--bar-pad);
+  padding-top: var(--bar-gap);
+  border-top: 1px solid var(--border);
+}
+
+.bar-vol-section[hidden] {
+  display: none;
+}
+
+.bar-vol-heading {
+  margin: 0 0 2px;
+  font-size: var(--bar-fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.bar-vol-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--bar-gap);
+  margin-bottom: 2px;
+}
+
+.bar-vol-row .bar-vol-heading {
+  margin: 0;
+}
+
+/* The device list is a list of answers, not controls: switching the default endpoint
+   has no supported API, so the active one is marked and Settings does the switching.
+   A row that looked switchable and did nothing would be worse than this. */
+.bar-vol-devices .bar-list-item[data-active="true"] .bar-list-kind {
+  color: var(--accent, #4c8dff);
+}
+
+.bar-vol-link {
+  font-size: var(--bar-fs-sm);
+  opacity: 0.85;
+}
+
+.bar-vol-apps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+/* An app row is name over slider: at 244 px a name and a slider side by side leaves
+   both too small to read or to hit. */
+.bar-vol-app {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px 0;
+}
+
+.bar-vol-app-name {
+  font-size: var(--bar-fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar-vol-app[data-muted="true"] .bar-vol-app-name::after {
+  content: " (muted)";
+  opacity: 0.6;
+}
+
+.bar-vol-app-slider {
+  height: 14px;
+}

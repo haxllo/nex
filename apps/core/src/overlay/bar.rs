@@ -1006,6 +1006,16 @@ impl BarWindow {
                 let native = glass_native(config);
                 self.push_state(config, native);
             }
+            crate::overlay::ipc::BarCommand::Action(
+                crate::overlay::ipc::BarAction::AppVolume { id, percent },
+            ) => {
+                // Applied on the worker that owns the COM apartment; the page is
+                // repainted from the next read rather than from what it just asked.
+                crate::status::set_app_volume(&id, percent);
+                crate::logging::info(&format!("[nex][bar] app volume {percent}%"));
+                let native = glass_native(config);
+                self.push_state(config, native);
+            }
             crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Dnd(on)) => {
                 if let Err(error) = crate::status::set_dnd(on) {
                     crate::logging::warn(&format!("[nex][bar] do not disturb: {error}"));
@@ -1055,13 +1065,16 @@ impl BarWindow {
                 .collect::<Vec<_>>()
                 .join(",");
             crate::logging::info(&format!(
-                "[nex][bar] push native={native} bytes={} pins={} net=\"{networks}\" radios=[{radios}] bright={:?} dnd={} priv=mic:{} cam:{}",
+                "[nex][bar] push native={native} bytes={} pins={} net=\"{networks}\" radios=[{radios}] bright={:?} dnd={} priv=mic:{} cam:{} audio={:?} apps={} devs={}",
                 json.len(),
                 config.pins.len(),
                 machine.brightness,
                 machine.dnd,
                 machine.privacy.microphone,
                 machine.privacy.camera,
+                machine.audio.map(|audio| audio.percent),
+                machine.app_volumes.len(),
+                machine.output_devices.len(),
             ));
             post_json(page, json);
             let js = format!(
@@ -1364,6 +1377,7 @@ fn dispatch_bar_action(
         BarAction::Volume(_)
         | BarAction::Mute(_)
         | BarAction::Radio { .. }
+        | BarAction::AppVolume { .. }
         | BarAction::Brightness(_)
         | BarAction::Dnd(_) => {
             crate::logging::warn("[nex][bar] volume action reached the event path");

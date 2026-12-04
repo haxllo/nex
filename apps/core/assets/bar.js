@@ -192,6 +192,35 @@
       brightness = Math.round(brightnessRaw);
     }
 
+    // The mixer: one row per session, keyed by the identifier the host matches on. A
+    // row without an id cannot be controlled, so it is dropped rather than drawn.
+    const appVolumes = [];
+    if (Array.isArray(raw.appVolumes)) {
+      for (const entry of raw.appVolumes) {
+        if (!entry || typeof entry !== "object") continue;
+        const id = typeof entry.id === "string" ? entry.id : "";
+        if (!id) continue;
+        const percent = Number(entry.percent);
+        appVolumes.push({
+          id,
+          name: typeof entry.name === "string" && entry.name ? entry.name : "App",
+          percent: Number.isFinite(percent) ? Math.max(0, Math.min(100, Math.round(percent))) : 0,
+          muted: entry.muted === true,
+        });
+      }
+    }
+
+    const outputDevices = [];
+    if (Array.isArray(raw.outputDevices)) {
+      for (const entry of raw.outputDevices) {
+        if (!entry || typeof entry !== "object") continue;
+        const id = typeof entry.id === "string" ? entry.id : "";
+        const name = typeof entry.name === "string" ? entry.name.trim() : "";
+        if (!id || !name) continue;
+        outputDevices.push({ id, name, active: entry.active === true });
+      }
+    }
+
     const privacyRaw = raw.privacy && typeof raw.privacy === "object" ? raw.privacy : {};
 
     return {
@@ -208,6 +237,8 @@
         microphone: privacyRaw.microphone === true,
         camera: privacyRaw.camera === true,
       },
+      appVolumes,
+      outputDevices,
     };
   }
 
@@ -516,8 +547,39 @@
       slider.addEventListener("blur", flush);
     }
 
-    wireSlider("#bar-cc-volume", "#bar-cc-volume-value", "volume", () => true);
+    wireSlider("#bar-vol-master", "#bar-vol-master-value", "volume", () => true);
     wireSlider("#bar-cc-brightness", "#bar-cc-brightness-value", "brightness", () => true);
+
+    // One handler for every app slider, on the container: the rows are rebuilt as
+    // sessions come and go, and per-row listeners would go with them.
+    const apps = root.querySelector("#bar-vol-apps");
+    if (apps) {
+      let pendingApp = null;
+      let appTimer = null;
+
+      function flushApp() {
+        if (appTimer !== null) {
+          clearTimeout(appTimer);
+          appTimer = null;
+        }
+        if (!pendingApp) return;
+        const { id, level } = pendingApp;
+        pendingApp = null;
+        send(root, `appvolume|${id}|${level}`);
+      }
+
+      apps.addEventListener("input", (event) => {
+        const slider = event.target.closest("input[type=range]");
+        if (!slider) return;
+        const row = slider.closest("[data-app]");
+        if (!row) return;
+        const level = Math.max(0, Math.min(100, Math.round(Number(slider.value))));
+        if (!Number.isFinite(level)) return;
+        pendingApp = { id: row.dataset.app, level };
+        if (appTimer === null) appTimer = setTimeout(flushApp, 80);
+      });
+      apps.addEventListener("change", flushApp);
+    }
 
     const doc = root.ownerDocument || document;
     doc.addEventListener("click", (event) => {
@@ -566,6 +628,91 @@
       }
       el.appendChild(item);
     }
+  }
+
+  /**
+   * The volume panel: where the sound comes out, how loud, and who is making it.
+   *
+   * Sections that have nothing in them are hidden rather than left as an empty
+   * heading - "Output" with no devices under it is a promise the machine did not
+   * make. The app rows are rebuilt only when the *set* of apps changes, so a level
+   * update (every ten seconds, and after every drag) does not yank the slider out
+   * from under the cursor.
+   */
+  function renderVolumePanel(root, status) {
+    if (!status) return false;
+
+    const deviceList = find(root, "#bar-vol-devices");
+    const outputSection = find(root, "#bar-vol-output-section");
+    renderList(
+      deviceList,
+      // The active device is the one that matters, and it is marked in words rather
+      // than by position: a list that reorders silently is a list people misread.
+      status.outputDevices.map((device) => ({
+        name: device.name,
+        kind: device.active ? "In use" : "",
+      })),
+    );
+    if (outputSection) outputSection.hidden = status.outputDevices.length === 0;
+
+    const masterLabel = find(root, "#bar-vol-master-value");
+    const masterSlider = find(root, "#bar-vol-master");
+    if (status.audio) {
+      if (masterLabel) masterLabel.textContent = `${status.audio.percent}%`;
+      if (masterSlider) {
+        masterSlider.disabled = false;
+        if ((root.ownerDocument || document).activeElement !== masterSlider) {
+          masterSlider.value = String(status.audio.percent);
+        }
+      }
+    } else if (masterLabel) {
+      masterLabel.textContent = "unavailable";
+      if (masterSlider) masterSlider.disabled = true;
+    }
+
+    const appsSection = find(root, "#bar-vol-apps-section");
+    const container = find(root, "#bar-vol-apps");
+    if (appsSection) appsSection.hidden = status.appVolumes.length === 0;
+    if (container) {
+      const key = JSON.stringify(status.appVolumes.map((app) => [app.id, app.name]));
+      if (container.dataset.barApps !== key) {
+        container.dataset.barApps = key;
+        container.replaceChildren();
+        for (const app of status.appVolumes) {
+          const row = document.createElement("div");
+          row.className = "bar-vol-app";
+          row.dataset.app = app.id;
+
+          const label = document.createElement("span");
+          label.className = "bar-vol-app-name";
+          label.textContent = app.name;
+          row.appendChild(label);
+
+          const slider = document.createElement("input");
+          slider.type = "range";
+          slider.min = "0";
+          slider.max = "100";
+          slider.step = "1";
+          slider.className = "bar-slider bar-vol-app-slider";
+          slider.value = String(app.percent);
+          slider.setAttribute("aria-label", `${app.name} volume`);
+          row.appendChild(slider);
+
+          container.appendChild(row);
+        }
+      }
+      // Levels, without touching the DOM structure.
+      for (const row of container.children) {
+        const slider = row.querySelector("input");
+        const app = status.appVolumes.find((entry) => entry.id === row.dataset.app);
+        if (!slider || !app) continue;
+        if ((root.ownerDocument || document).activeElement !== slider) {
+          slider.value = String(app.percent);
+        }
+        row.dataset.muted = app.muted ? "true" : "false";
+      }
+    }
+    return true;
   }
 
   function renderControlCenter(root, status) {
@@ -724,6 +871,7 @@
     applyPins(root, next.pins);
     applyStatus(root, next.status);
     renderControlCenter(root, next.status);
+    renderVolumePanel(root, next.status);
     applyMenu(root, next.menu);
     applyUpdate(root, next.update);
     return true;
@@ -848,6 +996,7 @@
     applyUpdate,
     startPopups,
     renderControlCenter,
+    renderVolumePanel,
   };
 
   if (typeof globalThis !== "undefined") globalThis.NexBar = api;

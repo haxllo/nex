@@ -739,6 +739,8 @@ pub(crate) enum BarAction {
     Mute(bool),
     /// Switch a radio on or off: `radio|wifi|1`.
     Radio { kind: String, on: bool },
+    /// Set one application's level: `appvolume|<session id>|<0-100>`.
+    AppVolume { id: String, percent: u8 },
     /// Set the primary display's brightness, 0-100.
     Brightness(u8),
     /// Turn Windows' notification suppression on or off.
@@ -878,6 +880,24 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
             (true, Some(on), None) => BarAction::Radio {
                 kind: kind.to_string(),
                 on,
+            },
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(rest) = name.strip_prefix("appvolume|") {
+        // The session identifier is a long opaque string, so it is split at the last
+        // separator rather than assumed to have no separators of its own.
+        let Some((id, level)) = rest.rsplit_once('|') else {
+            return BarAction::Unknown(name.to_string());
+        };
+        let id = id.trim();
+        if id.is_empty() || id.len() > MAX_LAUNCH_PATH {
+            return BarAction::Unknown(name.to_string());
+        }
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::AppVolume {
+                id: id.to_string(),
+                percent,
             },
             _ => BarAction::Unknown(name.to_string()),
         };

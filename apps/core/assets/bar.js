@@ -1169,6 +1169,60 @@
   }
 
   /**
+   * Keyboard entry and movement for the strip.
+   *
+   * The bar never activates from the mouse, so the host registers a hotkey
+   * (Ctrl+Alt+B) and focuses the WebView. This side owns what happens once the
+   * keys arrive: focus lands on the Nex menu, Left/Right walk the strip's
+   * controls, and Escape leaves keyboard mode when no popup is open. Tab still
+   * works natively inside a popup, which is why there is no custom tab order.
+   */
+  function startKeyboard(root) {
+    function stripControls() {
+      const bar = root.querySelector("#bar");
+      if (!bar) return [];
+      const popup = root.querySelector(".bar-menu:not([hidden])");
+      return [...bar.querySelectorAll("button:not([disabled]), input:not([disabled])")].filter(
+        (el) => (!popup || !popup.contains(el)) && el.getClientRects().length > 0,
+      );
+    }
+
+    function focusFirst() {
+      root.dataset.barKeyboard = "true";
+      const first = root.querySelector("#bar-menu");
+      if (first) first.focus();
+    }
+
+    if (typeof window !== "undefined") {
+      window.__NEX_BAR_FOCUS_FIRST__ = focusFirst;
+    }
+
+    root.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        // An open popup owns Escape: it closes and returns focus to its toggle.
+        if (root.querySelector(".bar-menu:not([hidden])")) return;
+        if (root.dataset.barKeyboard !== "true") return;
+        event.preventDefault();
+        root.dataset.barKeyboard = "false";
+        send(root, "keyboard-exit");
+        return;
+      }
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      const controls = stripControls();
+      if (!controls.length) return;
+      const current = controls.indexOf((root.ownerDocument || document).activeElement);
+      if (current < 0) return;
+      event.preventDefault();
+      let next = current;
+      if (event.key === "ArrowLeft") next = (current - 1 + controls.length) % controls.length;
+      if (event.key === "ArrowRight") next = (current + 1) % controls.length;
+      if (event.key === "Home") next = 0;
+      if (event.key === "End") next = controls.length - 1;
+      controls[next].focus();
+    });
+  }
+
+  /**
    * Send one action to the host.
    *
    * The page never decides what an action means - the host maps it to a runtime
@@ -1224,6 +1278,7 @@
     parkAction,
     parkPopup,
     startActions,
+    startKeyboard,
     find,
     statusValue,
     applyStatus,
@@ -1250,6 +1305,7 @@
     startClock(document);
     startActions(document);
     startPopups(document);
+    startKeyboard(document.documentElement);
     // Diagnostic: one unknown action at init, so the host's handler either logs it
     // (the bridge works) or stays silent (it does not) without needing a click.
     // Diagnostic: the window title is the one channel the host reads without IPC,

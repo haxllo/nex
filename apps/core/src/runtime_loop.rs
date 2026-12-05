@@ -304,7 +304,10 @@ pub(crate) fn run_windows_runtime(
         event_tx: event_tx.clone(),
         config_path: runtime_config.config_path.to_string_lossy().to_string(),
         game_mode_enabled: runtime_config.game_mode_enabled,
-        // On screen only when there is no strip to carry the same menu.
+        // No strip at launch means a tray from the start; with a strip enabled
+        // this stays off until the tick proves the bar is really on screen. The
+        // tick re-evaluates it, so an enabled bar that failed to reserve its edge
+        // does not retire the tray too.
         visible: !runtime_config.bar_enabled,
     };
 
@@ -540,7 +543,13 @@ fn seeded_quick_launch_items(
     );
     let (taskbar, taskbar_join) =
         match crate::overlay::taskbar::spawn(crate::overlay::taskbar::TaskbarGateConfig {
-            enabled: runtime_config.taskbar_gate_enabled,
+            // The setting alone is not enough: hiding the taskbar while the bar
+            // is absent leaves no menu surface. The tick re-evaluates this as
+            // the bar comes and goes.
+            enabled: crate::overlay::taskbar::gate_should_run(
+                runtime_config.taskbar_gate_enabled,
+                crate::overlay::bar::is_shown(),
+            ),
         }) {
             Ok((sender, join)) => (Some(sender), Some(join)),
             Err(error) => {
@@ -565,7 +574,8 @@ fn seeded_quick_launch_items(
         current_results: Vec::new(),
         current_rows: Vec::new(),
         bar_update: None,
-        last_bar_enabled: None,
+        last_tray_visible: None,
+        last_taskbar_gate: None,
         tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
@@ -822,9 +832,12 @@ struct RuntimeWorker {
     config_watcher: RuntimeConfigWatcher,
     current_results: Vec<crate::model::SearchItem>,
     current_rows: Vec<crate::overlay::OverlayRow>,
-    /// The `bar_enabled` the tray was last told about, so a config reload is noticed
-    /// once instead of on every tick.
-    last_bar_enabled: Option<bool>,
+    /// The tray visibility last sent, so a config reload or the bar appearing is
+    /// noticed once instead of on every tick.
+    last_tray_visible: Option<bool>,
+    /// The taskbar-gate state last sent. Same reason: the gate follows the bar's
+    /// real presence, not only the setting.
+    last_taskbar_gate: Option<bool>,
     /// Whether the tray should be on screen: the fallback for when the strip is off.
     ///
     /// A channel rather than a flag, because the tray icon lives on the updater thread
@@ -2712,13 +2725,6 @@ impl RuntimeWorker {
                                     self.runtime_config.panel_background,
                                 );
                                 self.push_bar_config();
-                                if let Some(taskbar) = &self.taskbar {
-                                    let _ = taskbar.send(
-                                        crate::overlay::taskbar::TaskbarGateConfig {
-                                            enabled: self.runtime_config.taskbar_gate_enabled,
-                                        },
-                                    );
-                                }
                                 // Switching between compact and expanded
                                 // changes the idle panel, so repaint it now
                                 // instead of waiting for the next show.
@@ -2855,12 +2861,31 @@ impl RuntimeWorker {
             OverlayEvent::Tick => {
                 // The strip and the tray are one menu with two presenters, and the
                 // config can change under us from a file edit as easily as from a
-                // settings save. Comparing here rather than pushing at each write site
-                // means an external `bar_enabled` edit cannot leave the user with
-                // neither surface: whichever way it moves, the fallback follows.
-                if self.last_bar_enabled != Some(self.runtime_config.bar_enabled) {
-                    self.last_bar_enabled = Some(self.runtime_config.bar_enabled);
-                    let _ = self.tray_visible.send(!self.runtime_config.bar_enabled);
+                // settings save. The strip counts only while it is really shown:
+                // a bar that failed to reserve its edge, or hung, must not retire
+                // the tray and must not let the taskbar gate hide Explorer. Both
+                // decisions are compared here rather than pushed at each write
+                // site, so neither can be left behind by an external edit.
+                let bar_shown = crate::overlay::bar::is_shown();
+                let tray_visible = crate::overlay::tray::tray_should_show(
+                    self.runtime_config.bar_enabled,
+                    bar_shown,
+                );
+                if self.last_tray_visible != Some(tray_visible) {
+                    self.last_tray_visible = Some(tray_visible);
+                    let _ = self.tray_visible.send(tray_visible);
+                }
+                if let Some(taskbar) = &self.taskbar {
+                    let gate = crate::overlay::taskbar::gate_should_run(
+                        self.runtime_config.taskbar_gate_enabled,
+                        bar_shown,
+                    );
+                    if self.last_taskbar_gate != Some(gate) {
+                        self.last_taskbar_gate = Some(gate);
+                        let _ = taskbar.send(
+                            crate::overlay::taskbar::TaskbarGateConfig { enabled: gate },
+                        );
+                    }
                 }
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen

@@ -36,6 +36,9 @@
   --dur-slow: 200ms;
   --ring: 0 0 0 2px var(--focus);
   --shadow-pop: 0 0 0 1px var(--border-strong), 0 16px 36px -12px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.24);
+  /* The same lift without the 1 px ring, for surfaces that draw their own
+     border. Using both is what made a popup corner read as two edges. */
+  --shadow-pop-soft: 0 16px 36px -12px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.24);
 
   /* Graphite (dark): one neutral ramp, no hue. Depth comes from lightness
      steps, emphasis from contrast; colour is reserved for meaning. */
@@ -152,6 +155,7 @@ html[data-theme="light"] {
   --restart: #1f8a4c;
   --shutdown: #d23b3b;
   --shadow-pop: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 16px 36px -12px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.05);
+  --shadow-pop-soft: 0 16px 36px -12px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.05);
 }
 
 html[data-native-material="acrylic"] {

@@ -1,4 +1,5 @@
 pub mod action_executor;
+pub mod audio_mixer;
 pub mod action_registry;
 mod app_target;
 pub(crate) mod application_watcher;
@@ -68,6 +69,7 @@ pub mod settings;
 pub mod settings_catalog;
 pub(crate) mod settings_snapshot;
 pub mod startup;
+pub mod status;
 pub(crate) mod tantivy_search;
 pub mod uninstall_registry;
 pub mod update_install;

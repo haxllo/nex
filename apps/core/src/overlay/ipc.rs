@@ -721,6 +721,260 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
     Ok(msg)
 }
 
+/// Something the bar's page asks the runtime to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BarAction {
+    /// Open the Nex settings window.
+    Settings,
+    /// Open Windows' own sound settings, where the output device is chosen.
+    ///
+    /// Switching the endpoint has no supported API - the only route is the
+    /// undocumented `IPolicyConfig` - so the bar hands that one job to the page
+    /// that owns it rather than calling an interface that can change shape
+    /// between releases.
+    SystemSound,
+    /// Open Windows' network settings, for an adapter the bar cannot enable.
+    SystemNetwork,
+    /// Summon the panel - the same event a hotkey press sends.
+    Search,
+    /// Run the app or open the bookmark at this path.
+    ///
+    /// The path is the pin's identity - the same string `quick_launch.pinned`
+    /// stores - so the strip cannot launch something the panel would not.
+    Launch(String),
+    /// Set the default output device's level, 0-100.
+    Volume(u8),
+    /// Set output mute.
+    Mute(bool),
+    /// Set the capture device's level, 0-100.
+    MicVolume(u8),
+    /// Set capture mute.
+    MicMute(bool),
+    /// Make one audio endpoint the system default, by MMDevice id.
+    SetDevice(String),
+    /// Switch a radio on or off: `radio|wifi|1`.
+    Radio { kind: String, on: bool },
+    /// Set one application's level: `appvolume|<session id>|<0-100>`.
+    AppVolume { id: String, percent: u8 },
+    /// Set the primary display's brightness, 0-100.
+    Brightness(u8),
+    /// Turn Windows' notification suppression on or off.
+    Dnd(bool),
+    /// Choose a row of the system menu by its id.
+    ///
+    /// The strip sends the id, not the label: a label is a word in one language and
+    /// can be reworded, and the host must still know which row was chosen.
+    Menu(String),
+    /// A type the page sent that this build does not know. Reported, never acted on.
+    Unknown(String),
+}
+
+/// Parse one bar-page IPC body as an action, or `None` when it is not one.
+///
+/// The bar's channel carries two kinds of traffic: the page reporting what it
+/// applied, and the user asking for something. Only the second has a `t` of
+/// `barAction`, so anything else returns `None` and the caller logs it as a
+/// report - the page cannot summon a window by sending a stray message, and a
+/// build that predates an action refuses it instead of guessing.
+pub(crate) fn parse_bar_action(body: &str) -> Option<BarAction> {
+    const MAX_BAR_IPC_BYTES: usize = 512;
+    if body.is_empty() || body.len() > MAX_BAR_IPC_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value.get("t").and_then(|t| t.as_str()) != Some("barAction") {
+        return None;
+    }
+    let action = value.get("action").and_then(|a| a.as_str())?;
+    Some(match action {
+        "settings" => BarAction::Settings,
+        "search" => BarAction::Search,
+        other => BarAction::Unknown(other.to_string()),
+    })
+}
+
+/// A rectangle in device-independent pixels, as the page measured it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RectDips {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Something the page asked for that is not a named action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BarCommand {
+    /// The popup is open and covers this rectangle. The host is being told where to
+    /// make the window clickable, because the window is taller than the strip and
+    /// the region is what decides where a click lands.
+    Popup(RectDips),
+    /// The popup closed: back to the strip alone.
+    PopupClosed,
+    Action(BarAction),
+}
+
+/// Parse one command from the page.
+///
+/// The popup's rectangle is measured in the page, because only the page knows how
+/// tall its rows came out - a host that guessed would either clip the last row or
+/// leave a strip of dead screen below the menu. The numbers are bounded and signed
+/// (a monitor to the left of the primary has negative coordinates), and anything
+/// out of range is refused rather than clamped into a plausible rectangle.
+pub(crate) fn parse_bar_command(name: &str) -> Option<BarCommand> {
+    const MAX_EDGE: i32 = 16_384;
+    if let Some(rest) = name.strip_prefix("menuopen|") {
+        let mut parts = rest.split(',');
+        let mut next = || parts.next().and_then(|part| part.trim().parse::<i32>().ok());
+        let (x, y, width, height) = (next()?, next()?, next()?, next()?);
+        if width <= 0 || height <= 0 || width > MAX_EDGE || height > MAX_EDGE {
+            return None;
+        }
+        if x.abs() > MAX_EDGE || y.abs() > MAX_EDGE {
+            return None;
+        }
+        return Some(BarCommand::Popup(RectDips {
+            x,
+            y,
+            width,
+            height,
+        }));
+    }
+    if name == "menuclosed" {
+        return Some(BarCommand::PopupClosed);
+    }
+    Some(BarCommand::Action(parse_bar_action_path(name)))
+}
+
+/// Parse a bar action out of the name the page left behind.
+///
+/// The page cannot read this module and this module cannot read the page, so the
+/// name is the whole contract: bounded, and anything unrecognised comes back as
+/// `BarAction::Unknown` rather than being guessed at or silently dropped. The page
+/// leaves one name in `window.__NEX_BAR_CMD__` and the host clears it as it takes
+/// it, so a click cannot fire twice.
+pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
+    const MAX_NAME: usize = 64;
+    /// A pinned target is a path, so it is bounded by what a path can be rather
+    /// than by what an action name can be. Long enough for the deepest real path,
+    /// short enough that a page cannot post its way into an allocation.
+    const MAX_LAUNCH_PATH: usize = 1024;
+    let name = name.trim();
+    if name.len() > MAX_LAUNCH_PATH && !name.starts_with("launch|") {
+        return BarAction::Unknown(name[..MAX_NAME].to_string());
+    }
+    if let Some(level) = name.strip_prefix("volume|") {
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::Volume(percent),
+            // A level the machine cannot hold is refused, not clamped: clamping
+            // would answer "150" with 100 and look like it worked.
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(muted) = name.strip_prefix("mute|") {
+        return match muted.trim() {
+            "1" => BarAction::Mute(true),
+            "0" => BarAction::Mute(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(level) = name.strip_prefix("micvolume|") {
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::MicVolume(percent),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(muted) = name.strip_prefix("micmute|") {
+        return match muted.trim() {
+            "1" => BarAction::MicMute(true),
+            "0" => BarAction::MicMute(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(rest) = name.strip_prefix("radio|") {
+        // `kind|on`: the kind is one of two words, and the state is one bit. Anything
+        // else is refused rather than coerced, because a radio switched by a typo is a
+        // network that disappears.
+        let mut parts = rest.split('|');
+        let kind = parts.next().unwrap_or("").trim();
+        let on = parts.next().unwrap_or("").trim();
+        let known = matches!(kind, "wifi" | "bluetooth");
+        let state = match on {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        return match (known, state, parts.next()) {
+            (true, Some(on), None) => BarAction::Radio {
+                kind: kind.to_string(),
+                on,
+            },
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(rest) = name.strip_prefix("appvolume|") {
+        // The session identifier is a long opaque string, so it is split at the last
+        // separator rather than assumed to have no separators of its own.
+        let Some((id, level)) = rest.rsplit_once('|') else {
+            return BarAction::Unknown(name.to_string());
+        };
+        let id = id.trim();
+        if id.is_empty() || id.len() > MAX_LAUNCH_PATH {
+            return BarAction::Unknown(name.to_string());
+        }
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::AppVolume {
+                id: id.to_string(),
+                percent,
+            },
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(id) = name.strip_prefix("setdevice|") {
+        let id = id.trim();
+        // An MMDevice id is a GUID-shaped string; the bound is the launch-path
+        // one because it is the same class of opaque identifier.
+        if id.is_empty() || id.len() > MAX_LAUNCH_PATH {
+            return BarAction::Unknown(name.to_string());
+        }
+        return BarAction::SetDevice(id.to_string());
+    }
+    if let Some(level) = name.strip_prefix("brightness|") {
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::Brightness(percent),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(value) = name.strip_prefix("dnd|") {
+        return match value.trim() {
+            "1" => BarAction::Dnd(true),
+            "0" => BarAction::Dnd(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(id) = name.strip_prefix("menu|") {
+        let id = id.trim();
+        if id.is_empty() || id.len() > MAX_NAME || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return BarAction::Unknown(name.to_string());
+        }
+        return BarAction::Menu(id.to_string());
+    }
+    if let Some(path) = name.strip_prefix("launch|") {
+        let path = path.trim();
+        if path.is_empty() || path.len() > MAX_LAUNCH_PATH {
+            return BarAction::Unknown(name.to_string());
+        }
+        return BarAction::Launch(path.to_string());
+    }
+    match name {
+        "settings" => BarAction::Settings,
+        "search" => BarAction::Search,
+        "system-sound" => BarAction::SystemSound,
+        "system-network" => BarAction::SystemNetwork,
+        other => BarAction::Unknown(other.to_string()),
+    }
+}
+
 /// Strictly parse one settings-window IPC body.
 pub(crate) fn parse_settings(body: &str) -> Result<SettingsMessage, IpcReject> {
     if body.len() > MAX_IPC_BYTES {
@@ -783,6 +1037,26 @@ mod tests {
             panic!("expected chatConfigure");
         };
         assert!(!payload.clear_api_key);
+    }
+
+    #[test]
+    fn bar_action_paths_are_bounded_and_named() {
+        assert_eq!(parse_bar_action_path("system-sound"), BarAction::SystemSound);
+        assert_eq!(parse_bar_action_path("system-network"), BarAction::SystemNetwork);
+        assert_eq!(parse_bar_action_path("settings"), BarAction::Settings);
+        assert_eq!(parse_bar_action_path("search"), BarAction::Search);
+        assert_eq!(parse_bar_action_path("volume|42"), BarAction::Volume(42));
+        assert_eq!(parse_bar_action_path("mute|1"), BarAction::Mute(true));
+        assert_eq!(parse_bar_action_path("dnd|0"), BarAction::Dnd(false));
+        assert_eq!(parse_bar_action_path("brightness|70"), BarAction::Brightness(70));
+        assert_eq!(
+            parse_bar_action_path("menu|updates"),
+            BarAction::Menu("updates".into())
+        );
+        // Out of range is refused, not clamped, and a malformed radio is not
+        // coerced into one.
+        assert!(matches!(parse_bar_action_path("volume|150"), BarAction::Unknown(_)));
+        assert!(matches!(parse_bar_action_path("radio|wifi|x"), BarAction::Unknown(_)));
     }
 
     #[test]

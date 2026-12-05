@@ -2629,6 +2629,11 @@ pub(crate) fn serve_asset(
     Response::builder()
         .header(CONTENT_TYPE, content_type)
         .header("Access-Control-Allow-Origin", "*")
+        // No store, always. These assets are compiled into the binary, so a cached
+        // copy can only ever be older than the running build - and it silently
+        // hides every change to the page behind a page that looks current. This is
+        // how a bar.js edit appeared to do nothing at all.
+        .header("Cache-Control", "no-store, must-revalidate")
         .body(body)
         .unwrap_or_else(|_| empty_response())
 }

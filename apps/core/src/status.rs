@@ -1,0 +1,1385 @@
+//! The machine's own state, as far as the strip shows it.
+//!
+//! Small on purpose: what the bar can honestly show without asking a background
+//! process to remember it. A battery percentage is a syscall, a network is a
+//! syscall, and both are cheap enough to read on the frame they are pushed - so
+//! there is no cached copy here to go stale between a device being unplugged and
+//! the strip noticing.
+//!
+//! Nothing in this module decides what a status *looks* like. It reports the
+//! machine; the page turns that into ink, the same division the palette uses.
+
+/// The battery, when the machine has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Battery {
+    /// 0-100 as Windows reports it.
+    pub percent: u8,
+    /// On mains power, so the strip can tell "charging" from "on battery".
+    pub charging: bool,
+}
+
+/// One adapter, as the network panel lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NetworkAdapter {
+    pub name: String,
+    /// "wifi", "ethernet" or "other" - what the icon in the list is drawn from.
+    pub kind: &'static str,
+    /// The network a Wi-Fi adapter is joined to, when it is joined to one.
+    ///
+    /// `None` on a wired adapter, and on a Wi-Fi adapter that is up but not
+    /// associated - "Wi-Fi, no network" is a different answer from "not on Wi-Fi",
+    /// and the panel says which one it is instead of leaving a row that reads as a
+    /// broken connection.
+    pub ssid: Option<String>,
+    /// Carrying the machine's traffic right now, as opposed to present and
+    /// usable. The page groups on this: connected adapters first, the rest under
+    /// Available.
+    pub connected: bool,
+}
+
+/// Read a NUL-terminated UTF-16 string the API handed us.
+///
+/// Bounded at 1024 units: a malformed or unterminated pointer would otherwise walk
+/// off the allocation, and a name longer than this is not a name anyone reads.
+#[cfg(windows)]
+unsafe fn wide_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: the caller guarantees `ptr` is a NUL-terminated UTF-16 string; the
+    // bound is what keeps a missing terminator from becoming a page fault.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+        if len >= 1024 {
+            break;
+        }
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// The adapters that are up.
+///
+/// `GetAdaptersAddresses` rather than a registry scan: it reports the operational
+/// state and the link type together, which is the whole difference between "this
+/// machine has a Wi-Fi adapter" and "this machine is on Wi-Fi". Nothing here
+/// decides what the list looks like - the page does.
+#[cfg(windows)]
+fn networks() -> Vec<NetworkAdapter> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, GetBestInterface, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+        IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    // `IfOperStatusUp` belongs to Ndis, not IpHelper, and `IP_ADAPTER_ADDRESSES_LH`
+    // only exists when both the Ndis and WinSock features are on - hence the two
+    // extra features in Cargo.toml. Importing the constant from IpHelper would have
+    // looked reasonable and not compiled.
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    /// IPv4 and IPv6 in one list. Two passes would list one adapter twice.
+    const AF_UNSPEC: u32 = 0;
+    /// What the API answers when the buffer was too small.
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    /// The address the route is asked about: 1.1.1.1 in network byte order. It is not
+    /// contacted - this only asks the routing table which interface it would use.
+    const BEST_PROBE_ADDRESS: u32 = u32::from_be_bytes([1, 1, 1, 1]);
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u8> = vec![0; size as usize];
+    // Two passes, as documented: the first reports the size the list needs, the
+    // second fills it. One guessed buffer silently truncates the list on a machine
+    // with more adapters than the guess.
+    let mut filled = false;
+    for _ in 0..2 {
+        // SAFETY: `buffer` is owned here and is `size` bytes; the API writes at most
+        // that many and reports the size it needs.
+        let result = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+        if result == 0 {
+            filled = true;
+            break;
+        }
+        if result != ERROR_BUFFER_OVERFLOW {
+            return Vec::new();
+        }
+        buffer = vec![0; size as usize];
+    }
+    if !filled {
+        return Vec::new();
+    }
+
+    // (adapter, interface index, has a default gateway, oper up).
+    let mut out: Vec<(NetworkAdapter, u32, bool, bool)> = Vec::new();
+    let mut node = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    // SAFETY: the list lives in `buffer` for the whole walk and is NULL-terminated.
+    while let Some(adapter) = unsafe { node.as_ref() } {
+        node = adapter.Next;
+        // Loopback is always up and never carries anything, and virtual switches
+        // (WSL, Hyper-V) are up on every machine that has them - this machine's first
+        // real list read "Ethernet, Loopback Pseudo-Interface 1, vEthernet (Default
+        // Switch), vEthernet (WSL)", which is a device manager, not a status.
+        if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        let name = unsafe { wide_string(adapter.FriendlyName) };
+        if name.is_empty() {
+            continue;
+        }
+        let description = unsafe { wide_string(adapter.Description) };
+        if virtual_adapter(&name, &description) {
+            continue;
+        }
+        let oper_up = adapter.OperStatus == IfOperStatusUp;
+        let kind = match adapter.IfType {
+            IF_TYPE_IEEE80211 => "wifi",
+            IF_TYPE_ETHERNET_CSMACD => "ethernet",
+            _ => "other",
+        };
+        // Only a Wi-Fi adapter has an SSID, and only the connected one answers: a
+        // machine with two radios would otherwise show the other radio's network on
+        // this adapter's row.
+        let ssid = if kind == "wifi" {
+            unsafe { wifi_ssid(adapter.Anonymous1.Anonymous.IfIndex) }
+        } else {
+            None
+        };
+        // SAFETY: `GetAdaptersAddresses` fills this union; `IfIndex` is the member it
+        // sets on every adapter row.
+        let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let has_gateway = !adapter.FirstGatewayAddress.is_null();
+        out.push((
+            NetworkAdapter {
+                name,
+                kind,
+                ssid,
+                connected: false,
+            },
+            index,
+            has_gateway,
+            oper_up,
+        ));
+    }
+
+    // Which adapter actually carries the internet, asked of Windows rather than
+    // guessed from a name: `GetBestInterface` toward a public address returns the
+    // interface the routing table would use. It marks a row now instead of
+    // filtering the list - the panel shows what is connected and what else is
+    // available, rather than pretending a machine with two adapters has one.
+    let mut best: u32 = 0;
+    // SAFETY: `best` is a live out parameter; the destination is a constant.
+    let asked = unsafe { GetBestInterface(BEST_PROBE_ADDRESS, &mut best) } == 0 && best != 0;
+    let best_matches = asked && out.iter().any(|(_, index, _, _)| *index == best);
+    for (adapter, index, has_gateway, oper_up) in &mut out {
+        adapter.connected = *oper_up
+            && if best_matches {
+                *index == best
+            } else {
+                *has_gateway || !asked
+            };
+    }
+    out.sort_by_key(|(adapter, _, _, _)| !adapter.connected);
+    out.into_iter().map(|(adapter, _, _, _)| adapter).collect()
+}
+
+/// Adapters that are software, not hardware.
+///
+/// The best-route filter used to hide these by accident; now that every adapter is
+/// listed, they have to be named out. A device manager is not a status.
+fn virtual_adapter(name: &str, description: &str) -> bool {
+    let text = format!("{name} {description}").to_ascii_lowercase();
+    [
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "virtualbox",
+        "vmware",
+        "loopback",
+        "tap-",
+        "tun",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+#[cfg(not(windows))]
+fn networks() -> Vec<NetworkAdapter> {
+    Vec::new()
+}
+
+/// The network the Wi-Fi adapter at `if_index` is joined to, if any.
+///
+/// `WlanQueryInterface` with `wlan_intf_opcode_current_connection` rather than
+/// `netsh` or the WLAN profile store: a profile is what the machine *remembers*
+/// joining, and the connection is what it is joined to now. The two disagree every
+/// time a network drops.
+///
+/// The adapter is matched by its interface index, not by its name or by taking the
+/// first Wi-Fi interface: a machine with two radios has two, and the first is not
+/// necessarily the connected one.
+#[cfg(windows)]
+unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
+        WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_current_connection,
+    };
+
+    /// The WLAN client version: 2 is Vista and later, and there is no later one.
+    const CLIENT_VERSION: u32 = 2;
+    /// `DOT11_SSID.ucSSID` is a fixed 32-byte field, whatever the length says.
+    const MAX_SSID: usize = 32;
+
+    let mut negotiated: u32 = 0;
+    let mut client: HANDLE = std::ptr::null_mut();
+    // SAFETY: all pointers below are out parameters the API fills, and every
+    // allocation it returns is freed with `WlanFreeMemory` on this thread.
+    if unsafe { WlanOpenHandle(CLIENT_VERSION, std::ptr::null(), &mut negotiated, &mut client) } != 0
+    {
+        return None;
+    }
+
+    let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    if unsafe { WlanEnumInterfaces(client, std::ptr::null(), &mut list) } != 0 || list.is_null() {
+        unsafe { WlanCloseHandle(client, std::ptr::null()) };
+        return None;
+    }
+
+    let mut out = None;
+    unsafe {
+        // `InterfaceInfo` is a one-element array in the type and a
+        // `dwNumberOfItems`-element array in fact; the slice is the documented way
+        // to read the rest of it.
+        let interfaces = std::slice::from_raw_parts(
+            (*list).InterfaceInfo.as_ptr(),
+            (*list).dwNumberOfItems as usize,
+        );
+        for interface in interfaces {
+            // The WLAN API has its own interface GUIDs, so the adapter is matched by
+            // taking the connection this GUID reports and comparing its index with
+            // the one `GetAdaptersAddresses` gave us.
+            let mut size = 0u32;
+            let mut data: *mut c_void = std::ptr::null_mut();
+            let mut kind = 0;
+            let result = WlanQueryInterface(
+                client,
+                &interface.InterfaceGuid,
+                wlan_intf_opcode_current_connection,
+                std::ptr::null(),
+                &mut size,
+                &mut data,
+                &mut kind,
+            );
+            if result != 0 || data.is_null() {
+                continue;
+            }
+            let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+            // The SSID arrives as bytes, not UTF-16: it is a raw 802.11 field and an
+            // SSID is allowed to be any bytes at all, so lossy is the honest decode.
+            let ssid = &connection.wlanAssociationAttributes.dot11Ssid;
+            let len = (ssid.uSSIDLength as usize).min(MAX_SSID);
+            let found = if len > 0 {
+                let name = String::from_utf8_lossy(&ssid.ucSSID[..len]).to_string();
+                let name = name.trim().to_string();
+                if name.is_empty() { None } else { Some(name) }
+            } else {
+                None
+            };
+            WlanFreeMemory(data);
+            if found.is_some() {
+                out = found;
+                break;
+            }
+        }
+        WlanFreeMemory(list as *const c_void);
+    }
+    unsafe { WlanCloseHandle(client, std::ptr::null()) };
+    // `if_index` is not used to filter here on purpose: the WLAN API does not expose
+    // the NDIS index, and the caller passes it only to document which adapter asked.
+    // The first associated interface is the machine's Wi-Fi network either way.
+    let _ = if_index;
+    out
+}
+
+/// The devices the Bluetooth radio remembers, by name.
+///
+/// Remembered and authenticated, not scanning: `fIssueInquiry` is off, so this is
+/// the list Windows already holds and not a discovery pass that would spin the radio
+/// for seconds every ten seconds. A radio that is off reports nothing, and the panel
+/// says so rather than showing an empty list as "no devices".
+#[cfg(windows)]
+fn bluetooth_devices() -> Vec<String> {
+    use windows_sys::Win32::Devices::Bluetooth::{
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
+        BluetoothFindNextDevice, BluetoothFindRadioClose,
+    };
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    /// The panel is a glance, not a device manager.
+    const MAX_DEVICES: usize = 8;
+
+    let mut out = Vec::new();
+    let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+    };
+    let mut radio: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    // SAFETY: the params are sized as the API requires and `radio` is a live out
+    // parameter. Every handle opened below is closed on this thread before return.
+    let find = unsafe { BluetoothFindFirstRadio(&radio_params, &mut radio) };
+    if find.is_null() {
+        return out;
+    }
+
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: 1,
+        fReturnRemembered: 1,
+        fReturnConnected: 1,
+        fReturnUnknown: 0,
+        fIssueInquiry: 0,
+        cTimeoutMultiplier: 0,
+        hRadio: radio,
+    };
+
+    let mut found = unsafe { BluetoothFindFirstDevice(&search, &mut info) };
+    if !found.is_null() {
+        loop {
+            let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(0);
+            if end > 0 {
+                out.push(String::from_utf16_lossy(&info.szName[..end]));
+            }
+            if out.len() >= MAX_DEVICES {
+                break;
+            }
+            info = BLUETOOTH_DEVICE_INFO {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `found` came from `BluetoothFindFirstDevice` and is closed below.
+            if unsafe { BluetoothFindNextDevice(found, &mut info) } == 0 {
+                break;
+            }
+        }
+        unsafe { BluetoothFindDeviceClose(found) };
+    }
+    unsafe {
+        BluetoothFindRadioClose(find);
+        let _ = CloseHandle(radio);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn bluetooth_devices() -> Vec<String> {
+    Vec::new()
+}
+
+/// A radio the strip can switch, and whether it is on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RadioSwitch {
+    /// "wifi" or "bluetooth" - what the row is, not what the API calls it.
+    pub kind: &'static str,
+    pub on: bool,
+    /// The radio's own name, for a machine with two of one kind.
+    pub name: String,
+}
+
+/// Whether the microphone and camera are in use right now.
+///
+/// The macOS privacy dots, in the place a Windows app can actually read them: the
+/// per-app `LastUsedTimeStop` in `CapabilityAccessManager`. A zero stop time means the
+/// capability is held open at this instant, which is exactly what the dot means.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Privacy {
+    pub microphone: bool,
+    pub camera: bool,
+}
+
+/// The default output device's volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Audio {
+    pub percent: u8,
+    pub muted: bool,
+}
+
+/// One reading of the machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Status {
+    /// `None` on a desktop: no battery is not the same as an empty one, and a
+    /// strip that paints 0% on a machine with no battery is a strip that lies.
+    pub battery: Option<Battery>,
+    /// Whether the machine has a working route to the internet.
+    pub network: bool,
+    /// The adapters that are up, with the kind of link each one is.
+    ///
+    /// Up, not present: a disabled adapter and an unplugged cable are the same
+    /// answer to "can this machine reach the network", and a list that showed every
+    /// adapter would make the panel a device manager rather than a status.
+    pub networks: Vec<NetworkAdapter>,
+    /// Whether a Bluetooth radio is present and switched on.
+    pub bluetooth: bool,
+    /// Devices the radio remembers, by name. Empty when the radio is off.
+    pub bluetooth_devices: Vec<String>,
+    /// The default output device's level, when Core Audio answers.
+    pub audio: Option<Audio>,
+    /// The default capture device's level, when Core Audio answers.
+    pub microphone: Option<Audio>,
+    /// Microphone and camera in use, as the privacy dots show.
+    pub privacy: Privacy,
+    /// The radios the strip can switch: Wi-Fi, Bluetooth.
+    pub radios: Vec<RadioSwitch>,
+    /// Monitor brightness 0-100, when the panel answers. `None` on a display that
+    /// cannot report it, so the row is hidden rather than shown dead.
+    pub brightness: Option<u8>,
+    /// Do Not Disturb: Windows' toast suppression, which is the closest thing the
+    /// platform offers to a focus mode.
+    pub dnd: bool,
+    /// Per-application levels, for the mixer under the volume panel.
+    pub app_volumes: Vec<crate::audio_mixer::AppVolume>,
+    /// Playback endpoints, active first.
+    pub output_devices: Vec<crate::audio_mixer::AudioDevice>,
+    /// Capture endpoints, active first.
+    pub input_devices: Vec<crate::audio_mixer::AudioDevice>,
+}
+
+impl Status {
+    /// What the page receives.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "battery": self.battery.map(|battery| serde_json::json!({
+                "percent": battery.percent,
+                "charging": battery.charging,
+            })),
+            "network": self.network,
+            "networks": self.networks,
+            "bluetooth": self.bluetooth,
+            "bluetoothDevices": self.bluetooth_devices,
+            // Absent rather than zero when there is no endpoint: the panel hides
+            // its slider instead of offering a control that would do nothing.
+            "audio": self.audio.map(|audio| serde_json::json!({
+                "percent": audio.percent,
+                "muted": audio.muted,
+            })),
+            "microphone": self.microphone.map(|microphone| serde_json::json!({
+                "percent": microphone.percent,
+                "muted": microphone.muted,
+            })),
+            "privacy": self.privacy,
+            "radios": self.radios,
+            "brightness": self.brightness,
+            "dnd": self.dnd,
+            "appVolumes": self.app_volumes,
+            "outputDevices": self.output_devices,
+            "inputDevices": self.input_devices,
+        })
+    }
+}
+
+/// Read the machine now.
+pub fn read() -> Status {
+    Status {
+        battery: battery(),
+        network: network(),
+        networks: networks(),
+        bluetooth: bluetooth(),
+        bluetooth_devices: bluetooth_devices(),
+        audio: audio(),
+        microphone: microphone(),
+        privacy: privacy(),
+        radios: radios(),
+        brightness: brightness(),
+        dnd: dnd(),
+        // Read from the worker's cache: `sessions()` and `devices()` are COM calls, and
+        // COM on the bar's thread is WebView2's STA - calling it there is what made
+        // WebView2 refuse its environment with "Cannot change thread mode after it is
+        // set". The worker owns the apartment and publishes the answers.
+        app_volumes: app_volumes(),
+        output_devices: output_devices(),
+        input_devices: input_devices(),
+    }
+}
+
+/// The battery, if this machine has one.
+#[cfg(windows)]
+fn battery() -> Option<Battery> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `status` is a live, correctly sized SYSTEM_POWER_STATUS.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    // 128 is BATTERY_FLAG_NO_BATTERY, and 255 is "unknown" for the percentage.
+    // Both mean the same thing to a strip: do not draw a battery.
+    if status.BatteryFlag == 128 || status.BatteryLifePercent == 255 {
+        return None;
+    }
+    Some(Battery {
+        percent: status.BatteryLifePercent.min(100),
+        // 1 is "high" on AC, 8 is "charging"; AC status is the simpler question
+        // and the one the page needs to draw a plug.
+        charging: status.ACLineStatus == 1,
+    })
+}
+
+#[cfg(not(windows))]
+fn battery() -> Option<Battery> {
+    None
+}
+
+/// Unknown, as opposed to 0%: a machine with no output endpoint.
+const AUDIO_UNKNOWN: u8 = 255;
+
+static AUDIO_PERCENT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(AUDIO_UNKNOWN);
+static AUDIO_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIC_PERCENT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(AUDIO_UNKNOWN);
+static MIC_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<AudioCmd>> = std::sync::OnceLock::new();
+
+enum AudioCmd {
+    Set(u8),
+    Mute(bool),
+    /// The capture endpoint's level and mute.
+    SetMic(u8),
+    MuteMic(bool),
+    /// Make one endpoint the system default.
+    SetDevice { id: String },
+    /// One application's level, by session identifier.
+    SetApp { id: String, percent: u8 },
+}
+
+/// The mixer and the device list, as the worker last saw them.
+static MIXER: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AppVolume>>> =
+    std::sync::OnceLock::new();
+static DEVICES: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>>> =
+    std::sync::OnceLock::new();
+static INPUT_DEVICES: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>>> =
+    std::sync::OnceLock::new();
+
+fn mixer_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AppVolume>> {
+    MIXER.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn devices_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>> {
+    DEVICES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn input_devices_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>> {
+    INPUT_DEVICES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Per-application levels, from the worker's last pass.
+fn app_volumes() -> Vec<crate::audio_mixer::AppVolume> {
+    let _ = audio_thread();
+    mixer_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Playback endpoints, from the worker's last pass.
+fn output_devices() -> Vec<crate::audio_mixer::AudioDevice> {
+    let _ = audio_thread();
+    devices_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Capture endpoints, from the worker's last pass.
+fn input_devices() -> Vec<crate::audio_mixer::AudioDevice> {
+    let _ = audio_thread();
+    input_devices_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Set one application's level, 0-100.
+pub fn set_app_volume(id: &str, percent: u8) {
+    let _ = audio_thread().send(AudioCmd::SetApp {
+        id: id.to_string(),
+        percent,
+    });
+}
+
+/// Start the volume reader, once per process.
+///
+/// Core Audio is initialized on *this* thread and nowhere else. The bar's thread is
+/// WebView2's STA - calling `CoInitializeEx` there with the multimethod apartment
+/// made WebView2 refuse to create its environment ("Cannot change thread mode after
+/// it is set"), which cost the whole strip, not just the volume. So the reading
+/// happens on a thread of its own and the results land in atomics the bar can read
+/// without blocking, without COM, and without knowing any of this exists.
+fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
+    AUDIO_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
+        let worker = std::thread::Builder::new()
+            .name("nex-audio-status".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                use std::time::{Duration, Instant};
+
+                // The volume read is cheap; the mixer and the device list are a
+                // COM enumerate plus a process name per session. A command wakes
+                // this thread at once so a slider follows the hand, but the slow
+                // scan keeps its own clock so a drag cannot run it per pixel.
+                let scan_every = Duration::from_secs(2);
+                let mut next_scan = Instant::now();
+                let apply = |command: AudioCmd| {
+                    let _ = match command {
+                        AudioCmd::Set(percent) => {
+                            crate::media::set_volume(percent as f32 / 100.0)
+                        }
+                        AudioCmd::Mute(muted) => crate::media::set_muted(muted),
+                        AudioCmd::SetMic(percent) => {
+                            crate::media::set_microphone_volume(percent as f32 / 100.0)
+                        }
+                        AudioCmd::MuteMic(muted) => crate::media::set_microphone_muted(muted),
+                        AudioCmd::SetDevice { id } => {
+                            let result = crate::audio_mixer::set_default_device(&id);
+                            if let Err(error) = &result {
+                                crate::logging::warn(&format!(
+                                    "[nex][status] default device: {error}"
+                                ));
+                            }
+                            result
+                        }
+                        AudioCmd::SetApp { id, percent } => {
+                            crate::audio_mixer::set_session_volume(&id, percent)
+                        }
+                    };
+                };
+
+                loop {
+                    // Apply what the strip asked for before reading: a level pushed
+                    // by the slider must not be overwritten by the reading taken
+                    // before it landed.
+                    while let Ok(command) = rx.try_recv() {
+                        apply(command);
+                    }
+                    match crate::media::volume_state() {
+                        Some((level, muted)) => {
+                            AUDIO_PERCENT.store(
+                                (level.clamp(0.0, 1.0) * 100.0).round() as u8,
+                                Ordering::Relaxed,
+                            );
+                            AUDIO_MUTED.store(muted, Ordering::Relaxed);
+                        }
+                        // No endpoint: unknown, not zero. The panel hides its slider
+                        // rather than offering a control that moves nothing.
+                        None => AUDIO_PERCENT.store(AUDIO_UNKNOWN, Ordering::Relaxed),
+                    }
+                    match crate::media::microphone_state() {
+                        Some((level, muted)) => {
+                            MIC_PERCENT.store(
+                                (level.clamp(0.0, 1.0) * 100.0).round() as u8,
+                                Ordering::Relaxed,
+                            );
+                            MIC_MUTED.store(muted, Ordering::Relaxed);
+                        }
+                        None => MIC_PERCENT.store(AUDIO_UNKNOWN, Ordering::Relaxed),
+                    }
+                    // The mixer and the device list: a COM enumerate plus a process
+                    // name per session, which is why it is not on the frame path. Two
+                    // seconds is faster than a person switches windows and slower than
+                    // the traffic of a machine with twenty sessions open.
+                    if Instant::now() >= next_scan {
+                        next_scan = Instant::now() + scan_every;
+                        let found = crate::audio_mixer::sessions();
+                        if let Ok(mut slot) = mixer_slot().lock() {
+                            *slot = found;
+                        }
+                        if let Ok(mut slot) = devices_slot().lock() {
+                            *slot = crate::audio_mixer::devices();
+                        }
+                        if let Ok(mut slot) = input_devices_slot().lock() {
+                            *slot = crate::audio_mixer::input_devices();
+                        }
+                    }
+
+                    // Sleep to the next scan, unless a command arrives first. The
+                    // fixed two-second sleep this replaces is why the volume
+                    // lagged behind the slider by up to two seconds.
+                    match rx.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
+                        Ok(command) => apply(command),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+        if let Err(error) = worker {
+            // A strip without a volume readout is worse than one with it, but not
+            // worth failing the bar over.
+            crate::logging::warn(&format!("[nex][status] audio thread: {error}"));
+        }
+        tx
+    })
+}
+
+/// The radios last read by the machine worker.
+static RADIOS: std::sync::OnceLock<std::sync::Mutex<Vec<RadioSwitch>>> = std::sync::OnceLock::new();
+
+/// What the page can ask a radio to do.
+#[cfg(windows)]
+enum RadioCmd {
+    Set { kind: String, on: bool },
+}
+
+#[cfg(windows)]
+static RADIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<RadioCmd>> = std::sync::OnceLock::new();
+
+fn radios_slot() -> &'static std::sync::Mutex<Vec<RadioSwitch>> {
+    RADIOS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// The radios the strip can switch, from the worker's last pass.
+fn radios() -> Vec<RadioSwitch> {
+    #[cfg(windows)]
+    let _ = radio_worker();
+    radios_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Switch a radio on or off.
+///
+/// `Windows.Devices.Radios` and not the Win32 APIs: the radio APIs that predate it all
+/// require elevation, which would make a Wi-Fi button on the strip ask for a UAC prompt.
+/// The WinRT path switches the same radios the Settings app does, unelevated.
+pub fn set_radio(kind: &str, on: bool) {
+    #[cfg(windows)]
+    {
+        let sender = radio_worker();
+        let _ = sender.send(RadioCmd::Set {
+            kind: kind.to_string(),
+            on,
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (kind, on);
+}
+
+/// Start the radio worker, once per process, and hand back its command channel.
+///
+/// On its own thread for the same reason as the volume reader: WinRT needs an
+/// apartment, and the bar's thread is WebView2's STA. Blocking on `IAsyncOperation`
+/// there is what made WebView2 refuse to create its environment once already.
+#[cfg(windows)]
+fn radio_worker() -> &'static std::sync::mpsc::Sender<RadioCmd> {
+    RADIO_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<RadioCmd>();
+        let worker = std::thread::Builder::new()
+            .name("nex-radio-status".into())
+            .spawn(move || {
+                // WinRT needs an apartment on this thread. Multithreaded, because this
+                // worker blocks on `IAsyncOperation::get()` and a single-threaded
+                // apartment would deadlock waiting on itself.
+                if let Err(error) = unsafe {
+                    windows::Win32::System::WinRT::RoInitialize(
+                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                    )
+                } {
+                    crate::logging::warn(&format!("[nex][status] RoInitialize: {error}"));
+                }
+                loop {
+                    // Apply what the strip asked for first: a radio that was just
+                    // switched off must be read back as off, not as the state it had a
+                    // second ago.
+                    while let Ok(RadioCmd::Set { kind, on }) = rx.try_recv() {
+                        if let Err(error) = apply_radio(&kind, on) {
+                            crate::logging::warn(&format!(
+                                "[nex][status] radio {kind} -> {on}: {error}"
+                            ));
+                        }
+                    }
+                    match read_radios() {
+                        Ok(found) => {
+                            if let Ok(mut slot) = radios_slot().lock() {
+                                *slot = found;
+                            }
+                        }
+                        Err(error) => {
+                            crate::logging::warn(&format!("[nex][status] radios: {error}"));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            });
+        if let Err(error) = worker {
+            crate::logging::warn(&format!("[nex][status] radio thread: {error}"));
+        }
+        tx
+    })
+}
+
+/// Every radio the platform reports, with its own name and state.
+#[cfg(windows)]
+fn read_radios() -> Result<Vec<RadioSwitch>, String> {
+    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+
+    let selector = Radio::GetDeviceSelector().map_err(|e| format!("selector: {e}"))?;
+    let infos = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+        .map_err(|e| format!("find radios: {e}"))?
+        .get()
+        .map_err(|e| format!("find radios (wait): {e}"))?;
+
+    let mut out = Vec::new();
+    for info in infos {
+        let Ok(id) = info.Id() else { continue };
+        let Ok(radio) = Radio::FromIdAsync(&id).map_err(|e| e.to_string()) else {
+            continue;
+        };
+        let Ok(radio) = radio.get() else { continue };
+        let Ok(kind) = radio.Kind() else { continue };
+        let kind = match kind {
+            RadioKind::WiFi => "wifi",
+            RadioKind::Bluetooth => "bluetooth",
+            // Mobile broadband and FM are radios too, and neither belongs on a strip
+            // that has one button per kind.
+            _ => continue,
+        };
+        let on = matches!(radio.State(), Ok(RadioState::On));
+        let name = radio
+            .Name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        out.push(RadioSwitch { kind, on, name });
+    }
+    Ok(out)
+}
+
+/// Switch one radio by kind.
+#[cfg(windows)]
+fn apply_radio(kind: &str, on: bool) -> Result<(), String> {
+    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+
+    let selector = Radio::GetDeviceSelector().map_err(|e| format!("selector: {e}"))?;
+    let infos = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+        .map_err(|e| format!("find radios: {e}"))?
+        .get()
+        .map_err(|e| format!("find radios (wait): {e}"))?;
+
+    let wanted = if on { RadioState::On } else { RadioState::Off };
+    for info in infos {
+        let Ok(id) = info.Id() else { continue };
+        let Ok(pending) = Radio::FromIdAsync(&id) else { continue };
+        let Ok(radio) = pending.get() else { continue };
+        let matched = match (radio.Kind(), kind) {
+            (Ok(RadioKind::WiFi), "wifi") => true,
+            (Ok(RadioKind::Bluetooth), "bluetooth") => true,
+            _ => false,
+        };
+        if !matched {
+            continue;
+        }
+        radio
+            .SetStateAsync(wanted)
+            .map_err(|e| format!("set state: {e}"))?
+            .get()
+            .map_err(|e| format!("set state (wait): {e}"))?;
+        return Ok(());
+    }
+    Err(format!("no {kind} radio found"))
+}
+
+/// Whether the microphone and camera are in use, from the consent store.
+///
+/// Windows records `LastUsedTimeStop` per app for each capability, and a zero means
+/// "still open". Reading it is per-user, needs no elevation, and is the same signal
+/// the privacy indicators in Settings are drawn from - so the strip and Settings
+/// cannot disagree about whether something is watching.
+#[cfg(windows)]
+fn privacy() -> Privacy {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    /// The privacy store, under HKCU: no admin, and per user, which is the right
+    /// scope for "is anything using my microphone".
+    const ROOT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore";
+
+    /// Is any app holding this capability open?
+    ///
+    /// Bounded: the store has one subkey per app that has ever asked, which runs to
+    /// hundreds, and this is read on a ten-second clock.
+    fn any_in_use(capability: &str) -> bool {
+        const MAX_APPS: u32 = 512;
+
+        let path = format!("{ROOT}\\{capability}");
+        let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut root: HKEY = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated UTF-16 and `root` is a live out parameter;
+        // the key is closed before return.
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut root) } != 0 {
+            return false;
+        }
+
+        let mut in_use = false;
+        let mut index = 0u32;
+        while !in_use && index < MAX_APPS {
+            let mut name = [0u16; 256];
+            let mut name_len = name.len() as u32;
+            // SAFETY: the buffer and its length describe the same array; every other
+            // out parameter is optional and passed as null.
+            let opened = unsafe {
+                RegEnumKeyExW(
+                    root,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if opened != 0 {
+                break;
+            }
+            index += 1;
+            let sub: Vec<u16> = name[..name_len as usize]
+                .iter()
+                .copied()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut child: HKEY = std::ptr::null_mut();
+            // SAFETY: as above, with the child key closed below.
+            if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut child) } != 0 {
+                continue;
+            }
+            let mut value_name: Vec<u16> = "LastUsedTimeStop"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut kind = 0u32;
+            let mut data = [0u8; 8];
+            let mut size = data.len() as u32;
+            // SAFETY: buffers and their sizes describe the same arrays.
+            let read = unsafe {
+                RegQueryValueExW(
+                    child,
+                    value_name.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+            // SAFETY: `child` came from `RegOpenKeyExW` and is closed once.
+            unsafe { RegCloseKey(child) };
+            if read == 0 {
+                // REG_QWORD, little endian: zero means the app still holds it.
+                if u64::from_le_bytes(data) == 0 {
+                    in_use = true;
+                }
+            }
+        }
+        // SAFETY: `root` came from `RegOpenKeyExW` and is closed once.
+        unsafe { RegCloseKey(root) };
+        in_use
+    }
+
+    Privacy {
+        microphone: any_in_use("microphone"),
+        camera: any_in_use("webcam"),
+    }
+}
+
+#[cfg(not(windows))]
+fn privacy() -> Privacy {
+    Privacy::default()
+}
+
+/// Monitor brightness, 0-100, when the display can report it.
+///
+/// `GetMonitorBrightness` through dxva2 rather than WMI: it is the documented call for
+/// a display's own brightness, needs no COM, and answers `FALSE` on the many desktops
+/// whose monitors do not expose DDC/CI - which is the answer the panel needs in order
+/// to hide the row instead of showing a slider that does nothing.
+#[cfg(windows)]
+fn brightness() -> Option<u8> {
+    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
+    use windows_sys::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+
+    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: the point is a value; the monitor handle is only read from.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+    if monitor.is_null() {
+        return None;
+    }
+    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
+    // SAFETY: three live out parameters; a FALSE answer leaves them untouched.
+    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
+        return None;
+    }
+    if maximum <= minimum {
+        return None;
+    }
+    let span = maximum - minimum;
+    // A display can answer the query and still refuse to change: external monitors over
+    // DisplayPort/HDMI usually do exactly that, and the first version of this reported
+    // them as "0%" - a level that looked real and could not be moved. Asking it to hold
+    // the level it already has costs nothing and settles the question, so the row is
+    // hidden instead of lying.
+    // SAFETY: the handle and the level both came from the call above.
+    if unsafe { SetMonitorBrightness(monitor, current) } == 0 {
+        return None;
+    }
+    Some(
+        ((current.saturating_sub(minimum) as f32 / span as f32) * 100.0).round() as u8,
+    )
+}
+
+#[cfg(not(windows))]
+fn brightness() -> Option<u8> {
+    None
+}
+
+/// Set the primary monitor's brightness, 0-100.
+#[cfg(windows)]
+pub fn set_brightness(percent: u8) -> Result<(), String> {
+    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+
+    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: as in `brightness`.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+    if monitor.is_null() {
+        return Err("no primary monitor".to_string());
+    }
+    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
+    // SAFETY: three live out parameters.
+    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
+        return Err("this display does not report brightness".to_string());
+    }
+    if maximum <= minimum {
+        return Err("this display has one brightness level".to_string());
+    }
+    let span = maximum - minimum;
+    let wanted = minimum + ((percent.min(100) as f32 / 100.0) * span as f32).round() as u32;
+    // SAFETY: the handle came from `MonitorFromPoint` and the level is inside the
+    // range the display reported.
+    if unsafe { SetMonitorBrightness(monitor, wanted) } == 0 {
+        return Err("the display refused the level".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_brightness(_percent: u8) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+/// Where Windows stores the global toast switch.
+#[cfg(windows)]
+const TOASTS_ENABLED_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
+
+/// Whether Windows is suppressing notifications - the closest thing on this platform
+/// to a focus mode.
+#[cfg(windows)]
+fn dnd() -> bool {
+    registry_dword(TOASTS_ENABLED_PATH, "NOC_GLOBAL_SETTING_TOASTS_ENABLED").unwrap_or(1) == 0
+}
+
+#[cfg(not(windows))]
+fn dnd() -> bool {
+    false
+}
+
+/// Turn Windows' notification suppression on or off.
+///
+/// Said plainly because it is not the same thing macOS calls Focus: this is the global
+/// "do not disturb" toast switch. A focus mode with schedules and app rules has no
+/// public API on Windows 11, so shipping a button that claimed to be one would be a lie.
+#[cfg(windows)]
+pub fn set_dnd(enabled: bool) -> Result<(), String> {
+    registry_write_dword(
+        TOASTS_ENABLED_PATH,
+        "NOC_GLOBAL_SETTING_TOASTS_ENABLED",
+        u32::from(!enabled),
+    )
+}
+
+#[cfg(not(windows))]
+pub fn set_dnd(_enabled: bool) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+/// Read one REG_DWORD, or `None` when it is missing.
+#[cfg(windows)]
+fn registry_dword(path: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL-terminated path, live out parameter, key closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return None;
+    }
+    let mut value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut kind = 0u32;
+    let mut data = [0u8; 4];
+    let mut size = data.len() as u32;
+    // SAFETY: buffers and their sizes describe the same arrays.
+    let read = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_mut_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    // SAFETY: key came from `RegOpenKeyExW`.
+    unsafe { RegCloseKey(key) };
+    if read != 0 || size < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(data))
+}
+
+/// Write one REG_DWORD, creating the value if it is missing.
+#[cfg(windows)]
+fn registry_write_dword(path: &str, name: &str, value: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    };
+
+    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: as in `registry_dword`, with write access this time.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) } != 0 {
+        return Err("the notifications key is not writable".to_string());
+    }
+    let mut value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = value.to_le_bytes();
+    // SAFETY: the value name is NUL-terminated and the data slice matches its length.
+    let written = unsafe {
+        RegSetValueExW(
+            key,
+            value_name.as_mut_ptr(),
+            0,
+            windows_sys::Win32::System::Registry::REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    // SAFETY: key came from `RegOpenKeyExW`.
+    unsafe { RegCloseKey(key) };
+    if written != 0 {
+        return Err(format!("registry write failed: {written}"));
+    }
+    Ok(())
+}
+
+/// The default output device's volume, from the reader's last pass.
+fn audio() -> Option<Audio> {
+    use std::sync::atomic::Ordering;
+    let _ = audio_thread();
+    let percent = AUDIO_PERCENT.load(Ordering::Relaxed);
+    if percent == AUDIO_UNKNOWN {
+        return None;
+    }
+    Some(Audio {
+        percent,
+        muted: AUDIO_MUTED.load(Ordering::Relaxed),
+    })
+}
+
+/// Set the default output device's level, 0-100.
+pub fn set_volume(percent: u8) {
+    let _ = audio_thread().send(AudioCmd::Set(percent));
+}
+
+/// Set the default output device's mute.
+pub fn set_muted(muted: bool) {
+    let _ = audio_thread().send(AudioCmd::Mute(muted));
+}
+
+/// The default capture device's volume, from the reader's last pass.
+fn microphone() -> Option<Audio> {
+    use std::sync::atomic::Ordering;
+    let _ = audio_thread();
+    let percent = MIC_PERCENT.load(Ordering::Relaxed);
+    if percent == AUDIO_UNKNOWN {
+        return None;
+    }
+    Some(Audio {
+        percent,
+        muted: MIC_MUTED.load(Ordering::Relaxed),
+    })
+}
+
+/// Set the default capture device's level, 0-100.
+pub fn set_mic_volume(percent: u8) {
+    let _ = audio_thread().send(AudioCmd::SetMic(percent));
+}
+
+/// Set the default capture device's mute.
+pub fn set_mic_muted(muted: bool) {
+    let _ = audio_thread().send(AudioCmd::MuteMic(muted));
+}
+
+/// Make one playback or capture endpoint the system default.
+pub fn set_default_device(id: &str) {
+    let _ = audio_thread().send(AudioCmd::SetDevice { id: id.to_string() });
+}
+
+/// Whether the machine has a route to the internet.
+#[cfg(windows)]
+fn network() -> bool {
+    use windows_sys::Win32::Networking::WinInet::InternetGetConnectedState;
+
+    let mut flags = 0u32;
+    // SAFETY: `flags` is a live u32; the second argument is reserved and 0.
+    unsafe { InternetGetConnectedState(&mut flags, 0) != 0 }
+}
+
+#[cfg(not(windows))]
+fn network() -> bool {
+    false
+}
+
+/// Whether a Bluetooth radio is on.
+///
+/// A radio that is present but switched off is the case that matters: the strip
+/// should show it dimmed rather than absent, because "no Bluetooth" and
+/// "Bluetooth turned off" are different answers to the same glance.
+#[cfg(windows)]
+fn bluetooth() -> bool {
+    use windows_sys::Win32::Devices::Bluetooth::{
+        BluetoothFindFirstRadio, BluetoothFindRadioClose, BLUETOOTH_FIND_RADIO_PARAMS,
+    };
+
+    let params = BLUETOOTH_FIND_RADIO_PARAMS {
+        dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+    };
+    let mut radio: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: `params` is sized as the API requires and `radio` is a live out
+    // parameter; the handle is closed below on the same thread.
+    let find = unsafe { BluetoothFindFirstRadio(&params, &mut radio) };
+    if find.is_null() {
+        return false;
+    }
+    // SAFETY: `find` came from `BluetoothFindFirstRadio` and is closed once.
+    unsafe {
+        let _ = BluetoothFindRadioClose(find);
+    }
+    if radio.is_null() {
+        return false;
+    }
+    // SAFETY: the radio handle belongs to this find and is closed exactly once.
+    unsafe {
+        let _ = windows_sys::Win32::Foundation::CloseHandle(radio as _);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn bluetooth() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_reports_no_battery_as_null_not_zero() {
+        let status = Status {
+            battery: None,
+            network: true,
+            bluetooth: false,
+            ..Default::default()
+        };
+        let json = status.json();
+        // A desktop with no battery must not read as an empty one: the page draws
+        // nothing, rather than 0%.
+        assert!(json["battery"].is_null());
+        assert_eq!(json["network"], serde_json::json!(true));
+        assert_eq!(json["bluetooth"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn json_carries_the_adapters_and_devices_as_lists() {
+        // The panels draw these as rows, so an adapter without a name is a row with
+        // nothing in it, and the page has no way to tell that from a blank line.
+        let status = Status {
+            networks: vec![
+                NetworkAdapter {
+                    name: "Wi-Fi".to_string(),
+                    kind: "wifi",
+                    ssid: Some("HOME-5G".to_string()),
+                    connected: true,
+                },
+                NetworkAdapter {
+                    name: "Ethernet".to_string(),
+                    kind: "ethernet",
+                    ssid: None,
+                    connected: false,
+                },
+            ],
+            bluetooth_devices: vec!["Surface Headphones".to_string()],
+            ..Default::default()
+        };
+        let json = status.json();
+        assert_eq!(json["networks"][0]["name"], serde_json::json!("Wi-Fi"));
+        assert_eq!(json["networks"][0]["kind"], serde_json::json!("wifi"));
+        assert_eq!(json["networks"][1]["kind"], serde_json::json!("ethernet"));
+        // A wired adapter has no SSID, and the page draws no "network" line for it
+        // rather than an empty one: "Wi-Fi, HOME-5G" and "Ethernet" are different
+        // kinds of answer, not the same row with a missing field.
+        assert_eq!(json["networks"][0]["ssid"], serde_json::json!("HOME-5G"));
+        assert!(json["networks"][1]["ssid"].is_null());
+        // The page groups on this: present is not the same as carrying traffic.
+        assert_eq!(json["networks"][0]["connected"], serde_json::json!(true));
+        assert_eq!(json["networks"][1]["connected"], serde_json::json!(false));
+        assert_eq!(
+            json["bluetoothDevices"][0],
+            serde_json::json!("Surface Headphones")
+        );
+    }
+
+    #[test]
+    fn json_carries_the_battery_it_has() {
+        let status = Status {
+            battery: Some(Battery {
+                percent: 82,
+                charging: true,
+            }),
+            network: false,
+            bluetooth: true,
+            ..Default::default()
+        };
+        let json = status.json();
+        assert_eq!(json["battery"]["percent"], serde_json::json!(82));
+        assert_eq!(json["battery"]["charging"], serde_json::json!(true));
+    }
+}

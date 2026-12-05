@@ -208,7 +208,28 @@ pub(crate) fn run_windows_runtime(
     std::thread::Builder::new()
         .name("nex-update-watch".into())
         .spawn(move || {
+            // A test hook, in the style of `NEX_TEST_SHOW`: the strip's update button
+            // only exists while a release is actually pending, and waiting for one to
+            // be published is not a way to check a strip. `NEX_FORCE_UPDATE=<version>`
+            // reports that version and makes no network call at all.
+            let forced = std::env::var("NEX_FORCE_UPDATE")
+                .ok()
+                .map(|version| version.trim().to_string())
+                .filter(|version| !version.is_empty());
+            if let Some(version) = forced.as_deref() {
+                crate::runtime::log_warn(&format!(
+                    "[nex] NEX_FORCE_UPDATE={version}: the update watch is reporting a release that may not exist"
+                ));
+            }
             loop {
+                if let Some(version) = forced.clone() {
+                    let _ = event_tx_for_update.send(OverlayEvent::UpdateAvailable {
+                        available: true,
+                        latest: Some(version),
+                    });
+                    std::thread::sleep(crate::updater::check_interval());
+                    continue;
+                }
                 // A failed check is not "up to date". At startup that is worth
                 // reporting (the state has to be seeded); afterwards it is not,
                 // because the last known answer is better than clearing the pill
@@ -274,35 +295,53 @@ pub(crate) fn run_windows_runtime(
     // is present (AttachConsole succeeded in main.rs).
     crate::console_signal::install(event_tx.clone());
 
-    // Create the system tray icon with context menu. The tray uses
-    // the same event channel so menu selections are delivered as
-    // OverlayEvent variants to the worker thread.
-    let tray_icon = TrayIcon::create(
-        event_tx.clone(),
-        runtime_config.config_path.to_string_lossy().as_ref(),
-        runtime_config.game_mode_enabled,
-    )
-    .map_err(|e| RuntimeError::Overlay(format!("tray icon: {e}")))?;
-    log_info("[nex] system tray icon created");
+    // The strip and the tray are two presenters of one menu, and only one of them
+    // should be on screen. The tray is the fallback: it stays while the strip is
+    // switched off, because a user who turned the bar off would otherwise have no way
+    // back to settings or quit. The choice is made per launch and re-made when the
+    // setting changes, so it can never leave both surfaces off.
+    let mut tray_client = crate::overlay::tray::TrayClient {
+        event_tx: event_tx.clone(),
+        config_path: runtime_config.config_path.to_string_lossy().to_string(),
+        game_mode_enabled: runtime_config.game_mode_enabled,
+        // On screen only when there is no strip to carry the same menu.
+        visible: !runtime_config.bar_enabled,
+    };
 
-    // Channels for updating tray state (game mode, hotkey issue)
-    // from the worker thread. A dedicated updater thread owns the
-    // tray_icon and applies state changes.
+    // Channels for updating tray state (game mode, visibility) from the worker
+    // thread. A dedicated updater thread owns the tray icon, creating and dropping
+    // it as the strip comes and goes.
     let (tray_gm_tx, tray_gm_rx) = crossbeam_channel::unbounded::<bool>();
+    let (tray_visible_tx, tray_visible_rx) = crossbeam_channel::unbounded::<bool>();
     let _tray_updater = std::thread::Builder::new()
         .name("nex-tray-updater".into())
         .spawn(move || {
+            let mut tray = tray_client.start();
             loop {
                 crossbeam_channel::select! {
                     recv(tray_gm_rx) -> msg => {
                         match msg {
-                            Ok(enabled) => tray_icon.set_game_mode(enabled),
+                            Ok(enabled) => {
+                                if let Some(icon) = tray.as_ref() {
+                                    icon.set_game_mode(enabled);
+                                }
+                                // Remembered even while the tray is off screen: a bar
+                                // that is switched back on later must not resurrect a
+                                // stale game mode state.
+                                tray_client.remember_game_mode(enabled);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    recv(tray_visible_rx) -> msg => {
+                        match msg {
+                            Ok(visible) => tray_client.set_visible(&mut tray, visible),
                             Err(_) => break,
                         }
                     }
                 }
             }
-            // tray_icon is dropped here, cleaning up the tray
+            // `tray` is dropped here, removing the icon from the notification area.
         })
         .map_err(|e| RuntimeError::Overlay(format!("tray updater thread: {e}")))?;
 
@@ -397,6 +436,45 @@ pub(crate) fn run_windows_runtime(
         dirty: config_dirty,
     };
 
+/// The Quick Launch rows read once at spawn, so the panel's idle view has
+/// something to draw before its first real load.
+///
+/// `try_read` on purpose: a cold index still holds the pinned rows, and an empty
+/// idle list on the first frame is better than a spawn that blocks the worker
+/// behind the indexer. The panel's own load replaces this, so it is a seed and
+/// not a second source of truth.
+fn seeded_quick_launch_items(
+    service: &std::sync::Arc<std::sync::RwLock<crate::core_service::CoreService>>,
+    config: &crate::config::Config,
+) -> Vec<crate::overlay::model::QuickLaunchItem> {
+    let pinned = pins_that_still_resolve(&config.quick_launch.pinned);
+    if pinned.is_empty() {
+        return Vec::new();
+    }
+    let Ok(guard) = service.try_read() else {
+        // The index is busy this instant. The rows arrive with the panel's own load
+        // instead; said out loud because an empty idle list is otherwise
+        // indistinguishable from a pin list that failed to resolve.
+        crate::runtime::log_info("[nex] quick_launch seed skipped: index busy");
+        return Vec::new();
+    };
+    let db = guard.db_ref();
+    match crate::index_store::get_quick_launch_items(&db, &pinned, 0, false) {
+        Ok(items) => {
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|row| quick_launch_item(row, config))
+                .collect();
+            crate::runtime::log_info(&format!("[nex] quick_launch seeded n={}", items.len()));
+            items
+        }
+        Err(error) => {
+            log_warn(&format!("[nex] quick_launch seed failed: {error}"));
+            Vec::new()
+        }
+    }
+}
+
     // Build the WebView host. The tao event loop runs on the main
     // thread (it cannot be created off the main thread), reading from
     // the shared state and writing events to the `event_tx` channel.
@@ -408,7 +486,7 @@ pub(crate) fn run_windows_runtime(
     let host = Host {
         state: shared_state,
         proxy_slot,
-        icon_cache,
+        icon_cache: icon_cache.clone(),
         event_tx: event_tx.clone(),
         is_running: is_running.clone(),
     };
@@ -442,11 +520,24 @@ pub(crate) fn run_windows_runtime(
     //
     // The bar builds its own page, on its own thread, under the process-wide
     // environment lock: creating it here blocked the UI for 7.7 s on the first bar.
-    let bar = crate::overlay::bar::spawn(crate::overlay::bar::BarConfig {
-        enabled: runtime_config.bar_enabled,
-        background: runtime_config.panel_background,
-        theme: crate::overlay::platform::detect_system_theme(),
-    });
+    //
+    // Read the Quick Launch list once, now, rather than waiting for the panel's
+    // first search: the worker's list is empty until then, and the idle view would
+    // open empty on a machine that has pins.
+    let seeded_quick_launch = seeded_quick_launch_items(&service, &runtime_config);
+    let bar = crate::overlay::bar::spawn(
+        crate::overlay::bar::BarConfig {
+            enabled: runtime_config.bar_enabled,
+            game_mode: runtime_config.game_mode_enabled,
+            update: None,
+            background: runtime_config.panel_background,
+            theme: crate::overlay::platform::detect_system_theme(),
+        },
+        // The strip's own channel back into the runtime: a bar action becomes the
+        // same OverlayEvent the tray and the hotkey send, so the bar cannot invent
+        // a second meaning for "open settings" or "show the panel".
+        event_tx.clone(),
+    );
     let (taskbar, taskbar_join) =
         match crate::overlay::taskbar::spawn(crate::overlay::taskbar::TaskbarGateConfig {
             enabled: runtime_config.taskbar_gate_enabled,
@@ -473,6 +564,9 @@ pub(crate) fn run_windows_runtime(
         config_watcher,
         current_results: Vec::new(),
         current_rows: Vec::new(),
+        bar_update: None,
+        last_bar_enabled: None,
+        tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
         pending_confirmation: None,
@@ -496,7 +590,9 @@ pub(crate) fn run_windows_runtime(
         last_hotkey_liveness: Instant::now(),
         shared_config_generation: 0,
         housekeeping_us: Vec::with_capacity(HOUSEKEEPING_SAMPLE_WINDOW),
-        quick_launch_items: Vec::new(),
+        // The seed read above. `quick_launch_loaded` stays false, so the real load
+        // still runs and can correct this.
+        quick_launch_items: seeded_quick_launch,
         quick_launch_loaded: false,
         apps_expanded: None,
         settings_open: false,
@@ -726,6 +822,21 @@ struct RuntimeWorker {
     config_watcher: RuntimeConfigWatcher,
     current_results: Vec<crate::model::SearchItem>,
     current_rows: Vec<crate::overlay::OverlayRow>,
+    /// The `bar_enabled` the tray was last told about, so a config reload is noticed
+    /// once instead of on every tick.
+    last_bar_enabled: Option<bool>,
+    /// Whether the tray should be on screen: the fallback for when the strip is off.
+    ///
+    /// A channel rather than a flag, because the tray icon lives on the updater thread
+    /// that owns it - creating and dropping it from here would move it across threads
+    /// and take the notification area with it.
+    tray_visible: crossbeam_channel::Sender<bool>,
+    /// The version an update check found, when it found one.
+    ///
+    /// Held here rather than read back out of the overlay's snapshot: the strip is
+    /// pushed from this worker, and a second read of the same fact is a second answer
+    /// waiting to disagree.
+    bar_update: Option<String>,
     suppressed_uninstall_titles: Vec<String>,
     /// When the uninstall confirmation view was put up, for the latency line.
     pending_confirmation_shown_at: Option<std::time::Instant>,
@@ -815,6 +926,48 @@ fn pins_that_still_resolve(pins: &[String]) -> Vec<String> {
         }
     }
     live
+}
+
+/// One index row as a Quick Launch item.
+///
+/// A bookmark's title and icon live in the config and the favicon cache, not in
+/// the index, so this is the one place that decides what a row looks like as an
+/// item - the panel's list and the strip's pins are the same row read by the same
+/// rule, rather than two mappings that agree until the first edit.
+fn quick_launch_item(
+    (_id, kind, title, path, subtitle, icon_path, is_pinned): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        bool,
+    ),
+    config: &crate::config::Config,
+) -> crate::overlay::model::QuickLaunchItem {
+    let (title, icon_path) = if kind.eq_ignore_ascii_case("bookmark") {
+        let title = config
+            .web_bookmarks
+            .iter()
+            .find(|bookmark| bookmark.url.eq_ignore_ascii_case(&path))
+            .map(|bookmark| bookmark.title.clone())
+            .unwrap_or_else(|| crate::bookmarks::display_title(&path));
+        let icon_path = crate::bookmarks::favicon_cache_path(&path)
+            .to_string_lossy()
+            .to_string();
+        (title, icon_path)
+    } else {
+        (title, icon_path)
+    };
+    crate::overlay::model::QuickLaunchItem {
+        kind,
+        title,
+        path,
+        subtitle,
+        icon_path,
+        is_pinned,
+    }
 }
 
 impl RuntimeWorker {
@@ -942,10 +1095,26 @@ impl RuntimeWorker {
             .ok();
     }
 
+    /// Tell the strip what changed: whether it is on, the menu's game-mode row,
+    /// a waiting update, and the material.
+    fn push_bar_config(&mut self) {
+        let _ = self.bar.send(crate::overlay::bar::BarConfig {
+            enabled: self.runtime_config.bar_enabled,
+            game_mode: self.runtime_config.game_mode_enabled,
+            update: self.bar_update.clone(),
+            background: self.runtime_config.panel_background,
+            theme: crate::overlay::platform::detect_system_theme(),
+        });
+    }
+
     fn load_quick_launch_items(&mut self) {
         let max_items = self.runtime_config.quick_launch.max_items as usize;
         let pinned = pins_that_still_resolve(&self.runtime_config.quick_launch.pinned);
         log_info(&format!("[nex] quick_launch loading pinned={:?}", pinned));
+        // What the guard found, published once the guard is gone: publishing needs
+        // `&mut self` (the overlay, the strip's channel, the snapshot file), and the
+        // service read guard is an immutable borrow of the same `self`.
+        let mut loaded = false;
 
         // Query the database for Quick Launch items. Use try_read so the
         // worker never blocks behind the background indexer; on contention
@@ -956,29 +1125,10 @@ impl RuntimeWorker {
                 Ok(items) => {
                     self.quick_launch_items = items
                         .into_iter()
-                        .map(|(_id, kind, title, path, subtitle, icon_path, is_pinned)| {
-                            let (title, icon_path) = if kind.eq_ignore_ascii_case("bookmark") {
-                                let title = self.runtime_config.web_bookmarks.iter()
-                                    .find(|bookmark| bookmark.url.eq_ignore_ascii_case(&path))
-                                    .map(|bookmark| bookmark.title.clone())
-                                    .unwrap_or_else(|| crate::bookmarks::display_title(&path));
-                                let icon_path = crate::bookmarks::favicon_cache_path(&path)
-                                    .to_string_lossy().to_string();
-                                (title, icon_path)
-                            } else { (title, icon_path) };
-                            crate::overlay::model::QuickLaunchItem {
-                                 kind,
-                                title,
-                                path,
-                                subtitle,
-                                icon_path,
-                                is_pinned,
-                            }
-                        })
+                        .map(|row| quick_launch_item(row, &self.runtime_config))
                         .collect();
                     self.quick_launch_loaded = true;
-                    self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
-                    Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
+                    loaded = true;
                     log_info(&format!(
                         "[nex] quick_launch loaded items={}",
                         self.quick_launch_items.len()
@@ -993,6 +1143,14 @@ impl RuntimeWorker {
             // Indexer busy — leave quick_launch_loaded false; the tick
             // retries the load once the service lock is free.
             log_info("[nex] quick_launch load deferred (index busy)");
+        }
+
+        if loaded {
+            self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
+            // The strip's pins are this list's pinned entries, so they land with it
+            // rather than on a timer of their own.
+            self.push_bar_config();
+            Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
         }
     }
 
@@ -1010,25 +1168,7 @@ impl RuntimeWorker {
                 Ok(items) => {
                     self.quick_launch_items = items
                         .into_iter()
-                        .map(|(_id, kind, title, path, subtitle, icon_path, is_pinned)| {
-                            let (title, icon_path) = if kind.eq_ignore_ascii_case("bookmark") {
-                                let title = self.runtime_config.web_bookmarks.iter()
-                                    .find(|bookmark| bookmark.url.eq_ignore_ascii_case(&path))
-                                    .map(|bookmark| bookmark.title.clone())
-                                    .unwrap_or_else(|| crate::bookmarks::display_title(&path));
-                                let icon_path = crate::bookmarks::favicon_cache_path(&path)
-                                    .to_string_lossy().to_string();
-                                (title, icon_path)
-                            } else { (title, icon_path) };
-                            crate::overlay::model::QuickLaunchItem {
-                                 kind,
-                                title,
-                                path,
-                                subtitle,
-                                icon_path,
-                                is_pinned,
-                            }
-                        })
+                        .map(|row| quick_launch_item(row, &self.runtime_config))
                         .collect();
                     self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
                     Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
@@ -2337,6 +2477,11 @@ impl RuntimeWorker {
             OverlayEvent::TrayToggleGameMode => {
                 toggle_game_mode_from_tray(&self.overlay, &mut self.runtime_config);
                 let _ = self.tray_gm_tx.send(self.runtime_config.game_mode_enabled);
+                // The strip's menu row spells the state out ("Game Mode: Off" and a
+                // tick), so it is *content*, not a style: without this push the row
+                // kept the state it was sent at spawn until a restart, which made a
+                // working toggle look like a dead one.
+                self.push_bar_config();
             }
             OverlayEvent::OpenSettings => {
                 self.overlay.hide_now();
@@ -2384,9 +2529,13 @@ impl RuntimeWorker {
                     })
                     .ok();
             }
-            OverlayEvent::UpdateAvailable { available, .. } => {
+            OverlayEvent::UpdateAvailable { available, latest } => {
                 self.overlay.set_update_available(available);
                 log_info(&format!("[nex] update_available={}", available));
+                // The strip says which release, when the check named one: a dot with
+                // no version is a nag, and the version is what makes it actionable.
+                self.bar_update = if available { latest } else { None };
+                self.push_bar_config();
                 // Detecting a release is not installing it. Setting the
                 // pending version here made the What's New pill appear while
                 // an older version was running, and the view then showed the
@@ -2562,11 +2711,7 @@ impl RuntimeWorker {
                                 self.overlay.set_panel_background(
                                     self.runtime_config.panel_background,
                                 );
-                                let _ = self.bar.send(crate::overlay::bar::BarConfig {
-                                    enabled: self.runtime_config.bar_enabled,
-                                    background: self.runtime_config.panel_background,
-                                    theme: crate::overlay::platform::detect_system_theme(),
-                                });
+                                self.push_bar_config();
                                 if let Some(taskbar) = &self.taskbar {
                                     let _ = taskbar.send(
                                         crate::overlay::taskbar::TaskbarGateConfig {
@@ -2708,6 +2853,15 @@ impl RuntimeWorker {
                 self.overlay.focus_search_input();
             }
             OverlayEvent::Tick => {
+                // The strip and the tray are one menu with two presenters, and the
+                // config can change under us from a file edit as easily as from a
+                // settings save. Comparing here rather than pushing at each write site
+                // means an external `bar_enabled` edit cannot leave the user with
+                // neither surface: whichever way it moves, the fallback follows.
+                if self.last_bar_enabled != Some(self.runtime_config.bar_enabled) {
+                    self.last_bar_enabled = Some(self.runtime_config.bar_enabled);
+                    let _ = self.tray_visible.send(!self.runtime_config.bar_enabled);
+                }
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen
                 // drops the game out of it, and game mode exists to prevent

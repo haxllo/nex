@@ -234,6 +234,14 @@ pub(crate) struct TrayClient {
     pub visible: bool,
 }
 
+/// Whether the tray icon is needed: whenever the strip is not carrying its menu.
+///
+/// The strip counts only while it is actually on screen. A bar that is enabled
+/// but failed to start must not retire the one surface the user can still reach.
+pub(crate) fn tray_should_show(bar_enabled: bool, bar_shown: bool) -> bool {
+    !(bar_enabled && bar_shown)
+}
+
 impl TrayClient {
     /// Create the icon if it should be visible, and remember the state either way.
     pub(crate) fn start(&self) -> Option<TrayIcon> {
@@ -607,6 +615,16 @@ pub(crate) fn menu_event(id: &str) -> Option<fn() -> OverlayEvent> {
 #[cfg(test)]
 mod tests {
     use super::{menu_entries, tooltip_text};
+
+    #[test]
+    fn the_tray_stays_when_the_bar_is_not_really_there() {
+        use super::tray_should_show;
+        assert!(tray_should_show(false, false));
+        // The lockout case: the setting says the bar carries the menu, but it is
+        // not on screen, so the tray must stay.
+        assert!(tray_should_show(true, false));
+        assert!(!tray_should_show(true, true));
+    }
 
     #[test]
     fn tooltip_reports_game_mode() {

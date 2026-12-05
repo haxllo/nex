@@ -35,7 +35,7 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
@@ -81,6 +81,40 @@ pub const BAR_HEIGHT_DIP: i32 = 30;
 /// clipped by the window. The extra room is transparent and outside the region
 /// when nothing is open, so it costs no clicks and no pixels.
 pub const BAR_MENU_AREA_DIP: i32 = 420;
+
+/// Whether the strip is on screen, and when its loop last ran.
+///
+/// The taskbar gate may hide Explorer only while this says yes: a bar that is
+/// off, failed to reserve its edge, or hung must not take the taskbar with it.
+static BAR_SHOWN: AtomicBool = AtomicBool::new(false);
+static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How stale the loop may be before the bar counts as gone.
+///
+/// The loop runs at worst once a second while the bar is hidden, and every
+/// 120 ms while it is shown. Five seconds is far past both and short enough
+/// that a hung strip gives the taskbar back before the user reaches for it.
+const BAR_HEARTBEAT_STALE_MS: u64 = 5_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Whether the bar is on screen and its loop is answering.
+///
+/// Read by the runtime to decide whether the strip can carry the menu the
+/// taskbar gate would hide. A hung bar answers false after five seconds, so
+/// the gate restores the taskbar instead of leaving the user with neither.
+pub fn is_shown() -> bool {
+    if !BAR_SHOWN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let beat = BAR_HEARTBEAT_MS.load(Ordering::Relaxed);
+    beat != 0 && now_ms().saturating_sub(beat) < BAR_HEARTBEAT_STALE_MS
+}
 
 /// How often the fullscreen state is re-read.
 ///
@@ -482,6 +516,7 @@ fn run(
     let mut last_status = std::time::Instant::now();
     let mut owner = screen_owner();
     let mut shown = false;
+    let mut show_failure_reported = false;
     // Last native reading pushed to the page. None forces the first push after the
     // window appears, so a bar whose pane landed before the window did still drops
     // its surface. The pane is built on the worker's schedule, not this thread's,
@@ -493,6 +528,9 @@ fn run(
     let mut last_look: Option<(PanelMaterial, u32)> = None;
 
     loop {
+        // The heartbeat the taskbar gate reads: a strip that stops answering
+        // must not keep Explorer hidden.
+        BAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
         pump_messages();
 
         let mut restyle = false;
@@ -553,21 +591,25 @@ fn run(
                 last_native = Some(native);
             }
             if wanted && !shown {
-                w.show();
-                shown = true;
-                w.raise_page();
-                crate::logging::info(&format!(
-                    "[nex][bar] shown, top edge reserved ({}px)",
-                    bar_height_px(w_dpi())
-                ));
+                if w.show() {
+                    shown = true;
+                    show_failure_reported = false;
+                    BAR_SHOWN.store(true, Ordering::Relaxed);
+                    w.raise_page();
+                    crate::logging::info(&format!(
+                        "[nex][bar] shown, top edge reserved ({}px)",
+                        bar_height_px(w_dpi())
+                    ));
+                } else if !show_failure_reported {
+                    // Once per failed run, not once per poll.
+                    show_failure_reported = true;
+                    crate::logging::warn("[nex][bar] could not show; will retry");
+                }
             } else if !wanted && shown {
                 w.release();
                 shown = false;
-                if config.enabled {
-                    crate::logging::info("[nex][bar] hidden: an app owns the screen");
-                } else {
-                    crate::logging::info("[nex][bar] hidden: turned off in settings");
-                }
+                BAR_SHOWN.store(false, Ordering::Relaxed);
+                crate::logging::info("[nex][bar] hidden: turned off in settings");
             }
             // A click on the strip is a command the page leaves behind, taken
             // here: the host owns what an action means, so the bar and the panel
@@ -1400,16 +1442,23 @@ impl BarWindow {
         }
     }
 
-    fn show(&mut self) {
+    /// Show the strip, and say whether it really is on screen.
+    ///
+    /// The caller uses the answer to decide whether the taskbar may be gated:
+    /// a bar that failed to reserve its edge must not be treated as present.
+    fn show(&mut self) -> bool {
         if !self.registered && self.reserve().is_err() {
-            return;
+            return false;
         }
         // Nothing is invalidated here: the window paints nothing and has no class
         // brush, so a repaint would be the shell erasing a surface that belongs to
         // the page phase 2 embeds.
-        let _ = self.apply_position();
+        if self.apply_position().is_err() {
+            return false;
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
         }
     }
 

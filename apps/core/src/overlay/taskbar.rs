@@ -25,6 +25,15 @@ pub struct TaskbarGateConfig {
     pub enabled: bool,
 }
 
+/// Whether the gate may hide Explorer right now.
+///
+/// The setting alone is not enough: once the taskbar is gone the bar is the only
+/// surface that carries the menu, so the gate follows the bar. A bar that is off,
+/// failed to reserve its edge, or stopped answering leaves the taskbar alone.
+pub fn gate_should_run(configured: bool, bar_shown: bool) -> bool {
+    configured && bar_shown
+}
+
 /// Start the worker and return its configuration channel.
 ///
 /// Dropping every sender is an orderly shutdown signal: the worker restores
@@ -44,6 +53,9 @@ pub fn spawn(
 }
 
 fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
+    // A previous process may have been killed while the gate was on. Put
+    // Explorer back before doing anything else, then start from a clean slate.
+    restore_from_marker();
     let mut prior_auto_hide = None;
     let mut shell_identity = None;
     let mut failed_shell_identity = None;
@@ -82,7 +94,11 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
         }
 
         if prior_auto_hide.is_none() {
-            prior_auto_hide = Some(auto_hide_enabled());
+            let previous = auto_hide_enabled();
+            prior_auto_hide = Some(previous);
+            // Persist it: a crash cannot run `restore`, and the next launch
+            // reads this to put Explorer back.
+            save_marker(previous);
         }
 
         let identity = taskbar_identity(primary);
@@ -122,7 +138,45 @@ fn restore(prior_auto_hide: &mut Option<bool>, primary: HWND) {
         crate::logging::warn("[nex][taskbar] could not restore Windows auto-hide state");
     }
     show_all_taskbars();
+    let _ = take_marker();
     crate::logging::info("[nex][taskbar] gate disabled; restored Explorer taskbars");
+}
+
+/// Where the gate remembers the auto-hide state it changed.
+///
+/// A crash cannot run `restore`, so the next launch finds this file and puts
+/// Explorer back before doing anything else. Deleted on a clean restore.
+fn marker_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|dir| std::path::PathBuf::from(dir).join("Nex").join("taskbar-gate.state"))
+}
+
+fn save_marker(prior_auto_hide: bool) {
+    let Some(path) = marker_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, if prior_auto_hide { "autohide" } else { "shown" });
+}
+
+fn take_marker() -> Option<bool> {
+    let path = marker_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(text.trim() == "autohide")
+}
+
+/// Undo a gate that a previous process left behind.
+fn restore_from_marker() {
+    let Some(previous) = take_marker() else {
+        return;
+    };
+    let primary = current_primary_taskbar();
+    if !primary.is_null() {
+        let _ = set_auto_hide(previous, primary);
+    }
+    show_all_taskbars();
+    crate::logging::info("[nex][taskbar] restored Explorer after an unclean exit");
 }
 
 fn auto_hide_enabled() -> bool {
@@ -239,5 +293,15 @@ mod tests {
     #[test]
     fn gate_is_opt_in() {
         assert!(!TaskbarGateConfig { enabled: false }.enabled);
+    }
+
+    #[test]
+    fn the_gate_needs_the_bar() {
+        use super::gate_should_run;
+        assert!(!gate_should_run(false, false));
+        assert!(!gate_should_run(false, true));
+        // The lockout case: the setting is on but nothing is carrying the menu.
+        assert!(!gate_should_run(true, false));
+        assert!(gate_should_run(true, true));
     }
 }

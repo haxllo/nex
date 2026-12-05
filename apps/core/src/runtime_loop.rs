@@ -550,6 +550,7 @@ fn seeded_quick_launch_items(
                 runtime_config.taskbar_gate_enabled,
                 crate::overlay::bar::is_shown(),
             ),
+            bar_monitor: crate::overlay::bar::monitor(),
         }) {
             Ok((sender, join)) => (Some(sender), Some(join)),
             Err(error) => {
@@ -835,9 +836,9 @@ struct RuntimeWorker {
     /// The tray visibility last sent, so a config reload or the bar appearing is
     /// noticed once instead of on every tick.
     last_tray_visible: Option<bool>,
-    /// The taskbar-gate state last sent. Same reason: the gate follows the bar's
-    /// real presence, not only the setting.
-    last_taskbar_gate: Option<bool>,
+    /// The taskbar-gate state last sent: enabled, and the monitor the bar covers.
+    /// The gate follows the bar's real presence, not only the setting.
+    last_taskbar_gate: Option<(bool, isize)>,
     /// Whether the tray should be on screen: the fallback for when the strip is off.
     ///
     /// A channel rather than a flag, because the tray icon lives on the updater thread
@@ -2880,11 +2881,13 @@ impl RuntimeWorker {
                         self.runtime_config.taskbar_gate_enabled,
                         bar_shown,
                     );
-                    if self.last_taskbar_gate != Some(gate) {
-                        self.last_taskbar_gate = Some(gate);
-                        let _ = taskbar.send(
-                            crate::overlay::taskbar::TaskbarGateConfig { enabled: gate },
-                        );
+                    let bar_monitor = crate::overlay::bar::monitor();
+                    if self.last_taskbar_gate != Some((gate, bar_monitor)) {
+                        self.last_taskbar_gate = Some((gate, bar_monitor));
+                        let _ = taskbar.send(crate::overlay::taskbar::TaskbarGateConfig {
+                            enabled: gate,
+                            bar_monitor,
+                        });
                     }
                 }
                 // Game mode means never surface the progress window. Showing

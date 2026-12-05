@@ -1229,6 +1229,12 @@ impl BarWindow {
                     // there and the next state push puts the mark back.
                     crate::status::set_default_device(&id);
                 }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::DismissNotification(id)) => {
+                    crate::status::dismiss_notification(id);
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::ClearNotifications) => {
+                    crate::status::clear_notifications();
+                }
                 crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
             }
         }
@@ -1575,6 +1581,8 @@ fn dispatch_bar_action(
         | BarAction::MicVolume(_)
         | BarAction::MicMute(_)
         | BarAction::SetDevice(_)
+        | BarAction::DismissNotification(_)
+        | BarAction::ClearNotifications
         | BarAction::Radio { .. }
         | BarAction::AppVolume { .. }
         | BarAction::Brightness(_)

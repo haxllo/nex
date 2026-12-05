@@ -752,6 +752,10 @@ pub(crate) enum BarAction {
     MicMute(bool),
     /// Make one audio endpoint the system default, by MMDevice id.
     SetDevice(String),
+    /// Remove one toast from the shell's notification history.
+    DismissNotification(u32),
+    /// Remove every toast.
+    ClearNotifications,
     /// Switch a radio on or off: `radio|wifi|1`.
     Radio { kind: String, on: bool },
     /// Set one application's level: `appvolume|<session id>|<0-100>`.
@@ -952,6 +956,15 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
             _ => BarAction::Unknown(name.to_string()),
         };
     }
+    if let Some(id) = name.strip_prefix("dismiss|") {
+        return match id.trim().parse::<u32>() {
+            Ok(id) => BarAction::DismissNotification(id),
+            Err(_) => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if name == "clear-notifications" {
+        return BarAction::ClearNotifications;
+    }
     if let Some(id) = name.strip_prefix("menu|") {
         let id = id.trim();
         if id.is_empty() || id.len() > MAX_NAME || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -1043,6 +1056,8 @@ mod tests {
     fn bar_action_paths_are_bounded_and_named() {
         assert_eq!(parse_bar_action_path("system-sound"), BarAction::SystemSound);
         assert_eq!(parse_bar_action_path("system-network"), BarAction::SystemNetwork);
+        assert_eq!(parse_bar_action_path("dismiss|42"), BarAction::DismissNotification(42));
+        assert_eq!(parse_bar_action_path("clear-notifications"), BarAction::ClearNotifications);
         assert_eq!(parse_bar_action_path("settings"), BarAction::Settings);
         assert_eq!(parse_bar_action_path("search"), BarAction::Search);
         assert_eq!(parse_bar_action_path("volume|42"), BarAction::Volume(42));

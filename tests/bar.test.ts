@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import "../apps/core/assets/bar.js";
 
-const { state, apply, receive, heightPx, parkAction, parkPopup, statusValue } = (globalThis as typeof globalThis & {
+const { state, apply, receive, heightPx, parkAction, parkPopup, statusValue, calendarGrid } = (globalThis as typeof globalThis & {
   NexBar: {
     state: (message: unknown) => {
       theme: string | null;
@@ -22,7 +22,14 @@ const { state, apply, receive, heightPx, parkAction, parkPopup, statusValue } = 
       link: string;
       microphone: { percent: number; muted: boolean } | null;
       inputDevices: Array<{ id: string; name: string; active: boolean }>;
+      notifications: Array<{ id: number; app: string }>;
+      notificationsAvailable: boolean | null;
     };
+    calendarGrid: (
+      year: number,
+      month: number,
+      firstDay?: number,
+    ) => Array<{ day: number; inMonth: boolean }>;
   };
 }).NexBar;
 
@@ -196,6 +203,44 @@ describe("bar status", () => {
         ],
       }).link,
     ).toBe("wifi");
+  });
+});
+
+describe("bar notifications", () => {
+  it("reads the shell's toast history and keeps unknown access distinct", () => {
+    const allowed = statusValue({
+      notifications: [{ id: 7, app: "Discord", title: "Hi", body: "there", created: 100 }],
+      notificationsAvailable: true,
+    });
+    expect(allowed.notificationsAvailable).toBe(true);
+    expect(allowed.notifications[0].id).toBe(7);
+    expect(allowed.notifications[0].app).toBe("Discord");
+
+    // null, not false: the host has not asked Windows yet, so the page must not
+    // claim a refusal it has not received.
+    expect(statusValue({}).notificationsAvailable).toBe(null);
+    expect(statusValue({ notificationsAvailable: false }).notificationsAvailable).toBe(false);
+    // A row without an id cannot be dismissed, so it is not a row.
+    expect(statusValue({ notifications: [{ app: "x" }] }).notifications).toEqual([]);
+  });
+});
+
+describe("calendar grid", () => {
+  it("starts the week on the locale's first day", () => {
+    // 1 Dec 2026 is a Tuesday.
+    const sunday = calendarGrid(2026, 11, 0);
+    expect(sunday).toHaveLength(42);
+    expect(sunday[0]).toEqual({ day: 29, inMonth: false });
+    expect(sunday[2]).toEqual({ day: 1, inMonth: true });
+
+    const monday = calendarGrid(2026, 11, 1);
+    expect(monday[0]).toEqual({ day: 30, inMonth: false });
+    expect(monday[1]).toEqual({ day: 1, inMonth: true });
+  });
+
+  it("counts a leap February and a common one", () => {
+    expect(calendarGrid(2028, 1, 0).filter((cell) => cell.inMonth)).toHaveLength(29);
+    expect(calendarGrid(2026, 1, 0).filter((cell) => cell.inMonth)).toHaveLength(28);
   });
 });
 

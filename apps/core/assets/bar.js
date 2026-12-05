@@ -202,6 +202,32 @@
     const outputDevices = deviceList(raw.outputDevices);
     const inputDevices = deviceList(raw.inputDevices);
 
+    // Toasts: the shell's id is what dismissing one takes, so a row without a
+    // usable id is dropped rather than drawn as a dead card.
+    const notifications = [];
+    if (Array.isArray(raw.notifications)) {
+      for (const entry of raw.notifications) {
+        if (!entry || typeof entry !== "object") continue;
+        const id = Number(entry.id);
+        if (!Number.isFinite(id) || id < 0) continue;
+        notifications.push({
+          id: Math.round(id),
+          app: typeof entry.app === "string" ? entry.app : "",
+          title: typeof entry.title === "string" ? entry.title : "",
+          body: typeof entry.body === "string" ? entry.body : "",
+          created: Number.isFinite(Number(entry.created)) ? Number(entry.created) : 0,
+        });
+      }
+    }
+    // null while the host is still asking Windows, so the panel can stay quiet
+    // instead of claiming a refusal it has not received.
+    const notificationsAvailable =
+      raw.notificationsAvailable === true
+        ? true
+        : raw.notificationsAvailable === false
+          ? false
+          : null;
+
     const privacyRaw = raw.privacy && typeof raw.privacy === "object" ? raw.privacy : {};
 
     // Which glyph the strip's network button shows. A connected Ethernet wins:
@@ -232,6 +258,8 @@
       appVolumes,
       outputDevices,
       inputDevices,
+      notifications,
+      notificationsAvailable,
     };
   }
 
@@ -510,9 +538,13 @@
         other.toggle.setAttribute("aria-expanded", other.panel === entry.panel ? "true" : "false");
       }
       entry.panel.hidden = false;
-      announce();
+      // Focus without letting the browser scroll to the control, and start the
+      // panel at its top: a popup that reopened where it was scrolled to is not
+      // the same panel the user asked for.
+      entry.panel.scrollTop = 0;
       const first = entry.panel.querySelector("button, input");
-      if (first) first.focus();
+      if (first) first.focus({ preventScroll: true });
+      announce();
     }
 
     for (const entry of toggles) {
@@ -558,7 +590,7 @@
       });
     }
 
-    const dnd = root.querySelector("#bar-cc-dnd");
+    const dnd = root.querySelector("#bar-notif-focus");
     if (dnd) {
       dnd.addEventListener("click", (event) => {
         event.preventDefault();
@@ -613,6 +645,35 @@
         }
         row.dataset.active = "true";
         send(root, `setdevice|${row.dataset.deviceId}`);
+      });
+    }
+
+    // Rows are rebuilt as the shell's toast list changes, so dismissal is
+    // delegated from the list. The row goes at once and the next push is the
+    // truth if the shell refused.
+    const notifList = root.querySelector("#bar-notif-list");
+    if (notifList) {
+      notifList.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-dismiss]");
+        if (!button) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const row = button.closest("[data-notif]");
+        if (row) row.remove();
+        send(root, `dismiss|${button.dataset.dismiss}`);
+        const clear = root.querySelector("#bar-clear-notifications");
+        if (clear && !notifList.children.length) clear.hidden = true;
+      });
+    }
+    const clearNotifications = root.querySelector("#bar-clear-notifications");
+    if (clearNotifications) {
+      clearNotifications.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const list = root.querySelector("#bar-notif-list");
+        if (list) list.replaceChildren();
+        clearNotifications.hidden = true;
+        send(root, "clear-notifications");
       });
     }
 
@@ -928,6 +989,102 @@
     return true;
   }
 
+  /**
+   * The notification list under the calendar.
+   *
+   * Rebuilt only when the rows change. A refusal from Windows is a sentence, not
+   * an empty list: an empty panel reads as "nothing happened", which is a
+   * different answer from "Nex was not allowed to look".
+   */
+  function renderNotifications(root, status) {
+    if (!status) return false;
+    const list = find(root, "#bar-notif-list");
+    const note = find(root, "#bar-notif-note");
+    const clear = find(root, "#bar-clear-notifications");
+    const available = status.notificationsAvailable;
+    const rows = status.notifications;
+
+    if (note) {
+      note.textContent =
+        available === false
+          ? "Windows did not give Nex access to notifications. Open notification settings to allow it."
+          : available === null
+            ? "Checking notification access..."
+            : rows.length
+              ? ""
+              : "No notifications";
+      note.hidden = !note.textContent;
+      // The dot is for the refusal (amber); an empty list is not a warning.
+      if (available === false) note.dataset.on = "false";
+      else delete note.dataset.on;
+    }
+    if (clear) clear.hidden = !available || rows.length === 0;
+    if (!list) return false;
+
+    const key = JSON.stringify(
+      rows.map((row) => [row.id, row.app, row.title, row.body, row.created]),
+    );
+    if (list.dataset.barNotif === key) return false;
+    list.dataset.barNotif = key;
+    list.replaceChildren();
+    for (const row of rows) {
+      const item = document.createElement("li");
+      item.className = "bar-notif";
+      item.dataset.notif = String(row.id);
+
+      const head = document.createElement("div");
+      head.className = "bar-notif-meta";
+      const app = document.createElement("span");
+      app.className = "bar-notif-app";
+      app.textContent = row.app || "Windows";
+      const time = document.createElement("span");
+      time.className = "bar-notif-time";
+      time.textContent = notificationTime(row.created);
+      head.append(app, time);
+      item.appendChild(head);
+
+      if (row.title) {
+        const title = document.createElement("p");
+        title.className = "bar-notif-title";
+        title.textContent = row.title;
+        item.appendChild(title);
+      }
+      if (row.body) {
+        const body = document.createElement("p");
+        body.className = "bar-notif-body";
+        body.textContent = row.body;
+        item.appendChild(body);
+      }
+
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "bar-notif-dismiss";
+      dismiss.dataset.dismiss = String(row.id);
+      dismiss.title = "Dismiss";
+      dismiss.setAttribute("aria-label", "Dismiss notification");
+      dismiss.textContent = "\u00d7";
+      item.appendChild(dismiss);
+
+      list.appendChild(item);
+    }
+    return true;
+  }
+
+  /** A toast's time: the clock for today, the date before that. */
+  function notificationTime(seconds) {
+    if (!seconds) return "";
+    const at = new Date(seconds * 1000);
+    if (Number.isNaN(at.getTime())) return "";
+    const now = new Date();
+    const sameDay =
+      at.getFullYear() === now.getFullYear() &&
+      at.getMonth() === now.getMonth() &&
+      at.getDate() === now.getDate();
+    return sameDay
+      ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(at)
+      : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(at);
+  }
+
   function renderControlCenter(root, status) {
     if (!status) return false;
 
@@ -979,14 +1136,14 @@
     }
     if (brightnessLabel && hasBrightness) brightnessLabel.textContent = `${status.brightness}%`;
 
-    const dnd = find(root, "#bar-cc-dnd");
+    const dnd = find(root, "#bar-notif-focus");
     if (dnd) {
       dnd.dataset.on = status.dnd ? "true" : "false";
       // Named for what the platform actually does. "Focus" would promise schedules and
       // app rules that Windows has no API for.
       dnd.title = status.dnd ? "Notifications are suppressed" : "Suppress notifications";
     }
-    const dndState = find(root, "#bar-cc-dnd-state");
+    const dndState = find(root, "#bar-notif-focus-state");
     if (dndState) dndState.textContent = status.dnd ? "On" : "Off";
 
     // The SSID is the name a person knows a Wi-Fi link by; the adapter's own name
@@ -1082,6 +1239,7 @@
     root.style.setProperty("--bar-menu-room", `${next.menuRoom}px`);
     applyStatus(root, next.status);
     renderControlCenter(root, next.status);
+    renderNotifications(root, next.status);
     renderVolumePanel(root, next.status);
     applyMenu(root, next.menu);
     applyUpdate(root, next.update);
@@ -1106,6 +1264,113 @@
         material: root.dataset.barMaterial,
       });
     } catch (_) {}
+  }
+
+  /**
+   * The month grid in the notification panel.
+   *
+   * The grid is a pure function first and the DOM second: month boundaries and
+   * leap years are the part that breaks, and they are testable without a browser.
+   */
+  function startCalendar(root) {
+    const grid = root.querySelector("#bar-cal-grid");
+    const weekdays = root.querySelector("#bar-cal-weekdays");
+    const title = root.querySelector("#bar-cal-title");
+    if (!grid || !title) return null;
+
+    let firstDay = 0;
+    try {
+      const info =
+        typeof Intl !== "undefined" && Intl.Locale
+          ? new Intl.Locale(navigator.language).weekInfo
+          : null;
+      if (info && typeof info.firstDay === "number") firstDay = info.firstDay % 7;
+    } catch (_) {}
+
+    if (weekdays) {
+      weekdays.replaceChildren();
+      const format = new Intl.DateTimeFormat(undefined, { weekday: "short" });
+      // 2024-01-07 was a Sunday; stepping from it uses the locale's own names.
+      for (let i = 0; i < 7; i++) {
+        const cell = document.createElement("span");
+        cell.className = "bar-cal-weekday";
+        cell.textContent = format.format(new Date(2024, 0, 7 + ((firstDay + i) % 7))).slice(0, 2);
+        weekdays.appendChild(cell);
+      }
+    }
+
+    const today = new Date();
+    let view = new Date(today.getFullYear(), today.getMonth(), 1);
+
+    function paint() {
+      title.textContent = new Intl.DateTimeFormat(undefined, {
+        month: "long",
+        year: "numeric",
+      }).format(view);
+      grid.replaceChildren();
+      for (const cell of calendarGrid(view.getFullYear(), view.getMonth(), firstDay)) {
+        const day = document.createElement("span");
+        day.className = "bar-cal-day";
+        day.textContent = String(cell.day);
+        day.setAttribute("role", "gridcell");
+        day.dataset.inMonth = cell.inMonth ? "true" : "false";
+        day.dataset.today =
+          cell.inMonth &&
+          cell.day === today.getDate() &&
+          view.getMonth() === today.getMonth() &&
+          view.getFullYear() === today.getFullYear()
+            ? "true"
+            : "false";
+        grid.appendChild(day);
+      }
+    }
+
+    const prev = root.querySelector("#bar-cal-prev");
+    const next = root.querySelector("#bar-cal-next");
+    if (prev) {
+      prev.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        view = new Date(view.getFullYear(), view.getMonth() - 1, 1);
+        paint();
+      });
+    }
+    if (next) {
+      next.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        view = new Date(view.getFullYear(), view.getMonth() + 1, 1);
+        paint();
+      });
+    }
+    paint();
+    return { paint };
+  }
+
+  /**
+   * Six weeks of cells for a month, starting on `firstDay` (0 = Sunday).
+   *
+   * Fixed six rows so the calendar does not change height as months change: the
+   * popup's clickable region follows its height, and a jump on every arrow press
+   * would be a region resize for a cosmetic reason.
+   */
+  function calendarGrid(year, month, firstDay = 0) {
+    const first = new Date(year, month, 1);
+    const offset = (first.getDay() - firstDay + 7) % 7;
+    const days = new Date(year, month + 1, 0).getDate();
+    const previousDays = new Date(year, month, 0).getDate();
+    const cells = [];
+    for (let i = 0; i < 42; i++) {
+      const index = i - offset;
+      if (index < 0) {
+        cells.push({ day: previousDays + index + 1, inMonth: false });
+      } else if (index >= days) {
+        cells.push({ day: index - days + 1, inMonth: false });
+      } else {
+        cells.push({ day: index + 1, inMonth: true });
+      }
+    }
+    return cells;
   }
 
   /**
@@ -1231,7 +1496,10 @@
     applyMenu,
     applyUpdate,
     startPopups,
+    startCalendar,
+    calendarGrid,
     renderControlCenter,
+    renderNotifications,
     renderVolumePanel,
   };
 
@@ -1250,6 +1518,7 @@
     startClock(document);
     startActions(document);
     startPopups(document);
+    startCalendar(document);
     // Diagnostic: one unknown action at init, so the host's handler either logs it
     // (the bridge works) or stays silent (it does not) without needing a click.
     // Diagnostic: the window title is the one channel the host reads without IPC,

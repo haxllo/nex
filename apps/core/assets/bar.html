@@ -92,17 +92,72 @@
         <!-- One popup per feature: each status icon opens the panel that answers
              for it, and this one holds what is left - the display level and Focus. -->
         <button id="bar-cc" class="bar-icon" type="button" data-bar-open="#bar-cc-popup"
-                title="Display and Focus" aria-label="Display and Focus" aria-haspopup="dialog" aria-expanded="false">
+                title="Display" aria-label="Display" aria-haspopup="dialog" aria-expanded="false">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path fill="currentColor" d="M2 4.6h5.1a2.2 2.2 0 0 0 4.2 0H14v1.3h-2.7a3.5 3.5 0 0 1-6.6 0H2V4.6Zm2.7 5.5H2v1.3h2.7a3.5 3.5 0 0 0 6.6 0H14V10.1h-2.7a2.2 2.2 0 0 0-4.2 0 2.2 2.2 0 0 0-2.4 0Z"/>
           </svg>
         </button>
         <!-- The clock: date and time, tabular figures so the digits do not shuffle
              the right end of the strip as they change. -->
-        <time id="bar-clock" class="bar-clock" aria-label="Clock">
-          <span id="bar-date" class="bar-date"></span>
-          <span id="bar-time">--:--</span>
-        </time>
+        <button id="bar-clock-button" class="bar-clock" type="button"
+                data-bar-open="#bar-notifications-popup"
+                title="Notifications and calendar" aria-label="Notifications and calendar"
+                aria-haspopup="dialog" aria-expanded="false">
+          <time id="bar-clock" aria-label="Clock">
+            <span id="bar-date" class="bar-date"></span>
+            <span id="bar-time">--:--</span>
+          </time>
+        </button>
+        <!-- The clock is the notification centre, the way it is on macOS: a
+             calendar, Focus, and the toast history Windows still holds. Reading
+             that history is a WinRT permission the host asks for once; a refusal
+             is said in the panel rather than shown as an empty list. -->
+        <div id="bar-notifications-popup" class="bar-menu bar-notif-panel" role="dialog"
+             aria-label="Notifications and calendar" hidden>
+          <div class="bar-popup-head">
+            <span class="bar-popup-title">Notifications</span>
+          </div>
+
+          <div class="bar-calendar" id="bar-calendar">
+            <div class="bar-cal-nav">
+              <button class="bar-cal-step" id="bar-cal-prev" type="button"
+                      title="Previous month" aria-label="Previous month">
+                <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true" focusable="false">
+                  <path fill="currentColor" d="M10 3 5 8l5 5 1.1-1.1L7.2 8l3.9-3.9L10 3Z"/>
+                </svg>
+              </button>
+              <span class="bar-cal-title" id="bar-cal-title">--</span>
+              <button class="bar-cal-step" id="bar-cal-next" type="button"
+                      title="Next month" aria-label="Next month">
+                <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true" focusable="false">
+                  <path fill="currentColor" d="m6 3 5 5-5 5-1.1-1.1L8.8 8 4.9 4.1 6 3Z"/>
+                </svg>
+              </button>
+            </div>
+            <div class="bar-cal-weekdays" id="bar-cal-weekdays" aria-hidden="true"></div>
+            <div class="bar-cal-grid" id="bar-cal-grid" role="grid" aria-label="Calendar"></div>
+          </div>
+
+          <section class="bar-popup-section">
+            <button class="bar-menu-item bar-cc-focus" id="bar-notif-focus" type="button">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
+                <path fill="currentColor" d="M9.9 1.6a6.5 6.5 0 1 0 4.5 11.1 6.7 6.7 0 0 1-4.5-11.1Z"/>
+              </svg>
+              <span class="bar-menu-label">Focus</span>
+              <span class="bar-cc-pill" id="bar-notif-focus-state">Off</span>
+            </button>
+          </section>
+
+          <section class="bar-popup-section" id="bar-notif-section">
+            <div class="bar-notif-head">
+              <span class="bar-section-title">Recent</span>
+              <button class="bar-clear" id="bar-clear-notifications" type="button" hidden>Clear all</button>
+            </div>
+            <p class="bar-panel-note" id="bar-notif-note" hidden></p>
+            <ul class="bar-list bar-notif-list" id="bar-notif-list" aria-label="Recent notifications"></ul>
+          </section>
+        </div>
+
         <!-- Sound gets its own panel, and it carries what a volume control actually
              is: the levels for the speakers and the microphone, the endpoints each
              comes out of, and every app that is making noise. -->
@@ -206,9 +261,9 @@
         </div>
 
         <div id="bar-cc-popup" class="bar-menu bar-cc" role="dialog"
-             aria-label="Display and Focus" hidden>
+             aria-label="Display" hidden>
           <div class="bar-popup-head">
-            <span class="bar-popup-title">Display &amp; Focus</span>
+            <span class="bar-popup-title">Display</span>
           </div>
           <section class="bar-popup-section">
             <div class="bar-cc-row" id="bar-cc-brightness-row">
@@ -217,13 +272,6 @@
             </div>
             <input id="bar-cc-brightness" class="bar-slider" type="range" min="0" max="100" step="1"
                    value="50" aria-label="Brightness">
-            <button class="bar-menu-item bar-cc-focus" id="bar-cc-dnd" type="button">
-              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
-                <path fill="currentColor" d="M9.9 1.6a6.5 6.5 0 1 0 4.5 11.1 6.7 6.7 0 0 1-4.5-11.1Z"/>
-              </svg>
-              <span class="bar-menu-label">Focus</span>
-              <span class="bar-cc-pill" id="bar-cc-dnd-state">Off</span>
-            </button>
           </section>
         </div>
       </div>

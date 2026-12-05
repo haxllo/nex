@@ -35,7 +35,7 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
@@ -88,6 +88,15 @@ pub const BAR_MENU_AREA_DIP: i32 = 420;
 /// off, failed to reserve its edge, or hung must not take the taskbar with it.
 static BAR_SHOWN: AtomicBool = AtomicBool::new(false);
 static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A keyboard-focus request from the strip's own hotkey, and where focus came from.
+static KEYBOARD_FOCUS: AtomicBool = AtomicBool::new(false);
+/// Keyboard mode is active: the page must be polled even with no popup open,
+/// because Escape leaves it by writing a command.
+static KEYBOARD_MODE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_RETURN: AtomicIsize = AtomicIsize::new(0);
+/// RegisterHotKey id for Ctrl+Alt+B.
+const KEYBOARD_HOTKEY_ID: i32 = 0x4252;
 
 /// How stale the loop may be before the bar counts as gone.
 ///
@@ -533,6 +542,12 @@ fn run(
         BAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
         pump_messages();
 
+        if KEYBOARD_FOCUS.swap(false, Ordering::Relaxed) {
+            if let Some(w) = window.as_mut() {
+                w.enter_keyboard();
+            }
+        }
+
         let mut restyle = false;
         while let Ok(cfg) = rx.try_recv() {
             if cfg != config {
@@ -632,11 +647,24 @@ fn run(
                 };
                 GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0
             };
-            if menu_open && pointer_down && !mouse_down && w.cursor_outside_popup() {
-                w.dismiss_popup();
+            let keyboard_mode = KEYBOARD_MODE.load(Ordering::Relaxed);
+            if (menu_open || keyboard_mode)
+                && pointer_down
+                && !mouse_down
+                && w.cursor_outside_popup()
+            {
+                if menu_open {
+                    w.dismiss_popup();
+                }
+                if keyboard_mode {
+                    // A click elsewhere is the other way out of keyboard mode;
+                    // Windows has already moved focus, so only clear the state.
+                    KEYBOARD_MODE.store(false, Ordering::Relaxed);
+                    KEYBOARD_RETURN.store(0, Ordering::Relaxed);
+                }
             }
             mouse_down = pointer_down;
-            if pointer_on_strip || menu_open {
+            if pointer_on_strip || menu_open || keyboard_mode {
                 w.take_page_command();
             }
             w.drain_page_command(&config, w.actions.clone());
@@ -692,7 +720,7 @@ fn run(
         // `MsgWaitForMultipleObjects` blocks until a message arrives rather than
         // spinning, so this is a wakeup source only when there is work, not 250
         // wakeups a second of our own making.
-        let slice = if pointer_on_strip || menu_open {
+        let slice = if pointer_on_strip || menu_open || KEYBOARD_MODE.load(Ordering::Relaxed) {
             HOVER_POLL_MS
         } else if shown {
             VISIBLE_POLL_MS
@@ -903,6 +931,25 @@ impl BarWindow {
             .map_err(|e| format!("CreateWindowExW(NexBar) failed: {e:?}"))?
         };
 
+        // Ctrl+Alt+B: the keyboard's way into the strip. The bar never
+        // activates from the mouse, so without this there is no keyboard path
+        // at all. A conflict is logged and the bar still works with the mouse.
+        unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+            };
+            if let Err(error) = RegisterHotKey(
+                Some(hwnd),
+                KEYBOARD_HOTKEY_ID,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                'B' as u32,
+            ) {
+                crate::logging::warn(&format!(
+                    "[nex][bar] Ctrl+Alt+B unavailable: {error:?}"
+                ));
+            }
+        }
+
         let mut window = Self {
             hwnd,
             registered: false,
@@ -1030,9 +1077,7 @@ impl BarWindow {
         use windows::Win32::Foundation::{POINT, RECT};
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-        let Some(popup) = self.menu_rect else {
-            return false;
-        };
+        let popup = self.menu_rect;
         let mut point = POINT::default();
         if unsafe { GetCursorPos(&mut point) }.is_err() {
             return false;
@@ -1052,12 +1097,14 @@ impl BarWindow {
             && point.x < window.right
             && point.y >= window.top
             && point.y < window.top + strip_h;
-        let left = window.left + scale(popup.x);
-        let top = window.top + scale(popup.y);
-        let in_popup = point.x >= left
-            && point.x < left + scale(popup.width)
-            && point.y >= top
-            && point.y < top + scale(popup.height);
+        let in_popup = popup.is_some_and(|popup| {
+            let left = window.left + scale(popup.x);
+            let top = window.top + scale(popup.y);
+            point.x >= left
+                && point.x < left + scale(popup.width)
+                && point.y >= top
+                && point.y < top + scale(popup.height)
+        });
         !in_strip && !in_popup
     }
 
@@ -1229,6 +1276,17 @@ impl BarWindow {
                     // there and the next state push puts the mark back.
                     crate::status::set_default_device(&id);
                 }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::KeyboardExit) => {
+                    KEYBOARD_MODE.store(false, Ordering::Relaxed);
+                    let previous = KEYBOARD_RETURN.swap(0, Ordering::Relaxed);
+                    if previous != 0 {
+                        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+                        unsafe {
+                            let _ = SetForegroundWindow(HWND(previous as *mut core::ffi::c_void));
+                        }
+                    }
+                    crate::logging::info("[nex][bar] keyboard mode exited");
+                }
                 crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
             }
         }
@@ -1320,6 +1378,42 @@ impl BarWindow {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
+    }
+
+    /// Move native keyboard focus into the strip for keyboard mode.
+    ///
+    /// A window that never activates cannot simply call SetForegroundWindow;
+    /// attaching to the foreground thread's input queue for the length of the
+    /// call is the way in. The previous window is remembered so Escape can hand
+    /// focus back instead of stranding the user on the bar.
+    fn enter_keyboard(&mut self) {
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+
+        let previous = unsafe { GetForegroundWindow() };
+        KEYBOARD_RETURN.store(previous.0 as isize, Ordering::Relaxed);
+        let foreground_thread = unsafe { GetWindowThreadProcessId(previous, None) };
+        let bar_thread = unsafe { GetCurrentThreadId() };
+        unsafe {
+            let _ = AttachThreadInput(foreground_thread, bar_thread, true);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = AttachThreadInput(foreground_thread, bar_thread, false);
+        }
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            crate::logging::warn("[nex][bar] keyboard focus: the bar did not become foreground");
+        }
+        if let Some(page) = self.page.as_ref() {
+            if let Err(error) = page.focus() {
+                crate::logging::warn(&format!("[nex][bar] keyboard focus failed: {error:?}"));
+            }
+            let _ = page.evaluate_script(
+                "window.__NEX_BAR_FOCUS_FIRST__ && window.__NEX_BAR_FOCUS_FIRST__()",
+            );
+        }
+        KEYBOARD_MODE.store(true, Ordering::Relaxed);
+        crate::logging::info("[nex][bar] keyboard mode entered");
     }
 
     /// One-shot diagnostic: read back what the page actually applied.
@@ -1575,6 +1669,7 @@ fn dispatch_bar_action(
         | BarAction::MicVolume(_)
         | BarAction::MicMute(_)
         | BarAction::SetDevice(_)
+        | BarAction::KeyboardExit
         | BarAction::Radio { .. }
         | BarAction::AppVolume { .. }
         | BarAction::Brightness(_)
@@ -1607,7 +1702,7 @@ unsafe extern "system" fn bar_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        HTCLIENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_MOUSEACTIVATE,
+        HTCLIENT, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SetCursor, WM_HOTKEY, WM_MOUSEACTIVATE,
         WM_NCHITTEST, WM_SETCURSOR,
     };
     unsafe {
@@ -1642,6 +1737,12 @@ unsafe extern "system" fn bar_proc(
                     let _ = SetCursor(Some(arrow));
                 }
                 LRESULT(1)
+            }
+            // The bar's own hotkey. The run loop does the focusing, because it
+            // owns the WebView; this only records the request.
+            WM_HOTKEY => {
+                KEYBOARD_FOCUS.store(true, Ordering::Relaxed);
+                LRESULT(0)
             }
             // Never erase: a click that repaints the backing store is the black
             // frame, and this window draws nothing of its own.

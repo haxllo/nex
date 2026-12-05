@@ -752,6 +752,8 @@ pub(crate) enum BarAction {
     MicMute(bool),
     /// Make one audio endpoint the system default, by MMDevice id.
     SetDevice(String),
+    /// Leave keyboard mode and hand focus back to the previous window.
+    KeyboardExit,
     /// Switch a radio on or off: `radio|wifi|1`.
     Radio { kind: String, on: bool },
     /// Set one application's level: `appvolume|<session id>|<0-100>`.
@@ -971,6 +973,7 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
         "search" => BarAction::Search,
         "system-sound" => BarAction::SystemSound,
         "system-network" => BarAction::SystemNetwork,
+        "keyboard-exit" => BarAction::KeyboardExit,
         other => BarAction::Unknown(other.to_string()),
     }
 }
@@ -1043,6 +1046,7 @@ mod tests {
     fn bar_action_paths_are_bounded_and_named() {
         assert_eq!(parse_bar_action_path("system-sound"), BarAction::SystemSound);
         assert_eq!(parse_bar_action_path("system-network"), BarAction::SystemNetwork);
+        assert_eq!(parse_bar_action_path("keyboard-exit"), BarAction::KeyboardExit);
         assert_eq!(parse_bar_action_path("settings"), BarAction::Settings);
         assert_eq!(parse_bar_action_path("search"), BarAction::Search);
         assert_eq!(parse_bar_action_path("volume|42"), BarAction::Volume(42));

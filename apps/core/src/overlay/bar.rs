@@ -35,7 +35,7 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
@@ -88,6 +88,18 @@ pub const BAR_MENU_AREA_DIP: i32 = 420;
 /// off, failed to reserve its edge, or hung must not take the taskbar with it.
 static BAR_SHOWN: AtomicBool = AtomicBool::new(false);
 static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The monitor the strip covers, as an HMONITOR.
+///
+/// The taskbar gate hides only the taskbars on monitors a bar covers: a
+/// secondary taskbar belongs to a monitor with no bar, and hiding it would
+/// leave that monitor with no shell surface at all.
+static BAR_MONITOR: AtomicIsize = AtomicIsize::new(0);
+
+/// The monitor the strip covers, or 0 before the window exists.
+pub fn monitor() -> isize {
+    BAR_MONITOR.load(Ordering::Relaxed)
+}
 
 /// How stale the loop may be before the bar counts as gone.
 ///
@@ -902,6 +914,17 @@ impl BarWindow {
             )
             .map_err(|e| format!("CreateWindowExW(NexBar) failed: {e:?}"))?
         };
+
+        // Published for the taskbar gate: it hides a taskbar only on a monitor a
+        // bar covers. The window is created at the virtual origin, so this is
+        // the primary today; per-monitor bars would each publish their own.
+        let monitor = unsafe {
+            windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                hwnd,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            )
+        };
+        BAR_MONITOR.store(monitor.0 as isize, Ordering::Relaxed);
 
         let mut window = Self {
             hwnd,

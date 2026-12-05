@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows_sys::Win32::UI::Shell::{
     APPBARDATA, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, SHAppBarMessage,
 };
@@ -23,6 +24,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(40);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskbarGateConfig {
     pub enabled: bool,
+    /// The monitor the bar covers, as an HMONITOR. 0 before a bar exists.
+    ///
+    /// A taskbar is hidden only on a monitor with a bar. Hiding a secondary
+    /// monitor's taskbar while the bar runs only on the primary leaves that
+    /// monitor with no shell surface at all.
+    pub bar_monitor: isize,
 }
 
 /// Whether the gate may hide Explorer right now.
@@ -84,12 +91,15 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
         }
 
         let primary = current_primary_taskbar();
-        let windows = taskbar_windows();
+        // Only the taskbars on monitors the bar covers. A secondary taskbar
+        // whose monitor has no bar is the only shell surface there, so it stays
+        // until a bar runs on that monitor too.
+        let gated = covered_taskbar_windows(config.bar_monitor);
         if primary.is_null() {
             // Explorer may be starting or restarting. Hide any taskbar windows
             // already present and enforce the state again when its primary bar
             // becomes available.
-            set_taskbar_visibility(&windows, false);
+            set_taskbar_visibility(&gated, false);
             continue;
         }
 
@@ -115,7 +125,7 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
                 }
                 // Hiding remains the user's requested behavior even if
                 // Explorer refuses the auto-hide setting.
-                set_taskbar_visibility(&windows, false);
+                set_taskbar_visibility(&gated, false);
                 continue;
             }
             shell_identity = Some(identity);
@@ -126,7 +136,7 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
         // The setting means the taskbar stays hidden through Win-key, Start,
         // and other shell interactions. Explorer may try to reveal it, so
         // enforce visibility on every poll until the setting is turned off.
-        set_taskbar_visibility(&windows, false);
+        set_taskbar_visibility(&gated, false);
     }
 }
 
@@ -253,6 +263,24 @@ fn show_all_taskbars() {
     set_taskbar_visibility(&taskbar_windows(), true);
 }
 
+/// The taskbars on monitors the bar covers.
+///
+/// The bar runs on one monitor today, so this is the primary taskbar; a
+/// secondary taskbar stays until a bar exists on its monitor. `bar_monitor` is
+/// an HMONITOR, compared against each taskbar's own monitor.
+fn covered_taskbar_windows(bar_monitor: isize) -> Vec<HWND> {
+    if bar_monitor == 0 {
+        return Vec::new();
+    }
+    taskbar_windows()
+        .into_iter()
+        .filter(|&hwnd| {
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            monitor as isize == bar_monitor
+        })
+        .collect()
+}
+
 fn taskbar_windows() -> Vec<HWND> {
     let primary_class = wide("Shell_TrayWnd");
     let secondary_class = wide("Shell_SecondaryTrayWnd");
@@ -292,7 +320,13 @@ mod tests {
 
     #[test]
     fn gate_is_opt_in() {
-        assert!(!TaskbarGateConfig { enabled: false }.enabled);
+        assert!(
+            !TaskbarGateConfig {
+                enabled: false,
+                bar_monitor: 0,
+            }
+            .enabled
+        );
     }
 
     #[test]

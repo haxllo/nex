@@ -436,13 +436,14 @@ pub(crate) fn run_windows_runtime(
         dirty: config_dirty,
     };
 
-/// The pinned apps as the strip's pins, read once at spawn.
+/// The Quick Launch rows read once at spawn, so the panel's idle view has
+/// something to draw before its first real load.
 ///
-/// `try_read` on purpose: a cold index still holds the pinned rows, and a strip
-/// with no pins on its first frame is better than a spawn that blocks the worker
-/// behind the indexer. Whatever the panel's own load finds later is pushed over the
-/// bar's channel, so this is a seed and not a second source of truth.
-fn pinned_bar_items(
+/// `try_read` on purpose: a cold index still holds the pinned rows, and an empty
+/// idle list on the first frame is better than a spawn that blocks the worker
+/// behind the indexer. The panel's own load replaces this, so it is a seed and
+/// not a second source of truth.
+fn seeded_quick_launch_items(
     service: &std::sync::Arc<std::sync::RwLock<crate::core_service::CoreService>>,
     config: &crate::config::Config,
 ) -> Vec<crate::overlay::model::QuickLaunchItem> {
@@ -451,10 +452,10 @@ fn pinned_bar_items(
         return Vec::new();
     }
     let Ok(guard) = service.try_read() else {
-        // The index is busy this instant. The pins arrive with the panel's own load
-        // instead; said out loud because an empty pins row on the strip is otherwise
+        // The index is busy this instant. The rows arrive with the panel's own load
+        // instead; said out loud because an empty idle list is otherwise
         // indistinguishable from a pin list that failed to resolve.
-        crate::runtime::log_info("[nex][bar] pins seeded n=0 (index busy)");
+        crate::runtime::log_info("[nex] quick_launch seed skipped: index busy");
         return Vec::new();
     };
     let db = guard.db_ref();
@@ -464,11 +465,11 @@ fn pinned_bar_items(
                 .into_iter()
                 .map(|row| quick_launch_item(row, config))
                 .collect();
-            crate::runtime::log_info(&format!("[nex][bar] pins seeded n={}", items.len()));
+            crate::runtime::log_info(&format!("[nex] quick_launch seeded n={}", items.len()));
             items
         }
         Err(error) => {
-            log_warn(&format!("[nex][bar] pinned seed failed: {error}"));
+            log_warn(&format!("[nex] quick_launch seed failed: {error}"));
             Vec::new()
         }
     }
@@ -519,12 +520,11 @@ fn pinned_bar_items(
     //
     // The bar builds its own page, on its own thread, under the process-wide
     // environment lock: creating it here blocked the UI for 7.7 s on the first bar.
-    // Read the pinned list once, and give the same rows to the strip and to the
-    // worker's own Quick Launch list. Two reads would be two answers: the worker's
-    // list is empty until the panel loads, so a push that happened in between (the
-    // startup update check does exactly that, ten seconds in) dropped every pin off
-    // the strip after it had already been drawn.
-    let seeded_pins = pinned_bar_items(&service, &runtime_config);
+    //
+    // Read the Quick Launch list once, now, rather than waiting for the panel's
+    // first search: the worker's list is empty until then, and the idle view would
+    // open empty on a machine that has pins.
+    let seeded_quick_launch = seeded_quick_launch_items(&service, &runtime_config);
     let bar = crate::overlay::bar::spawn(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
@@ -532,18 +532,11 @@ fn pinned_bar_items(
             update: None,
             background: runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
-            // Read the pinned list now, at spawn, rather than waiting for the panel's
-            // first search: the strip's first frame is a painted frame, and a pins
-            // region that fills in seconds later is a bar that appeared empty. The
-            // same rows, mapped by the same rule, so the strip cannot show a pin the
-            // panel would not.
-            pins: seeded_pins.clone(),
         },
         // The strip's own channel back into the runtime: a bar action becomes the
         // same OverlayEvent the tray and the hotkey send, so the bar cannot invent
         // a second meaning for "open settings" or "show the panel".
         event_tx.clone(),
-        icon_cache.clone(),
     );
     let (taskbar, taskbar_join) =
         match crate::overlay::taskbar::spawn(crate::overlay::taskbar::TaskbarGateConfig {
@@ -597,9 +590,9 @@ fn pinned_bar_items(
         last_hotkey_liveness: Instant::now(),
         shared_config_generation: 0,
         housekeeping_us: Vec::with_capacity(HOUSEKEEPING_SAMPLE_WINDOW),
-        // The same rows the strip was seeded with. `quick_launch_loaded` stays false,
-        // so the real load still runs and can correct this.
-        quick_launch_items: seeded_pins,
+        // The seed read above. `quick_launch_loaded` stays false, so the real load
+        // still runs and can correct this.
+        quick_launch_items: seeded_quick_launch,
         quick_launch_loaded: false,
         apps_expanded: None,
         settings_open: false,
@@ -1102,21 +1095,8 @@ impl RuntimeWorker {
             .ok();
     }
 
-    /// The strip's pins: the Quick Launch items the user pinned, in their order.
-    ///
-    /// Read from the runtime's own loaded list rather than the config, so the strip
-    /// shows the same icons and titles the panel's Quick Launch shows - a pin whose
-    /// app has gone still resolves the same way in both places, because it is one
-    /// list being read twice.
-    fn bar_pins(&self) -> Vec<crate::overlay::model::QuickLaunchItem> {
-        self.quick_launch_items
-            .iter()
-            .filter(|item| item.is_pinned)
-            .cloned()
-            .collect()
-    }
-
-    /// Tell the strip its pins changed.
+    /// Tell the strip what changed: whether it is on, the menu's game-mode row,
+    /// a waiting update, and the material.
     fn push_bar_config(&mut self) {
         let _ = self.bar.send(crate::overlay::bar::BarConfig {
             enabled: self.runtime_config.bar_enabled,
@@ -1124,7 +1104,6 @@ impl RuntimeWorker {
             update: self.bar_update.clone(),
             background: self.runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
-            pins: self.bar_pins(),
         });
     }
 

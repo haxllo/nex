@@ -15,7 +15,7 @@ use windows::core::Interface;
 use windows::Win32::Media::Audio::{
     IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IAudioSessionControl2,
     IAudioSessionEnumerator, IAudioSessionManager2, ISimpleAudioVolume, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE, eConsole, eRender,
+    DEVICE_STATE_ACTIVE, EDataFlow, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -32,9 +32,9 @@ pub struct AppVolume {
     pub muted: bool,
 }
 
-/// One output device.
+/// One audio endpoint, playback or capture.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct OutputDevice {
+pub struct AudioDevice {
     pub id: String,
     pub name: String,
     pub active: bool,
@@ -217,8 +217,17 @@ pub fn set_session_volume(id: &str, percent: u8) -> Result<(), String> {
     Err("that session is no longer running".to_string())
 }
 
-/// The output devices, active first.
-pub fn devices() -> Vec<OutputDevice> {
+/// The playback endpoints, active first.
+pub fn devices() -> Vec<AudioDevice> {
+    devices_for(eRender)
+}
+
+/// The capture endpoints, active first.
+pub fn input_devices() -> Vec<AudioDevice> {
+    devices_for(eCapture)
+}
+
+fn devices_for(flow: EDataFlow) -> Vec<AudioDevice> {
     crate::media::ensure_com();
     // SAFETY: COM is initialized by `ensure_com`.
     unsafe {
@@ -227,13 +236,13 @@ pub fn devices() -> Vec<OutputDevice> {
         else {
             return Vec::new();
         };
-        let Ok(active) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return Vec::new();
-        };
-        let active_id = active.GetId().map(take_wide).unwrap_or_default();
+        let active_id = enumerator
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .map(|device| device.GetId().map(take_wide).unwrap_or_default())
+            .unwrap_or_default();
 
         let Ok(collection): Result<IMMDeviceCollection, _> =
-            enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
         else {
             return Vec::new();
         };
@@ -250,8 +259,8 @@ pub fn devices() -> Vec<OutputDevice> {
             if id.is_empty() {
                 continue;
             }
-            let name = friendly_name(&device).unwrap_or_else(|| "Output device".to_string());
-            out.push(OutputDevice {
+            let name = friendly_name(&device).unwrap_or_else(|| "Audio device".to_string());
+            out.push(AudioDevice {
                 active: id == active_id,
                 id,
                 name,
@@ -260,6 +269,100 @@ pub fn devices() -> Vec<OutputDevice> {
         out.sort_by_key(|device| !device.active);
         out
     }
+}
+
+/// Make `device_id` the system default for its own data flow.
+///
+/// `shortcut: IPolicyConfig is undocumented. It has kept its shape from Vista
+/// through Windows 11 and every third-party mixer uses it, but Microsoft owes it
+/// nothing - the caller keeps a fallback that opens Windows' own sound page, and
+/// this is worth replacing the day a public API appears.`
+///
+/// Runs on the audio worker, which owns the COM apartment; the ID already names
+/// whether the endpoint is playback or capture, so there is no flow argument.
+pub fn set_default_device(device_id: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+
+    if device_id.is_empty() {
+        return Err("empty device id".to_string());
+    }
+
+    // The private interface every mixer uses. Its vtable is mostly unused here:
+    // only SetDefaultEndpoint (slot 13: three IUnknown methods plus ten before
+    // it) and Release are called.
+    #[repr(C)]
+    struct PolicyConfigVtbl {
+        query_interface: *const core::ffi::c_void,
+        add_ref: *const core::ffi::c_void,
+        release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+        get_mix_format: *const core::ffi::c_void,
+        get_device_format: *const core::ffi::c_void,
+        reset_device_format: *const core::ffi::c_void,
+        set_device_format: *const core::ffi::c_void,
+        get_processing_period: *const core::ffi::c_void,
+        set_processing_period: *const core::ffi::c_void,
+        get_share_mode: *const core::ffi::c_void,
+        set_share_mode: *const core::ffi::c_void,
+        get_property_value: *const core::ffi::c_void,
+        set_property_value: *const core::ffi::c_void,
+        set_default_endpoint:
+            unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, i32) -> i32,
+        set_endpoint_visibility: *const core::ffi::c_void,
+    }
+
+    const CLSID_POLICY_CONFIG_CLIENT: windows_sys::core::GUID = windows_sys::core::GUID {
+        data1: 0x870af99c,
+        data2: 0x171d,
+        data3: 0x4f9e,
+        data4: [0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9],
+    };
+    const IID_IPOLICY_CONFIG: windows_sys::core::GUID = windows_sys::core::GUID {
+        data1: 0xf8679f50,
+        data2: 0x850a,
+        data3: 0x41c9,
+        data4: [0x90, 0xc7, 0x12, 0xd3, 0x0e, 0xff, 0xbf, 0xc6],
+    };
+
+    crate::media::ensure_com();
+    let mut config: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: COM is initialized on this worker; the GUIDs are the interface's
+    // established identity and `config` is a live out pointer.
+    let opened = unsafe {
+        CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_IPOLICY_CONFIG,
+            &mut config,
+        )
+    };
+    if opened < 0 || config.is_null() {
+        return Err(format!("no policy config (0x{opened:08x})"));
+    }
+
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `config` is a live interface pointer; its first word is the vtable,
+    // and the slot read is the one described above.
+    let refused = unsafe {
+        let vtbl = *(config as *mut *const PolicyConfigVtbl);
+        let set = (*vtbl).set_default_endpoint;
+        let release = (*vtbl).release;
+        // Windows keeps three roles - console, multimedia, communications - and a
+        // device is only "the default" for all of them if all three move.
+        let mut refused = 0;
+        for role in 0..3 {
+            let hr = set(config, wide.as_ptr(), role);
+            if hr < 0 {
+                refused = hr;
+            }
+        }
+        release(config);
+        refused
+    };
+    if refused < 0 {
+        return Err(format!("the policy config refused (0x{refused:08x})"));
+    }
+    Ok(())
 }
 
 /// A device's friendly name, from its property store.

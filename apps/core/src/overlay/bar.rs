@@ -35,6 +35,7 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
@@ -66,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// so this is a floor rather than a count of device pixels.
 pub const BAR_HEIGHT_DIP: i32 = 30;
 
-/// Room below the strip for the system menu, in device-independent pixels.
+/// Room below the strip for the popups, in device-independent pixels.
 ///
 /// The window is taller than the space the shell reserves, and the region decides
 /// what is clickable: a 30 px window clips its own children, so a popup drawn
@@ -74,7 +75,12 @@ pub const BAR_HEIGHT_DIP: i32 = 30;
 /// asks for the strip alone - the taller window is ours, not the shell's - and the
 /// region is trimmed back to the strip the moment the menu closes, so an app's
 /// title bar underneath cannot lose a click to invisible window space.
-pub const BAR_MENU_AREA_DIP: i32 = 300;
+///
+/// 420 rather than the old 300: the Control Center with its toggles, brightness,
+/// focus row, adapter list, device list and footer came to more than 300 and was
+/// clipped by the window. The extra room is transparent and outside the region
+/// when nothing is open, so it costs no clicks and no pixels.
+pub const BAR_MENU_AREA_DIP: i32 = 420;
 
 /// How often the fullscreen state is re-read.
 ///
@@ -90,9 +96,11 @@ const FULLSCREEN_POLL_MS: u64 = 1000;
 /// to happen once per second - so the bar answered a click up to a second late
 /// while the hotkey, which sends an event, answered at once. The pointer being on
 /// the strip is the only thing a command can come from, so that is when the read
-/// runs: a frame's worth of wait, which is under the eye's notice, and not a
-/// wake-up per second when nobody is near it.
-const HOVER_POLL_MS: u64 = 16;
+/// runs: 50 ms, three frames, which is under the eye's notice, and not a
+/// wake-up per second when nobody is near it. It used to be 16 ms, one
+/// `evaluate_script` per frame with no wait for the last one to answer - a
+/// queue of script calls is not a faster click, it is a busier strip.
+const HOVER_POLL_MS: u64 = 50;
 
 /// How often the strip is polled for the fullscreen pass while it is visible.
 ///
@@ -124,13 +132,6 @@ pub struct BarConfig {
     /// This build's palette, so the bar matches the panel rather than guessing.
     pub background: crate::config::PanelBackground,
     pub theme: crate::overlay::model::Theme,
-    /// The pinned apps, in the config's order.
-    ///
-    /// The same `quick_launch.pinned` list the panel's Quick Launch reads, resolved
-    /// once by the runtime and handed over whole: a second pin list on the strip
-    /// would drift from the first the moment either is edited, and the user would
-    /// have two answers to "what is pinned".
-    pub pins: Vec<crate::overlay::model::QuickLaunchItem>,
 }
 
 /// Height in device pixels for a monitor's DPI.
@@ -376,7 +377,7 @@ fn glass_native(config: &BarConfig) -> bool {
 fn bar_state_value(
     config: &BarConfig,
     native: bool,
-    icons: &crate::overlay::icons::IconCache,
+    machine: &crate::status::Status,
 ) -> serde_json::Value {
     let theme = bar_theme(config);
     serde_json::json!({
@@ -386,6 +387,10 @@ fn bar_state_value(
         "foreground": theme.foreground,
         "border": theme.border,
         "height": theme.height,
+        // How far the popups may hang below the strip before the window clips
+        // them. Sent rather than duplicated in bar.css: the window size and the
+        // panel's max-height must be the same number.
+        "menuRoom": BAR_MENU_AREA_DIP,
         "native": native,
         // The backdrop's own palette, scored over the strip's rect. `theme` and
         // `foreground` above are the surface *token*, which is the right answer
@@ -397,8 +402,10 @@ fn bar_state_value(
         "glassInk": if native { crate::overlay::refraction::bar_glass_ink() } else { 0 },
         // The machine's own state: battery, network, Bluetooth. Read on the frame
         // that pushes it rather than remembered, so unplugging the mains shows up
-        // on the next push instead of whenever a cache expired.
-        "status": crate::status::read().json(),
+        // on the next push instead of whenever a cache expired. The reading is
+        // taken once by the caller and shared with its log line - this is a pile
+        // of system calls, not a field read.
+        "status": machine.json(),
         "update": config.update.clone(),
         // The system menu, as data. The tray's popup draws the same table: a Win32
         // menu cannot be rendered in a DOM, so the rows are the unit the two
@@ -414,16 +421,6 @@ fn bar_state_value(
                 "checked": entry.checked,
             }))
             .collect::<Vec<_>>(),
-        // Pins, in config order, with the icon the search rows already use. The
-        // cache is the same one: a pin and a result for the same app are one decode
-        // and one disk entry, not two. `icon` is absent rather than empty when the
-        // cache has nothing, so the page can tell "no icon yet" from "no icon".
-        "pins": config.pins.iter().map(|pin| serde_json::json!({
-            "title": pin.title,
-            "path": pin.path,
-            "kind": pin.kind,
-            "icon": icons.data_uri_cached(&pin.icon_path).map(|uri| uri.to_string()),
-        })).collect::<Vec<_>>(),
     })
 }
 
@@ -431,11 +428,11 @@ fn bar_state_value(
 fn bar_state_json(
     config: &BarConfig,
     native: bool,
-    icons: &crate::overlay::icons::IconCache,
+    machine: &crate::status::Status,
 ) -> String {
     serde_json::json!({
         "t": "barState",
-        "v": bar_state_value(config, native, icons),
+        "v": bar_state_value(config, native, machine),
     })
     .to_string()
 }
@@ -462,12 +459,11 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 pub fn spawn(
     config: BarConfig,
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
 ) -> Sender<BarConfig> {
     let (tx, rx) = channel::<BarConfig>();
     let _ = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx, actions, icons));
+        .spawn(move || run(config, rx, actions));
     tx
 }
 
@@ -475,7 +471,6 @@ fn run(
     initial: BarConfig,
     rx: Receiver<BarConfig>,
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
 ) {
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
@@ -520,7 +515,7 @@ fn run(
         }
 
         if wanted && window.is_none() {
-            match BarWindow::create(&config, actions.clone(), icons.clone()) {
+            match BarWindow::create(&config, actions.clone()) {
                 Ok(w) => {
                     // `shown` stays false until `show()` runs below. Setting it
                     // here is how this phase shipped a window that was created,
@@ -583,9 +578,15 @@ fn run(
             // the strip and choosing a row happens outside it.
             menu_open = w.menu_rect.is_some();
             if pointer_on_strip || menu_open {
-                w.take_page_command(w.actions.clone());
+                w.take_page_command();
             }
             w.drain_page_command(&config, w.actions.clone());
+            // The brightness worker reports a refusal from its own thread; tell
+            // the page once so the dead row goes away.
+            if BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed) {
+                let native = glass_native(&config);
+                w.push_state(&config, native);
+            }
             // Status is not an event: it changes when the cable moves, not when a
             // message arrives, so it is re-read on its own slow clock rather than
             // waiting for something else to force a push.
@@ -685,6 +686,46 @@ fn w_dpi() -> u32 {
     unsafe { GetDpiForSystem() }.max(96)
 }
 
+/// The display refused a brightness change this session.
+///
+/// `status::brightness()` only offers a level after a no-op set succeeds, but
+/// DDC/CI can answer the probe and refuse the real level. Once is enough: the
+/// row is suppressed rather than inviting the same dead drag every ten seconds.
+static BRIGHTNESS_REFUSED: AtomicBool = AtomicBool::new(false);
+/// A refusal landed and the page has not been told yet.
+static BRIGHTNESS_DIRTY: AtomicBool = AtomicBool::new(false);
+/// The one worker that talks to the monitor, and the last level asked for.
+static BRIGHTNESS_TX: std::sync::OnceLock<Sender<u8>> = std::sync::OnceLock::new();
+
+/// Set the display's brightness off the bar thread.
+///
+/// DDC/CI is a monitor round trip: on a display that answers slowly - or not
+/// at all - the call blocks for seconds, and this thread also owns the strip's
+/// WebView, so blocking it froze the pointer while the slider moved. One
+/// worker owns the call and drains the channel to the newest value, so a drag
+/// cannot queue a hundred monitor writes behind itself.
+fn request_brightness(percent: u8) {
+    let tx = BRIGHTNESS_TX.get_or_init(|| {
+        let (tx, rx) = channel::<u8>();
+        let _ = std::thread::Builder::new()
+            .name("nex-brightness".into())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    while let Ok(next) = rx.try_recv() {
+                        latest = next;
+                    }
+                    if let Err(error) = crate::status::set_brightness(latest) {
+                        BRIGHTNESS_REFUSED.store(true, Ordering::Relaxed);
+                        BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
+                        crate::logging::warn(&format!("[nex][bar] brightness: {error}"));
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(percent);
+}
+
 /// Worker-owned bar window.
 struct BarWindow {
     hwnd: HWND,
@@ -701,21 +742,23 @@ struct BarWindow {
     page: Option<WebView>,
     /// The runtime's event channel: what a bar action becomes.
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-    /// The overlay's icon cache, so a pin's icon is the same decode and the same
-    /// disk entry as the same app's icon in a search row.
-    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
     /// Where the open popup is, in device-independent pixels, or `None` when it is
     /// closed. The page measures it; the host only converts it to device pixels for
     /// the region, because only the page knows how tall its rows came out.
     menu_rect: Option<crate::overlay::ipc::RectDips>,
-    /// The last command the page left behind.
+    /// Whether an `evaluate_script` asking the page for its command is still in
+    /// flight. The callback answers on the page's clock; without this the loop
+    /// started a new evaluation every 50 ms and let them pile up.
+    pending_read: std::sync::Arc<AtomicBool>,
+    /// The commands the page left behind.
     ///
     /// `evaluate_script_with_callback` answers on the page's clock, not this loop's,
     /// so a command cannot be returned from the call that asked for it: the callback
     /// parks it here and the next pass takes it. The loop runs at least once per
     /// `HOVER_POLL_MS` while the pointer is on the strip, which is faster than a
-    /// person can see.
-    pending: std::sync::Arc<std::sync::Mutex<Option<crate::overlay::ipc::BarCommand>>>,
+    /// person can see. A list rather than one slot because one click can produce
+    /// two: closing a menu and running its row are separate commands.
+    pending: std::sync::Arc<std::sync::Mutex<Vec<crate::overlay::ipc::BarCommand>>>,
 }
 
 /// The bar's own HWND, wearing the handle trait `wry` asks for.
@@ -745,7 +788,6 @@ impl BarWindow {
     fn create(
         config: &BarConfig,
         actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-        icons: std::sync::Arc<crate::overlay::icons::IconCache>,
     ) -> Result<Self, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HINSTANCE;
@@ -807,9 +849,9 @@ impl BarWindow {
             registered: false,
             page: None,
             actions,
-            icons,
             menu_rect: None,
-            pending: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pending_read: std::sync::Arc::new(AtomicBool::new(false)),
+            pending: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         window.reserve()?;
         window.apply_position()?;
@@ -825,8 +867,8 @@ impl BarWindow {
     /// message later is the gap, not the fix.
     fn build_page(&mut self, config: &BarConfig) -> Result<(), String> {
         let actions = self.actions.clone();
-        let icons = self.icons.clone();
         let native = glass_native(config);
+        let machine = crate::status::read();
         crate::logging::info(&format!(
             "[nex][bar] page seeded native={native} (live={}, opaque={})",
             crate::overlay::refraction::bar_glass_live(),
@@ -834,7 +876,7 @@ impl BarWindow {
         ));
         let init = [
             "window.__NEX_BAR_STATE__ = ",
-            &bar_state_value(config, native, &icons).to_string(),
+            &bar_state_value(config, native, &machine).to_string(),
             ";\n",
             // A page that never ran leaves a flat strip and says nothing. Report
             // the failure on the only channel the host can read.
@@ -907,10 +949,17 @@ impl BarWindow {
         {
             return false;
         }
+        // The window is BAR_MENU_AREA_DIP taller than the strip so a popup has
+        // room to draw. The pointer only counts as "on the strip" in the strip's
+        // own band - the rest is popup room, and when no popup is open it is
+        // another app's screen, not ours to poll at 16 ms.
+        let strip_h = bar_height_px(unsafe {
+            windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd)
+        });
         point.x >= rect.left
             && point.x < rect.right
             && point.y >= rect.top
-            && point.y < rect.bottom
+            && point.y < rect.top + strip_h
     }
 
     /// Take one pending command the page left behind.
@@ -922,34 +971,65 @@ impl BarWindow {
     /// the one channel proven to work both ways - the palette read-back crosses
     /// it - so the page leaves a command in `window.__NEX_BAR_CMD__` and this takes
     /// it, clearing it in the same script so a click cannot fire twice.
-    fn take_page_command(
-        &mut self,
-        actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-    ) {
-        const JS: &str = "(function(){var c=window.__NEX_BAR_CMD__||'';window.__NEX_BAR_CMD__='';return c;})()";
-        let Some(page) = self.page.as_ref() else { return };
+    fn take_page_command(&mut self) {
+        // Two slots, drained together: the popup rectangle and the last action.
+        // They are separate because one click can set both - a menu row closes
+        // its popup and then runs - and a single slot kept only the last, which
+        // left the window's region expanded with nothing in front of it.
+        // The array is returned as a value, not stringified: the callback already
+        // hands back the result's JSON, so `JSON.stringify(out)` arrived as one
+        // string ("[\"menu|updates\"]") and every click was dispatched as an
+        // action with that literal name. The page and the host agree on a list.
+        const JS: &str = "(function(){var out=[];var popup=window.__NEX_BAR_POPUP__||'';var cmd=window.__NEX_BAR_CMD__||'';window.__NEX_BAR_POPUP__='';window.__NEX_BAR_CMD__='';if(popup)out.push(popup);if(cmd)out.push(cmd);return out;})()";
+        // One read in flight at a time. The callback answers on the page's
+        // clock, so starting a new evaluation every poll put a growing queue of
+        // script calls between the click and its answer.
+        if self.pending_read.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(page) = self.page.as_ref() else {
+            self.pending_read.store(false, Ordering::Relaxed);
+            return;
+        };
         let pending = self.pending.clone();
-        let _ = page.evaluate_script_with_callback(JS, move |value| {
+        let done = self.pending_read.clone();
+        let result = page.evaluate_script_with_callback(JS, move |value| {
+            done.store(false, Ordering::Relaxed);
             // The callback hands back the *JSON text* of the result, not the
             // string: an empty command arrives as `""`, two quote characters,
             // which is not empty and was being dispatched as an action named
             // `""` on every pass. Decode it, and fall back to the raw text only
             // when it is not JSON at all.
-            let name = match serde_json::from_str::<serde_json::Value>(&value) {
-                Ok(serde_json::Value::String(s)) => s,
-                Ok(_) => return,
-                Err(_) => value.clone(),
+            let names: Vec<String> = match serde_json::from_str::<serde_json::Value>(&value) {
+                Ok(serde_json::Value::Array(items)) => items
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+                // A page from before the split answers with one bare string.
+                Ok(serde_json::Value::String(s)) => vec![s],
+                _ => return,
             };
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                return;
-            }
-            if let Some(command) = crate::overlay::ipc::parse_bar_command(&name) {
-                if let Ok(mut slot) = pending.lock() {
-                    *slot = Some(command);
+            let mut commands = Vec::new();
+            for name in names {
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if let Some(command) = crate::overlay::ipc::parse_bar_command(name) {
+                    commands.push(command);
                 }
             }
+            if commands.is_empty() {
+                return;
+            }
+            if let Ok(mut slot) = pending.lock() {
+                slot.extend(commands);
+            }
         });
+        if result.is_err() {
+            // The callback never registered, so nothing will clear the flag.
+            self.pending_read.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Take the command the page left, now that its callback has answered.
@@ -962,73 +1042,87 @@ impl BarWindow {
         config: &BarConfig,
         actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
     ) {
-        let Some(command) = self.pending.lock().ok().and_then(|mut slot| slot.take()) else {
-            return;
-        };
-        match command {
-            crate::overlay::ipc::BarCommand::Popup(rect) => {
-                crate::logging::info(&format!(
-                    "[nex][bar] popup {}x{} at {},{}",
-                    rect.width, rect.height, rect.x, rect.y
-                ));
-                self.menu_rect = Some(rect);
-                self.apply_region();
-            }
-            crate::overlay::ipc::BarCommand::PopupClosed => {
-                crate::logging::info("[nex][bar] popup closed");
-                self.menu_rect = None;
-                self.apply_region();
-            }
-            // A volume change is not an event the runtime handles: it is the
-            // machine's state moving, so it is applied here and the strip is
-            // repainted from a fresh read rather than from what the page guesses the
-            // new level is.
-            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Volume(percent)) => {
-                crate::status::set_volume(percent);
-                let native = glass_native(config);
-                self.push_state(config, native);
-            }
-            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Radio {
-                kind,
-                on,
-            }) => {
-                // Switched on the worker that owns the WinRT apartment; the page is
-                // repainted from the next read, not from what it just asked for.
-                crate::logging::info(&format!("[nex][bar] radio {kind} -> {on}"));
-                crate::status::set_radio(&kind, on);
-            }
-            crate::overlay::ipc::BarCommand::Action(
-                crate::overlay::ipc::BarAction::Brightness(percent),
-            ) => {
-                if let Err(error) = crate::status::set_brightness(percent) {
-                    crate::logging::warn(&format!("[nex][bar] brightness: {error}"));
+        let commands: Vec<_> = self
+            .pending
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        for command in commands {
+            match command {
+                crate::overlay::ipc::BarCommand::Popup(rect) => {
+                    crate::logging::info(&format!(
+                        "[nex][bar] popup {}x{} at {},{}",
+                        rect.width, rect.height, rect.x, rect.y
+                    ));
+                    self.menu_rect = Some(rect);
+                    self.apply_region();
                 }
-                let native = glass_native(config);
-                self.push_state(config, native);
-            }
-            crate::overlay::ipc::BarCommand::Action(
-                crate::overlay::ipc::BarAction::AppVolume { id, percent },
-            ) => {
-                // Applied on the worker that owns the COM apartment; the page is
-                // repainted from the next read rather than from what it just asked.
-                crate::status::set_app_volume(&id, percent);
-                crate::logging::info(&format!("[nex][bar] app volume {percent}%"));
-                let native = glass_native(config);
-                self.push_state(config, native);
-            }
-            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Dnd(on)) => {
-                if let Err(error) = crate::status::set_dnd(on) {
-                    crate::logging::warn(&format!("[nex][bar] do not disturb: {error}"));
+                crate::overlay::ipc::BarCommand::PopupClosed => {
+                    crate::logging::info("[nex][bar] popup closed");
+                    self.menu_rect = None;
+                    self.apply_region();
                 }
-                let native = glass_native(config);
-                self.push_state(config, native);
+                // A volume change is not an event the runtime handles: it is the
+                // machine's state moving, so it is applied here and the strip is
+                // repainted from a fresh read rather than from what the page guesses the
+                // new level is.
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Volume(percent)) => {
+                    // No push: the page is already showing the value under the
+                    // user's hand, and a full state read here (network, radios,
+                    // devices, mixer) is what made the strip stutter while the
+                    // slider moved. The ten-second poll corrects it.
+                    crate::status::set_volume(percent);
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Radio {
+                    kind,
+                    on,
+                }) => {
+                    // Switched on the worker that owns the WinRT apartment; the page is
+                    // repainted from the next read, not from what it just asked for.
+                    crate::logging::info(&format!("[nex][bar] radio {kind} -> {on}"));
+                    crate::status::set_radio(&kind, on);
+                }
+                crate::overlay::ipc::BarCommand::Action(
+                    crate::overlay::ipc::BarAction::Brightness(percent),
+                ) => {
+                    // Off this thread: a monitor round trip can block for
+                    // seconds, and this thread is the strip's WebView.
+                    request_brightness(percent);
+                }
+                crate::overlay::ipc::BarCommand::Action(
+                    crate::overlay::ipc::BarAction::AppVolume { id, percent },
+                ) => {
+                    // Applied on the worker that owns the COM apartment. The page
+                    // is already showing this level, so no state read here.
+                    crate::status::set_app_volume(&id, percent);
+                    crate::logging::info(&format!("[nex][bar] app volume {percent}%"));
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Dnd(on)) => {
+                    if let Err(error) = crate::status::set_dnd(on) {
+                        crate::logging::warn(&format!("[nex][bar] do not disturb: {error}"));
+                    }
+                    let native = glass_native(config);
+                    self.push_state(config, native);
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
+                    // The page flips its own icon on the click; the endpoint is
+                    // the worker's to change.
+                    crate::status::set_muted(muted);
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::MicVolume(percent)) => {
+                    crate::status::set_mic_volume(percent);
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::MicMute(muted)) => {
+                    crate::status::set_mic_muted(muted);
+                }
+                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::SetDevice(id)) => {
+                    // Applied on the audio worker, which owns the COM apartment.
+                    // The page marks the row active at once; a refusal is logged
+                    // there and the next state push puts the mark back.
+                    crate::status::set_default_device(&id);
+                }
+                crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
             }
-            crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
-                crate::status::set_muted(muted);
-                let native = glass_native(config);
-                self.push_state(config, native);
-            }
-            crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
         }
     }
 
@@ -1042,11 +1136,17 @@ impl BarWindow {
     /// page would, and the strip drops its surface either way.
     fn push_state(&self, config: &BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
-            let json = bar_state_json(config, native, &self.icons);
+            // One reading: this is a pile of system calls, and it used to be run
+            // three times per push (once for the page, twice for this log line).
+            let mut machine = crate::status::read();
+            if BRIGHTNESS_REFUSED.load(Ordering::Relaxed) {
+                machine.brightness = None;
+            }
+            let json = bar_state_json(config, native, &machine);
             // The adapters and their networks, on the one line a support report
             // already carries: "the network panel is empty" is answered here without
             // asking anyone to open it.
-            let networks = crate::status::read()
+            let networks = machine
                 .networks
                 .iter()
                 .map(|adapter| match &adapter.ssid {
@@ -1057,7 +1157,6 @@ impl BarWindow {
                 .join(",");
             // The machine state, on the line a support report already carries: an empty
             // Control Center is answered here without asking anyone to open it.
-            let machine = crate::status::read();
             let radios = machine
                 .radios
                 .iter()
@@ -1065,16 +1164,17 @@ impl BarWindow {
                 .collect::<Vec<_>>()
                 .join(",");
             crate::logging::info(&format!(
-                "[nex][bar] push native={native} bytes={} pins={} net=\"{networks}\" radios=[{radios}] bright={:?} dnd={} priv=mic:{} cam:{} audio={:?} apps={} devs={}",
+                "[nex][bar] push native={native} bytes={} net=\"{networks}\" radios=[{radios}] bright={:?} dnd={} priv=mic:{} cam:{} audio={:?} mic={:?} apps={} devs={}/{}",
                 json.len(),
-                config.pins.len(),
                 machine.brightness,
                 machine.dnd,
                 machine.privacy.microphone,
                 machine.privacy.camera,
                 machine.audio.map(|audio| audio.percent),
+                machine.microphone.map(|mic| mic.percent),
                 machine.app_volumes.len(),
                 machine.output_devices.len(),
+                machine.input_devices.len(),
             ));
             post_json(page, json);
             let js = format!(
@@ -1102,7 +1202,7 @@ impl BarWindow {
     /// would deactivate the window the user is typing into.
     fn raise_page(&self) {
         unsafe {
-            SetWindowPos(
+            let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
                 0,
@@ -1110,29 +1210,8 @@ impl BarWindow {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )
-        };
-    }
-
-    /// Tear the page down so nothing of it can take a click while the native
-    /// pane paints the strip.
-    ///
-    /// The page is WebView2 visual hosting: no child HWND to hide, and
-    /// `put_IsVisible(false)` does not stop its composition from taking the
-    /// click. Unloading is the only sure way to leave the bar owning its edge.
-    fn unload_page(&mut self) {
-        if self.page.take().is_some() {
-            crate::logging::info("[nex][bar] page unloaded while glass presents");
+            );
         }
-    }
-
-    /// Rebuild the page as the opaque fallback for a lost pane.
-    fn ensure_page(&mut self, config: &BarConfig) -> Result<(), String> {
-        if self.page.is_none() {
-            self.build_page(config)?;
-            crate::logging::info("[nex][bar] page rebuilt for the lost-pane fallback");
-        }
-        Ok(())
     }
 
     /// One-shot diagnostic: read back what the page actually applied.
@@ -1355,6 +1434,8 @@ fn dispatch_bar_action(
             crate::logging::info("[nex][bar] action search");
             let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
         }
+        BarAction::SystemSound => open_system_settings("ms-settings:sound", "sound"),
+        BarAction::SystemNetwork => open_system_settings("ms-settings:network", "network"),
         BarAction::Launch(path) => {
             // The same event the panel's Quick Launch sends, so a pin runs the same
             // code whether it was clicked on the strip or in the overlay.
@@ -1376,6 +1457,9 @@ fn dispatch_bar_action(
         // reaching this from anywhere else means a second path lost the volume.
         BarAction::Volume(_)
         | BarAction::Mute(_)
+        | BarAction::MicVolume(_)
+        | BarAction::MicMute(_)
+        | BarAction::SetDevice(_)
         | BarAction::Radio { .. }
         | BarAction::AppVolume { .. }
         | BarAction::Brightness(_)
@@ -1386,6 +1470,19 @@ fn dispatch_bar_action(
             crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));
         }
     }
+}
+
+/// Open one Windows settings page, off the bar thread.
+///
+/// ShellExecute returns quickly, but the settings app is another process and
+/// the strip must keep answering clicks.
+fn open_system_settings(uri: &'static str, what: &'static str) {
+    crate::logging::info(&format!("[nex][bar] action Windows {what} settings"));
+    std::thread::spawn(move || {
+        if let Err(error) = crate::action_executor::launch_open_target(uri) {
+            crate::logging::warn(&format!("[nex][bar] {what} settings: {error:?}"));
+        }
+    });
 }
 
 unsafe extern "system" fn bar_proc(
@@ -1458,9 +1555,6 @@ mod tests {
             update: None,
             background: crate::config::PanelBackground::Glass,
             theme: crate::overlay::model::Theme::Dark,
-            // No pins: these tests are about the strip's palette and its geometry, and
-            // a pin list would only be data the assertions never read.
-            pins: Vec::new(),
         }
     }
 
@@ -1552,7 +1646,6 @@ mod tests {
             update: None,
             background: B::Black,
             theme: T::Light,
-            pins: Vec::new(),
         };
         let white = BarConfig {
             enabled: true,
@@ -1560,7 +1653,6 @@ mod tests {
             update: None,
             background: B::White,
             theme: T::Dark,
-            pins: Vec::new(),
         };
         // The panel's --bg-opaque, not pure black/white: the native surface the
         // page is created with is 0x121212 / 0xfafafa, and a bar that went pure

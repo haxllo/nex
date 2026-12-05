@@ -755,25 +755,25 @@ fn resolve_seek_window(
 /// per-session volume, so this is the device level — the only volume knob
 /// Windows exposes without per-app audio-session matching. Fast,
 /// non-blocking COM; every failure degrades to `None` (UI hides slider).
-fn endpoint_volume() -> Option<
-    windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
-> {
+fn endpoint_volume(
+    flow: windows::Win32::Media::Audio::EDataFlow,
+) -> Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
     use windows::Win32::Media::Audio::{
         MMDeviceEnumerator, IMMDeviceEnumerator, eConsole,
-        eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 
     ensure_com();
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()? };
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()? };
     unsafe { device.Activate(CLSCTX_ALL, None).ok() }
 }
 
 /// Current master level + mute. `None` = no usable endpoint.
 pub fn volume_state() -> Option<(f32, bool)> {
-    let volume = endpoint_volume()?;
+    use windows::Win32::Media::Audio::eRender;
+    let volume = endpoint_volume(eRender)?;
     let level = unsafe { volume.GetMasterVolumeLevelScalar().ok()? };
     let muted = unsafe { volume.GetMute().ok()?.as_bool() };
     Some((clamp01(level), muted))
@@ -781,7 +781,8 @@ pub fn volume_state() -> Option<(f32, bool)> {
 
 /// Set master level 0.0–1.0 (clamped; NaN → 0).
 pub fn set_volume(level: f32) -> Result<(), String> {
-    let volume = endpoint_volume().ok_or("no audio endpoint")?;
+    use windows::Win32::Media::Audio::eRender;
+    let volume = endpoint_volume(eRender).ok_or("no audio endpoint")?;
     unsafe {
         volume
             .SetMasterVolumeLevelScalar(clamp01(level), std::ptr::null())
@@ -791,11 +792,43 @@ pub fn set_volume(level: f32) -> Result<(), String> {
 
 /// Set master mute.
 pub fn set_muted(muted: bool) -> Result<(), String> {
-    let volume = endpoint_volume().ok_or("no audio endpoint")?;
+    use windows::Win32::Media::Audio::eRender;
+    let volume = endpoint_volume(eRender).ok_or("no audio endpoint")?;
     unsafe {
         volume
             .SetMute(muted, std::ptr::null())
             .map_err(|e| format!("mute set failed: {e}"))
+    }
+}
+
+/// Current microphone level + mute. `None` = no usable capture endpoint.
+pub fn microphone_state() -> Option<(f32, bool)> {
+    use windows::Win32::Media::Audio::eCapture;
+    let volume = endpoint_volume(eCapture)?;
+    let level = unsafe { volume.GetMasterVolumeLevelScalar().ok()? };
+    let muted = unsafe { volume.GetMute().ok()?.as_bool() };
+    Some((clamp01(level), muted))
+}
+
+/// Set microphone level 0.0–1.0 (clamped; NaN → 0).
+pub fn set_microphone_volume(level: f32) -> Result<(), String> {
+    use windows::Win32::Media::Audio::eCapture;
+    let volume = endpoint_volume(eCapture).ok_or("no microphone endpoint")?;
+    unsafe {
+        volume
+            .SetMasterVolumeLevelScalar(clamp01(level), std::ptr::null())
+            .map_err(|e| format!("microphone volume set failed: {e}"))
+    }
+}
+
+/// Set microphone mute.
+pub fn set_microphone_muted(muted: bool) -> Result<(), String> {
+    use windows::Win32::Media::Audio::eCapture;
+    let volume = endpoint_volume(eCapture).ok_or("no microphone endpoint")?;
+    unsafe {
+        volume
+            .SetMute(muted, std::ptr::null())
+            .map_err(|e| format!("microphone mute set failed: {e}"))
     }
 }
 

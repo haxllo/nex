@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import "../apps/core/assets/bar.js";
 
-const { state, apply, receive, heightPx } = (globalThis as typeof globalThis & {
+const { state, apply, receive, heightPx, parkAction, parkPopup, statusValue } = (globalThis as typeof globalThis & {
   NexBar: {
     state: (message: unknown) => {
       theme: string | null;
@@ -10,11 +10,19 @@ const { state, apply, receive, heightPx } = (globalThis as typeof globalThis & {
       foreground: string | null;
       border: string | null;
       height: number;
+      menuRoom: number;
       native: boolean;
     } | null;
     apply: (root: FakeRoot, next: unknown) => boolean;
     receive: (root: FakeRoot, message: unknown) => boolean;
     heightPx: (value: unknown) => number;
+    parkAction: (action: string) => boolean;
+    parkPopup: (value: string) => boolean;
+    statusValue: (raw: unknown) => {
+      link: string;
+      microphone: { percent: number; muted: boolean } | null;
+      inputDevices: Array<{ id: string; name: string; active: boolean }>;
+    };
   };
 }).NexBar;
 
@@ -123,6 +131,20 @@ describe("bar page state", () => {
     expect(heightPx(38)).toBe(38);
   });
 
+  it("caps popups in the room the host reports", () => {
+    // The window is taller than the strip so a popup can hang below it; the page
+    // must not assume a number of its own, or a taller window still clips at the
+    // old cap.
+    const root = fakeRoot();
+    receive(root, barState({ height: 30, menuRoom: 420 }));
+    expect(root.vars.get("--bar-menu-room")).toBe("420px");
+
+    // Missing or nonsense is the old 300, never a zero-height popup.
+    const fallback = fakeRoot();
+    receive(fallback, barState({ menuRoom: "tall" }));
+    expect(fallback.vars.get("--bar-menu-room")).toBe("300px");
+  });
+
   it("ignores a message meant for the panel", () => {
     // One environment serves both pages, so the bar sees the panel's state as
     // well. Ignoring it must not clear the strip or be treated as a failure.
@@ -142,5 +164,56 @@ describe("bar page state", () => {
     const root = fakeRoot();
     expect(apply(root, null)).toBe(false);
     expect(root.vars.size).toBe(0);
+  });
+});
+
+describe("bar status", () => {
+  it("reads both endpoint lists and the microphone", () => {
+    const s = statusValue({
+      audio: { percent: 40, muted: true },
+      microphone: { percent: 60, muted: false },
+      outputDevices: [{ id: "o", name: "Speakers", active: true }],
+      inputDevices: [{ id: "i", name: "Microphone", active: false }],
+    });
+    expect(s.microphone).toEqual({ percent: 60, muted: false });
+    expect(s.inputDevices).toEqual([{ id: "i", name: "Microphone", active: false }]);
+  });
+
+  it("shows the wired glyph only for a connected Ethernet adapter", () => {
+    expect(
+      statusValue({ networks: [{ name: "Ethernet", kind: "ethernet", connected: true }] }).link,
+    ).toBe("ethernet");
+    // Present but unplugged is not the link the machine is using.
+    expect(
+      statusValue({ networks: [{ name: "Ethernet", kind: "ethernet", connected: false }] }).link,
+    ).toBe("none");
+    // A connected Wi-Fi wins when no wired adapter is connected.
+    expect(
+      statusValue({
+        networks: [
+          { name: "Ethernet", kind: "ethernet", connected: false },
+          { name: "Wi-Fi", kind: "wifi", connected: true },
+        ],
+      }).link,
+    ).toBe("wifi");
+  });
+});
+
+describe("bar command slots", () => {
+  it("keeps the popup rectangle and the action apart", () => {
+    // One click can produce both: a menu row closes its popup and then runs.
+    // With one slot the second write erased the first - either the row was lost,
+    // or the window's clickable region stayed expanded over an app with no popup
+    // in front of it.
+    const fakeWindow: Record<string, unknown> = {};
+    (globalThis as unknown as { window: Record<string, unknown> }).window = fakeWindow;
+    try {
+      expect(parkPopup("menuclosed")).toBe(true);
+      expect(parkAction("menu|updates")).toBe(true);
+      expect(fakeWindow.__NEX_BAR_POPUP__).toBe("menuclosed");
+      expect(fakeWindow.__NEX_BAR_CMD__).toBe("menu|updates");
+    } finally {
+      delete (globalThis as unknown as { window?: Record<string, unknown> }).window;
+    }
   });
 });

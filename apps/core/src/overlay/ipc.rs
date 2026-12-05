@@ -726,6 +726,15 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
 pub(crate) enum BarAction {
     /// Open the Nex settings window.
     Settings,
+    /// Open Windows' own sound settings, where the output device is chosen.
+    ///
+    /// Switching the endpoint has no supported API - the only route is the
+    /// undocumented `IPolicyConfig` - so the bar hands that one job to the page
+    /// that owns it rather than calling an interface that can change shape
+    /// between releases.
+    SystemSound,
+    /// Open Windows' network settings, for an adapter the bar cannot enable.
+    SystemNetwork,
     /// Summon the panel - the same event a hotkey press sends.
     Search,
     /// Run the app or open the bookmark at this path.
@@ -737,6 +746,12 @@ pub(crate) enum BarAction {
     Volume(u8),
     /// Set output mute.
     Mute(bool),
+    /// Set the capture device's level, 0-100.
+    MicVolume(u8),
+    /// Set capture mute.
+    MicMute(bool),
+    /// Make one audio endpoint the system default, by MMDevice id.
+    SetDevice(String),
     /// Switch a radio on or off: `radio|wifi|1`.
     Radio { kind: String, on: bool },
     /// Set one application's level: `appvolume|<session id>|<0-100>`.
@@ -863,6 +878,19 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
             _ => BarAction::Unknown(name.to_string()),
         };
     }
+    if let Some(level) = name.strip_prefix("micvolume|") {
+        return match level.trim().parse::<u8>() {
+            Ok(percent) if percent <= 100 => BarAction::MicVolume(percent),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
+    if let Some(muted) = name.strip_prefix("micmute|") {
+        return match muted.trim() {
+            "1" => BarAction::MicMute(true),
+            "0" => BarAction::MicMute(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
     if let Some(rest) = name.strip_prefix("radio|") {
         // `kind|on`: the kind is one of two words, and the state is one bit. Anything
         // else is refused rather than coerced, because a radio switched by a typo is a
@@ -902,6 +930,15 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
             _ => BarAction::Unknown(name.to_string()),
         };
     }
+    if let Some(id) = name.strip_prefix("setdevice|") {
+        let id = id.trim();
+        // An MMDevice id is a GUID-shaped string; the bound is the launch-path
+        // one because it is the same class of opaque identifier.
+        if id.is_empty() || id.len() > MAX_LAUNCH_PATH {
+            return BarAction::Unknown(name.to_string());
+        }
+        return BarAction::SetDevice(id.to_string());
+    }
     if let Some(level) = name.strip_prefix("brightness|") {
         return match level.trim().parse::<u8>() {
             Ok(percent) if percent <= 100 => BarAction::Brightness(percent),
@@ -932,6 +969,8 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
     match name {
         "settings" => BarAction::Settings,
         "search" => BarAction::Search,
+        "system-sound" => BarAction::SystemSound,
+        "system-network" => BarAction::SystemNetwork,
         other => BarAction::Unknown(other.to_string()),
     }
 }
@@ -998,6 +1037,26 @@ mod tests {
             panic!("expected chatConfigure");
         };
         assert!(!payload.clear_api_key);
+    }
+
+    #[test]
+    fn bar_action_paths_are_bounded_and_named() {
+        assert_eq!(parse_bar_action_path("system-sound"), BarAction::SystemSound);
+        assert_eq!(parse_bar_action_path("system-network"), BarAction::SystemNetwork);
+        assert_eq!(parse_bar_action_path("settings"), BarAction::Settings);
+        assert_eq!(parse_bar_action_path("search"), BarAction::Search);
+        assert_eq!(parse_bar_action_path("volume|42"), BarAction::Volume(42));
+        assert_eq!(parse_bar_action_path("mute|1"), BarAction::Mute(true));
+        assert_eq!(parse_bar_action_path("dnd|0"), BarAction::Dnd(false));
+        assert_eq!(parse_bar_action_path("brightness|70"), BarAction::Brightness(70));
+        assert_eq!(
+            parse_bar_action_path("menu|updates"),
+            BarAction::Menu("updates".into())
+        );
+        // Out of range is refused, not clamped, and a malformed radio is not
+        // coerced into one.
+        assert!(matches!(parse_bar_action_path("volume|150"), BarAction::Unknown(_)));
+        assert!(matches!(parse_bar_action_path("radio|wifi|x"), BarAction::Unknown(_)));
     }
 
     #[test]

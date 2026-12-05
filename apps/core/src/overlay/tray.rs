@@ -92,7 +92,7 @@ pub(crate) fn menu_entries(game_mode_enabled: bool) -> Vec<MenuEntry> {
         },
         MenuEntry {
             id: "settings",
-            label: "Settings".to_string(),
+            label: "Nex settings".to_string(),
             code: 41011,
             separator_before: false,
             checked: false,

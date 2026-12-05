@@ -111,6 +111,7 @@ html[data-bar-native="true"] #bar {
 
 #bar-left {
   justify-content: flex-start;
+  gap: 6px;
 }
 
 #bar-center {
@@ -119,6 +120,9 @@ html[data-bar-native="true"] #bar {
 
 #bar-right {
   justify-content: flex-end;
+  /* The status cluster is a row of small targets, not a group of cards: 8 px of
+     air between every icon made the right end twice as wide as it read. */
+  gap: 2px;
 }
 
 /* The search entry: the strip's reason to exist, drawn labelled but inert until
@@ -166,6 +170,7 @@ html[data-bar-native="true"] #bar {
 /* Status: a glance, not a control surface. Off is dimmed, never hidden - the
    difference between "no radio" and "radio off" is the whole answer. */
 .bar-status {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -178,10 +183,16 @@ html[data-bar-native="true"] #bar {
   color: inherit;
   cursor: pointer;
   opacity: 0.9;
+  transition: background var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
 }
 
 .bar-status[data-on="false"] {
   opacity: 0.35;
+}
+
+/* Muted is a state, not a missing device: keep the slashed speaker readable. */
+.bar-status[data-muted="true"] {
+  opacity: 0.7;
 }
 
 .bar-status:hover {
@@ -189,7 +200,40 @@ html[data-bar-native="true"] #bar {
   opacity: 1;
 }
 
+.bar-status:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
 .bar-status svg {
+  pointer-events: none;
+}
+
+/* The network glyph follows the link: a Wi-Fi arc on a wired desktop is the
+   wrong answer for the whole session. Both glyphs ship; CSS picks one. */
+.bar-net-wired {
+  display: none;
+}
+
+.bar-status[data-link="ethernet"] .bar-net-wifi {
+  display: none;
+}
+
+.bar-status[data-link="ethernet"] .bar-net-wired {
+  display: inline;
+}
+
+/* Muted is a line through the speaker, not just a dimmer icon: a quieter wave is
+   what "turned down" looks like, and the slash is the one mark that says off. */
+.bar-status[data-muted="true"]::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  top: 50%;
+  height: 1px;
+  background: currentColor;
+  transform: rotate(-45deg);
   pointer-events: none;
 }
 
@@ -216,74 +260,138 @@ html[data-bar-native="true"] #bar {
   background: currentColor;
 }
 
-/* Pins: the target is the whole square, the icon is drawn inside it. Kept to the
-   same 18 px band as the entry, so nothing reaches into the rim. */
-.bar-pin {
+/* The search entry. It used to be bare text with no surface, on the theory that
+   a fill would read as a black block on glass. A hairline and an 8% foreground
+   mix are not a block: they are the quietest thing that still says "this is where
+   you type". The fill is derived from the foreground, so it flips with the
+   backdrop's palette instead of being a fixed light-theme grey. */
+.bar-entry {
+  justify-content: center;
+  gap: 6px;
+  min-width: min(220px, 34vw);
+  max-width: 320px;
+  padding: 0 12px;
+  border: 1px solid var(--bar-hairline);
+  background: var(--bar-fill);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.bar-entry:hover {
+  background: var(--bar-fill-hover);
+  border-color: color-mix(in srgb, var(--bar-foreground, var(--text)) 22%, transparent);
+}
+
+.bar-entry:active {
+  background: color-mix(in srgb, var(--bar-foreground, var(--text)) 18%, transparent);
+}
+
+.bar-search-icon {
+  flex: none;
+  opacity: 0.6;
+}
+
+/* Icon controls that are not status readouts: the Control Center, the menu
+   toggle. They need the whole button reset - `style.css` only normalises the
+   font - or `#bar-cc` draws as a native grey button inside a glass strip. */
+.bar-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
-  height: calc(var(--bar-height, var(--bar-height-fallback)) - 12px);
+  width: var(--bar-control);
+  height: var(--bar-control);
   padding: 0;
   border: 0;
   border-radius: var(--r-sm, 8px);
   background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
-
-.bar-pin:hover {
-  background: var(--hover);
-}
-
-.bar-pin:focus-visible {
-  outline: 2px solid var(--accent, #4c8dff);
-  outline-offset: 1px;
-}
-
-.bar-pin-icon {
-  width: 14px;
-  height: 14px;
-  pointer-events: none;
-}
-
-.bar-pin-letter {
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1;
-  opacity: 0.85;
-  pointer-events: none;
-}
-
-.bar-entry {
-  /* No fill of its own. The strip is a translucent material, and a solid token
-     here reads as a black block floating on glass - the overlay has no such fill
-     on a row, only the hint text, so the entry matches it: the text is the
-     affordance and hover is the only surface. */
-  background: transparent;
-  padding: 0 10px;
-}
-
-.bar-icon {
   color: var(--bar-foreground, var(--text-dim));
+  font: inherit;
   opacity: 0.8;
-  border-radius: var(--r-sm, 8px);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
 }
 
 .bar-icon:hover {
+  background: var(--hover);
   opacity: 1;
+}
+
+.bar-icon:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.bar-icon:active {
+  background: var(--hover-strong);
+}
+
+.bar-icon:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.bar-icon:disabled:hover {
+  background: transparent;
+}
+
+/* The menu toggle is the one icon control with a word in it, so it is wider than
+   a square. The brand is the whole affordance on the left end: no glyph to
+   mistake for a status icon. */
+.bar-menu-toggle {
+  width: auto;
+  gap: 3px;
+  padding: 0 7px 0 9px;
+}
+
+.bar-brand {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1;
+}
+
+.bar-chevron {
+  opacity: 0.55;
 }
 
 /* The clock. Tabular figures so the minutes do not shuffle the right end of the
    strip as the digits change; no `min-width` trick needed once the figures are
-   fixed pitch. */
+   fixed pitch. The hairline separates the status cluster from the clock the way
+   a menu bar does, and the date sits at 65% so the time stays the thing read at
+   a glance. */
 .bar-clock {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-left: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--bar-hairline);
   color: var(--bar-foreground, var(--text));
   font-family: var(--font);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
   white-space: nowrap;
+}
+
+.bar-date {
+  opacity: 0.65;
+}
+
+/* The date is the first thing to go when the strip is narrow: the time is the
+   answer to "what time is it", the date is a second question. */
+@media (max-width: 820px) {
+  .bar-date {
+    display: none;
+  }
+
+  .bar-entry {
+    min-width: 0;
+  }
 }
 
 /* The system menu and the Control Center.
@@ -297,6 +405,13 @@ html[data-bar-native="true"] #bar {
   z-index: 10;
   box-sizing: border-box;
   min-width: 200px;
+  /* The window is BAR_MENU_AREA_DIP taller than the strip, and a popup that grew
+     past it would be clipped by the window with its last rows unreachable. The
+     host sends the room as `--bar-menu-room`, so the window size and this cap
+     cannot drift apart. The panel scrolls inside it. */
+  max-height: calc(var(--bar-menu-room, 300px) - var(--bar-gap));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--bar-row-y);
   border-radius: var(--r-lg);
   background: var(--bg-raised);
@@ -309,8 +424,33 @@ html[data-bar-native="true"] #bar {
   text-align: left;
 }
 
+/* The left end's menu hangs under the left end. Every other popup belongs to
+   the status cluster and stays right-anchored. */
+.bar-menu-left {
+  left: var(--bar-gap);
+  right: auto;
+}
+
 .bar-menu[hidden] {
   display: none;
+}
+
+/* One fade, opacity only: a transform would cost the popup's text its subpixel
+   antialiasing for the length of the animation. */
+.bar-menu:not([hidden]) {
+  animation: bar-popup-in 120ms var(--ease-out);
+}
+
+@keyframes bar-popup-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bar-menu:not([hidden]) {
+    animation: none;
+  }
 }
 
 /* Rows: one line of type, one inset, one hover. The property list is shared by the
@@ -359,26 +499,102 @@ html[data-bar-native="true"] #bar {
   background: var(--border);
 }
 
-/* --- control centre ------------------------------------------------------ */
+/* --- popup contents ------------------------------------------------------ */
 
-.bar-cc {
-  min-width: 236px;
-  padding: var(--bar-pad);
+/* Control Center and Sound are one surface with two contents: same width,
+   padding and section rhythm. The system menu stays a plain row list with its
+   narrower measure. */
+.bar-cc,
+.bar-bt,
+.bar-net,
+.bar-vol {
+  width: 288px;
+  padding: 12px;
+  border-radius: 12px;
 }
 
-.bar-cc-toggles {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+.bar-popup-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   gap: var(--bar-gap);
+  margin-bottom: 6px;
 }
 
-/* A toggle is a small card, not a row: the icon and the state sit together and the
-   whole card is the target, which is what makes it hit-able at 30 px. */
+.bar-popup-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.bar-popup-value {
+  font-size: var(--bar-fs-sm);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The header's answer carries a dot: colour is read before the word is. */
+.bar-popup-value[data-state]::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--text-dim);
+}
+
+.bar-popup-value[data-state="on"]::before {
+  background: #30d158;
+}
+
+.bar-popup-value[data-state="local"]::before {
+  background: #ff9f0a;
+}
+
+.bar-popup-value[data-state="off"]::before {
+  background: #ff453a;
+}
+
+/* One rhythm for every block under the first: the rule above owns the space,
+   so a section that is hidden takes its spacing with it. */
+.bar-popup-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--bar-hairline);
+}
+
+.bar-popup-section[hidden] {
+  display: none;
+}
+
+.bar-section-title {
+  margin: 0 0 6px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.bar-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A toggle is a small card, not a row: the icon and the state sit together and
+   the whole card is the target. */
 .bar-cc-toggle {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 8px;
+  width: 100%;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 9px;
   border: 1px solid var(--bar-hairline);
   border-radius: var(--r-md);
   background: var(--bar-fill);
@@ -388,8 +604,8 @@ html[data-bar-native="true"] #bar {
   cursor: pointer;
   transition:
     background var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
 .bar-cc-toggle:hover {
@@ -401,19 +617,31 @@ html[data-bar-native="true"] #bar {
   box-shadow: var(--ring);
 }
 
-/* On is a filled card: at this size a tick is a smudge, and colour is the fastest
-   thing to read. */
+.bar-cc-toggle svg {
+  flex: none;
+  opacity: 0.8;
+}
+
+/* On is a tint, not a slab of accent: the strip is glass, and a full-saturation
+   card reads as a widget pasted onto it. */
 .bar-cc-toggle[data-on="true"] {
-  background: var(--accent, #4c8dff);
-  border-color: transparent;
-  color: #fff;
+  background: color-mix(in srgb, var(--accent, #4c8dff) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #4c8dff) 40%, transparent);
+}
+
+.bar-cc-toggle[data-on="true"] svg {
+  opacity: 1;
 }
 
 /* A radio the machine does not have is dimmed and inert: "no Bluetooth" is
    information, and a row that vanishes makes the panel look half-built. */
-.bar-cc-toggle[data-present="false"] {
+.bar-cc-toggle:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.bar-cc-toggle:disabled:hover {
+  background: var(--bar-fill);
 }
 
 .bar-cc-text {
@@ -421,23 +649,60 @@ html[data-bar-native="true"] #bar {
   flex-direction: column;
   gap: 1px;
   min-width: 0;
-  line-height: 1.25;
+  line-height: 1.2;
 }
 
 .bar-cc-name {
   font-size: var(--bar-fs);
   font-weight: 600;
-  letter-spacing: 0.005em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bar-cc-state {
-  font-size: var(--bar-fs-sm);
-  opacity: 0.75;
+  font-size: 10px;
+  opacity: 0.7;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .bar-cc-toggle[data-on="true"] .bar-cc-state {
-  opacity: 0.85;
+  opacity: 1;
+  color: var(--accent, #4c8dff);
+}
+
+/* The trailing switch: state at a glance, and it fills the right half of a
+   full-width card that would otherwise be empty. */
+.bar-cc-switch {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 14px;
+  margin-left: auto;
+  border-radius: 999px;
+  background: var(--bar-hairline);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.bar-cc-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--bar-foreground, var(--text));
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.bar-cc-toggle[data-on="true"] .bar-cc-switch {
+  background: var(--accent, #4c8dff);
+}
+
+.bar-cc-toggle[data-on="true"] .bar-cc-switch::after {
+  transform: translateX(10px);
 }
 
 /* One row per level: the name on the left, the number on the right, the slider
@@ -447,11 +712,52 @@ html[data-bar-native="true"] #bar {
   align-items: baseline;
   justify-content: space-between;
   gap: var(--bar-gap);
-  margin: var(--bar-pad) 0 2px;
+  margin-bottom: 3px;
 }
 
 .bar-cc-row[hidden] {
   display: none;
+}
+
+.bar-cc-row .bar-cc-name,
+.bar-cc-row .bar-section-title {
+  font-size: var(--bar-fs);
+  margin: 0;
+}
+
+.bar-vol-mic-row {
+  margin-top: 10px;
+}
+
+.bar-cc-row .bar-cc-state {
+  font-size: 10px;
+}
+
+/* Focus is a switch row, not a menu item that happens to be clickable: the
+   pill on the right is the state, and it fills when the mode is on. */
+.bar-cc-focus {
+  margin-top: 4px;
+  min-height: 28px;
+  gap: 8px;
+}
+
+.bar-cc-focus svg {
+  flex: none;
+  opacity: 0.7;
+}
+
+.bar-cc-pill {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bar-fill);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-cc-focus[data-on="true"] .bar-cc-pill {
+  background: color-mix(in srgb, var(--accent, #4c8dff) 22%, transparent);
+  color: var(--accent, #4c8dff);
 }
 
 .bar-slider {
@@ -497,31 +803,112 @@ html[data-bar-native="true"] #bar {
   cursor: default;
 }
 
-/* The lists live under a hairline, so the panel reads as sections rather than one
-   run of rows. */
-.bar-cc-lists {
-  margin-top: var(--bar-pad);
-  padding-top: var(--bar-gap);
-  border-top: 1px solid var(--border);
-}
-
-.bar-cc-lists .bar-list:empty {
-  display: none;
-}
-
 .bar-panel-note {
-  margin: 0 0 var(--bar-row-y);
-  font-size: var(--bar-fs-sm);
-  line-height: 1.45;
+  margin: 0 0 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
   color: var(--text-dim);
-  max-width: 26ch;
+}
+
+/* The route, as a dot before the sentence: green means the machine has one,
+   amber means the adapter is up but nothing answers. */
+.bar-panel-note[data-on]::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--text-dim);
+}
+
+.bar-panel-note[data-on="true"]::before {
+  background: #30d158;
+}
+
+.bar-panel-note[data-on="false"]::before {
+  background: #ff9f0a;
+}
+
+/* Endpoint rows are pickers: one per device, the active one marked with a dot.
+   They are rebuilt as devices come and go, so the mark is an attribute and the
+   click is delegated from the list. */
+.bar-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.bar-device-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bar-device-row:hover {
+  background: var(--bar-fill);
+}
+
+.bar-device-row:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.bar-device-row[data-active="true"] {
+  background: var(--bar-fill);
+}
+
+.bar-device-row[data-active="true"]::after {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent, #4c8dff);
+}
+
+.bar-device-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A subgroup inside a section: the adapters split into what is carrying
+   traffic and what is merely present. */
+.bar-group-title {
+  margin: 8px 0 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.bar-group-title[hidden] {
+  display: none;
 }
 
 .bar-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 132px;
+  max-height: 108px;
   overflow-y: auto;
 }
 
@@ -531,17 +918,19 @@ html[data-bar-native="true"] #bar {
 
 .bar-list-item {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: var(--bar-gap);
-  padding: 3px var(--bar-row-x);
-  border-radius: var(--r-sm);
-  font-size: var(--bar-fs-sm);
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
 }
 
-.bar-list-item:hover {
-  background: var(--bar-fill);
-}
+/* No hover fill: these rows are answers, not controls. A hover state is a
+   promise that a click does something, and the adapter list has nothing to
+   open. The one row that is a signpost - the output device - is a button with
+   its own chevron. */
 
 .bar-list-name {
   min-width: 0;
@@ -552,9 +941,51 @@ html[data-bar-native="true"] #bar {
 
 .bar-list-kind {
   flex: none;
-  font-size: var(--bar-fs-sm);
+  font-size: 10px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
+}
+
+/* Adapter rows are read left to right as state, name, detail. The dot is the
+   state: green carrying traffic, grey merely present. */
+.bar-list-item[data-tone] .bar-list-name::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: var(--text-dim);
+}
+
+.bar-list-item[data-tone="on"] .bar-list-name::before {
+  background: #30d158;
+}
+
+/* The one row action: an adapter that is present but not connected can only be
+   handed to Windows' own network page. */
+.bar-list-action {
+  flex: none;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--bar-fill);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.bar-list-action:hover {
+  background: var(--bar-fill-hover);
+  color: var(--text);
+}
+
+.bar-list-action:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
 }
 
 /* The update pill: a dot that is seen before it is read, and a version that answers
@@ -634,95 +1065,91 @@ html[data-bar-native="true"] #bar {
   background: #30d158;
 }
 
-/* The action at the foot of a panel sits flush with its padding, separated from the
-   content above by a hairline rather than by a gap alone. */
-.bar-panel-action {
-  margin-top: var(--bar-gap);
-  padding-top: 7px;
-  border-top: 1px solid var(--border);
-  border-radius: 0 0 var(--r-sm) var(--r-sm);
-}
+
 
 /* --- volume panel -------------------------------------------------------- */
 
-/* Content-aware spacing: each section owns the space above it, so a section that is
-   hidden takes its spacing with it. Fixed gaps between fixed blocks leave a panel with
-   holes in it the moment one of them is empty. */
-.bar-vol {
-  min-width: 244px;
-  padding: var(--bar-pad);
-}
+/* Width and padding are shared with the Control Center (see above); this block
+   owns only what is particular to the sound panel. */
 
-.bar-vol-section + .bar-vol-section {
-  margin-top: var(--bar-pad);
-  padding-top: var(--bar-gap);
-  border-top: 1px solid var(--border);
-}
-
-.bar-vol-section[hidden] {
-  display: none;
-}
-
-.bar-vol-heading {
-  margin: 0 0 2px;
-  font-size: var(--bar-fs-sm);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-}
-
-.bar-vol-row {
+/* Mute and level are one control: the button sits on the slider's baseline, so
+   the pair reads as "this is the sound, and here is its off switch". */
+.bar-vol-slider-row {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  align-items: center;
   gap: var(--bar-gap);
-  margin-bottom: 2px;
 }
 
-.bar-vol-row .bar-vol-heading {
-  margin: 0;
+.bar-vol-slider-row .bar-slider {
+  flex: 1;
+  min-width: 0;
 }
 
-/* The device list is a list of answers, not controls: switching the default endpoint
-   has no supported API, so the active one is marked and Settings does the switching.
-   A row that looked switchable and did nothing would be worse than this. */
-.bar-vol-devices .bar-list-item[data-active="true"] .bar-list-kind {
-  color: var(--accent, #4c8dff);
+.bar-vol-mute {
+  position: relative;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  opacity: 0.75;
 }
 
-.bar-vol-link {
-  font-size: var(--bar-fs-sm);
-  opacity: 0.85;
+.bar-vol-mute[data-on="true"] {
+  opacity: 1;
+}
+
+.bar-vol-mute[data-on="true"]::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  right: 5px;
+  top: 50%;
+  height: 1px;
+  background: currentColor;
+  transform: rotate(-45deg);
+  pointer-events: none;
 }
 
 .bar-vol-apps {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 168px;
+  max-height: 180px;
   overflow-y: auto;
 }
 
-/* An app row is name over slider: at 244 px a name and a slider side by side leaves
-   both too small to read or to hit. */
+/* An app row is a header line and a slider: the name and level share the line so
+   the slider gets the full width to be dragged. */
 .bar-vol-app {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 3px 0;
+  gap: 2px;
+  padding: 4px 0;
+}
+
+.bar-vol-app-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--bar-gap);
 }
 
 .bar-vol-app-name {
-  font-size: var(--bar-fs-sm);
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.bar-vol-app[data-muted="true"] .bar-vol-app-name::after {
-  content: " (muted)";
-  opacity: 0.6;
+.bar-vol-app-level {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.bar-vol-app[data-muted="true"] .bar-vol-app-name,
+.bar-vol-app[data-muted="true"] .bar-vol-app-level {
+  opacity: 0.55;
 }
 
 .bar-vol-app-slider {

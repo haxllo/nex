@@ -18,7 +18,7 @@ pub struct Battery {
     pub charging: bool,
 }
 
-/// One adapter that is up, as the network panel lists it.
+/// One adapter, as the network panel lists it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NetworkAdapter {
     pub name: String,
@@ -31,6 +31,10 @@ pub struct NetworkAdapter {
     /// and the panel says which one it is instead of leaving a row that reads as a
     /// broken connection.
     pub ssid: Option<String>,
+    /// Carrying the machine's traffic right now, as opposed to present and
+    /// usable. The page groups on this: connected adapters first, the rest under
+    /// Available.
+    pub connected: bool,
 }
 
 /// Read a NUL-terminated UTF-16 string the API handed us.
@@ -114,15 +118,12 @@ fn networks() -> Vec<NetworkAdapter> {
         return Vec::new();
     }
 
-    // (adapter, interface index, has a default gateway).
-    let mut out: Vec<(NetworkAdapter, u32, bool)> = Vec::new();
+    // (adapter, interface index, has a default gateway, oper up).
+    let mut out: Vec<(NetworkAdapter, u32, bool, bool)> = Vec::new();
     let mut node = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     // SAFETY: the list lives in `buffer` for the whole walk and is NULL-terminated.
     while let Some(adapter) = unsafe { node.as_ref() } {
         node = adapter.Next;
-        if adapter.OperStatus != IfOperStatusUp {
-            continue;
-        }
         // Loopback is always up and never carries anything, and virtual switches
         // (WSL, Hyper-V) are up on every machine that has them - this machine's first
         // real list read "Ethernet, Loopback Pseudo-Interface 1, vEthernet (Default
@@ -134,6 +135,11 @@ fn networks() -> Vec<NetworkAdapter> {
         if name.is_empty() {
             continue;
         }
+        let description = unsafe { wide_string(adapter.Description) };
+        if virtual_adapter(&name, &description) {
+            continue;
+        }
+        let oper_up = adapter.OperStatus == IfOperStatusUp;
         let kind = match adapter.IfType {
             IF_TYPE_IEEE80211 => "wifi",
             IF_TYPE_ETHERNET_CSMACD => "ethernet",
@@ -151,30 +157,58 @@ fn networks() -> Vec<NetworkAdapter> {
         // sets on every adapter row.
         let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
         let has_gateway = !adapter.FirstGatewayAddress.is_null();
-        out.push((NetworkAdapter { name, kind, ssid }, index, has_gateway));
+        out.push((
+            NetworkAdapter {
+                name,
+                kind,
+                ssid,
+                connected: false,
+            },
+            index,
+            has_gateway,
+            oper_up,
+        ));
     }
 
     // Which adapter actually carries the internet, asked of Windows rather than
     // guessed from a name: `GetBestInterface` toward a public address returns the
-    // interface the routing table would use. Filtering by "is up" and even by "has a
-    // gateway" was not enough - this machine's list read "Ethernet, vEthernet
-    // (Default Switch), vEthernet (WSL ...)", because a Hyper-V NAT switch is up and
-    // has a gateway of its own. A device manager is not a status.
+    // interface the routing table would use. It marks a row now instead of
+    // filtering the list - the panel shows what is connected and what else is
+    // available, rather than pretending a machine with two adapters has one.
     let mut best: u32 = 0;
     // SAFETY: `best` is a live out parameter; the destination is a constant.
     let asked = unsafe { GetBestInterface(BEST_PROBE_ADDRESS, &mut best) } == 0 && best != 0;
-    if asked && out.iter().any(|(_, index, _)| *index == best) {
-        out.retain(|(_, index, _)| *index == best);
-    } else {
-        // No answer, or an answer naming an adapter that is not up: fall back to
-        // adapters that at least have a route, then to all of them, so the panel
-        // never goes empty while the machine is connected.
-        let routed = out.iter().any(|(_, _, has_gateway)| *has_gateway);
-        if routed {
-            out.retain(|(_, _, has_gateway)| *has_gateway);
-        }
+    let best_matches = asked && out.iter().any(|(_, index, _, _)| *index == best);
+    for (adapter, index, has_gateway, oper_up) in &mut out {
+        adapter.connected = *oper_up
+            && if best_matches {
+                *index == best
+            } else {
+                *has_gateway || !asked
+            };
     }
-    out.into_iter().map(|(adapter, _, _)| adapter).collect()
+    out.sort_by_key(|(adapter, _, _, _)| !adapter.connected);
+    out.into_iter().map(|(adapter, _, _, _)| adapter).collect()
+}
+
+/// Adapters that are software, not hardware.
+///
+/// The best-route filter used to hide these by accident; now that every adapter is
+/// listed, they have to be named out. A device manager is not a status.
+fn virtual_adapter(name: &str, description: &str) -> bool {
+    let text = format!("{name} {description}").to_ascii_lowercase();
+    [
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "virtualbox",
+        "vmware",
+        "loopback",
+        "tap-",
+        "tun",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 #[cfg(not(windows))]
@@ -403,6 +437,8 @@ pub struct Status {
     pub bluetooth_devices: Vec<String>,
     /// The default output device's level, when Core Audio answers.
     pub audio: Option<Audio>,
+    /// The default capture device's level, when Core Audio answers.
+    pub microphone: Option<Audio>,
     /// Microphone and camera in use, as the privacy dots show.
     pub privacy: Privacy,
     /// The radios the strip can switch: Wi-Fi, Bluetooth.
@@ -415,8 +451,10 @@ pub struct Status {
     pub dnd: bool,
     /// Per-application levels, for the mixer under the volume panel.
     pub app_volumes: Vec<crate::audio_mixer::AppVolume>,
-    /// Output devices, active first.
-    pub output_devices: Vec<crate::audio_mixer::OutputDevice>,
+    /// Playback endpoints, active first.
+    pub output_devices: Vec<crate::audio_mixer::AudioDevice>,
+    /// Capture endpoints, active first.
+    pub input_devices: Vec<crate::audio_mixer::AudioDevice>,
 }
 
 impl Status {
@@ -437,12 +475,17 @@ impl Status {
                 "percent": audio.percent,
                 "muted": audio.muted,
             })),
+            "microphone": self.microphone.map(|microphone| serde_json::json!({
+                "percent": microphone.percent,
+                "muted": microphone.muted,
+            })),
             "privacy": self.privacy,
             "radios": self.radios,
             "brightness": self.brightness,
             "dnd": self.dnd,
             "appVolumes": self.app_volumes,
             "outputDevices": self.output_devices,
+            "inputDevices": self.input_devices,
         })
     }
 }
@@ -456,6 +499,7 @@ pub fn read() -> Status {
         bluetooth: bluetooth(),
         bluetooth_devices: bluetooth_devices(),
         audio: audio(),
+        microphone: microphone(),
         privacy: privacy(),
         radios: radios(),
         brightness: brightness(),
@@ -466,6 +510,7 @@ pub fn read() -> Status {
         // set". The worker owns the apartment and publishes the answers.
         app_volumes: app_volumes(),
         output_devices: output_devices(),
+        input_devices: input_devices(),
     }
 }
 
@@ -503,11 +548,19 @@ const AUDIO_UNKNOWN: u8 = 255;
 static AUDIO_PERCENT: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(AUDIO_UNKNOWN);
 static AUDIO_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIC_PERCENT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(AUDIO_UNKNOWN);
+static MIC_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<AudioCmd>> = std::sync::OnceLock::new();
 
 enum AudioCmd {
     Set(u8),
     Mute(bool),
+    /// The capture endpoint's level and mute.
+    SetMic(u8),
+    MuteMic(bool),
+    /// Make one endpoint the system default.
+    SetDevice { id: String },
     /// One application's level, by session identifier.
     SetApp { id: String, percent: u8 },
 }
@@ -515,15 +568,21 @@ enum AudioCmd {
 /// The mixer and the device list, as the worker last saw them.
 static MIXER: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AppVolume>>> =
     std::sync::OnceLock::new();
-static DEVICES: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::OutputDevice>>> =
+static DEVICES: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>>> =
+    std::sync::OnceLock::new();
+static INPUT_DEVICES: std::sync::OnceLock<std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>>> =
     std::sync::OnceLock::new();
 
 fn mixer_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AppVolume>> {
     MIXER.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn devices_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::OutputDevice>> {
+fn devices_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>> {
     DEVICES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn input_devices_slot() -> &'static std::sync::Mutex<Vec<crate::audio_mixer::AudioDevice>> {
+    INPUT_DEVICES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 /// Per-application levels, from the worker's last pass.
@@ -535,10 +594,19 @@ fn app_volumes() -> Vec<crate::audio_mixer::AppVolume> {
         .unwrap_or_default()
 }
 
-/// Output devices, from the worker's last pass.
-fn output_devices() -> Vec<crate::audio_mixer::OutputDevice> {
+/// Playback endpoints, from the worker's last pass.
+fn output_devices() -> Vec<crate::audio_mixer::AudioDevice> {
     let _ = audio_thread();
     devices_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Capture endpoints, from the worker's last pass.
+fn input_devices() -> Vec<crate::audio_mixer::AudioDevice> {
+    let _ = audio_thread();
+    input_devices_slot()
         .lock()
         .map(|slot| slot.clone())
         .unwrap_or_default()
@@ -567,20 +635,45 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
             .name("nex-audio-status".into())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
+                use std::time::{Duration, Instant};
+
+                // The volume read is cheap; the mixer and the device list are a
+                // COM enumerate plus a process name per session. A command wakes
+                // this thread at once so a slider follows the hand, but the slow
+                // scan keeps its own clock so a drag cannot run it per pixel.
+                let scan_every = Duration::from_secs(2);
+                let mut next_scan = Instant::now();
+                let apply = |command: AudioCmd| {
+                    let _ = match command {
+                        AudioCmd::Set(percent) => {
+                            crate::media::set_volume(percent as f32 / 100.0)
+                        }
+                        AudioCmd::Mute(muted) => crate::media::set_muted(muted),
+                        AudioCmd::SetMic(percent) => {
+                            crate::media::set_microphone_volume(percent as f32 / 100.0)
+                        }
+                        AudioCmd::MuteMic(muted) => crate::media::set_microphone_muted(muted),
+                        AudioCmd::SetDevice { id } => {
+                            let result = crate::audio_mixer::set_default_device(&id);
+                            if let Err(error) = &result {
+                                crate::logging::warn(&format!(
+                                    "[nex][status] default device: {error}"
+                                ));
+                            }
+                            result
+                        }
+                        AudioCmd::SetApp { id, percent } => {
+                            crate::audio_mixer::set_session_volume(&id, percent)
+                        }
+                    };
+                };
+
                 loop {
                     // Apply what the strip asked for before reading: a level pushed
                     // by the slider must not be overwritten by the reading taken
                     // before it landed.
                     while let Ok(command) = rx.try_recv() {
-                        let _ = match command {
-                            AudioCmd::Set(percent) => {
-                                crate::media::set_volume(percent as f32 / 100.0)
-                            }
-                            AudioCmd::Mute(muted) => crate::media::set_muted(muted),
-                            AudioCmd::SetApp { id, percent } => {
-                                crate::audio_mixer::set_session_volume(&id, percent)
-                            }
-                        };
+                        apply(command);
                     }
                     match crate::media::volume_state() {
                         Some((level, muted)) => {
@@ -594,19 +687,42 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                         // rather than offering a control that moves nothing.
                         None => AUDIO_PERCENT.store(AUDIO_UNKNOWN, Ordering::Relaxed),
                     }
+                    match crate::media::microphone_state() {
+                        Some((level, muted)) => {
+                            MIC_PERCENT.store(
+                                (level.clamp(0.0, 1.0) * 100.0).round() as u8,
+                                Ordering::Relaxed,
+                            );
+                            MIC_MUTED.store(muted, Ordering::Relaxed);
+                        }
+                        None => MIC_PERCENT.store(AUDIO_UNKNOWN, Ordering::Relaxed),
+                    }
                     // The mixer and the device list: a COM enumerate plus a process
                     // name per session, which is why it is not on the frame path. Two
                     // seconds is faster than a person switches windows and slower than
                     // the traffic of a machine with twenty sessions open.
-                    let found = crate::audio_mixer::sessions();
-                    if let Ok(mut slot) = mixer_slot().lock() {
-                        *slot = found;
-                    }
-                    if let Ok(mut slot) = devices_slot().lock() {
-                        *slot = crate::audio_mixer::devices();
+                    if Instant::now() >= next_scan {
+                        next_scan = Instant::now() + scan_every;
+                        let found = crate::audio_mixer::sessions();
+                        if let Ok(mut slot) = mixer_slot().lock() {
+                            *slot = found;
+                        }
+                        if let Ok(mut slot) = devices_slot().lock() {
+                            *slot = crate::audio_mixer::devices();
+                        }
+                        if let Ok(mut slot) = input_devices_slot().lock() {
+                            *slot = crate::audio_mixer::input_devices();
+                        }
                     }
 
-                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                    // Sleep to the next scan, unless a command arrives first. The
+                    // fixed two-second sleep this replaces is why the volume
+                    // lagged behind the slider by up to two seconds.
+                    match rx.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
+                        Ok(command) => apply(command),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             });
         if let Err(error) = worker {
@@ -1105,6 +1221,35 @@ pub fn set_volume(percent: u8) {
 /// Set the default output device's mute.
 pub fn set_muted(muted: bool) {
     let _ = audio_thread().send(AudioCmd::Mute(muted));
+}
+
+/// The default capture device's volume, from the reader's last pass.
+fn microphone() -> Option<Audio> {
+    use std::sync::atomic::Ordering;
+    let _ = audio_thread();
+    let percent = MIC_PERCENT.load(Ordering::Relaxed);
+    if percent == AUDIO_UNKNOWN {
+        return None;
+    }
+    Some(Audio {
+        percent,
+        muted: MIC_MUTED.load(Ordering::Relaxed),
+    })
+}
+
+/// Set the default capture device's level, 0-100.
+pub fn set_mic_volume(percent: u8) {
+    let _ = audio_thread().send(AudioCmd::SetMic(percent));
+}
+
+/// Set the default capture device's mute.
+pub fn set_mic_muted(muted: bool) {
+    let _ = audio_thread().send(AudioCmd::MuteMic(muted));
+}
+
+/// Make one playback or capture endpoint the system default.
+pub fn set_default_device(id: &str) {
+    let _ = audio_thread().send(AudioCmd::SetDevice { id: id.to_string() });
 }
 
 /// Whether the machine has a route to the internet.

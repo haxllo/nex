@@ -476,6 +476,9 @@ fn run(
     let mut window: Option<BarWindow> = None;
     let mut pointer_on_strip = false;
     let mut menu_open = false;
+    // Edge detection for a click outside the popup: the window never activates,
+    // so there is no focus loss to close it on.
+    let mut mouse_down = false;
     let mut last_status = std::time::Instant::now();
     let mut owner = screen_owner();
     let mut shown = false;
@@ -577,6 +580,20 @@ fn run(
             // start from - and while a popup is open, because the menu hangs below
             // the strip and choosing a row happens outside it.
             menu_open = w.menu_rect.is_some();
+            // A click outside the bar goes to another window; a no-activate bar
+            // never hears about it as focus loss. The button state is polled
+            // while the popup is open, and a fresh press outside both the strip
+            // and the popup asks the page to close it.
+            let pointer_down = unsafe {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, VK_LBUTTON,
+                };
+                GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0
+            };
+            if menu_open && pointer_down && !mouse_down && w.cursor_outside_popup() {
+                w.dismiss_popup();
+            }
+            mouse_down = pointer_down;
             if pointer_on_strip || menu_open {
                 w.take_page_command();
             }
@@ -960,6 +977,55 @@ impl BarWindow {
             && point.x < rect.right
             && point.y >= rect.top
             && point.y < rect.top + strip_h
+    }
+
+    /// Is the cursor outside both the strip and the open popup?
+    ///
+    /// The popup rectangle is in page DIPs; the window origin and DPI turn it
+    /// into screen pixels. Anything else - another app, the desktop, the empty
+    /// popup room - is outside and closes the popup.
+    fn cursor_outside_popup(&self) -> bool {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let Some(popup) = self.menu_rect else {
+            return false;
+        };
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return false;
+        }
+        let mut window = RECT::default();
+        if unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut window)
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        let scale = |value: i32| (value * dpi + 48) / 96;
+        let strip_h = bar_height_px(dpi as u32);
+        let in_strip = point.x >= window.left
+            && point.x < window.right
+            && point.y >= window.top
+            && point.y < window.top + strip_h;
+        let left = window.left + scale(popup.x);
+        let top = window.top + scale(popup.y);
+        let in_popup = point.x >= left
+            && point.x < left + scale(popup.width)
+            && point.y >= top
+            && point.y < top + scale(popup.height);
+        !in_strip && !in_popup
+    }
+
+    /// Ask the page to close its open popup through its own close path.
+    fn dismiss_popup(&self) {
+        if let Some(page) = self.page.as_ref() {
+            let _ = page.evaluate_script(
+                "window.__NEX_BAR_CLOSE_POPUP__ && window.__NEX_BAR_CLOSE_POPUP__()",
+            );
+        }
     }
 
     /// Take one pending command the page left behind.

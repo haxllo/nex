@@ -415,10 +415,13 @@ html[data-bar-native="true"] #bar {
   padding: var(--bar-row-y);
   border-radius: var(--r-lg);
   background: var(--bg-raised);
-  border: 1px solid var(--border);
+  /* One edge: a real 1 px border with the ringless lift. Drawing the border and
+     `--shadow-pop`'s own 1 px ring put two edges on every corner, which reads as
+     a doubled, slightly diagonal seam. */
+  border: 1px solid var(--border-strong);
   /* The panel is opaque on purpose: the strip's window is transparent below the
      row, so a translucent panel would show the app beneath it unblurred. */
-  box-shadow: var(--shadow-pop);
+  box-shadow: var(--shadow-pop-soft);
   color: var(--text);
   font-size: var(--bar-fs);
   text-align: left;
@@ -433,6 +436,32 @@ html[data-bar-native="true"] #bar {
 
 .bar-menu[hidden] {
   display: none;
+}
+
+/* The popup scrolls when its lists are long. The default scrollbar is a square
+   grey track at the right edge - it paints over the rounded corner and reads as
+   a second, sharp-cornered layer behind the panel. Thin, transparent track,
+   inset rounded thumb. */
+.bar-menu {
+  scrollbar-width: thin;
+  scrollbar-color: var(--bar-hairline) transparent;
+}
+
+.bar-menu::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.bar-menu::-webkit-scrollbar-track,
+.bar-menu::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.bar-menu::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--bar-hairline);
+  background-clip: padding-box;
 }
 
 /* One fade, opacity only: a transform would cost the popup's text its subpixel

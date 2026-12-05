@@ -724,6 +724,14 @@
       close(true);
     });
 
+    if (typeof window !== "undefined") {
+      // A click outside the bar never reaches this page: the window does not
+      // activate, so there is no focus loss to close the popup on. The host
+      // watches for that click and calls this, which is the same close path
+      // Escape takes.
+      window.__NEX_BAR_CLOSE_POPUP__ = () => close(false);
+    }
+
     return { announce, close };
   }
 

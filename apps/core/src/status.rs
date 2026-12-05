@@ -1337,11 +1337,13 @@ mod tests {
                     name: "Wi-Fi".to_string(),
                     kind: "wifi",
                     ssid: Some("HOME-5G".to_string()),
+                    connected: true,
                 },
                 NetworkAdapter {
                     name: "Ethernet".to_string(),
                     kind: "ethernet",
                     ssid: None,
+                    connected: false,
                 },
             ],
             bluetooth_devices: vec!["Surface Headphones".to_string()],
@@ -1356,6 +1358,9 @@ mod tests {
         // kinds of answer, not the same row with a missing field.
         assert_eq!(json["networks"][0]["ssid"], serde_json::json!("HOME-5G"));
         assert!(json["networks"][1]["ssid"].is_null());
+        // The page groups on this: present is not the same as carrying traffic.
+        assert_eq!(json["networks"][0]["connected"], serde_json::json!(true));
+        assert_eq!(json["networks"][1]["connected"], serde_json::json!(false));
         assert_eq!(
             json["bluetoothDevices"][0],
             serde_json::json!("Surface Headphones")

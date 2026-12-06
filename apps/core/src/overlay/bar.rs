@@ -48,7 +48,6 @@ use windows::Win32::UI::Shell::{
     APPBARDATA, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, QUNS_ACCEPTS_NOTIFICATIONS,
     QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
     QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHAppBarMessage,
-    SHQueryUserNotificationState,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
@@ -87,6 +86,10 @@ pub const BAR_MENU_AREA_DIP: i32 = 420;
 /// The taskbar gate may hide Explorer only while this says yes: a bar that is
 /// off, failed to reserve its edge, or hung must not take the taskbar with it.
 static BAR_SHOWN: AtomicBool = AtomicBool::new(false);
+/// The bar is enabled and has presented at least once. Stays true while the bar
+/// is hidden for a fullscreen app, so the taskbar gate does not mistake that for
+/// the bar being gone.
+static BAR_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// How stale the loop may be before the bar counts as gone.
@@ -109,9 +112,19 @@ fn now_ms() -> u64 {
 /// taskbar gate would hide. A hung bar answers false after five seconds, so
 /// the gate restores the taskbar instead of leaving the user with neither.
 pub fn is_shown() -> bool {
-    if !BAR_SHOWN.load(Ordering::Relaxed) {
-        return false;
-    }
+    BAR_SHOWN.load(Ordering::Relaxed) && heartbeat_alive()
+}
+
+/// Whether the bar is enabled and its loop is answering, even while hidden for
+/// a fullscreen app.
+///
+/// The taskbar gate follows this rather than [`is_shown`]: hiding the bar to get
+/// out of a fullscreen app's way must not bring the Windows taskbar back over it.
+pub fn is_available() -> bool {
+    BAR_AVAILABLE.load(Ordering::Relaxed) && heartbeat_alive()
+}
+
+fn heartbeat_alive() -> bool {
     let beat = BAR_HEARTBEAT_MS.load(Ordering::Relaxed);
     beat != 0 && now_ms().saturating_sub(beat) < BAR_HEARTBEAT_STALE_MS
 }
@@ -223,23 +236,15 @@ pub fn classify(state: QUERY_USER_NOTIFICATION_STATE) -> ScreenOwner {
 
 /// Should the bar be on screen?
 ///
-/// The setting is the only answer. The bar used to also hide itself whenever the
-/// screen reported a fullscreen app (`QUNS_RUNNING_D3D_FULL_SCREEN`, `QUNS_BUSY`,
-/// presentation mode) - a rule borrowed from the panel, where hiding on a fullscreen
-/// app is right because the panel is a modal overlay. The bar is not: it is the
-/// desktop's top edge, the shell's own strip is visible over fullscreen apps, and a
-/// top bar that disappears when a video plays reads as a bug. It went further than
-/// that: `SHQueryUserNotificationState` also reports busy/quiet states for reasons
-/// that have nothing to do with a fullscreen app, so the strip could vanish while
-/// nothing had taken the screen at all.
-///
-/// So: enabled means shown, and nothing else decides. Turning the bar off in settings
-/// is the one way to remove it.
-pub fn bar_should_show(config: &BarConfig, owner: ScreenOwner) -> bool {
-    // `owner` is still accepted so callers cannot forget the question was once asked,
-    // and so the probe keeps being read for the log line that records it.
-    let _ = owner;
-    config.enabled
+/// Enabled and not covered by a fullscreen app. Fullscreen is decided from the
+/// foreground window's rect (`window_list::foreground_is_fullscreen`), not from
+/// `SHQueryUserNotificationState`: that probe reports busy and presentation
+/// states for reasons unrelated to the screen, which is why the first version
+/// of this rule hid the bar with nothing taking the screen at all. A normal
+/// maximised window is not fullscreen - it stops at the work area - so it does
+/// not remove the bar.
+pub fn bar_should_show(config: &BarConfig, fullscreen: bool) -> bool {
+    config.enabled && !fullscreen
 }
 
 /// Background colour for the bar, in GDI's 0x00BBGGRR order.
@@ -364,13 +369,6 @@ pub fn bar_theme(config: &BarConfig) -> BarTheme {
         }
         .to_string(),
         height: BAR_HEIGHT_DIP,
-    }
-}
-
-fn screen_owner() -> ScreenOwner {
-    match unsafe { SHQueryUserNotificationState() } {
-        Ok(state) => classify(state),
-        Err(_) => ScreenOwner::Unknown,
     }
 }
 
@@ -514,7 +512,6 @@ fn run(
     // so there is no focus loss to close it on.
     let mut mouse_down = false;
     let mut last_status = std::time::Instant::now();
-    let mut owner = screen_owner();
     let mut shown = false;
     let mut show_failure_reported = false;
     // Last native reading pushed to the page. None forces the first push after the
@@ -541,7 +538,14 @@ fn run(
             }
         }
 
-        let wanted = bar_should_show(&config, owner);
+        if !config.enabled {
+            // Off for good: the gate must not lean on a bar that will not return.
+            BAR_AVAILABLE.store(false, Ordering::Relaxed);
+        }
+        // Fullscreen is the foreground window's rect, not the shell's busy
+        // state: see bar_should_show.
+        let fullscreen = crate::window_list::foreground_is_fullscreen();
+        let wanted = bar_should_show(&config, fullscreen);
         // The pane paints every look now, so it is shown whenever the strip is.
         crate::overlay::refraction::set_bar_glass_shown(wanted);
         // One look per change: the material and the fill travel together, and a
@@ -595,6 +599,9 @@ fn run(
                     shown = true;
                     show_failure_reported = false;
                     BAR_SHOWN.store(true, Ordering::Relaxed);
+                    // It presented: from here the gate may trust it even when a
+                    // fullscreen app makes it hide again.
+                    BAR_AVAILABLE.store(true, Ordering::Relaxed);
                     w.raise_page();
                     crate::logging::info(&format!(
                         "[nex][bar] shown, top edge reserved ({}px)",
@@ -609,7 +616,11 @@ fn run(
                 w.release();
                 shown = false;
                 BAR_SHOWN.store(false, Ordering::Relaxed);
-                crate::logging::info("[nex][bar] hidden: turned off in settings");
+                if config.enabled {
+                    crate::logging::info("[nex][bar] hidden: a fullscreen app owns the screen");
+                } else {
+                    crate::logging::info("[nex][bar] hidden: turned off in settings");
+                }
             }
             // A click on the strip is a command the page leaves behind, taken
             // here: the host owns what an action means, so the bar and the panel
@@ -681,7 +692,6 @@ fn run(
             }
         }
 
-        owner = screen_owner();
         // Wait for the next poll, but keep pumping the thread's message queue
         // while we do. WebView2 delivers its async work - the result of an
         // `ExecuteScript`, an incoming `postMessage` - through this thread's
@@ -1682,27 +1692,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_setting_removes_the_bar() {
-        // The strip is the desktop's top edge, not a modal overlay: a fullscreen app
-        // does not take it away, and neither does any other state the shell reports.
-        // The rule used to hide on QUNS_RUNNING_D3D_FULL_SCREEN / QUNS_BUSY /
-        // presentation mode, which meant a bar that vanished when a video played - and
-        // `SHQueryUserNotificationState` reports busy and quiet states for reasons that
-        // have nothing to do with the screen at all.
-        for owner in [
-            ScreenOwner::Nobody,
-            ScreenOwner::AnApp,
-            ScreenOwner::Unknown,
-        ] {
-            assert!(
-                bar_should_show(&cfg(true), owner),
-                "the bar hid for {owner:?} with the setting on"
-            );
-            assert!(
-                !bar_should_show(&cfg(false), owner),
-                "the bar stayed for {owner:?} with the setting off"
-            );
-        }
+    fn the_setting_and_a_fullscreen_app_decide_the_bar() {
+        // A normal desktop keeps it; a fullscreen app takes the edge back, as
+        // macOS does with its menu bar. A maximised window is not fullscreen - it
+        // stops at the work area - so the caller's rect test says false for it.
+        assert!(bar_should_show(&cfg(true), false));
+        assert!(
+            !bar_should_show(&cfg(true), true),
+            "fullscreen must hand the reserved edge back"
+        );
+        assert!(!bar_should_show(&cfg(false), false));
+        assert!(!bar_should_show(&cfg(false), true));
     }
 
     #[test]

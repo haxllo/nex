@@ -314,6 +314,24 @@ pub(crate) struct ResizePayload {
     pub v: ResizeHeight,
 }
 
+/// The dock's measured box.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockSize {
+    pub w: f64,
+    pub h: f64,
+}
+
+/// The dock's own size: its width hugs the icons, its height is the compact bar.
+///
+/// A separate message from the launcher's height-only resize: the dock is the
+/// same window in another mode, and the launcher's width is fixed.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockResizePayload {
+    pub v: DockSize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BookmarkInner {
@@ -372,6 +390,16 @@ pub(crate) enum OverlayMessage {
     Escape(NoPayload),
     #[serde(rename = "resize")]
     Resize(ResizePayload),
+    #[serde(rename = "dockresize")]
+    DockResize(DockResizePayload),
+    #[serde(rename = "dockActivate")]
+    DockActivate(IndexPayload),
+    #[serde(rename = "dockMinimize")]
+    DockMinimize(IndexPayload),
+    #[serde(rename = "dockClose")]
+    DockClose(IndexPayload),
+    #[serde(rename = "dockPainted")]
+    DockPainted(NoPayload),
     #[serde(rename = "painted")]
     Painted(PaintedPayload),
     #[serde(rename = "heartbeat")]
@@ -501,6 +529,11 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         "select",
         "escape",
         "resize",
+        "dockresize",
+        "dockActivate",
+        "dockMinimize",
+        "dockClose",
+        "dockPainted",
         "painted",
         "heartbeat",
         "pin",
@@ -571,6 +604,21 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
                 return Err(IpcReject::BadPayload("resize height is not finite".into()));
             }
         }
+        OverlayMessage::DockResize(p) => {
+            if !p.v.w.is_finite()
+                || !p.v.h.is_finite()
+                || p.v.w <= 0.0
+                || p.v.h <= 0.0
+                || p.v.w > 4096.0
+                || p.v.h > 4096.0
+            {
+                return Err(IpcReject::BadPayload("dock size out of range".into()));
+            }
+        }
+        OverlayMessage::DockActivate(_)
+        | OverlayMessage::DockMinimize(_)
+        | OverlayMessage::DockClose(_)
+        | OverlayMessage::DockPainted(_) => {}
         OverlayMessage::ChatListFolder(p) => {
             check_len(&p.path, 4096, "folder path").map_err(IpcReject::BadPayload)?
         }
@@ -1021,6 +1069,26 @@ pub(crate) fn parse_settings(body: &str) -> Result<SettingsMessage, IpcReject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_the_docks_own_size_and_refuses_nonsense() {
+        match parse_overlay(r#"{"t":"dockresize","v":{"w":320,"h":60}}"#) {
+            Ok(OverlayMessage::DockResize(p)) if p.v.w == 320.0 && p.v.h == 60.0 => {}
+            other => panic!("dockresize did not parse: {other:?}"),
+        }
+        assert!(matches!(
+            parse_overlay(r#"{"t":"dockresize","v":{"w":0,"h":60}}"#),
+            Err(IpcReject::BadPayload(_))
+        ));
+        assert!(matches!(
+            parse_overlay(r#"{"t":"dockActivate","v":42}"#),
+            Ok(OverlayMessage::DockActivate(p)) if p.v == 42
+        ));
+        assert!(matches!(
+            parse_overlay(r#"{"t":"dockClose","v":42}"#),
+            Ok(OverlayMessage::DockClose(p)) if p.v == 42
+        ));
+    }
 
     #[test]
     fn chat_provider_save_crosses_strict_ipc_boundary() {

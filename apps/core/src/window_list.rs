@@ -1,0 +1,435 @@
+//! The running application windows a dock lists.
+//!
+//! One group per executable, one row per window. This is the model; the dock
+//! page draws it, and the three actions at the bottom are what a click can do.
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
+
+/// One top-level window, before grouping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawWindow {
+    pub hwnd: isize,
+    pub process: String,
+    pub title: String,
+    pub active: bool,
+}
+
+/// One application in the dock.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DockGroup {
+    /// The executable path: the grouping key and the icon's identity.
+    pub path: String,
+    /// The executable's stem, the name a person recognises.
+    pub app: String,
+    /// `data:image/png;base64,...`, when the icon cache has decoded it.
+    pub icon: Option<String>,
+    pub windows: Vec<DockWindow>,
+}
+
+/// One window inside a group.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DockWindow {
+    pub hwnd: isize,
+    pub title: String,
+    pub active: bool,
+}
+
+/// The running windows, grouped by executable, in z-order.
+pub fn running(icon: &dyn Fn(&str) -> Option<String>) -> Vec<DockGroup> {
+    group(enumerate(), icon)
+}
+
+/// Group the raw windows. Pure, so the grouping rules are testable off Windows.
+pub fn group(raw: Vec<RawWindow>, icon: &dyn Fn(&str) -> Option<String>) -> Vec<DockGroup> {
+    let mut groups: Vec<DockGroup> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for window in raw {
+        let slot = match index.get(&window.process) {
+            Some(&slot) => slot,
+            None => {
+                let app = std::path::Path::new(&window.process)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .filter(|stem| !stem.is_empty())
+                    .unwrap_or_else(|| "App".to_string());
+                let slot = groups.len();
+                index.insert(window.process.clone(), slot);
+                groups.push(DockGroup {
+                    path: window.process.clone(),
+                    app,
+                    icon: icon(&window.process),
+                    windows: Vec::new(),
+                });
+                slot
+            }
+        };
+        groups[slot].windows.push(DockWindow {
+            hwnd: window.hwnd,
+            title: window.title,
+            active: window.active,
+        });
+    }
+    groups
+}
+
+/// Collect visible, unowned, titled top-level windows.
+fn enumerate() -> Vec<RawWindow> {
+    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+        // SAFETY: the pointer is the Vec handed to EnumWindows below and lives
+        // for the whole call.
+        let out = unsafe { &mut *(param.0 as *mut Vec<RawWindow>) };
+        // A failing per-window read skips that window, never the walk.
+        unsafe { collect(hwnd, out) };
+        true.into()
+    }
+
+    let mut out = Vec::new();
+    // SAFETY: `visit` has the callback signature and `out` outlives the walk.
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+/// Read one window, if it is something a dock should show.
+///
+/// Unowned, visible, titled, not a tool window: the same rule the shell uses
+/// for "this is a task". The process id is skipped when it is ours, so the dock
+/// never lists the bar or its own popups.
+unsafe fn collect(hwnd: HWND, out: &mut Vec<RawWindow>) {
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+    }
+    // Cloaked is the shell's way of hiding a window without SW_HIDE: UWP apps,
+    // the input host (TextInputHost/Windows Input Experience), and windows on
+    // another virtual desktop all report visible while DWM never composes
+    // them. A dock should not list what the user cannot see.
+    let mut cloaked = 0u32;
+    if unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+    {
+        return;
+    }
+    if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
+        return;
+    }
+    if unsafe { GetWindow(hwnd, GW_OWNER) }
+        .map(|owner| !owner.0.is_null())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if style & WS_EX_TOOLWINDOW.0 != 0 && style & WS_EX_APPWINDOW.0 == 0 {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    // Explorer's desktop and taskbars are titled top-level windows too; they
+    // are the shell, not an app the user would switch to.
+    let mut class = [0u16; 128];
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..class_len]);
+    if shell_class(&class) {
+        return;
+    }
+    let Some(process) = process_path(pid) else {
+        return;
+    };
+    let length = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut title = vec![0u16; length + 1];
+    let written = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
+    let title = String::from_utf16_lossy(&title[..written]);
+    if title.trim().is_empty() {
+        return;
+    }
+    out.push(RawWindow {
+        hwnd: hwnd.0 as isize,
+        process,
+        title,
+        active: unsafe { GetForegroundWindow() } == hwnd,
+    });
+}
+
+/// Does this window rect cover the whole monitor?
+fn covers_monitor(rect: RECT, monitor: RECT) -> bool {
+    rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom
+}
+
+/// The last foreground window that was not Nex's own.
+static LAST_FOREIGN_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+
+/// Is the foreground window a fullscreen app, ignoring Nex's own windows?
+///
+/// When the launcher or bar takes the foreground, the fullscreen app behind it
+/// has not gone anywhere. Remembering the last foreign window keeps the answer
+/// true through a launcher session instead of flapping every time focus moves
+/// between the app and our own window.
+pub fn foreground_is_fullscreen() -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    if !foreground.0.is_null() {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+        if pid != 0 && pid != std::process::id() {
+            LAST_FOREIGN_FOREGROUND.store(foreground.0 as isize, Ordering::Relaxed);
+        }
+    }
+    let remembered = LAST_FOREIGN_FOREGROUND.load(Ordering::Relaxed);
+    if remembered == 0 {
+        return false;
+    }
+    let window = HWND(remembered as *mut _);
+    if !unsafe { IsWindow(Some(window)).as_bool() } {
+        LAST_FOREIGN_FOREGROUND.store(0, Ordering::Relaxed);
+        return false;
+    }
+    window_is_fullscreen(window)
+}
+
+/// Does this window cover its monitor with no caption frame?
+///
+/// The shell's notification-state probe reports busy and presentation states
+/// for reasons unrelated to the screen, so the window itself decides. Maximised
+/// is not excluded by a flag: a normal maximised window stops at the work area
+/// (below the reserved bar), while a fullscreen one - including a terminal's
+/// F11, which still reports maximised - covers the monitor.
+fn window_is_fullscreen(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowRect, WS_OVERLAPPEDWINDOW,
+    };
+
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    if style & WS_OVERLAPPEDWINDOW.0 == WS_OVERLAPPEDWINDOW.0 {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    covers_monitor(rect, info.rcMonitor)
+}
+
+/// Window classes that are the shell rather than an application.
+fn shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+    )
+}
+
+/// Process paths, keyed by pid, with the time they were read.
+///
+/// A pid's executable does not change while it lives; the TTL bounds the one
+/// case that lies - Windows reusing a pid after the process exits. Without
+/// this, every scan opened every process again, which is the bulk of the work
+/// on a machine with many windows.
+static PROCESS_PATHS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, (String, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+const PROCESS_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The executable behind a process, cached for a short while.
+fn process_path(pid: u32) -> Option<String> {
+    let cache = PROCESS_PATHS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(slot) = cache.lock() {
+        if let Some((path, at)) = slot.get(&pid) {
+            if at.elapsed() < PROCESS_PATH_TTL {
+                return Some(path.clone());
+            }
+        }
+    }
+    let path = query_process_path(pid)?;
+    if let Ok(mut slot) = cache.lock() {
+        // Drop expired rows while we are here: the map is one entry per live
+        // process, and a long session would otherwise keep dead pids forever.
+        slot.retain(|_, (_, at)| at.elapsed() < PROCESS_PATH_TTL);
+        slot.insert(pid, (path.clone(), std::time::Instant::now()));
+    }
+    Some(path)
+}
+
+/// Read one process's executable path.
+fn query_process_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the handle is closed below; the buffer and its length describe
+    // the same array and the call writes at most that many units.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        let queried = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        queried.ok()?;
+        let path = String::from_utf16_lossy(&buffer[..len as usize]);
+        if path.is_empty() { None } else { Some(path) }
+    }
+}
+
+/// Bring a window forward, restoring it if it was minimised.
+pub fn activate(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    let window = HWND(hwnd as *mut _);
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        // A foreground change can be refused - an elevated target is the usual
+        // case from a medium process. Say so in the log rather than nothing.
+        if !SetForegroundWindow(window).as_bool() {
+            crate::logging::warn("[nex][dock] could not bring the window forward");
+        }
+    }
+}
+
+/// Minimise a window.
+pub fn minimize(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_MINIMIZE);
+    }
+}
+
+/// Ask a window to close.
+pub fn close(hwnd: isize) {
+    use windows::Win32::Foundation::{WPARAM, LPARAM as MsgParam};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    if let Err(error) =
+        unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), MsgParam(0)) }
+    {
+        crate::logging::warn(&format!("[nex][dock] close failed: {error:?}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RawWindow, group};
+
+    fn raw(hwnd: isize, process: &str, title: &str, active: bool) -> RawWindow {
+        RawWindow {
+            hwnd,
+            process: process.to_string(),
+            title: title.to_string(),
+            active,
+        }
+    }
+
+    #[test]
+    fn groups_by_executable_and_keeps_z_order() {
+        let rows = vec![
+            raw(1, r"C:\Apps\Chrome\chrome.exe", "A", true),
+            raw(2, r"C:\Apps\Notepad\notepad.exe", "B", false),
+            raw(3, r"C:\Apps\Chrome\chrome.exe", "C", false),
+        ];
+        let groups = group(rows, &|_| Some("data:image/png;base64,x".to_string()));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].app, "chrome");
+        assert_eq!(groups[0].windows.len(), 2);
+        assert!(groups[0].windows[0].active);
+        assert_eq!(groups[1].app, "notepad");
+    }
+
+    #[test]
+    fn a_fullscreen_rect_covers_its_monitor() {
+        use super::covers_monitor;
+        use windows::Win32::Foundation::RECT;
+
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(covers_monitor(monitor, monitor));
+        // A borderless window can hang a few pixels past the monitor.
+        assert!(covers_monitor(
+            RECT {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1088,
+            },
+            monitor
+        ));
+        // A window that stops at a work area is not fullscreen.
+        assert!(!covers_monitor(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            monitor
+        ));
+    }
+
+    #[test]
+    fn shell_surfaces_are_not_apps() {
+        use super::shell_class;
+        assert!(shell_class("Progman"));
+        assert!(shell_class("Shell_TrayWnd"));
+        assert!(!shell_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn a_group_without_an_icon_still_exists() {
+        let groups = group(
+            vec![raw(1, r"C:\Apps\X\x.exe", "X", false)],
+            &|_| None,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].icon, None);
+    }
+}

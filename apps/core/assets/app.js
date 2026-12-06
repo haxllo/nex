@@ -4738,8 +4738,222 @@
   }
 
   // ── Rust → JS bridge ─────────────────────────────────────
+  // ── dock: the launcher window at rest ─────────────────────
+  //
+  // The same window and the same glass; only the view and the geometry change.
+  // Its width is the icons' width, so the page measures itself and asks the
+  // host for exactly that - the launcher stays 760 wide.
+  const dock = $("dock");
+  const dockItems = $("dock-items");
+  const dockWindows = $("dock-windows");
+  let dockSizeRaf = 0;
+  let dockKey = "";
+
+  function applyDockMode(on, glass) {
+    if (!dock) return;
+    dock.hidden = !on;
+    // The host owns whether the native glass is really behind this window;
+    // the page drops its opaque fallback only when it is.
+    dock.dataset.glass = glass ? "true" : "false";
+    const panel = $("panel");
+    if (panel) panel.hidden = on;
+    if (!on) hideDockWindows();
+    if (on) sizeDock();
+  }
+
+  function sizeDock() {
+    if (!dock || dock.hidden || dockSizeRaf) return;
+    dockSizeRaf = requestAnimationFrame(() => {
+      dockSizeRaf = 0;
+      // Re-check inside the frame: the dock can be hidden between the call
+      // and the callback.
+      if (dock.hidden) return;
+      const rect = dock.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      // The window list hangs above the dock but is part of the same window:
+      // its height is added so the glass surface covers it too.
+      const list = dockWindows && !dockWindows.hidden ? dockWindows.getBoundingClientRect() : null;
+      const height = Math.ceil(rect.height + (list ? list.height : 0));
+      post("dockresize", { w: Math.ceil(rect.width), h: height });
+      // The host keeps the dock cloaked until this arrives, so the switch
+      // never shows the launcher's last frame at dock size.
+      post("dockPainted");
+    });
+  }
+
+  function hideDockWindows() {
+    if (!dockWindows || dockWindows.hidden) return;
+    dockWindows.hidden = true;
+    dockWindows.replaceChildren();
+    sizeDock();
+  }
+
+  /**
+   * The windows behind one dock icon, above the dock.
+   *
+   * The window grows to hold this list - the dock stays at the bottom and the
+   * glass covers the whole surface - so a group of five windows is one click
+   * away instead of cycling.
+   */
+  function showDockWindows(group) {
+    if (!dockWindows) return;
+    dockWindows.replaceChildren();
+    const title = document.createElement("div");
+    title.className = "dock-window-app";
+    title.textContent = group.app || "";
+    dockWindows.appendChild(title);
+    for (const win of group.windows || []) {
+      const row = document.createElement("div");
+      row.className = "dock-window-row";
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "dock-window";
+      open.dataset.active = win.active ? "true" : "false";
+      open.title = win.title;
+      open.textContent = win.title;
+      open.addEventListener("click", () => {
+        post("dockActivate", win.hwnd);
+        hideDockWindows();
+      });
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "dock-window-close";
+      close.title = "Close";
+      close.setAttribute("aria-label", `Close ${win.title}`);
+      close.textContent = "\u00d7";
+      close.addEventListener("click", () => {
+        row.remove();
+        post("dockClose", win.hwnd);
+        if (!dockWindows.querySelector(".dock-window-row")) hideDockWindows();
+        else sizeDock();
+      });
+      row.append(open, close);
+      dockWindows.appendChild(row);
+    }
+    dockWindows.hidden = false;
+    sizeDock();
+  }
+
+  if (dock) dock.addEventListener("mouseleave", hideDockWindows);
+
+  // One button per executable, kept across renders: adding or removing one app
+  // must not blink every other icon in the row.
+  const dockNodes = new Map();
+
+  function renderDockGroups(groups) {
+    if (!dockItems) return;
+    const list = Array.isArray(groups) ? groups : [];
+    // Identical content stops here: the host repeats the groups when the page
+    // was not ready, and that repeat must not re-measure or re-resize.
+    const key = JSON.stringify(list);
+    if (key === dockKey) return;
+    dockKey = key;
+    // The list belonged to the old icons; a rebuild closes it.
+    if (dockWindows) {
+      dockWindows.hidden = true;
+      dockWindows.replaceChildren();
+    }
+
+    const seen = new Set();
+    // Walk the wanted order against the live children: an icon already in
+    // place is left alone, a moved one is inserted, a new one is created.
+    let anchor = dockItems.firstChild;
+    for (const group of list) {
+      const windows = Array.isArray(group.windows) ? group.windows : [];
+      if (!windows.length) continue;
+      seen.add(group.path);
+
+      let node = dockNodes.get(group.path);
+      if (!node) {
+        node = { button: document.createElement("button"), img: null, letter: null };
+        node.button.type = "button";
+        node.button.className = "dock-item";
+        dockNodes.set(group.path, node);
+      }
+      const button = node.button;
+
+      if (group.icon) {
+        if (node.letter) {
+          node.letter.remove();
+          node.letter = null;
+        }
+        if (!node.img) {
+          node.img = document.createElement("img");
+          node.img.alt = "";
+          node.img.draggable = false;
+          button.appendChild(node.img);
+        }
+        if (node.img.getAttribute("src") !== group.icon) node.img.src = group.icon;
+      } else {
+        if (node.img) {
+          node.img.remove();
+          node.img = null;
+        }
+        if (!node.letter) {
+          node.letter = document.createElement("span");
+          node.letter.className = "dock-letter";
+          button.appendChild(node.letter);
+        }
+        node.letter.textContent = (group.app || "?").slice(0, 1).toUpperCase();
+      }
+
+      const active = windows.some((w) => w.active);
+      button.dataset.active = active ? "true" : "false";
+      if (windows.length > 1) button.dataset.count = String(windows.length);
+      else delete button.dataset.count;
+      // The window the user last used is the one they mean when they click.
+      const target = windows.find((w) => w.active) || windows[0];
+      button.title =
+        windows.length === 1 ? windows[0].title : `${group.app} (${windows.length} windows)`;
+
+      // Assigned rather than added: a reused node gets this render's group,
+      // and listeners do not pile up.
+      button.onclick = () => {
+        // The scan that confirms this runs twice a second; the dot should not
+        // wait for it. A failed activation is corrected by the next scan.
+        for (const other of dockItems.children) other.dataset.active = "false";
+        button.dataset.active = "true";
+        post("dockActivate", target.hwnd);
+      };
+      button.onauxclick = (event) => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        post("dockMinimize", target.hwnd);
+      };
+      // Hover for a group that has something to choose; right-click for any
+      // group, because close should not need a second window to exist.
+      button.onmouseenter =
+        windows.length > 1 ? () => showDockWindows(group) : null;
+      button.oncontextmenu = (event) => {
+        event.preventDefault();
+        showDockWindows(group);
+      };
+
+      if (button === anchor) {
+        anchor = anchor.nextSibling;
+      } else {
+        dockItems.insertBefore(button, anchor);
+      }
+    }
+
+    for (const [path, node] of dockNodes) {
+      if (seen.has(path)) continue;
+      node.button.remove();
+      dockNodes.delete(path);
+    }
+    sizeDock();
+  }
+
   window.nex = {
     apply(state) {
+      if (typeof state.dockMode === "boolean") {
+        applyDockMode(state.dockMode, state.dockGlass === true);
+        return;
+      }
+      if (Array.isArray(state.dockGroups)) {
+        renderDockGroups(state.dockGroups);
+        return;
+      }
       if (!Array.isArray(state.rows) && (state.chatConfig || state.chatConfigureResult || state.chatModels || state.chatDelta || state.chatAction || state.chatDone || state.chatActionPending || state.chatLimitReached || state.chatError || state.chatNotice || state.chatPickerError !== undefined || state.chatPickerLoading !== undefined || state.chatPickerOpen !== undefined || state.chatPickerClosed !== undefined || state.chatPickerListing !== undefined || state.chatFolderListing !== undefined || state.chatFolderError !== undefined || state.chatCancelled || state.chatFilesSelected || typeof state.chatConnecting === "boolean" || typeof state.chatDisconnecting === "boolean")) {
         applyChatUpdate(state);
         return;

@@ -657,6 +657,12 @@ pub struct Config {
     /// Off hands the edge back: the bar unregisters itself, so maximised windows
     /// cover the whole display again.
     pub bar_enabled: bool,
+    /// Hide the dock until the pointer reaches the bottom edge.
+    ///
+    /// The dock is a floating surface with no reserved edge. On a small screen
+    /// or while working in a maximised window, leaving it always visible costs
+    /// the bottom of every app; auto-hide keeps the reveal one mouse move away.
+    pub dock_auto_hide: bool,
     pub panel_background: PanelBackground,
     /// Compact (bar-only when idle) or expanded (idle app feed).
     pub view_mode: ViewMode,
@@ -744,6 +750,7 @@ impl Default for Config {
             grid_view: false,
             taskbar_gate_enabled: false,
             bar_enabled: false,
+            dock_auto_hide: false,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
             idle_cache_trim_ms: 900,
@@ -1313,6 +1320,12 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     );
     text.push_str("bar_enabled = ");
     text.push_str(if cfg.bar_enabled { "true" } else { "false" });
+    text.push('\n');
+    text.push_str(
+        "# Dock: show the running-window dock only when the pointer reaches the bottom edge.\n",
+    );
+    text.push_str("dock_auto_hide = ");
+    text.push_str(if cfg.dock_auto_hide { "true" } else { "false" });
     text.push('\n');
     text.push_str("# Panel background: glass (live refraction) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
     text.push_str("panel_background = ");

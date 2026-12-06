@@ -195,7 +195,15 @@ pub fn foreground_is_fullscreen() -> bool {
     if !foreground.0.is_null() {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
-        if pid != 0 && pid != std::process::id() {
+        let mut class = [0u16; 128];
+        let class_len = unsafe { GetClassNameW(foreground, &mut class) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..class_len]);
+        if shell_class(&class) {
+            // The desktop is monitor-sized and frameless, so the geometry test
+            // would call it a fullscreen app. Clicking it means "back to the
+            // desktop", not "a game took the screen".
+            LAST_FOREIGN_FOREGROUND.store(0, Ordering::Relaxed);
+        } else if pid != 0 && pid != std::process::id() {
             LAST_FOREIGN_FOREGROUND.store(foreground.0 as isize, Ordering::Relaxed);
         }
     }

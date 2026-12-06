@@ -812,6 +812,8 @@ pub(crate) enum BarAction {
     Brightness(u8),
     /// Turn Windows' notification suppression on or off.
     Dnd(bool),
+    /// Turn the dock's pointer auto-hide on or off.
+    DockAutoHide(bool),
     /// Choose a row of the system menu by its id.
     ///
     /// The strip sends the id, not the label: a label is a word in one language and
@@ -1004,6 +1006,13 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
             _ => BarAction::Unknown(name.to_string()),
         };
     }
+    if let Some(value) = name.strip_prefix("dockautohide|") {
+        return match value.trim() {
+            "1" => BarAction::DockAutoHide(true),
+            "0" => BarAction::DockAutoHide(false),
+            _ => BarAction::Unknown(name.to_string()),
+        };
+    }
     if let Some(id) = name.strip_prefix("dismiss|") {
         return match id.trim().parse::<u32>() {
             Ok(id) => BarAction::DismissNotification(id),
@@ -1131,6 +1140,7 @@ mod tests {
         assert_eq!(parse_bar_action_path("volume|42"), BarAction::Volume(42));
         assert_eq!(parse_bar_action_path("mute|1"), BarAction::Mute(true));
         assert_eq!(parse_bar_action_path("dnd|0"), BarAction::Dnd(false));
+        assert_eq!(parse_bar_action_path("dockautohide|1"), BarAction::DockAutoHide(true));
         assert_eq!(parse_bar_action_path("brightness|70"), BarAction::Brightness(70));
         assert_eq!(
             parse_bar_action_path("menu|updates"),

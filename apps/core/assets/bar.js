@@ -122,6 +122,7 @@
       // The version string, or null. A strip that drew the badge for an empty string
       // would show a button with no label.
       update: typeof raw.update === "string" && raw.update.trim() ? raw.update.trim() : null,
+      dockAutoHide: raw.dockAutoHide === true,
     };
   }
 
@@ -302,6 +303,16 @@
     button.title = `Nex ${version} is available - click to check for updates`;
     button.setAttribute("aria-label", button.title);
     if (label) label.textContent = version;
+    return true;
+  }
+
+  /** The dock's auto-hide switch, as the host last saved it. */
+  function applyDockAutoHide(root, on) {
+    const button = find(root, "#bar-dock-autohide");
+    if (!button) return false;
+    button.dataset.on = on ? "true" : "false";
+    const label = find(root, "#bar-dock-autohide-state");
+    if (label) label.textContent = on ? "On" : "Off";
     return true;
   }
 
@@ -587,6 +598,20 @@
         event.stopPropagation();
         close(false);
         send(root, action.dataset.barAction);
+      });
+    }
+
+    const dockAutoHide = root.querySelector("#bar-dock-autohide");
+    if (dockAutoHide) {
+      dockAutoHide.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const on = dockAutoHide.dataset.on === "true";
+        // Flip now; the host pushes the saved value back.
+        dockAutoHide.dataset.on = on ? "false" : "true";
+        const label = root.querySelector("#bar-dock-autohide-state");
+        if (label) label.textContent = on ? "Off" : "On";
+        send(root, `dockautohide|${on ? 0 : 1}`);
       });
     }
 
@@ -1243,6 +1268,7 @@
     renderVolumePanel(root, next.status);
     applyMenu(root, next.menu);
     applyUpdate(root, next.update);
+    applyDockAutoHide(root, next.dockAutoHide);
     return true;
   }
 

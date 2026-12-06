@@ -18,6 +18,8 @@ struct SettingsSaveCfg {
     bar_enabled: Option<bool>,
     #[serde(default, rename = "taskbarGateEnabled")]
     taskbar_gate_enabled: Option<bool>,
+    #[serde(default, rename = "dockAutoHide")]
+    dock_auto_hide: Option<bool>,
     #[serde(default, rename = "maxResults")]
     max_results: Option<u16>,
     #[serde(default, rename = "quickLaunchMaxItems")]
@@ -78,6 +80,9 @@ pub(crate) fn apply(base: &Config, raw: &str) -> Result<Config, String> {
     }
     if let Some(v) = cfg_obj.taskbar_gate_enabled {
         cfg.taskbar_gate_enabled = v;
+    }
+    if let Some(v) = cfg_obj.dock_auto_hide {
+        cfg.dock_auto_hide = v;
     }
     if let Some(v) = cfg_obj.max_results {
         crate::settings::validate_max_results(v)
@@ -184,6 +189,7 @@ pub(crate) fn build(cfg: &Config, theme: &str) -> String {
         "gridView": cfg.grid_view,
         "barEnabled": cfg.bar_enabled,
         "taskbarGateEnabled": cfg.taskbar_gate_enabled,
+        "dockAutoHide": cfg.dock_auto_hide,
         "maxResults": cfg.max_results,
         "quickLaunchMaxItems": cfg.quick_launch.max_items,
         "quickLaunchAutoFill": cfg.quick_launch.auto_fill,

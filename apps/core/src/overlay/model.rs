@@ -70,6 +70,8 @@ pub enum OverlayEvent {
     ExternalShow,
     ExternalQuit,
     TrayToggleGameMode,
+    /// Turn the dock's pointer auto-hide on or off from the bar.
+    SetDockAutoHide(bool),
     TrayCheckForUpdates,
     /// Status text result from a background updater run (shown in overlay).
     UpdateStatus(String),

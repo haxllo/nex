@@ -1,6 +1,7 @@
 const FIELDS = [
   ["gridView", "checked"],
   ["taskbarGateEnabled", "checked"],
+  ["dockAutoHide", "checked"],
   ["showFiles", "checked"],
   ["showFolders", "checked"],
   ["launchAtStartup", "checked"],

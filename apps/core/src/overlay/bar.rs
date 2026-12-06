@@ -170,6 +170,8 @@ pub struct BarConfig {
     pub enabled: bool,
     /// Game mode, so the menu's row reads the same on the strip as in the tray.
     pub game_mode: bool,
+    /// Whether the dock hides until the pointer reaches the bottom edge.
+    pub dock_auto_hide: bool,
     /// The version an update check found, when one is waiting.
     ///
     /// `Some` draws the strip's update button; `None` removes it. The version is
@@ -439,6 +441,7 @@ fn bar_state_value(
         // of system calls, not a field read.
         "status": machine.json(),
         "update": config.update.clone(),
+        "dockAutoHide": config.dock_auto_hide,
         // The system menu, as data. The tray's popup draws the same table: a Win32
         // menu cannot be rendered in a DOM, so the rows are the unit the two
         // presenters share, and a row added to the table cannot appear in one
@@ -1565,6 +1568,10 @@ fn dispatch_bar_action(
             crate::logging::info("[nex][bar] action search");
             let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
         }
+        BarAction::DockAutoHide(on) => {
+            crate::logging::info(&format!("[nex][bar] dock auto-hide -> {on}"));
+            let _ = actions.send(crate::overlay::model::OverlayEvent::SetDockAutoHide(on));
+        }
         BarAction::SystemSound => open_system_settings("ms-settings:sound", "sound"),
         BarAction::SystemNetwork => open_system_settings("ms-settings:network", "network"),
         BarAction::Launch(path) => {
@@ -1685,6 +1692,7 @@ mod tests {
         BarConfig {
             enabled,
             game_mode: false,
+            dock_auto_hide: false,
             update: None,
             background: crate::config::PanelBackground::Glass,
             theme: crate::overlay::model::Theme::Dark,
@@ -1766,6 +1774,7 @@ mod tests {
         let black = BarConfig {
             enabled: true,
             game_mode: false,
+            dock_auto_hide: false,
             update: None,
             background: B::Black,
             theme: T::Light,
@@ -1773,6 +1782,7 @@ mod tests {
         let white = BarConfig {
             enabled: true,
             game_mode: false,
+            dock_auto_hide: false,
             update: None,
             background: B::White,
             theme: T::Dark,

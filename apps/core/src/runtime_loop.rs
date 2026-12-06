@@ -532,6 +532,7 @@ fn seeded_quick_launch_items(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
             game_mode: runtime_config.game_mode_enabled,
+            dock_auto_hide: runtime_config.dock_auto_hide,
             update: None,
             background: runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
@@ -935,11 +936,11 @@ struct RuntimeWorker {
 /// report neither success nor failure. Reported once per path per process, so
 /// the log says which entries are dead without repeating itself on every show.
 /// Reveal the dock when the pointer is this close to the bottom edge.
-const DOCK_REVEAL_PX: i32 = 4;
-/// Once revealed, keep it while the pointer is anywhere in the dock or the
-/// window list above it. Generous on purpose: moving into the list must not
-/// count as leaving.
-const DOCK_KEEP_PX: i32 = 280;
+const DOCK_REVEAL_PX: i32 = 8;
+/// Once revealed, keep it while the pointer is in the dock or the window list
+/// above it. The dock is 60 tall and a short list is another 60; 120 covers
+/// both without keeping the dock for most of the screen.
+const DOCK_KEEP_PX: i32 = 120;
 
 /// Is the pointer in the dock's reveal or keep zone?
 ///
@@ -1160,6 +1161,7 @@ impl RuntimeWorker {
         let _ = self.bar.send(crate::overlay::bar::BarConfig {
             enabled: self.runtime_config.bar_enabled,
             game_mode: self.runtime_config.game_mode_enabled,
+            dock_auto_hide: self.runtime_config.dock_auto_hide,
             update: self.bar_update.clone(),
             background: self.runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
@@ -2541,6 +2543,27 @@ impl RuntimeWorker {
                 // kept the state it was sent at spawn until a restart, which made a
                 // working toggle look like a dead one.
                 self.push_bar_config();
+            }
+            OverlayEvent::SetDockAutoHide(on) => {
+                let previous = self.runtime_config.dock_auto_hide;
+                if previous != on {
+                    self.runtime_config.dock_auto_hide = on;
+                    if let Err(error) = crate::config::write_user_template(
+                        &self.runtime_config,
+                        &self.runtime_config.config_path,
+                    ) {
+                        self.runtime_config.dock_auto_hide = previous;
+                        crate::logging::warn(&format!(
+                            "[nex] failed to persist dock auto-hide: {error}"
+                        ));
+                    } else {
+                        // Start from the pointer again: turning it on should not
+                        // keep a stale "revealed" from the last session.
+                        self.dock_peek = false;
+                    }
+                    // The bar's Display switch is content; show what was saved.
+                    self.push_bar_config();
+                }
             }
             OverlayEvent::OpenSettings => {
                 self.overlay.hide_now();

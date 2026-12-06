@@ -225,6 +225,15 @@ use crate::overlay::model::{OverlayEvent, OverlayRowRole, ShimState, TileSize};
 
 const WINDOW_WIDTH: f64 = 760.0;
 const INITIAL_HEIGHT: f64 = 60.0;
+/// The dock rests at the launcher's compact height; its width is the page's to
+/// decide, measured from the icons it drew.
+const DOCK_WIDTH: f64 = 320.0;
+const DOCK_HEIGHT: f64 = INITIAL_HEIGHT;
+/// Space between the dock and the bottom of the work area, in DIPs.
+///
+/// Outside the window, so it is neither glass nor clickable: a dock that
+/// touches the edge reads as a taskbar, and the gap is what makes it float.
+const DOCK_MARGIN_DIP: f64 = 6.0;
 const MAX_HEIGHT: f64 = 680.0;
 const FOCUS_GRACE_MS: u64 = 400;
 const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
@@ -394,6 +403,17 @@ pub(crate) enum UiCommand {
         /// Which page path asked for the resize (see the resize log).
         src: &'static str,
     },
+    /// The dock measured itself: its width hugs the icons, its height is the
+    /// compact bar. Only applied while the window is in dock mode.
+    DockResize { w: f64, h: f64 },
+    /// Enter or leave the dock resting mode.
+    DockMode(bool),
+    /// Running windows for the dock, as a `dockState` JSON message.
+    DockGroups(String),
+    /// The dock page has laid out and sized itself; it can be revealed.
+    DockPainted,
+    /// Fallback reveal for a dock page that never acknowledged.
+    DockReveal,
     /// Exit the event loop (clean shutdown).
     Quit,
     /// Debounce timer fired — apply the coalesced resize height.
@@ -569,9 +589,20 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
         subscribe_webview2_diagnostics(wv);
         // Oversize the viewport up front so the first show/grow has
         // pre-rasterized content beyond the window edge.
-        keep_webview_viewport_max(wv);
+        keep_webview_viewport_max(wv, WINDOW_WIDTH);
     }
     let mut ready = false;
+    // The dock is the launcher window at rest: same window, same glass, same
+    // radius, compact height, width measured by the page.
+    let mut dock_mode = false;
+    // The dock capability stays on while the launcher is open; this says which
+    // surface currently owns the window. OVERLAY_VISIBLE is only set after the
+    // first paint, which is too late for the launcher's first measurement.
+    let mut launcher_active = false;
+    let mut dock_size = (DOCK_WIDTH, DOCK_HEIGHT);
+    // The last dock payload, re-posted when the page becomes ready. Kept so a
+    // startup message cannot be lost without repeating it every second.
+    let mut last_dock_json: Option<String> = None;
     let mut warm_gen: u64 = 0;
     let mut was_focused = false;
     // One-shot: a single focus re-assert after hotkey-show (fights focus
@@ -710,6 +741,19 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _slow = SlowCmd::new("WebviewReady");
                         crate::runtime::log_info(&format!("[nex] host UiCommand::WebviewReady received"));
                         ready = true;
+                        // A dock message posted before the page loaded was lost;
+                        // say it again now that there is a listener.
+                        if dock_mode && !launcher_active {
+                            if let Some(wv) = webview.as_ref() {
+                                post_json(wv, serde_json::json!({
+                                    "dockMode": true,
+                                    "dockGlass": glass_active(&state),
+                                }));
+                                if let Some(json) = last_dock_json.as_ref() {
+                                    post_json(wv, json);
+                                }
+                            }
+                        }
                         if state.lock().map(|s| s.visible).unwrap_or(false) {
                             begin_pending_show(&state, &mut show_pending);
                             position_window(&window, hwnd);
@@ -753,13 +797,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 push_state(&webview, &state, &icon_cache, false);
                             }
                         } else {
-                            let live = OVERLAY_VISIBLE.load(Ordering::SeqCst)
-                                && state.lock().map(|s| s.visible).unwrap_or(false)
-                                && glass_active(&state);
+                            let launcher_live = OVERLAY_VISIBLE.load(Ordering::SeqCst)
+                                && state.lock().map(|s| s.visible).unwrap_or(false);
+                            // The dock is a resting surface and wants the same
+                            // reveal handshake, but it has no launcher state to
+                            // push back.
+                            let dock_live = dock_mode && !launcher_active;
+                            let live = (launcher_live || dock_live) && glass_active(&state);
                             let revealed = live
                                 && current_frame
                                 && glass_layer.as_ref().is_some_and(|layer| layer.reveal());
-                            if revealed {
+                            if revealed && launcher_live {
                                 if let Ok(mut s) = state.lock() {
                                     s.glass_frame_ready = true;
                                 }
@@ -1285,6 +1333,19 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 UiCommand::Show => {
                     let _slow = SlowCmd::new("Show");
                     crate::runtime::log_info(&format!("[nex] host UiCommand::Show received webview_exists={} ready={} show_pending={}", webview.is_some(), ready, show_pending));
+                    // The launcher takes the window back from the dock.
+                    let from_dock = dock_mode && !launcher_active;
+                    launcher_active = true;
+                    if from_dock {
+                        // The dock is already visible and uncloaked. Hold it
+                        // cloaked through the switch so the first thing seen is
+                        // the launcher at its own size, revealed on Painted -
+                        // otherwise the launcher paints inside the dock's box.
+                        let _ = set_overlay_cloaked(hwnd, true);
+                    }
+                    if let Some(wv) = webview.as_ref() {
+                        post_json(wv, serde_json::json!({ "dockMode": false }));
+                    }
                     show_cmd_at = Some(Instant::now());
                     SHOW_EPOCH_MS.store(
                         std::time::SystemTime::now()
@@ -1326,6 +1387,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 // otherwise every later hotkey does nothing with no
                                 // trace of why.
                                 show_pending = false;
+                                // No launcher is coming after a failed build;
+                                // let the dock own resizes again, and do not
+                                // leave the window cloaked forever.
+                                launcher_active = false;
+                                let _ = set_overlay_cloaked(hwnd, false);
                                 if let Ok(mut s) = state.lock() {
                                     s.visible = false;
                                 }
@@ -1378,15 +1444,26 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     deferred_hide_armed.store(false, Ordering::SeqCst);
                     deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
                     position_window(&window, hwnd);
-                    // No forced resize here. The window keeps the height it
-                    // had when hidden (cloaked, nothing visible) and the
-                    // page's first measurement drives both window and glass:
-                    // forcing 60 px made every show rebuild the lens twice
-                    // (60, then the idle height) and threw the first
-                    // presented frame away. Still re-sync the glass so a
-                    // monitor/DPI move while hidden is reflected.
+                    // The dock left this window at the dock's width. The page
+                    // always lays out at WINDOW_WIDTH, so a narrow window clips
+                    // it to the dock's length - the first show read
+                    // "Type to se...". Height is the page's to measure; width
+                    // is not.
                     let scale = window.scale_factor();
-                    let current_h = window.inner_size().to_logical::<f64>(scale).height;
+                    let current = window.inner_size().to_logical::<f64>(scale);
+                    if (current.width - WINDOW_WIDTH).abs() > 0.5 {
+                        window.set_inner_size(LogicalSize::new(WINDOW_WIDTH, current.height));
+                    }
+                    // The dock pins the viewport to its own height; the launcher
+                    // needs the full-height viewport back or it lays out in a
+                    // 60 px strip and clips everything below the search row.
+                    if let Some(wv) = webview.as_ref() {
+                        keep_webview_viewport_max(wv, WINDOW_WIDTH);
+                    }
+                    // No forced height resize here: the page's first
+                    // measurement drives it. Still re-sync the glass so a
+                    // monitor/DPI move while hidden is reflected.
+                    let current_h = current.height;
                     last_applied_height = current_h;
                     if let Some(layer) = glass_layer.as_mut() {
                         layer.sync_to_main(
@@ -1479,6 +1556,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::Hide => {
+                    launcher_active = false;
                     let _slow = SlowCmd::new("Hide");
                     // Re-inject the menu-mask key (0xE8) and spin-wait for the
                     // RIT to register it, so that when the window is hidden the
@@ -1550,10 +1628,39 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         .map(|s| s.ui_warm_release_ms)
                         .unwrap_or(5_000)
                         .max(500) as u64;
-                    // Re-arm the single warm-release timer thread.
-                    let _ = warm_release_arm.send(Some((generation, Duration::from_millis(delay))));
+                    if dock_mode {
+                        // The window is not going away: it goes back to being
+                        // the dock. Do not arm the teardown that would destroy
+                        // the page underneath it.
+                        show_dock(
+                            &window,
+                            webview.as_ref(),
+                            &mut glass_layer,
+                            &state,
+                            hwnd,
+                            dock_size,
+                        );
+                        if let Some(wv) = webview.as_ref() {
+                            post_json(wv, serde_json::json!({
+                                "dockMode": true,
+                                "dockGlass": glass_active(&state),
+                            }));
+                        }
+                        // Fallback for a page that never acknowledges; the
+                        // normal reveal is the page's DockPainted.
+                        let proxy = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(400));
+                            let _ = proxy.send_event(UiCommand::DockReveal);
+                        });
+                    } else {
+                        // Re-arm the single warm-release timer thread.
+                        let _ =
+                            warm_release_arm.send(Some((generation, Duration::from_millis(delay))));
+                    }
                 }
                 UiCommand::HideSync(ack) => {
+                    launcher_active = false;
                     crate::overlay::hotkey::hold_mask_before_hide();
                     register_raw_input_sink(hwnd);
                     reset_raw_win_state();
@@ -1580,15 +1687,46 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
 
                     warm_gen = warm_gen.wrapping_add(1);
                     let generation = warm_gen;
-                    let delay = state
-                        .lock()
-                        .map(|s| s.ui_warm_release_ms)
-                        .unwrap_or(5_000)
-                        .max(500) as u64;
-                    let _ = warm_release_arm.send(Some((generation, Duration::from_millis(delay))));
+                    if dock_mode {
+                        // The same resting mode as Hide: a launch or a settings
+                        // open must leave the dock behind, not delete it. The
+                        // teardown is not armed while the dock owns the page.
+                        show_dock(
+                            &window,
+                            webview.as_ref(),
+                            &mut glass_layer,
+                            &state,
+                            hwnd,
+                            dock_size,
+                        );
+                        if let Some(wv) = webview.as_ref() {
+                            post_json(wv, serde_json::json!({
+                                "dockMode": true,
+                                "dockGlass": glass_active(&state),
+                            }));
+                        }
+                        let proxy = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(400));
+                            let _ = proxy.send_event(UiCommand::DockReveal);
+                        });
+                    } else {
+                        let delay = state
+                            .lock()
+                            .map(|s| s.ui_warm_release_ms)
+                            .unwrap_or(5_000)
+                            .max(500) as u64;
+                        let _ =
+                            warm_release_arm.send(Some((generation, Duration::from_millis(delay))));
+                    }
                     let _ = ack.send(());
                 }
                 UiCommand::Teardown(generation) => {
+                    // The dock keeps the WebView on screen even though the
+                    // launcher's logical state is hidden.
+                    if dock_mode && !launcher_active {
+                        return;
+                    }
                     let still_hidden = !state.lock().map(|s| s.visible).unwrap_or(false);
                     if still_hidden && generation == warm_gen {
                         // Keep WebView + ready so re-open is always the
@@ -1606,6 +1744,12 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 }
 
                 UiCommand::Resize { h, immediate, src } => {
+                    if dock_mode && !launcher_active {
+                        // While the dock is the surface on screen it sizes itself
+                        // with DockResize. Once the launcher is shown its own
+                        // measurement owns the window again.
+                        return;
+                    }
                     let _slow = SlowCmd::new("Resize");
                     let h = h.clamp(INITIAL_HEIGHT, MAX_HEIGHT);
                     // A view-to-view Tab press can produce more than one of
@@ -1672,6 +1816,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::ApplyResize => {
+                    if dock_mode && !launcher_active {
+                        pending_resize = None;
+                        return;
+                    }
                     // Debounce timer fired — apply the pending resize if the
                     // height actually changed. Skip redundant set_inner_size
                     // calls (same height as last applied) to avoid unnecessary
@@ -1687,6 +1835,95 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 &state,
                             );
                         }
+                    }
+                }
+                UiCommand::DockResize { w, h } => {
+                    // The page measures itself, but a measurement is input: keep
+                    // it within a dock the window system can actually hold. The
+                    // lower bound is tiny on purpose - two icons are narrower
+                    // than a round 120, and clamping there left dead width on
+                    // the right of a small dock.
+                    let w = w.clamp(1.0, 4096.0);
+                    let h = h.clamp(DOCK_HEIGHT, MAX_HEIGHT);
+                    crate::logging::info(&format!("[nex][dock] size w={w:.0} h={h:.0}"));
+                    dock_size = (w, h);
+                    // A late measurement must not resize an open launcher.
+                    if dock_mode && !launcher_active {
+                        show_dock(
+                            &window,
+                            webview.as_ref(),
+                            &mut glass_layer,
+                            &state,
+                            hwnd,
+                            dock_size,
+                        );
+                    }
+                }
+                UiCommand::DockMode(on) => {
+                    crate::logging::info(&format!(
+                        "[nex][dock] mode={on} launcher_up={}",
+                        OVERLAY_VISIBLE.load(Ordering::SeqCst)
+                    ));
+                    dock_mode = on;
+                    // Before the page is ready there is no listener; WebviewReady
+                    // re-posts the mode instead of losing it.
+                    if ready {
+                        if let Some(wv) = webview.as_ref() {
+                            post_json(wv, serde_json::json!({
+                                "dockMode": on,
+                                "dockGlass": on && glass_active(&state),
+                            }));
+                        }
+                    }
+                    if on {
+                        pending_resize = None;
+                        // Invalidate any warm-release teardown armed before the
+                        // dock came back: it checks state.visible (false here)
+                        // and would destroy the WebView under a visible dock.
+                        warm_gen = warm_gen.wrapping_add(1);
+                        if !OVERLAY_VISIBLE.load(Ordering::SeqCst) {
+                            launcher_active = false;
+                            let _ = set_overlay_cloaked(hwnd, true);
+                            show_dock(
+                                &window,
+                                webview.as_ref(),
+                                &mut glass_layer,
+                                &state,
+                                hwnd,
+                                dock_size,
+                            );
+                            // The page acknowledges with DockPainted; this is
+                            // the fallback if it cannot.
+                            let proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(400));
+                                let _ = proxy.send_event(UiCommand::DockReveal);
+                            });
+                        }
+                    } else if !OVERLAY_VISIBLE.load(Ordering::SeqCst) {
+                        let _ = window.set_visible(false);
+                        if let Some(layer) = glass_layer.as_mut() {
+                            layer.set_visible(false);
+                        }
+                    }
+                }
+                UiCommand::DockGroups(json) => {
+                    // Kept even before the page is ready: WebviewReady re-posts
+                    // it, so a startup message heals without repeating the whole
+                    // icon payload every second.
+                    last_dock_json = Some(json.clone());
+                    if ready {
+                        if let Some(wv) = webview.as_ref() {
+                            post_json(wv, json);
+                        }
+                    }
+                }
+                UiCommand::DockPainted | UiCommand::DockReveal => {
+                    // The dock is cloaked through the switch so the launcher's
+                    // last frame cannot flash at dock size. The page says when
+                    // its own layout is in; a timer covers a page that cannot.
+                    if dock_mode && !launcher_active {
+                        set_overlay_cloaked(hwnd, false);
                     }
                 }
                 UiCommand::CheckKeyboardState(triggered) => {
@@ -1826,7 +2063,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // inactive fallback on the first visible frame.
                         request_foreground(hwnd);
                         if let Some(wv) = webview.as_ref() {
-                            keep_webview_viewport_max(wv);
+                            keep_webview_viewport_max(wv, WINDOW_WIDTH);
                         }
                         sync_window_frame(&window, &state, false);
                         set_webview_child_visible(&window, true);
@@ -2732,6 +2969,15 @@ fn handle_ipc(
             let src = p.v.src();
             try_send_ui(proxy, UiCommand::Resize { h, immediate, src });
         }
+        OverlayMessage::DockResize(p) => {
+            try_send_ui(proxy, UiCommand::DockResize { w: p.v.w, h: p.v.h });
+        }
+        // Both run on this thread, which is the UI thread and has the input
+        // the click just gave it - the right place for a foreground change.
+        OverlayMessage::DockActivate(p) => crate::window_list::activate(p.v as isize),
+        OverlayMessage::DockMinimize(p) => crate::window_list::minimize(p.v as isize),
+        OverlayMessage::DockClose(p) => crate::window_list::close(p.v as isize),
+        OverlayMessage::DockPainted(_) => try_send_ui(proxy, UiCommand::DockPainted),
         OverlayMessage::Heartbeat(payload) => {
             // CIQ-236: a gap here means the page stopped running while hidden.
             crate::overlay::probe::note_heartbeat(payload.v);
@@ -4126,11 +4372,20 @@ pub(super) fn restore_caption_frame(hwnd: HWND) {
 /// beyond the window edge is always rasterized. Window growth then just
 /// reveals already-painted pixels — no blank webview frame, no acrylic
 /// flash; shrink requires no WebView work at all (the window clips it).
-fn keep_webview_viewport_max(webview: &WebView) {
+fn keep_webview_viewport_max(webview: &WebView, width: f64) {
+    keep_webview_viewport(webview, width, MAX_HEIGHT);
+}
+
+/// Pin the WebView viewport to an exact size.
+///
+/// The launcher wants the maximum height (it grows into already-painted
+/// pixels); the dock is only as tall as itself, so its viewport height is the
+/// dock height or the page lays out against a screen it does not have.
+fn keep_webview_viewport(webview: &WebView, width: f64, height: f64) {
     use wry::dpi::{LogicalPosition, LogicalSize};
     let _ = webview.set_bounds(wry::Rect {
         position: LogicalPosition::new(0.0, 0.0).into(),
-        size: LogicalSize::new(WINDOW_WIDTH, MAX_HEIGHT).into(),
+        size: LogicalSize::new(width, height).into(),
     });
 }
 
@@ -4150,7 +4405,7 @@ fn apply_window_height(
     crate::overlay::probe::phase("resize apply", || {
         window.set_inner_size(LogicalSize::new(WINDOW_WIDTH, h));
         if let Some(wv) = webview {
-            keep_webview_viewport_max(wv);
+            keep_webview_viewport_max(wv, WINDOW_WIDTH);
         }
         // Apply the native frame or fallback regions after Wry has restored its
         // maximum viewport; this leaves both native surfaces in final geometry.
@@ -4167,6 +4422,92 @@ fn apply_window_height(
             );
         }
     });
+}
+
+/// Show the same window as the dock: compact, bottom-centred, no activation.
+///
+/// The dock is the launcher window at rest, so it keeps the same WebView, the
+/// same glass layer and the same corner radius. Only the geometry and the
+/// page's view change.
+fn show_dock(
+    window: &Window,
+    webview: Option<&WebView>,
+    glass: &mut Option<crate::overlay::refraction::GlassLayer>,
+    state: &Arc<Mutex<ShimState>>,
+    hwnd: HWND,
+    size: (f64, f64),
+) {
+    let (w, h) = size;
+    let scale = window.scale_factor();
+    window.set_inner_size(LogicalSize::new(w, h));
+    position_dock_window(window, hwnd, w, h);
+    // The topmost band has an order of its own: a dock shown without
+    // activation lands at the bottom of it, under whatever topmost app is
+    // already there (Discord, in the reported case). Re-assert to the top.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    // Visibility only. The caller owns the DWM cloak: the dock stays cloaked
+    // until its page has laid out and acknowledged, so the launcher's last
+    // frame can never flash at dock size.
+    let _ = window.set_visible(true);
+    set_webview_child_visible(window, true);
+    if let Some(wv) = webview {
+        // Width stays at least the launcher's so the dock can measure its
+        // natural size; height is exact, because the window is only the dock.
+        keep_webview_viewport(wv, w.max(WINDOW_WIDTH), h);
+    }
+    sync_window_frame(window, state, false);
+    if let Some(layer) = glass.as_mut() {
+        layer.sync_to_main(
+            hwnd as isize,
+            scale,
+            w,
+            h,
+            crate::overlay::refraction::physical_px(w.max(WINDOW_WIDTH), scale),
+            crate::overlay::refraction::physical_px(MAX_HEIGHT, scale),
+        );
+        layer.set_visible(true);
+    }
+}
+
+/// Put the dock at the bottom centre of the monitor under the window.
+fn position_dock_window(window: &Window, hwnd: HWND, w: f64, h: f64) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+
+    // `hwnd` here is the raw handle the event loop carries; MonitorFromWindow is
+    // the windows-crate binding and wants its own HWND wrapper.
+    let monitor = unsafe {
+        MonitorFromWindow(
+            windows::Win32::Foundation::HWND(hwnd as _),
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return;
+    }
+    let scale = window.scale_factor();
+    let width = (w * scale).round() as i32;
+    let height = (h * scale).round() as i32;
+    let work = info.rcWork;
+    let x = work.left + (work.right - work.left - width) / 2;
+    let margin = (DOCK_MARGIN_DIP * scale).round() as i32;
+    let y = work.bottom - height - margin;
+    window.set_outer_position(PhysicalPosition::new(x.max(work.left), y.max(work.top)));
 }
 
 /// Center the window horizontally on the monitor under the cursor and

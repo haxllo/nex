@@ -548,7 +548,7 @@ fn seeded_quick_launch_items(
             // the bar comes and goes.
             enabled: crate::overlay::taskbar::gate_should_run(
                 runtime_config.taskbar_gate_enabled,
-                crate::overlay::bar::is_shown(),
+                crate::overlay::bar::is_available(),
             ),
         }) {
             Ok((sender, join)) => (Some(sender), Some(join)),
@@ -576,6 +576,12 @@ fn seeded_quick_launch_items(
         bar_update: None,
         last_tray_visible: None,
         last_taskbar_gate: None,
+        last_dock_mode: None,
+        last_dock_scan: None,
+        dock_peek: false,
+        last_dock_key: String::new(),
+        dock_order: Vec::new(),
+        icon_cache: icon_cache.clone(),
         tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
@@ -838,6 +844,18 @@ struct RuntimeWorker {
     /// The taskbar-gate state last sent. Same reason: the gate follows the bar's
     /// real presence, not only the setting.
     last_taskbar_gate: Option<bool>,
+    /// The dock state last sent to the overlay, and the last window scan.
+    last_dock_mode: Option<bool>,
+    last_dock_scan: Option<std::time::Instant>,
+    /// Whether auto-hide currently has the dock revealed.
+    dock_peek: bool,
+    /// The last dock payload sent, so an unchanged scan costs no re-encode.
+    last_dock_key: String,
+    /// Dock order by executable path. Kept across scans so activating an app -
+    /// which moves it to the top of the z-order - does not move its icon.
+    dock_order: Vec<String>,
+    /// The same icon cache the overlay uses, so a dock icon is one decode.
+    icon_cache: std::sync::Arc<crate::overlay::icons::IconCache>,
     /// Whether the tray should be on screen: the fallback for when the strip is off.
     ///
     /// A channel rather than a flag, because the tray icon lives on the updater thread
@@ -916,6 +934,34 @@ struct RuntimeWorker {
 /// must not happen is showing a pin that launches nothing - the click would
 /// report neither success nor failure. Reported once per path per process, so
 /// the log says which entries are dead without repeating itself on every show.
+/// Reveal the dock when the pointer is this close to the bottom edge.
+const DOCK_REVEAL_PX: i32 = 4;
+/// Once revealed, keep it while the pointer is anywhere in the dock or the
+/// window list above it. Generous on purpose: moving into the list must not
+/// count as leaving.
+const DOCK_KEEP_PX: i32 = 280;
+
+/// Is the pointer in the dock's reveal or keep zone?
+///
+/// Two zones, not one: a hidden dock needs a deliberate trip to the edge, while
+/// a shown one should not vanish because the pointer moved from an icon to the
+/// window list above it.
+fn pointer_near_dock(revealed: bool) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, SM_CYSCREEN,
+    };
+
+    let mut point = POINT { x: 0, y: 0 };
+    // A failed read must not hide the dock.
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return true;
+    }
+    let bottom = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let zone = if revealed { DOCK_KEEP_PX } else { DOCK_REVEAL_PX };
+    point.y >= bottom - zone
+}
+
 fn pins_that_still_resolve(pins: &[String]) -> Vec<String> {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
@@ -2867,9 +2913,12 @@ impl RuntimeWorker {
                 // decisions are compared here rather than pushed at each write
                 // site, so neither can be left behind by an external edit.
                 let bar_shown = crate::overlay::bar::is_shown();
+                // Available, not shown: a bar hidden for a fullscreen app still
+                // carries the menu, and the taskbar must stay gated under it.
+                let bar_available = crate::overlay::bar::is_available();
                 let tray_visible = crate::overlay::tray::tray_should_show(
                     self.runtime_config.bar_enabled,
-                    bar_shown,
+                    bar_available,
                 );
                 if self.last_tray_visible != Some(tray_visible) {
                     self.last_tray_visible = Some(tray_visible);
@@ -2878,13 +2927,81 @@ impl RuntimeWorker {
                 if let Some(taskbar) = &self.taskbar {
                     let gate = crate::overlay::taskbar::gate_should_run(
                         self.runtime_config.taskbar_gate_enabled,
-                        bar_shown,
+                        bar_available,
                     );
                     if self.last_taskbar_gate != Some(gate) {
                         self.last_taskbar_gate = Some(gate);
                         let _ = taskbar.send(
                             crate::overlay::taskbar::TaskbarGateConfig { enabled: gate },
                         );
+                    }
+                }
+                // The dock is the second half of the shell surface: it exists
+                // while the taskbar is gated and the bar is really carrying the
+                // menu. The launcher window is reused for it, so the hotkey
+                // still morphs it into search.
+                // Game mode is about the hotkey, not the dock: it already
+                // suppresses the shortcut, and an actual fullscreen game is
+                // handled by the check below. Hiding the dock for the whole of
+                // game mode took it off the desktop too.
+                let mut dock_wanted = self.runtime_config.taskbar_gate_enabled
+                    && bar_shown
+                    // A fullscreen app owns the whole screen; the dock is not
+                    // the reserved top edge and has no business floating over it.
+                    && !crate::window_list::foreground_is_fullscreen();
+                // Auto-hide is pointer-driven: a hidden dock needs a trip to
+                // the bottom edge, a shown one stays while the pointer is near
+                // it (the window list hangs above).
+                if self.runtime_config.dock_auto_hide {
+                    let near = pointer_near_dock(self.dock_peek);
+                    self.dock_peek = near;
+                    dock_wanted &= near;
+                } else {
+                    self.dock_peek = true;
+                }
+                if self.last_dock_mode != Some(dock_wanted) {
+                    self.last_dock_mode = Some(dock_wanted);
+                    self.overlay.set_dock_mode(dock_wanted);
+                    self.last_dock_scan = None;
+                }
+                if dock_wanted
+                    && self.last_dock_scan.map_or(true, |at| {
+                        // Twice a second: the active-window dot is the only
+                        // thing this refresh changes most of the time, and one
+                        // second of lag on every app switch was visible.
+                        at.elapsed() >= std::time::Duration::from_millis(500)
+                    })
+                {
+                    self.last_dock_scan = Some(std::time::Instant::now());
+                    let icons = self.icon_cache.clone();
+                    let mut fresh = crate::window_list::running(&|path| {
+                        icons.data_uri_cached(path).map(|uri| uri.to_string())
+                    });
+                    // Keep each app where it was: EnumWindows is z-order, and
+                    // activating a window moves it to the front. New apps append.
+                    let mut ordered = Vec::with_capacity(fresh.len());
+                    for path in &self.dock_order {
+                        if let Some(index) = fresh.iter().position(|group| &group.path == path) {
+                            ordered.push(fresh.remove(index));
+                        }
+                    }
+                    ordered.append(&mut fresh);
+                    self.dock_order = ordered.iter().map(|group| group.path.clone()).collect();
+                    let groups = ordered;
+                    // A dock icon has no search row to warm it. Queue the paths
+                    // now; the next scan picks up whatever decoded.
+                    self.overlay.prefetch_icons(
+                        groups.iter().map(|group| group.path.clone()).collect(),
+                    );
+                    let json = serde_json::json!({ "dockGroups": groups }).to_string();
+                    // Only on change: the payload carries every app icon, and
+                    // repeating it every second would re-encode and re-parse all
+                    // of them. The host keeps the last payload and re-posts it
+                    // when the page becomes ready, which is the lost-message
+                    // case this used to paper over.
+                    if json != self.last_dock_key {
+                        self.last_dock_key = json.clone();
+                        self.overlay.set_dock_groups(json);
                     }
                 }
                 // Game mode means never surface the progress window. Showing

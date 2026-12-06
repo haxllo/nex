@@ -476,6 +476,23 @@ impl NativeOverlayShell {
         self.post(UiCommand::ApplyStatus);
     }
 
+    /// Enter or leave the dock resting mode.
+    pub fn set_dock_mode(&self, on: bool) {
+        self.post(UiCommand::DockMode(on));
+    }
+
+    /// The dock's running windows, as a `dockState` JSON message.
+    pub fn set_dock_groups(&self, json: String) {
+        self.post(UiCommand::DockGroups(json));
+    }
+
+    /// Decode these icons in the background. The dock has no search rows to
+    /// queue them through, so it asks directly; a missing icon arrives on a
+    /// later dock push.
+    pub fn prefetch_icons(&self, paths: Vec<String>) {
+        self.queue_icon_prefetch(paths);
+    }
+
     /// The status line as the shell holds it, for tests that assert on what a
     /// failure reports.
     #[cfg(test)]

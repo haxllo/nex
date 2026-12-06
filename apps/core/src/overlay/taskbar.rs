@@ -28,10 +28,12 @@ pub struct TaskbarGateConfig {
 /// Whether the gate may hide Explorer right now.
 ///
 /// The setting alone is not enough: once the taskbar is gone the bar is the only
-/// surface that carries the menu, so the gate follows the bar. A bar that is off,
-/// failed to reserve its edge, or stopped answering leaves the taskbar alone.
-pub fn gate_should_run(configured: bool, bar_shown: bool) -> bool {
-    configured && bar_shown
+/// surface that carries the menu, so the gate follows the bar's availability. A
+/// bar hidden for a fullscreen app is still available - it hands its edge over,
+/// not its job - while a bar that is off, failed to reserve, or stopped
+/// answering leaves the taskbar alone.
+pub fn gate_should_run(configured: bool, bar_available: bool) -> bool {
+    configured && bar_available
 }
 
 /// Start the worker and return its configuration channel.

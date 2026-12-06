@@ -236,10 +236,12 @@ pub(crate) struct TrayClient {
 
 /// Whether the tray icon is needed: whenever the strip is not carrying its menu.
 ///
-/// The strip counts only while it is actually on screen. A bar that is enabled
-/// but failed to start must not retire the one surface the user can still reach.
-pub(crate) fn tray_should_show(bar_enabled: bool, bar_shown: bool) -> bool {
-    !(bar_enabled && bar_shown)
+/// The strip counts only while it is available - enabled and answering. It stays
+/// available while hidden for a fullscreen app, because it comes straight back;
+/// a bar that is enabled but failed to start must not retire the one surface the
+/// user can still reach.
+pub(crate) fn tray_should_show(bar_enabled: bool, bar_available: bool) -> bool {
+    !(bar_enabled && bar_available)
 }
 
 impl TrayClient {

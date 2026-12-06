@@ -78,6 +78,7 @@ pub mod updater_engine;
 mod win_version_resource;
 pub mod updater;
 pub mod whats_new;
+pub mod window_list;
 
 /// Max settings-save IPC body (bytes). Mirrors the overlay IPC cap so the
 /// settings path enforces the same bound on non-Windows test builds.

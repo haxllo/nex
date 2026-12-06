@@ -4793,3 +4793,222 @@ html.glass-native .chat-history {
     border-color: CanvasText;
   }
 }
+
+/* ── dock ──────────────────────────────────────────────────────────────────
+   The launcher window at rest: the same glass surface and the same 8 px
+   radius, at the launcher's compact height. Its width is its icons' width,
+   which is why the page measures this box and asks the host to resize. */
+#dock {
+  position: fixed;
+  /* Left-anchored, not centred in the page: the WebView viewport stays wider
+     than the dock window (the launcher's max), so the window itself is what is
+     centred on the monitor. Centring here would offset the icons by half the
+     unused viewport. */
+  left: 0;
+  right: auto;
+  bottom: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  width: max-content;
+  max-width: 1200px;
+  height: 60px;
+  margin: 0;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+}
+
+#dock[hidden] {
+  display: none;
+}
+
+/* With live glass behind it the dock is a silhouette, not a card: the page
+   drops its fallback fill the same way #panel does under glass-native. */
+#dock[data-glass="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+#dock-items {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+#dock-items::-webkit-scrollbar {
+  display: none;
+}
+
+.dock-item {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.dock-item:hover {
+  background: var(--hover);
+}
+
+.dock-item:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.dock-item[data-active="true"] {
+  background: var(--hover);
+}
+
+.dock-item img {
+  width: 26px;
+  height: 26px;
+  pointer-events: none;
+  /* Icons sit on whatever the glass caught; one pixel of shadow keeps a
+     light-on-light icon readable without tinting the glass. */
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35));
+}
+
+.dock-letter {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dock-item[data-active="true"]::after {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.dock-item[data-count]::before {
+  content: attr(data-count);
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 12px;
+  height: 12px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 8px;
+  line-height: 12px;
+  text-align: center;
+}
+
+/* The windows behind an icon, hanging above the dock. The window grows to
+   cover this list, so it is part of the same glass surface rather than a
+   second popup. */
+#dock-windows {
+  position: absolute;
+  left: 0;
+  right: 0;
+  /* Flush with the dock: a gap would be dead space between the two, and
+     moving the pointer across it fires the dock's mouseleave and closes the
+     list before it can be reached. */
+  bottom: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px;
+  box-sizing: border-box;
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-pop);
+  font-size: 11px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+#dock-windows[hidden] {
+  display: none;
+}
+
+.dock-window-app {
+  padding: 1px 6px 3px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.dock-window-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--r-sm);
+}
+
+.dock-window-row:hover {
+  background: var(--hover);
+}
+
+.dock-window {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.dock-window[data-active="true"] {
+  font-weight: 600;
+}
+
+.dock-window-close {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.dock-window-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.dock-window-close:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}

@@ -5097,6 +5097,17 @@
         const panel = $("panel");
         if (panel) panel.classList.toggle("apps-view", allAppsView);
         list.classList.toggle("grid-view", gridViewPreference || allAppsView);
+        if (allAppsView) {
+          // The grid is not filtered by a tab: a tab left over from the last
+          // launcher session would hide rows the moment all apps opens.
+          activeTab = "all";
+          syncTabButtons();
+          // All apps is its own view: chat or What's New left open from the
+          // last session must not sit on top of it.
+          if (chatOpen) closeChatView(false);
+          if (mediaOpen) closeMediaView();
+          if (whatsNewOpen) closeWhatsNew();
+        }
         if (!searchPlaceholder) searchPlaceholder = input.placeholder;
         input.placeholder = allAppsView ? "Search all apps" : searchPlaceholder;
       }

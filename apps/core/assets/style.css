@@ -5029,8 +5029,10 @@ html.glass-native .chat-history {
   background: var(--border);
 }
 
-/* All-apps view: the search row stays, the pins make way for the grid. */
-#panel.apps-view #quick-launch-wrap {
+/* All-apps view: the search row stays, the pins make way for the grid, and
+   the result tabs do not apply - the grid is already every app. */
+#panel.apps-view #quick-launch-wrap,
+#panel.apps-view #tabs {
   display: none;
 }
 

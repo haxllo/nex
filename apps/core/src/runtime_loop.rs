@@ -1237,7 +1237,30 @@ impl RuntimeWorker {
         let mut results = Vec::new();
         let mut rows = Vec::new();
         let mut pending = Vec::new();
+        // Pins first: the grid is where people look for what they use, and a
+        // pinned app buried alphabetically is not pinned in any useful sense.
+        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for pin in self.quick_launch_items.iter().filter(|item| item.is_pinned) {
+            let key = pin.path.replace('/', "\\").to_ascii_lowercase();
+            if !known.insert(key) {
+                continue;
+            }
+            let item = crate::model::SearchItem::new(&pin.path, &pin.kind, &pin.title, &pin.path)
+                .with_subtitle(&pin.subtitle);
+            if results.len() < FIRST_PAGE {
+                let index = results.len();
+                rows.push(result_row(&item, index, OverlayRowRole::Item, false));
+                results.push(item);
+            } else {
+                pending.push(item);
+            }
+        }
         for (id, title, path, subtitle) in all_apps {
+            // A pinned app is already at the top; the index does not repeat it.
+            let key = path.replace('/', "\\").to_ascii_lowercase();
+            if !known.insert(key) {
+                continue;
+            }
             let item =
                 crate::model::SearchItem::new(&id, "app", &title, &path).with_subtitle(&subtitle);
             if results.len() < FIRST_PAGE {

@@ -390,6 +390,8 @@ pub(crate) enum OverlayMessage {
     Escape(NoPayload),
     #[serde(rename = "resize")]
     Resize(ResizePayload),
+    #[serde(rename = "showAllApps")]
+    ShowAllApps(NoPayload),
     #[serde(rename = "dockresize")]
     DockResize(DockResizePayload),
     #[serde(rename = "dockActivate")]
@@ -529,6 +531,7 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         "select",
         "escape",
         "resize",
+        "showAllApps",
         "dockresize",
         "dockActivate",
         "dockMinimize",

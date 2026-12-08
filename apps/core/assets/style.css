@@ -5012,3 +5012,28 @@ html.glass-native .chat-history {
   outline: none;
   box-shadow: var(--ring);
 }
+
+.dock-entry {
+  color: var(--text-dim);
+}
+
+.dock-entry:hover {
+  color: var(--text);
+}
+
+.dock-separator {
+  flex: none;
+  width: 1px;
+  height: 24px;
+  margin: 0 3px;
+  background: var(--border);
+}
+
+/* All-apps view: the search row stays, the pins make way for the grid. */
+#panel.apps-view #quick-launch-wrap {
+  display: none;
+}
+
+#panel.apps-view #list {
+  padding-top: 2px;
+}

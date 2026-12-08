@@ -528,6 +528,10 @@ fn seeded_quick_launch_items(
     // first search: the worker's list is empty until then, and the idle view would
     // open empty on a machine that has pins.
     let seeded_quick_launch = seeded_quick_launch_items(&service, &runtime_config);
+    // The first show must not be a bare search bar. The worker carries this
+    // seed too, but the page reads the overlay state, so put it there before
+    // anything can show: the async load is then a refresh, not the first paint.
+    overlay.set_quick_launch_items(seeded_quick_launch.clone());
     let bar = crate::overlay::bar::spawn(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
@@ -560,6 +564,9 @@ fn seeded_quick_launch_items(
                 (None, None)
             }
         };
+    // The dock scan gets its own thread: it makes blocking shell calls, and on
+    // the runtime worker they delayed hotkey handling by up to half a second.
+    let dock_scan = spawn_dock_scanner(icon_cache.clone(), event_tx.clone());
     let worker = RuntimeWorker {
         overlay: overlay.clone(),
         service: service.clone(),
@@ -578,11 +585,12 @@ fn seeded_quick_launch_items(
         last_tray_visible: None,
         last_taskbar_gate: None,
         last_dock_mode: None,
-        last_dock_scan: None,
+        last_dock_revealed: None,
+        last_dock_trace: None,
         dock_peek: false,
-        last_dock_key: String::new(),
-        dock_order: Vec::new(),
-        icon_cache: icon_cache.clone(),
+        dock_hide_at: None,
+        all_apps_active: false,
+        dock_scan,
         tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
@@ -845,18 +853,25 @@ struct RuntimeWorker {
     /// The taskbar-gate state last sent. Same reason: the gate follows the bar's
     /// real presence, not only the setting.
     last_taskbar_gate: Option<bool>,
-    /// The dock state last sent to the overlay, and the last window scan.
+    /// The dock state last sent to the overlay.
     last_dock_mode: Option<bool>,
-    last_dock_scan: Option<std::time::Instant>,
-    /// Whether auto-hide currently has the dock revealed.
+    last_dock_revealed: Option<bool>,
+    /// The last (armed, revealed, peek) triple logged, so the trace prints only
+    /// on a transition rather than every tick.
+    last_dock_trace: Option<(bool, bool, bool)>,
+    /// Whether auto-hide currently has the dock revealed, and when it should
+    /// hide after the pointer left (a short dwell stops edge flicker).
     dock_peek: bool,
-    /// The last dock payload sent, so an unchanged scan costs no re-encode.
-    last_dock_key: String,
-    /// Dock order by executable path. Kept across scans so activating an app -
-    /// which moves it to the top of the z-order - does not move its icon.
-    dock_order: Vec<String>,
-    /// The same icon cache the overlay uses, so a dock icon is one decode.
-    icon_cache: std::sync::Arc<crate::overlay::icons::IconCache>,
+    dock_hide_at: Option<std::time::Instant>,
+    /// The launcher is showing the all-apps view; typing filters it instead of
+    /// leaving it.
+    all_apps_active: bool,
+    /// Wake the dock scanner: true while the dock is armed.
+    ///
+    /// The scan itself runs on its own thread. It makes blocking shell calls
+    /// (EnumWindows, DWM, process queries) that measured 15-487 ms; on this
+    /// worker they delayed the next hotkey by that much.
+    dock_scan: std::sync::mpsc::Sender<bool>,
     /// Whether the tray should be on screen: the fallback for when the strip is off.
     ///
     /// A channel rather than a flag, because the tray icon lives on the updater thread
@@ -947,20 +962,104 @@ const DOCK_KEEP_PX: i32 = 120;
 /// Two zones, not one: a hidden dock needs a deliberate trip to the edge, while
 /// a shown one should not vanish because the pointer moved from an icon to the
 /// window list above it.
-fn pointer_near_dock(revealed: bool) -> bool {
+fn pointer_position() -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, SM_CYSCREEN,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     let mut point = POINT { x: 0, y: 0 };
-    // A failed read must not hide the dock.
     if unsafe { GetCursorPos(&mut point) } == 0 {
-        return true;
+        None
+    } else {
+        Some((point.x, point.y))
     }
+}
+
+fn pointer_near_dock(revealed: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
+
+    // A failed read must not hide the dock.
+    let Some((_, y)) = pointer_position() else {
+        return true;
+    };
     let bottom = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let zone = if revealed { DOCK_KEEP_PX } else { DOCK_REVEAL_PX };
-    point.y >= bottom - zone
+    y >= bottom - zone
+}
+
+/// Scan running windows for the dock on its own thread.
+///
+/// The scan makes blocking shell calls (EnumWindows, DWM queries, process
+/// lookups) that measured 15-487 ms. On the runtime worker that delay landed on
+/// the next hotkey press, which is the lag the trace showed. This thread owns
+/// the scan and the dock's stable order; the worker only forwards its JSON.
+fn spawn_dock_scanner(
+    icons: std::sync::Arc<crate::overlay::icons::IconCache>,
+    event_tx: crossbeam_channel::Sender<OverlayEvent>,
+) -> std::sync::mpsc::Sender<bool> {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let _ = std::thread::Builder::new()
+        .name("nex-dock-scan".into())
+        .spawn(move || {
+            let mut armed = false;
+            let mut order: Vec<String> = Vec::new();
+            let mut last_groups = String::new();
+            let mut last_active = String::new();
+            loop {
+                let wait = if armed {
+                    std::time::Duration::from_millis(500)
+                } else {
+                    std::time::Duration::from_secs(1)
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(next) => armed = next,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if !armed {
+                    continue;
+                }
+                let mut fresh = crate::window_list::running(&|path| {
+                    icons.data_uri_cached(path).map(|uri| uri.to_string())
+                });
+                // Keep each app where it was: EnumWindows is z-order, and
+                // activating a window moves it to the front. New apps append.
+                let mut ordered = Vec::with_capacity(fresh.len());
+                for path in &order {
+                    if let Some(index) = fresh.iter().position(|group| &group.path == path) {
+                        ordered.push(fresh.remove(index));
+                    }
+                }
+                ordered.append(&mut fresh);
+                order = ordered.iter().map(|group| group.path.clone()).collect();
+
+                let active: Vec<&str> = ordered
+                    .iter()
+                    .filter(|group| group.windows.iter().any(|window| window.active))
+                    .map(|group| group.path.as_str())
+                    .collect();
+                let active_json = serde_json::json!({ "dockActive": active }).to_string();
+                let mut structural = ordered.clone();
+                for group in &mut structural {
+                    for window in &mut group.windows {
+                        window.active = false;
+                    }
+                }
+                let groups_json = serde_json::json!({ "dockGroups": structural }).to_string();
+                // Groups first, then active: a structural rebuild resets the
+                // dots, and the small message that follows restores them.
+                if groups_json != last_groups {
+                    last_groups = groups_json.clone();
+                    let _ = event_tx.send(OverlayEvent::DockGroups(groups_json));
+                    // A dock icon has no search row to warm it.
+                    let _ = event_tx.send(OverlayEvent::DockPrefetch(order.clone()));
+                }
+                if active_json != last_active {
+                    last_active = active_json.clone();
+                    let _ = event_tx.send(OverlayEvent::DockActive(active_json));
+                }
+            }
+        });
+    tx
 }
 
 fn pins_that_still_resolve(pins: &[String]) -> Vec<String> {
@@ -1105,6 +1204,61 @@ impl RuntimeWorker {
         self.selected_index = 0;
         self.overlay.set_results(&self.current_rows, self.selected_index);
 
+        if !pending.is_empty() {
+            self.pending_show_all = Some(pending);
+            let event_tx = self.event_tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let _ = event_tx.send(OverlayEvent::ShowAllAppsFillRest);
+            });
+        }
+    }
+
+    /// Open the launcher on the all-apps view, from the dock's apps entry.
+    ///
+    /// Unlike `expand_all_apps` this does not start from a query: the view is
+    /// the whole app index, so it is built from the store directly, pushed, and
+    /// shown. A typed query clears the flag and becomes a normal search.
+    fn show_all_apps_view(&mut self) {
+        let all_apps = {
+            let guard = self.service.read().unwrap_or_else(|e| e.into_inner());
+            match crate::index_store::get_all_apps(&guard.db_ref()) {
+                Ok(apps) => apps,
+                Err(error) => {
+                    log_warn(&format!("[nex] all-apps index read failed: {error}"));
+                    return;
+                }
+            }
+        };
+        // Two phases, the same shape the old expansion used: fill one window
+        // now, append the rest after a paint. 161 rows with their icons in one
+        // push is what made the view open before its contents appeared.
+        const FIRST_PAGE: usize = 60;
+        let mut results = Vec::new();
+        let mut rows = Vec::new();
+        let mut pending = Vec::new();
+        for (id, title, path, subtitle) in all_apps {
+            let item =
+                crate::model::SearchItem::new(&id, "app", &title, &path).with_subtitle(&subtitle);
+            if results.len() < FIRST_PAGE {
+                let index = results.len();
+                rows.push(result_row(&item, index, OverlayRowRole::Item, false));
+                results.push(item);
+            } else {
+                pending.push(item);
+            }
+        }
+        self.current_results = results;
+        self.current_rows = rows;
+        self.selected_index = 0;
+        self.apps_expanded = Some(String::new());
+        self.all_apps_active = true;
+        self.overlay.set_all_apps_view(&self.current_rows, 0);
+        log_info(&format!(
+            "[nex] all-apps view rows={} first_page={FIRST_PAGE} pending={}",
+            self.current_rows.len(),
+            pending.len()
+        ));
         if !pending.is_empty() {
             self.pending_show_all = Some(pending);
             let event_tx = self.event_tx.clone();
@@ -1290,6 +1444,11 @@ impl RuntimeWorker {
     /// database or decodes an icon, because after a long idle both of those
     /// page in from disk (337 ms measured) and the reveal must not wait.
     fn prime_idle_content(&mut self) {
+        // The all-apps view is not the idle launcher; priming here would
+        // replace the grid with the compact bar a moment after it opened.
+        if self.all_apps_active {
+            return;
+        }
         if !self.quick_launch_loaded {
             let snap = Self::load_ql_snapshot_from(&Self::ql_snapshot_path());
             if !snap.is_empty() {
@@ -1316,6 +1475,9 @@ impl RuntimeWorker {
     /// on it: `prime_idle_content` has already given the page something to
     /// reveal.
     fn prepare_idle_content(&mut self) {
+        if self.all_apps_active {
+            return;
+        }
         self.load_quick_launch_items();
         if !self.quick_launch_loaded {
             let snap = Self::load_ql_snapshot_from(&Self::ql_snapshot_path());
@@ -1334,6 +1496,8 @@ impl RuntimeWorker {
 
     /// Shared keyboard-Escape / outside-click dismissal.
     fn dismiss_overlay(&mut self) {
+        self.all_apps_active = false;
+        self.overlay.set_keep_all_apps(false);
         let before_shim = self.overlay.is_visible();
         let before_overlay = self.overlay_state.is_visible();
         let action = self.overlay_state.on_escape();
@@ -1368,6 +1532,15 @@ impl RuntimeWorker {
 
     /// Show Quick Launch items in idle state if available.
     fn show_idle_or_quick_launch(&mut self) {
+        // The apps view is not the idle launcher. This is called directly after
+        // a quick-launch load as well as from the show paths, so the guard has
+        // to live here - not only in its callers.
+        if self.all_apps_active {
+            return;
+        }
+        // A stale flag would force the grid and hide the pins on a normal
+        // hotkey show.
+        self.overlay.clear_all_apps();
         if self.runtime_config.view_mode.shows_idle_feed()
             && !self.quick_launch_items.is_empty()
         {
@@ -2331,6 +2504,10 @@ impl RuntimeWorker {
                 ));
                 match action {
                     HotkeyAction::ShowAndFocus => {
+                        // A fresh show is the normal launcher, not whichever
+                        // view was open last time.
+                        self.all_apps_active = false;
+                        self.overlay.set_keep_all_apps(false);
                         spawn_recent_documents_refresh(&self.service);
                         reconcile_suppressed_uninstall_titles(
                             &mut self.suppressed_uninstall_titles,
@@ -2408,6 +2585,7 @@ impl RuntimeWorker {
                         self.overlay.focus_search_input();
                     }
                     HotkeyAction::Hide => {
+                        self.all_apps_active = false;
                         self.overlay.hide();
                         self.overlay.set_content_pending(false);
                         self.bento_query = None;
@@ -2544,6 +2722,19 @@ impl RuntimeWorker {
                 // working toggle look like a dead one.
                 self.push_bar_config();
             }
+            OverlayEvent::ShowAllApps => {
+                // Escape and the click-away poll read this state; this path does
+                // not go through the hotkey branch that sets it.
+                self.overlay_state.set_visible(true);
+                // Build before showing: the Show pipeline pushes the state it
+                // finds, so the first frame is already the grid.
+                self.show_all_apps_view();
+                self.overlay.show_and_focus();
+            }
+            // The dock scanner is another thread; these are its results.
+            OverlayEvent::DockGroups(json) => self.overlay.set_dock_groups(json),
+            OverlayEvent::DockActive(json) => self.overlay.set_dock_active(json),
+            OverlayEvent::DockPrefetch(paths) => self.overlay.prefetch_icons(paths),
             OverlayEvent::SetDockAutoHide(on) => {
                 let previous = self.runtime_config.dock_auto_hide;
                 if previous != on {
@@ -2967,65 +3158,65 @@ impl RuntimeWorker {
                 // suppresses the shortcut, and an actual fullscreen game is
                 // handled by the check below. Hiding the dock for the whole of
                 // game mode took it off the desktop too.
-                let mut dock_wanted = self.runtime_config.taskbar_gate_enabled
+                let screen_owned = crate::window_list::foreground_is_fullscreen();
+                let dock_armed = self.runtime_config.taskbar_gate_enabled
                     && bar_shown
                     // A fullscreen app owns the whole screen; the dock is not
                     // the reserved top edge and has no business floating over it.
-                    && !crate::window_list::foreground_is_fullscreen();
-                // Auto-hide is pointer-driven: a hidden dock needs a trip to
-                // the bottom edge, a shown one stays while the pointer is near
-                // it (the window list hangs above).
-                if self.runtime_config.dock_auto_hide {
+                    && !screen_owned;
+                // Auto-hide is pointer-driven, but it hides the dock; it never
+                // disarms it. An armed dock keeps the WebView alive, so the next
+                // show is not glass over a page being rebuilt.
+                let launcher_visible = self.overlay.is_visible();
+                // While the launcher is open the pointer is not driving the dock,
+                // so keep the last pointer answer instead of forcing it revealed:
+                // forcing it showed the dock for a moment after every close, then
+                // auto-hide took it away again.
+                let mut dock_revealed =
+                    dock_armed && (!self.runtime_config.dock_auto_hide || self.dock_peek);
+                if self.runtime_config.dock_auto_hide && !launcher_visible {
                     let near = pointer_near_dock(self.dock_peek);
-                    self.dock_peek = near;
-                    dock_wanted &= near;
-                } else {
-                    self.dock_peek = true;
-                }
-                if self.last_dock_mode != Some(dock_wanted) {
-                    self.last_dock_mode = Some(dock_wanted);
-                    self.overlay.set_dock_mode(dock_wanted);
-                    self.last_dock_scan = None;
-                }
-                if dock_wanted
-                    && self.last_dock_scan.map_or(true, |at| {
-                        // Twice a second: the active-window dot is the only
-                        // thing this refresh changes most of the time, and one
-                        // second of lag on every app switch was visible.
-                        at.elapsed() >= std::time::Duration::from_millis(500)
-                    })
-                {
-                    self.last_dock_scan = Some(std::time::Instant::now());
-                    let icons = self.icon_cache.clone();
-                    let mut fresh = crate::window_list::running(&|path| {
-                        icons.data_uri_cached(path).map(|uri| uri.to_string())
-                    });
-                    // Keep each app where it was: EnumWindows is z-order, and
-                    // activating a window moves it to the front. New apps append.
-                    let mut ordered = Vec::with_capacity(fresh.len());
-                    for path in &self.dock_order {
-                        if let Some(index) = fresh.iter().position(|group| &group.path == path) {
-                            ordered.push(fresh.remove(index));
+                    if near {
+                        self.dock_peek = true;
+                        self.dock_hide_at = None;
+                    } else if self.dock_peek {
+                        // A short dwell: crossing the edge must not flip the
+                        // dock off and on.
+                        let deadline = *self.dock_hide_at.get_or_insert_with(|| {
+                            std::time::Instant::now() + std::time::Duration::from_millis(600)
+                        });
+                        if std::time::Instant::now() >= deadline {
+                            self.dock_peek = false;
+                            self.dock_hide_at = None;
                         }
                     }
-                    ordered.append(&mut fresh);
-                    self.dock_order = ordered.iter().map(|group| group.path.clone()).collect();
-                    let groups = ordered;
-                    // A dock icon has no search row to warm it. Queue the paths
-                    // now; the next scan picks up whatever decoded.
-                    self.overlay.prefetch_icons(
-                        groups.iter().map(|group| group.path.clone()).collect(),
-                    );
-                    let json = serde_json::json!({ "dockGroups": groups }).to_string();
-                    // Only on change: the payload carries every app icon, and
-                    // repeating it every second would re-encode and re-parse all
-                    // of them. The host keeps the last payload and re-posts it
-                    // when the page becomes ready, which is the lost-message
-                    // case this used to paper over.
-                    if json != self.last_dock_key {
-                        self.last_dock_key = json.clone();
-                        self.overlay.set_dock_groups(json);
+                    dock_revealed = dock_armed && self.dock_peek;
+                } else {
+                    self.dock_hide_at = None;
+                    if !self.runtime_config.dock_auto_hide {
+                        self.dock_peek = true;
                     }
+                }
+                // Transition trace: every input that decides whether the dock
+                // is on screen, on one line, only when something moved.
+                let trace = (dock_armed, dock_revealed, self.dock_peek);
+                if self.last_dock_trace != Some(trace) {
+                    self.last_dock_trace = Some(trace);
+                    crate::logging::info(&format!(
+                        "[nex][dock] armed={dock_armed} revealed={dock_revealed} peek={} launcher_up={launcher_visible} fullscreen={screen_owned} bar_shown={bar_shown} pointer={:?}",
+                        self.dock_peek,
+                        pointer_position(),
+                    ));
+                }
+                if self.last_dock_mode != Some(dock_armed) {
+                    self.last_dock_mode = Some(dock_armed);
+                    self.overlay.set_dock_mode(dock_armed);
+                    // The scanner owns the blocking work; this only wakes it.
+                    let _ = self.dock_scan.send(dock_armed);
+                }
+                if self.last_dock_revealed != Some(dock_revealed) {
+                    self.last_dock_revealed = Some(dock_revealed);
+                    self.overlay.set_dock_reveal(dock_revealed);
                 }
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen
@@ -3105,6 +3296,12 @@ impl RuntimeWorker {
             }
             OverlayEvent::QueryChanged(query) => {
                 let trimmed = query.trim();
+                if trimmed.is_empty() && self.all_apps_active {
+                    // Backspace inside the all-apps view restores the full
+                    // grid instead of dropping to Quick Launch.
+                    self.show_all_apps_view();
+                    return;
+                }
                 if trimmed.is_empty() {
                     // Query cleared — show Quick Launch or idle state
                     self.current_results.clear();
@@ -3195,8 +3392,15 @@ impl RuntimeWorker {
                         false,
                     ));
                 }
-                self.overlay
-                    .set_results(&self.current_rows, self.selected_index);
+                if self.all_apps_active {
+                    // set_results would clear the all-apps flag and drop the
+                    // page back to the launcher mid-fill.
+                    self.overlay
+                        .append_all_apps(&self.current_rows, self.selected_index);
+                } else {
+                    self.overlay
+                        .set_results(&self.current_rows, self.selected_index);
+                }
             }
             OverlayEvent::Submit => {
                 // Check if we're in Quick Launch mode (empty query, Quick Launch visible)

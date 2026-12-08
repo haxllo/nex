@@ -4836,9 +4836,28 @@
 
   if (dock) dock.addEventListener("mouseleave", hideDockWindows);
 
+  const dockAllApps = $("dock-all-apps");
+  if (dockAllApps) {
+    dockAllApps.addEventListener("click", () => post("showAllApps"));
+  }
+
+  // The all-apps view is the launcher in a different dress: grid forced, search
+  // kept. A typed query leaves it (Rust clears the flag on the next push).
+  let allAppsView = false;
+  let gridViewPreference = false;
+  let searchPlaceholder = null;
+
   // One button per executable, kept across renders: adding or removing one app
   // must not blink every other icon in the row.
   const dockNodes = new Map();
+
+  /// Move the active dots without touching the dock's DOM structure.
+  function applyDockActive(paths) {
+    const active = new Set(Array.isArray(paths) ? paths : []);
+    for (const [path, node] of dockNodes) {
+      node.button.dataset.active = active.has(path) ? "true" : "false";
+    }
+  }
 
   function renderDockGroups(groups) {
     if (!dockItems) return;
@@ -4954,6 +4973,10 @@
         renderDockGroups(state.dockGroups);
         return;
       }
+      if (Array.isArray(state.dockActive)) {
+        applyDockActive(state.dockActive);
+        return;
+      }
       if (!Array.isArray(state.rows) && (state.chatConfig || state.chatConfigureResult || state.chatModels || state.chatDelta || state.chatAction || state.chatDone || state.chatActionPending || state.chatLimitReached || state.chatError || state.chatNotice || state.chatPickerError !== undefined || state.chatPickerLoading !== undefined || state.chatPickerOpen !== undefined || state.chatPickerClosed !== undefined || state.chatPickerListing !== undefined || state.chatFolderListing !== undefined || state.chatFolderError !== undefined || state.chatCancelled || state.chatFilesSelected || typeof state.chatConnecting === "boolean" || typeof state.chatDisconnecting === "boolean")) {
         applyChatUpdate(state);
         return;
@@ -5063,9 +5086,19 @@
       // monochrome and --accent is its strongest neutral, paired with
       // --accent-fg. A saturated system colour would break that pairing.
 
-      // Toggle grid/list layout based on Rust config
+      // Toggle grid/list layout based on Rust config. The all-apps view forces
+      // the grid without overwriting the user's own preference.
       if (typeof state.gridView === "boolean") {
-        list.classList.toggle("grid-view", state.gridView);
+        gridViewPreference = state.gridView;
+        list.classList.toggle("grid-view", gridViewPreference || allAppsView);
+      }
+      if (typeof state.allApps === "boolean") {
+        allAppsView = state.allApps;
+        const panel = $("panel");
+        if (panel) panel.classList.toggle("apps-view", allAppsView);
+        list.classList.toggle("grid-view", gridViewPreference || allAppsView);
+        if (!searchPlaceholder) searchPlaceholder = input.placeholder;
+        input.placeholder = allAppsView ? "Search all apps" : searchPlaceholder;
       }
 
       // Toggle bento view for clipboard history
@@ -5131,7 +5164,9 @@
         // typing carry the same true value).
         const switched = compactView !== state.compactView;
         compactView = state.compactView;
-        document.documentElement.classList.toggle("compact-view", state.compactView);
+        // The all-apps view is always expanded: it is a grid to browse, not a
+        // bare search bar waiting for a key.
+        document.documentElement.classList.toggle("compact-view", state.compactView && !allAppsView);
         if (state.compactView) {
           topPower.closeMenu();
           topPower.closeConfirm();

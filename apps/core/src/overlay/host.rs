@@ -2080,7 +2080,15 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // local force only without helper). Request activation
                         // before uncloaking so DWM does not show acrylic's
                         // inactive fallback on the first visible frame.
-                        request_foreground(hwnd);
+                        // Compare mode (#529): GPUI owns the foreground, so
+                        // the panel must not take it back.
+                        #[cfg(feature = "gpui-panel")]
+                        let gpui_only = crate::overlay::gpui_host::only_mode();
+                        #[cfg(not(feature = "gpui-panel"))]
+                        let gpui_only = false;
+                        if !gpui_only {
+                            request_foreground(hwnd);
+                        }
                         if let Some(wv) = webview.as_ref() {
                             keep_webview_viewport_max(wv, WINDOW_WIDTH);
                         }
@@ -2203,6 +2211,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::FocusReassert => {
+                    #[cfg(feature = "gpui-panel")]
+                    if crate::overlay::gpui_host::only_mode() {
+                        return;
+                    }
                     // Post-show delayed re-assertion — fights Explorer
                     // focus theft on Win key hotkeys.  Same as the initial
                     // force_foreground + focus_input, but runs after
@@ -2520,6 +2532,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 if window_id != window.id() {
                     return
                 };
+                // Compare mode (#529): the GPUI window is the UI and owns
+                // focus, so the panel's focus bookkeeping must not run - it
+                // would mark the overlay unfocused, making the first hotkey
+                // press refocus instead of hide.
+                #[cfg(feature = "gpui-panel")]
+                if crate::overlay::gpui_host::only_mode() {
+                    crate::runtime::log_info(&format!(
+                        "[nex::debug] Focused({focused}): GPUI compare mode owns focus"
+                    ));
+                    return;
+                }
                 crate::overlay::hotkey::set_overlay_focus(focused);
                 if let Ok(mut s) = state.lock() {
                     s.has_focus = focused;

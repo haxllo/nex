@@ -22,6 +22,24 @@ use gpui::{
 use super::gpui_theme::Theme;
 use super::model::OverlayEvent;
 
+/// Clamps an index into `text` down to the nearest char boundary.
+fn clamp_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Clamps a byte range to char boundaries of `text`, keeping it ordered.
+/// Platform ranges (UTF-16 from the IME) can go stale between a composition
+/// and the text changing under it; every slice goes through this.
+fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = clamp_boundary(text, range.start);
+    let end = clamp_boundary(text, range.end).max(start);
+    start..end
+}
+
 /// Fixed square slot for an app or file icon. The child is the icon itself;
 /// until the icon pipeline lands (#531) callers pass a placeholder element.
 pub(crate) fn icon_slot(theme: &Theme, size: Pixels, child: impl IntoElement) -> impl IntoElement {
@@ -218,6 +236,9 @@ pub(crate) struct SearchInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// Sends the query to the host, exactly like the WebView's IPC does.
     events: Option<Sender<OverlayEvent>>,
+    /// Text sent but not echoed back by the host yet. While set, host sync
+    /// must not overwrite what the user typed.
+    pending_echo: Option<SharedString>,
 }
 
 impl SearchInput {
@@ -238,14 +259,24 @@ impl SearchInput {
             last_layout: None,
             last_bounds: None,
             events,
+            pending_echo: None,
         }
     }
 
-    fn emit_query(&self) {
+    fn emit_query(&mut self) {
         if let Some(events) = &self.events {
             crate::logging::info(&format!("[gpui] query sent: {:?}", self.content));
+            self.pending_echo = Some(self.content.clone());
             let _ = events.send(OverlayEvent::QueryChanged(self.content.to_string()));
         }
+    }
+
+    pub(crate) fn pending_echo(&self) -> Option<&SharedString> {
+        self.pending_echo.as_ref()
+    }
+
+    pub(crate) fn clear_pending_echo(&mut self) {
+        self.pending_echo = None;
     }
 
     fn emit_submit(&self) {
@@ -258,6 +289,38 @@ impl SearchInput {
         if let Some(events) = &self.events {
             let _ = events.send(OverlayEvent::Escape);
         }
+    }
+
+    /// Replaces the field text from the host side (reset, completion).
+    pub(crate) fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content.as_ref() == text {
+            return;
+        }
+        self.pending_echo = None;
+        self.content = text.to_string().into();
+        self.marked_range = None;
+        self.selection_reversed = false;
+        let end = self.content.len();
+        self.selected_range = end..end;
+        cx.notify();
+    }
+
+    /// Host-driven placeholder (context hint), e.g. "Type to search, Tab to chat".
+    pub(crate) fn set_placeholder(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        if self.placeholder != text {
+            self.placeholder = text;
+            cx.notify();
+        }
+    }
+
+    /// Clears the field (Escape / a host-side reset).
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.pending_echo = None;
+        self.content = SharedString::default();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     /// Current query text.
@@ -392,17 +455,19 @@ impl SearchInput {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        let range = clamp_range(&self.content, self.selected_range.clone());
+        if !range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[range].to_string(),
             ));
         }
     }
 
     fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        let range = clamp_range(&self.content, self.selected_range.clone());
+        if !range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[range].to_string(),
             ));
             self.replace_text_in_range(None, "", window, cx);
         }
@@ -548,6 +613,12 @@ impl Element for SearchInputElement {
         } else {
             (content, theme.text)
         };
+        // Ranges may be stale relative to the text we are about to shape.
+        let selected_range = clamp_range(&display_text, selected_range);
+        let marked_range = marked_range
+            .map(|range| clamp_range(&display_text, range))
+            .filter(|range| !range.is_empty());
+        let cursor = clamp_boundary(&display_text, cursor);
 
         let run = TextRun {
             len: display_text.len(),
@@ -669,7 +740,7 @@ impl EntityInputHandler for SearchInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = clamp_range(&self.content, self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
     }
@@ -709,11 +780,14 @@ impl EntityInputHandler for SearchInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let range = clamp_range(
+            &self.content,
+            range_utf16
+                .as_ref()
+                .map(|range_utf16| self.range_from_utf16(range_utf16))
+                .or(self.marked_range.clone())
+                .unwrap_or(self.selected_range.clone()),
+        );
 
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
@@ -732,11 +806,14 @@ impl EntityInputHandler for SearchInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let range = clamp_range(
+            &self.content,
+            range_utf16
+                .as_ref()
+                .map(|range_utf16| self.range_from_utf16(range_utf16))
+                .or(self.marked_range.clone())
+                .unwrap_or(self.selected_range.clone()),
+        );
 
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
@@ -750,6 +827,7 @@ impl EntityInputHandler for SearchInput {
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .map(|new_range| new_range.start + range.start..new_range.end + range.start)
+            .map(|range| clamp_range(&self.content, range))
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
         cx.notify();
@@ -763,7 +841,7 @@ impl EntityInputHandler for SearchInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
-        let range = self.range_from_utf16(&range_utf16);
+        let range = clamp_range(&self.content, self.range_from_utf16(&range_utf16));
         Some(Bounds::from_corners(
             point(
                 bounds.left() + last_layout.x_for_index(range.start),
@@ -786,5 +864,22 @@ impl EntityInputHandler for SearchInput {
         let last_layout = self.last_layout.as_ref()?;
         let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
         Some(self.offset_to_utf16(utf8_index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_range_stays_on_char_boundaries() {
+        // é is two bytes: byte 1 is inside it.
+        let text = "éa";
+        assert_eq!(clamp_boundary(text, 1), 0);
+        assert_eq!(clamp_boundary(text, 2), 2);
+        assert_eq!(clamp_range(text, 1..3), 0..3);
+        // Past the end is pulled back, and an inverted range is ordered.
+        assert_eq!(clamp_range(text, 0..10), 0..3);
+        assert_eq!(clamp_range(text, 2..1), 2..2);
     }
 }

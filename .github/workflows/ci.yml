@@ -165,6 +165,12 @@ jobs:
         timeout-minutes: 60
         run: cargo check --locked -p nex --features gpui-panel
 
+      # The feature-gated tests never run in the default suite. Filter to the
+      # gpui modules so this stays a small, targeted run.
+      - name: Test GPUI panel helpers
+        timeout-minutes: 60
+        run: cargo test --locked -p nex --lib --features gpui-panel gpui
+
       - name: Verify release binaries
         run: |
           test -f target/release/NexUIProcess.exe

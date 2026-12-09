@@ -1,0 +1,71 @@
+# GPUI migration
+
+Status: in progress. The WebView2 panel still ships; GPUI runs beside it behind
+an off-by-default feature. Tracking issues are GitHub #526-#538 (Linear
+CIQ-355-CIQ-367) in the **GPUI migration** milestone.
+
+## Why
+
+The panel is the product's whole visible surface, and it is currently HTML in a
+WebView2 control. GPUI renders natively on the GPU, opens the window in ~0.3 s,
+and costs a fraction of the memory:
+
+| Metric | WebView2 panel (master, measured 2026-12-09) | GPUI window |
+|---|---|---|
+| Working set, UI side | ~534 MB (118.9 MB process + 415.2 MB across 7 webview processes) | ~43 MB |
+| Event loop | tao owns the main thread | GPUI owns its own thread, tao keeps the main one |
+| Warm show | - | zero repaints; the DComp surface is retained |
+| Warm keystroke-to-render | - | 14.5-21.5 ms (release, vsync cadence) |
+
+These are one-machine numbers from the spike (#526); re-measure before quoting
+them as final.
+
+## Where the code lives
+
+Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:
+
+- `overlay/gpui_host.rs` - the GPUI application, its window, Win32 styling and
+  the show/hide mirroring.
+- `overlay/gpui_theme.rs` - design tokens ported from `style.css`, with
+  `with_glass_ink` for the runtime `color-mix` rules.
+- `overlay/gpui_widgets.rs` - panel primitives (icon slot, pill, result row,
+  search field).
+
+Run it with `NEX_GPUI_SPIKE=1`; the window is click-through and never
+activating, so the WebView panel keeps input until GPUI replaces it.
+
+## Architecture during the migration
+
+- GPUI runs its event loop on a secondary thread. The tao loop stays the owner
+  of the panel HWND, hotkeys, tray and glass presenter.
+- The GPUI window mirrors the panel's final rect on show and hides with it
+  (`gpui_host::set_visible`, called from the show/hide paths in
+  `overlay/host.rs`).
+- The glass is a separate top-level window and is unchanged; the GPUI window is
+  a sibling above the panel.
+- The host stays the authority: views ask, the host decides. The JSON state push
+  is not replaced yet.
+
+## Known gaps
+
+- IME candidate positioning: `update_ime_position` is a no-op on Windows in
+  gpui 0.2.2. Composition text itself is handled (`WM_IME_COMPOSITION`), so this
+  needs a patch or a vendored GPUI for the caret-following candidate window.
+- Accessibility, text selection across views and rich content came free from
+  the web engine and must be rebuilt.
+- The search field is a custom element (`ElementInputHandler`); GPUI has no
+  text-input widget of its own.
+- Glass appearance with GPUI over the presenter is unverified and needs a human.
+
+## Build notes
+
+- The GPUI dependency tree needs `opt-level = 2` on this 7.9 GB machine;
+  opt-level 3 OOMs rustc on the `windows` crate
+  (`CARGO_PROFILE_RELEASE_OPT_LEVEL=2`).
+- CI checks the feature with `cargo check -p nex --features gpui-panel`.
+
+## Cutover
+
+When every view is ported and the parity gates pass, the webview stack
+(`wry`, `tao`, WebView2), the embedded HTML assets and the `nexasset` protocol
+are removed, and ADR-0001 is superseded by a new ADR.

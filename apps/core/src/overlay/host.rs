@@ -2081,6 +2081,12 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                         sync_window_frame(&window, &state, false);
                         set_webview_child_visible(&window, true);
+                        // Compare mode (#529): keep the WebView invisible so
+                        // the GPUI window is what the panel shows.
+                        #[cfg(feature = "gpui-panel")]
+                        if crate::overlay::gpui_host::only_mode() {
+                            set_webview_child_visible(&window, false);
+                        }
                         // Uncloaking can rebuild the non-client frame. Restore
                         // the DWM attributes after the region is applied, and
                         // leave this as the last geometry operation before
@@ -2523,6 +2529,15 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     was_focused = true;
                 }
                 if !focused {
+                    // Compare mode (#529): the GPUI window is the UI here, so
+                    // its taking focus is not a dismissal of the overlay.
+                    #[cfg(feature = "gpui-panel")]
+                    if crate::overlay::gpui_host::only_mode() {
+                        crate::runtime::log_info(
+                            "[nex::debug] Focused(false): GPUI compare mode keeps the overlay",
+                        );
+                        return;
+                    }
                     // The progress window is shown without activation, but
                     // Windows still hands it the foreground for one beat. Treat
                     // that as the hand-off it is: take the foreground back and

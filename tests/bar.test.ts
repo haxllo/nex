@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import "../apps/core/assets/bar.js";
 
@@ -257,6 +258,31 @@ describe("bar command slots", () => {
       expect(parkAction("menu|updates")).toBe(true);
       expect(fakeWindow.__NEX_BAR_POPUP__).toBe("menuclosed");
       expect(fakeWindow.__NEX_BAR_CMD__).toBe("menu|updates");
+    } finally {
+      delete (globalThis as unknown as { window?: Record<string, unknown> }).window;
+    }
+  });
+});
+
+describe("bar power entry", () => {
+  const html = readFileSync(new URL("../apps/core/assets/bar.html", import.meta.url), "utf8");
+
+  it("sends the power action from a labelled strip button", () => {
+    // CIQ-352: the entry opens the launcher's power view.
+    const button = html.match(/<button[^>]*id="bar-power"[^>]*>/);
+    expect(button).not.toBeNull();
+    expect(button![0]).toContain('data-bar-action="power"');
+    expect(button![0]).toContain('aria-label="Power options"');
+    // Rightmost on the strip, after the clock.
+    expect(html.indexOf('id="bar-power"')).toBeGreaterThan(html.indexOf('id="bar-clock-button"'));
+  });
+
+  it("parks the power action in the command slot", () => {
+    const fakeWindow: Record<string, unknown> = {};
+    (globalThis as unknown as { window: Record<string, unknown> }).window = fakeWindow;
+    try {
+      expect(parkAction("power")).toBe(true);
+      expect(fakeWindow.__NEX_BAR_CMD__).toBe("power");
     } finally {
       delete (globalThis as unknown as { window?: Record<string, unknown> }).window;
     }

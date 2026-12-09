@@ -4087,6 +4087,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
         "accent": s.accent_color,
         "gridView": s.grid_view,
         "allApps": s.all_apps,
+        "powerView": s.power_view,
         "bentoView": s.bento_view,
         "completion": s.completion,
         "showPending": show_pending,
@@ -5529,6 +5530,15 @@ mod snapshot_tests {
 
     fn push(s: &ShimState) -> Value {
         serde_json::from_str(&snapshot_state_with_transparency(s, false, true)).expect("snapshot is JSON")
+    }
+
+    #[test]
+    fn the_power_view_request_reaches_the_page() {
+        // CIQ-352: the page opens its power panel when this number changes and
+        // drops the view when it is 0, so it has to ride on every full push.
+        assert_eq!(field(&push(&ShimState::default()), "powerView"), json!(0));
+        let open = ShimState { power_view: 3, ..ShimState::default() };
+        assert_eq!(field(&push(&open), "powerView"), json!(3));
     }
 
     #[test]

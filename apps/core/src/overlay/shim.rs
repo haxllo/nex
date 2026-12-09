@@ -14,7 +14,7 @@
 
 #![cfg(target_os = "windows")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -73,6 +73,9 @@ struct Inner {
     /// While set, a normal result push keeps the all-apps view. The apps view
     /// owns the flag; `set_results` otherwise clears it by design.
     keep_all_apps: AtomicBool,
+    /// Last power-view request number handed out; never reused, so the page
+    /// can tell a new request from a repeated push of the same one.
+    power_view_seq: AtomicU64,
     icon_cache: Arc<IconCache>,
     is_running: Arc<AtomicBool>,
     /// Filled in by [`crate::overlay::host::run`] once the event loop
@@ -257,6 +260,7 @@ impl NativeOverlayShell {
                     s
                 })),
                 keep_all_apps: AtomicBool::new(false),
+                power_view_seq: AtomicU64::new(0),
                 icon_cache,
                 is_running: Arc::new(AtomicBool::new(false)),
                 proxy,
@@ -396,6 +400,7 @@ impl NativeOverlayShell {
             s.selected = 0;
             s.bento_view = false;
             s.all_apps = false;
+            s.power_view = 0;
             self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.placeholder_hint = None;
             s.status_text.clear();
@@ -417,6 +422,7 @@ impl NativeOverlayShell {
             s.selected = 0;
             s.bento_view = false;
             s.all_apps = false;
+            s.power_view = 0;
             self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.placeholder_hint = None;
             s.status_text.clear();
@@ -434,6 +440,7 @@ impl NativeOverlayShell {
             s.selected = 0;
             s.bento_view = false;
             s.all_apps = false;
+            s.power_view = 0;
             self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.placeholder_hint = None;
             s.status_text.clear();
@@ -595,6 +602,7 @@ impl NativeOverlayShell {
             .collect();
         self.with_state(|s| {
             s.all_apps = true;
+            s.power_view = 0;
             s.query.clear();
             s.rows = rows.to_vec();
             s.selected = selected_index.min(s.rows.len().saturating_sub(1));
@@ -603,6 +611,28 @@ impl NativeOverlayShell {
             s.quick_launch_visible = false;
         });
         self.queue_icon_prefetch(icon_paths);
+        self.post(UiCommand::Apply);
+    }
+
+    /// Put the launcher on its power view in one push.
+    ///
+    /// The power view is the launcher's existing power panel opened on its own,
+    /// with nothing behind it: no rows, no query, not the all-apps grid. It is a
+    /// surface over the power actions the panel already sends, not a second
+    /// implementation of them. Every hide clears it.
+    pub fn show_power_view(&self) {
+        self.inner.keep_all_apps.store(false, Ordering::Relaxed);
+        let request = self.inner.power_view_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.with_state(|s| {
+            s.power_view = request;
+            s.all_apps = false;
+            s.bento_view = false;
+            s.query.clear();
+            s.rows.clear();
+            s.selected = 0;
+            s.placeholder_hint = None;
+            s.completion = None;
+        });
         self.post(UiCommand::Apply);
     }
 

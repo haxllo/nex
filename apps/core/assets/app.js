@@ -1511,6 +1511,13 @@
           return;
         }
         if (topPower.isOpen()) {
+          // On the power view the panel is the view: Escape leaves it, and the
+          // launcher with it, back to the dock or hidden.
+          if (topPower.isPinned()) {
+            e.preventDefault();
+            topPower.leave();
+            return;
+          }
           topPower.closeMenu();
           return;
         }
@@ -1608,8 +1615,42 @@
   function makePowerUi(btn, panel, menu, confirm, title, yes) {
     let open = false;
     let confirmAction = null; // "shutdown" | "restart" | null
+    // Pinned while the launcher is on its power view (the bar's power entry,
+    // CIQ-352): the panel is the whole view there, so the incidental closes a
+    // state push, an empty row list or the compact bar would make are ignored,
+    // and leaving goes through onLeave so the launcher hides with it.
+    let pinned = false;
+    let onLeave = null;
+    // Lock and sleep leave the launcher up; shut down, restart and sign out are
+    // hidden by the host before they run, so only the first two leave here.
+    const HIDES_ITSELF = new Set(["shutdown", "restart", "signout"]);
+    function leave(action) {
+      if (!pinned) return false;
+      if (onLeave && !HIDES_ITSELF.has(action)) onLeave();
+      return true;
+    }
     const api = {
+      openMenu() {
+        confirmAction = null;
+        confirm.classList.add("hidden");
+        open = true;
+        panel.closest("#panel").classList.add("power-menu-open");
+        panel.classList.remove("hidden");
+        menu.classList.remove("hidden");
+        btn.classList.add("open");
+        const first = menu.querySelector("button[data-power]:not([data-power='back'])");
+        if (first) first.focus({ preventScroll: true });
+        measure();
+      },
+      pin(on, leaveFn) {
+        pinned = !!on;
+        onLeave = pinned ? leaveFn || null : null;
+      },
+      isPinned() { return pinned; },
+      /** Leave the power view: Escape or Back while it is pinned. */
+      leave() { return leave(null); },
       closeMenu() {
+        if (pinned) return;
         open = false;
         menu.classList.add("hidden");
         btn.classList.remove("open");
@@ -1656,7 +1697,7 @@
       // Back button — close the menu and return to the overlay.
       if (action === "back") {
         e.stopPropagation();
-        api.closeMenu();
+        if (!leave(null)) api.closeMenu();
         return;
       }
       // Destructive actions need an in-overlay confirm panel first.
@@ -1672,7 +1713,7 @@
         return;
       }
       post("powerAction", action);
-      api.closeMenu();
+      if (!leave(action)) api.closeMenu();
     });
 
     confirm.addEventListener("click", (e) => {
@@ -1682,6 +1723,7 @@
         const action = confirmAction;
         api.closeConfirm();
         post("powerAction", action);
+        leave(action);
       } else {
         api.closeConfirm();
         input.focus();
@@ -4851,6 +4893,10 @@
   // The all-apps view is the launcher in a different dress: grid forced, search
   // kept. A typed query leaves it (Rust clears the flag on the next push).
   let allAppsView = false;
+  // The power view (CIQ-352): the request number the host sent, and whether the
+  // launcher is on it. A new number opens the panel; 0 leaves the view.
+  let powerViewRequest = 0;
+  let powerView = false;
   let gridViewPreference = false;
   let searchPlaceholder = null;
 
@@ -5119,6 +5165,31 @@
         input.placeholder = allAppsView ? "Search all apps" : searchPlaceholder;
       }
 
+      // The bar's power entry: the launcher's own power panel, opened on its
+      // own. Pinned so the pushes that follow a show cannot close it, and
+      // released on the push that leaves the view (every hide sends 0).
+      if (Number.isSafeInteger(state.powerView) && state.powerView >= 0) {
+        if (state.powerView === 0) {
+          if (powerView) {
+            powerView = false;
+            powerViewRequest = 0;
+            topPower.pin(false);
+            topPower.closeMenu();
+            topPower.closeConfirm();
+          }
+        } else if (state.powerView !== powerViewRequest) {
+          powerViewRequest = state.powerView;
+          powerView = true;
+          if (chatOpen) closeChatView(false);
+          if (mediaOpen) closeMediaView();
+          if (whatsNewOpen) closeWhatsNew();
+          hideContextMenu();
+          topPower.pin(false);
+          topPower.openMenu();
+          topPower.pin(true, () => post("escape"));
+        }
+      }
+
       // Toggle bento view for clipboard history
       if (typeof state.bentoView === "boolean") {
         list.classList.toggle("bento-view", state.bentoView);
@@ -5184,8 +5255,12 @@
         compactView = state.compactView;
         // The all-apps view is always expanded: it is a grid to browse, not a
         // bare search bar waiting for a key.
-        document.documentElement.classList.toggle("compact-view", state.compactView && !allAppsView);
-        if (state.compactView) {
+        // So is the power view: the compact bar hides the power panel.
+        document.documentElement.classList.toggle(
+          "compact-view",
+          state.compactView && !allAppsView && !powerView,
+        );
+        if (state.compactView && !powerView) {
           topPower.closeMenu();
           topPower.closeConfirm();
           // A tip shown a moment before the switch would hang over the new bar.

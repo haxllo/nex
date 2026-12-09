@@ -788,6 +788,8 @@ pub(crate) enum BarAction {
     SystemNetwork,
     /// Summon the panel - the same event a hotkey press sends.
     Search,
+    /// Open the launcher on its power view: every power action in one place.
+    Power,
     /// Run the app or open the bookmark at this path.
     ///
     /// The path is the pin's identity - the same string `quick_launch.pinned`
@@ -1042,6 +1044,7 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
     match name {
         "settings" => BarAction::Settings,
         "search" => BarAction::Search,
+        "power" => BarAction::Power,
         "system-sound" => BarAction::SystemSound,
         "system-network" => BarAction::SystemNetwork,
         other => BarAction::Unknown(other.to_string()),
@@ -1140,6 +1143,7 @@ mod tests {
         assert_eq!(parse_bar_action_path("clear-notifications"), BarAction::ClearNotifications);
         assert_eq!(parse_bar_action_path("settings"), BarAction::Settings);
         assert_eq!(parse_bar_action_path("search"), BarAction::Search);
+        assert_eq!(parse_bar_action_path("power"), BarAction::Power);
         assert_eq!(parse_bar_action_path("volume|42"), BarAction::Volume(42));
         assert_eq!(parse_bar_action_path("mute|1"), BarAction::Mute(true));
         assert_eq!(parse_bar_action_path("dnd|0"), BarAction::Dnd(false));

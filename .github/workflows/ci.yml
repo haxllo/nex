@@ -159,6 +159,12 @@ jobs:
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
+      # The default build never compiles the GPUI migration code, which is
+      # behind `gpui-panel`. Check it here so it cannot rot silently.
+      - name: Check GPUI panel feature
+        timeout-minutes: 60
+        run: cargo check --locked -p nex --features gpui-panel
+
       - name: Verify release binaries
         run: |
           test -f target/release/NexUIProcess.exe

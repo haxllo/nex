@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
-    IntoElement, Render, SharedString, StatefulInteractiveElement, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px,
-    size, uniform_list,
+    IntoElement, KeyDownEvent, Render, SharedString, StatefulInteractiveElement, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img,
+    prelude::*, px, size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -58,6 +58,7 @@ struct PanelSpike {
     rows: Vec<RowView>,
     query: String,
     synced_once: bool,
+    events: Sender<OverlayEvent>,
 }
 
 impl PanelSpike {
@@ -66,6 +67,7 @@ impl PanelSpike {
         search: Entity<SearchInput>,
         state: Arc<Mutex<ShimState>>,
         icon_cache: Arc<IconCache>,
+        events: Sender<OverlayEvent>,
         cx: &mut Context<Self>,
     ) -> Self {
         // The host owns the snapshot; this view mirrors it. A 50 ms poll is
@@ -84,10 +86,11 @@ impl PanelSpike {
                             state
                                 .quick_launch_items
                                 .iter()
-                                .map(|item| RowView {
+                                .enumerate()
+                                .map(|(index, item)| RowView {
                                     title: item.title.clone(),
                                     subtitle: item.subtitle.clone(),
-                                    selected: false,
+                                    selected: index == state.selected,
                                     icon_path: item.icon_path.clone(),
                                 })
                                 .collect::<Vec<_>>()
@@ -163,11 +166,33 @@ impl PanelSpike {
             rows: Vec::new(),
             query: String::new(),
             synced_once: false,
+            events,
         }
     }
 
-    fn render_result(&self, index: usize) -> AnyElement {
-        let row = &self.rows[index];
+    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let moved = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let count = if state.rows.is_empty() {
+                state.quick_launch_items.len()
+            } else {
+                state.rows.len()
+            };
+            if count == 0 {
+                None
+            } else {
+                let next = (state.selected as i32 + delta).clamp(0, count as i32 - 1) as usize;
+                state.selected = next;
+                Some((next, count))
+            }
+        };
+        if let Some((next, count)) = moved {
+            crate::logging::info(&format!("[gpui] selection {next}/{count}"));
+            cx.notify();
+        }
+    }
+
+    fn render_result(&self, index: usize) -> AnyElement {        let row = &self.rows[index];
         let icon = self.icons.get(&row.icon_path).map(|image| {
             img(ImageSource::Image(image.clone()))
                 .size(px(16.0))
@@ -199,6 +224,21 @@ impl Render for PanelSpike {
             .bg(self.theme.bg_raised)
             .border_color(self.theme.border)
             .text_color(self.theme.text)
+            .on_key_down(cx.listener(
+                |this, event: &KeyDownEvent, _window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "up" => this.move_selection(-1, cx),
+                        "down" => this.move_selection(1, cx),
+                        "enter" => {
+                            let _ = this.events.send(OverlayEvent::Submit);
+                        }
+                        "escape" => {
+                            let _ = this.events.send(OverlayEvent::Escape);
+                        }
+                        _ => {}
+                    }
+                },
+            ))
             .child(self.search.clone())
             .child(
                 div()
@@ -270,6 +310,7 @@ pub(crate) fn spawn(
                     ..Default::default()
                 },
                 |window, cx| {
+                    let events = event_tx.clone();
                     let search = cx.new(|cx| {
                         SearchInput::new(
                             theme,
@@ -280,7 +321,9 @@ pub(crate) fn spawn(
                     });
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
-                    cx.new(move |cx| PanelSpike::new(theme, search, state, icon_cache, cx))
+                    cx.new(move |cx| {
+                        PanelSpike::new(theme, search, state, icon_cache, events, cx)
+                    })
                 },
             ) {
                 Ok(window) => window,

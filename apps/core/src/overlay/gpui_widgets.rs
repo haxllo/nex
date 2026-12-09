@@ -441,8 +441,6 @@ impl SearchInput {
             "right" => self.right(modifiers.shift, cx),
             "home" => self.move_to(0, cx),
             "end" => self.move_to(self.content.len(), cx),
-            "enter" => self.emit_submit(),
-            "escape" => self.emit_escape(),
             "a" if command => self.select_all(cx),
             "v" if command => self.paste(window, cx),
             "c" if command => self.copy(cx),

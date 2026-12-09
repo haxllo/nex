@@ -590,6 +590,7 @@ fn seeded_quick_launch_items(
         dock_peek: false,
         dock_hide_at: None,
         all_apps_active: false,
+        apps_letter: None,
         dock_scan,
         tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
@@ -866,6 +867,8 @@ struct RuntimeWorker {
     /// The launcher is showing the all-apps view; typing filters it instead of
     /// leaving it.
     all_apps_active: bool,
+    /// The last A-Z section header sent in the all-apps fill pass.
+    apps_letter: Option<char>,
     /// Wake the dock scanner: true while the dock is armed.
     ///
     /// The scan itself runs on its own thread. It makes blocking shell calls
@@ -1218,67 +1221,110 @@ impl RuntimeWorker {
     ///
     /// Unlike `expand_all_apps` this does not start from a query: the view is
     /// the whole app index, so it is built from the store directly, pushed, and
-    /// shown. A typed query clears the flag and becomes a normal search.
+    /// shown. A typed query filters it in place.
     fn show_all_apps_view(&mut self) {
-        let all_apps = {
+        let (all_apps, recent) = {
             let guard = self.service.read().unwrap_or_else(|e| e.into_inner());
-            match crate::index_store::get_all_apps(&guard.db_ref()) {
+            let db = guard.db_ref();
+            let all_apps = match crate::index_store::get_all_apps(&db) {
                 Ok(apps) => apps,
                 Err(error) => {
                     log_warn(&format!("[nex] all-apps index read failed: {error}"));
                     return;
                 }
-            }
+            };
+            // Recent is a nicety; losing it must not lose the grid.
+            let recent = crate::index_store::get_recent_apps(&db, 8).unwrap_or_default();
+            (all_apps, recent)
         };
+
         // Two phases, the same shape the old expansion used: fill one window
         // now, append the rest after a paint. 161 rows with their icons in one
         // push is what made the view open before its contents appeared.
-        const FIRST_PAGE: usize = 60;
+        const RECENTS: usize = 8;
         let mut results = Vec::new();
         let mut rows = Vec::new();
         let mut pending = Vec::new();
+        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut page_letter: Option<char> = None;
+
         // Pins first: the grid is where people look for what they use, and a
         // pinned app buried alphabetically is not pinned in any useful sense.
-        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for pin in self.quick_launch_items.iter().filter(|item| item.is_pinned) {
-            let key = pin.path.replace('/', "\\").to_ascii_lowercase();
-            if !known.insert(key) {
-                continue;
-            }
-            let item = crate::model::SearchItem::new(&pin.path, &pin.kind, &pin.title, &pin.path)
-                .with_subtitle(&pin.subtitle);
-            if results.len() < FIRST_PAGE {
-                let index = results.len();
-                rows.push(result_row(&item, index, OverlayRowRole::Item, false));
-                results.push(item);
-            } else {
-                pending.push(item);
+        let pins: Vec<_> = self
+            .quick_launch_items
+            .iter()
+            .filter(|item| item.is_pinned)
+            .cloned()
+            .collect();
+        if !pins.is_empty() {
+            rows.push(crate::runtime_overlay_rows::header_row("Pinned"));
+            for pin in pins {
+                let key = pin.path.replace('/', "\\").to_ascii_lowercase();
+                if !known.insert(key) {
+                    continue;
+                }
+                let item =
+                    crate::model::SearchItem::new(&pin.path, &pin.kind, &pin.title, &pin.path)
+                        .with_subtitle(&pin.subtitle);
+                push_all_apps_entry(&mut results, &mut rows, &mut pending, item);
             }
         }
-        for (id, title, path, subtitle) in all_apps {
-            // A pinned app is already at the top; the index does not repeat it.
+
+        // Recent next, deduplicated against the pins.
+        let mut recent_items = Vec::new();
+        for (id, title, path, subtitle) in recent {
+            if recent_items.len() >= RECENTS {
+                break;
+            }
             let key = path.replace('/', "\\").to_ascii_lowercase();
             if !known.insert(key) {
                 continue;
             }
-            let item =
-                crate::model::SearchItem::new(&id, "app", &title, &path).with_subtitle(&subtitle);
-            if results.len() < FIRST_PAGE {
-                let index = results.len();
-                rows.push(result_row(&item, index, OverlayRowRole::Item, false));
-                results.push(item);
-            } else {
-                pending.push(item);
+            recent_items.push(
+                crate::model::SearchItem::new(&id, "app", &title, &path)
+                    .with_subtitle(&subtitle),
+            );
+        }
+        if !recent_items.is_empty() {
+            rows.push(crate::runtime_overlay_rows::header_row("Recent"));
+            for item in recent_items {
+                push_all_apps_entry(&mut results, &mut rows, &mut pending, item);
             }
         }
+
+        // Then everything, under A-Z headers.
+        let mut letter: Option<char> = None;
+        for (id, title, path, subtitle) in all_apps {
+            // A pinned or recent app is already above; the index does not repeat it.
+            let key = path.replace('/', "\\").to_ascii_lowercase();
+            if !known.insert(key) {
+                continue;
+            }
+            let first = app_letter(&title);
+            if letter != Some(first) {
+                rows.push(crate::runtime_overlay_rows::header_row(&first.to_string()));
+                letter = Some(first);
+            }
+            let item =
+                crate::model::SearchItem::new(&id, "app", &title, &path).with_subtitle(&subtitle);
+            if push_all_apps_entry(&mut results, &mut rows, &mut pending, item) {
+                page_letter = letter;
+            }
+        }
+        self.apps_letter = page_letter;
+
         self.current_results = results;
         self.current_rows = rows;
         self.selected_index = 0;
         self.apps_expanded = Some(String::new());
         self.all_apps_active = true;
         self.overlay.set_all_apps_view(&self.current_rows, 0);
+        if self.current_rows.is_empty() {
+            // The grid has nothing to draw; say why instead of an empty box.
+            self.overlay.set_status_text("No apps found");
+        }
         log_info(&format!(
-            "[nex] all-apps view rows={} first_page={FIRST_PAGE} pending={}",
+            "[nex] all-apps view rows={} pending={}",
             self.current_rows.len(),
             pending.len()
         ));
@@ -3392,6 +3438,7 @@ impl RuntimeWorker {
                     &mut self.last_applied_generation,
                     self.config_generation,
                     self.apps_expanded.as_deref(),
+                    self.all_apps_active,
                 );
                 self.fetch_current_website_favicons();
             }
@@ -3402,6 +3449,33 @@ impl RuntimeWorker {
                     return;
                 };
                 if self.apps_expanded.is_none() {
+                    return;
+                }
+                if self.all_apps_active {
+                    // The A-Z headers continue across the page boundary; the
+                    // last letter sent is remembered so a pending item in the
+                    // same section does not repeat its header.
+                    for item in pending {
+                        let first = app_letter(&item.title);
+                        if Some(first) != self.apps_letter {
+                            self.current_rows.push(
+                                crate::runtime_overlay_rows::header_row(&first.to_string()),
+                            );
+                            self.apps_letter = Some(first);
+                        }
+                        self.current_results.push(item.clone());
+                        let idx = self.current_results.len() - 1;
+                        self.current_rows.push(result_row(
+                            &item,
+                            idx,
+                            OverlayRowRole::Item,
+                            false,
+                        ));
+                    }
+                    // set_results would clear the all-apps flag and drop the
+                    // page back to the launcher mid-fill.
+                    self.overlay
+                        .append_all_apps(&self.current_rows, self.selected_index);
                     return;
                 }
                 // Append-only: existing rows keep their exact positions.
@@ -3415,15 +3489,8 @@ impl RuntimeWorker {
                         false,
                     ));
                 }
-                if self.all_apps_active {
-                    // set_results would clear the all-apps flag and drop the
-                    // page back to the launcher mid-fill.
-                    self.overlay
-                        .append_all_apps(&self.current_rows, self.selected_index);
-                } else {
-                    self.overlay
-                        .set_results(&self.current_rows, self.selected_index);
-                }
+                self.overlay
+                    .set_results(&self.current_rows, self.selected_index);
             }
             OverlayEvent::Submit => {
                 // Check if we're in Quick Launch mode (empty query, Quick Launch visible)
@@ -4088,6 +4155,42 @@ fn apply_query_change(
 const SEARCH_BUSY_STATUS: &str = "Indexing is busy - showing previous results";
 
 #[cfg(target_os = "windows")]
+/// Rows pushed in the first all-apps frame; the rest follow after a paint.
+const ALL_APPS_FIRST_PAGE: usize = 60;
+
+/// Add one all-apps entry to the first page, or queue it for the fill pass.
+/// Returns true when it went into the first page.
+fn push_all_apps_entry(
+    results: &mut Vec<crate::model::SearchItem>,
+    rows: &mut Vec<crate::overlay::OverlayRow>,
+    pending: &mut Vec<crate::model::SearchItem>,
+    item: crate::model::SearchItem,
+) -> bool {
+    if results.len() < ALL_APPS_FIRST_PAGE {
+        let index = results.len();
+        rows.push(result_row(&item, index, OverlayRowRole::Item, false));
+        results.push(item);
+        true
+    } else {
+        pending.push(item);
+        false
+    }
+}
+
+/// The section letter for an app title: its first character, uppercased.
+fn app_letter(title: &str) -> char {
+    title
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('#')
+}
+
+/// Keep only app rows - the all-apps view's filter.
+fn retain_apps(results: &mut Vec<crate::model::SearchItem>) {
+    results.retain(|item| item.kind.eq_ignore_ascii_case("app"));
+}
+
 fn apply_search_results(
     search_worker: &SearchWorker,
     overlay: &NativeOverlayShell,
@@ -4101,6 +4204,7 @@ fn apply_search_results(
     last_applied_generation: &mut u64,
     config_generation: u64,
     apps_expanded_query: Option<&str>,
+    apps_only: bool,
 ) {
     let Some(result) = search_worker.try_recv() else {
         return;
@@ -4149,6 +4253,11 @@ fn apply_search_results(
     if !suppressed_uninstall_titles.is_empty() {
         filter_suppressed_uninstall_results(&mut results, suppressed_uninstall_titles);
     }
+    if apps_only {
+        // The all-apps view is a filter of the app index, not the global
+        // launcher: files, folders and actions have no place in the grid.
+        retain_apps(&mut results);
+    }
 
     // Generation guard against stale empty flashes: an older empty result
     // must never clear a newer non-empty list while keystrokes are in
@@ -4187,6 +4296,10 @@ fn apply_search_results(
             && !command_mode
         {
             set_status_row_overlay_state(overlay, "Indexing, please wait...");
+        } else if apps_only {
+            // The grid's own empty state, not a web-search row: there is
+            // nothing to search the web for inside "all apps".
+            set_status_row_overlay_state(overlay, "No matching apps");
         } else if command_mode {
             set_status_row_overlay_state(overlay, STATUS_ROW_NO_COMMAND_RESULTS);
         } else if apps_expanded_query.is_some() {
@@ -4218,7 +4331,7 @@ fn apply_search_results(
         let rows = overlay_rows_ext(
             current_results,
             command_mode,
-            !command_mode && !explicit_mode && !is_idle && SHOW_ALL_APPS_ENTRY,
+            !command_mode && !explicit_mode && !is_idle && !apps_only && SHOW_ALL_APPS_ENTRY,
         );
         *current_rows = rows;
         // During expansion the intermediate apps-only view is NOT pushed —
@@ -4361,6 +4474,21 @@ fn looks_like_pin_path(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_all_apps_filter_drops_everything_but_apps() {
+        use crate::model::SearchItem;
+
+        let mut rows = vec![
+            SearchItem::new("a", "app", "App", "C:\\app.exe"),
+            SearchItem::new("f", "file", "File", "C:\\file.txt"),
+            SearchItem::new("d", "folder", "Folder", "C:\\dir"),
+            SearchItem::new("x", "action", "Action", "cmd"),
+        ];
+        retain_apps(&mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "app");
+    }
 
     /// Fixed cost belongs on the tick. Putting it back on the per-event path is
     /// what CIQ-257 was about, so the split is asserted rather than described.

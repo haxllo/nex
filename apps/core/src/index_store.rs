@@ -825,6 +825,26 @@ const QUICK_LAUNCH_RECENT_SQL: &str = "SELECT id, kind, title, path, subtitle FR
      ORDER BY last_launched_at DESC
      LIMIT ?1";
 
+/// The most recently launched apps, newest first.
+///
+/// Reuses the Quick Launch recent query: the item table already carries the
+/// launch history, so a second index would only be a second answer.
+pub fn get_recent_apps(
+    db: &Connection,
+    limit: usize,
+) -> Result<Vec<(String, String, String, String)>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare_cached(QUICK_LAUNCH_RECENT_SQL)?;
+    let mut rows = stmt.query(params![limit as i64])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push((row.get(0)?, row.get(2)?, row.get(3)?, row.get(4)?));
+    }
+    Ok(out)
+}
+
 pub fn list_query_selections(
     db: &Connection,
     query_norm: &str,

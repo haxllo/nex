@@ -498,7 +498,24 @@ pub fn spawn(
     let (tx, rx) = channel::<BarConfig>();
     let _ = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx, actions));
+        .spawn(move || {
+            // A panic here used to leave the strip, the dock and the taskbar
+            // gate silently dead with no line anywhere. Catch it, drop the
+            // availability flags so the gate restores Explorer, and say why.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(config, rx, actions)
+            }));
+            if let Err(payload) = result {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|text| text.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                BAR_SHOWN.store(false, Ordering::Relaxed);
+                BAR_AVAILABLE.store(false, Ordering::Relaxed);
+                crate::logging::warn(&format!("[nex][bar] thread PANICKED: {message}"));
+            }
+        });
     tx
 }
 
@@ -1360,8 +1377,56 @@ impl BarWindow {
         }
     }
 
+    /// The work area's top edge, used to notice a stale AppBar reservation.
+    fn work_area_top() -> i32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut rect as *mut _ as *mut core::ffi::c_void,
+                0,
+            );
+        }
+        rect.top
+    }
+
+    /// Drop every AppBar registration this window left behind.
+    ///
+    /// A registration that was not removed shifts the next one down by a strip
+    /// height, so the reserved band grows on every show/hide cycle - it reached
+    /// 480 px (sixteen strips) here. Removing until the shell stops giving space
+    /// back clears a stack left by earlier cycles, not just one registration.
+    fn clear_stale_reservations(&mut self) {
+        let before = Self::work_area_top();
+        for _ in 0..64 {
+            let top = Self::work_area_top();
+            let mut data = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: self.hwnd,
+                ..Default::default()
+            };
+            unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
+            if Self::work_area_top() >= top {
+                break;
+            }
+        }
+        let after = Self::work_area_top();
+        if after != before {
+            crate::logging::info(&format!(
+                "[nex][bar] cleared {}px of stale AppBar reservation",
+                before - after
+            ));
+        }
+        self.registered = false;
+    }
+
     /// Register with the shell so the edge is reserved.
     fn reserve(&mut self) -> Result<(), String> {
+        // Never register over a leftover: that is how the band stacked.
+        self.clear_stale_reservations();
         let mut data = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: self.hwnd,
@@ -1489,16 +1554,9 @@ impl BarWindow {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        if !self.registered {
-            return;
-        }
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            ..Default::default()
-        };
-        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
-        self.registered = false;
+        // `registered` can be false while a stale registration still exists
+        // after a failed cycle, so the cleanup runs regardless of the flag.
+        self.clear_stale_reservations();
     }
 
     /// Re-apply the geometry after a setting change.

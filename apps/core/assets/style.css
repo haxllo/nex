@@ -5012,3 +5012,47 @@ html.glass-native .chat-history {
   outline: none;
   box-shadow: var(--ring);
 }
+
+.dock-entry {
+  color: var(--text-dim);
+}
+
+.dock-entry:hover {
+  color: var(--text);
+}
+
+.dock-separator {
+  flex: none;
+  width: 1px;
+  height: 24px;
+  margin: 0 3px;
+  background: var(--border);
+}
+
+/* All-apps view: the search row stays, the pins make way for the grid, and
+   the result tabs do not apply - the grid is already every app. */
+#panel.apps-view #quick-launch-wrap,
+#panel.apps-view #tabs {
+  display: none;
+}
+
+#panel.apps-view #list {
+  padding-top: 2px;
+}
+
+/* The Pinned header names the section; this marks the tile itself, because
+   the grid's first row is not obvious once it scrolls. */
+#panel.apps-view #list .row[data-pinned="true"] {
+  position: relative;
+}
+
+#panel.apps-view #list .row[data-pinned="true"]::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+}

@@ -70,6 +70,9 @@ fn next_prefetch_step(notify: &Receiver<()>, work: &Mutex<Option<Vec<String>>>) 
 
 struct Inner {
     state: Arc<Mutex<ShimState>>,
+    /// While set, a normal result push keeps the all-apps view. The apps view
+    /// owns the flag; `set_results` otherwise clears it by design.
+    keep_all_apps: AtomicBool,
     icon_cache: Arc<IconCache>,
     is_running: Arc<AtomicBool>,
     /// Filled in by [`crate::overlay::host::run`] once the event loop
@@ -253,6 +256,7 @@ impl NativeOverlayShell {
                     s.accent_color = crate::overlay::platform::detect_accent_color();
                     s
                 })),
+                keep_all_apps: AtomicBool::new(false),
                 icon_cache,
                 is_running: Arc::new(AtomicBool::new(false)),
                 proxy,
@@ -391,6 +395,8 @@ impl NativeOverlayShell {
             s.rows.clear();
             s.selected = 0;
             s.bento_view = false;
+            s.all_apps = false;
+            self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.placeholder_hint = None;
             s.status_text.clear();
             s.completion = None;
@@ -410,6 +416,8 @@ impl NativeOverlayShell {
             s.rows.clear();
             s.selected = 0;
             s.bento_view = false;
+            s.all_apps = false;
+            self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.placeholder_hint = None;
             s.status_text.clear();
             s.completion = None;
@@ -425,6 +433,8 @@ impl NativeOverlayShell {
             s.rows.clear();
             s.selected = 0;
             s.bento_view = false;
+            s.all_apps = false;
+            self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.placeholder_hint = None;
             s.status_text.clear();
             s.completion = None;
@@ -484,6 +494,16 @@ impl NativeOverlayShell {
     /// The dock's running windows, as a `dockState` JSON message.
     pub fn set_dock_groups(&self, json: String) {
         self.post(UiCommand::DockGroups(json));
+    }
+
+    /// Show or hide the armed dock without disarming it (auto-hide).
+    pub fn set_dock_reveal(&self, on: bool) {
+        self.post(UiCommand::DockVisible(on));
+    }
+
+    /// The active app paths for the dock, as a `dockActive` JSON message.
+    pub fn set_dock_active(&self, json: String) {
+        self.post(UiCommand::DockActive(json));
     }
 
     /// Decode these icons in the background. The dock has no search rows to
@@ -559,6 +579,33 @@ impl NativeOverlayShell {
         self.post(UiCommand::Apply);
     }
 
+    /// Show the all-apps view in one push: the flag, an empty query and the
+    /// rows together.
+    ///
+    /// `set_results` deliberately clears `all_apps` (a normal result list is
+    /// not the app grid), so this cannot be assembled from smaller setters -
+    /// the last one would undo the view.
+    pub fn set_all_apps_view(&self, rows: &[OverlayRow], selected_index: usize) {
+        // The apps view owns the flag until it is left.
+        self.inner.keep_all_apps.store(true, Ordering::Relaxed);
+        let icon_paths: Vec<String> = rows
+            .iter()
+            .map(|row| row.icon_path.clone())
+            .filter(|path| !path.is_empty())
+            .collect();
+        self.with_state(|s| {
+            s.all_apps = true;
+            s.query.clear();
+            s.rows = rows.to_vec();
+            s.selected = selected_index.min(s.rows.len().saturating_sub(1));
+            s.placeholder_hint = None;
+            s.bento_view = false;
+            s.quick_launch_visible = false;
+        });
+        self.queue_icon_prefetch(icon_paths);
+        self.post(UiCommand::Apply);
+    }
+
     pub fn set_compact_view(&self, enabled: bool) {
         self.with_state(|s| s.compact_view = enabled);
         self.post(UiCommand::Apply);
@@ -621,6 +668,8 @@ impl NativeOverlayShell {
     pub fn exit_bento_view(&self) {
         self.with_state(|s| {
             s.bento_view = false;
+            s.all_apps = false;
+            self.inner.keep_all_apps.store(false, Ordering::Relaxed);
             s.rows.clear();
         });
         self.post(UiCommand::Apply);
@@ -732,6 +781,11 @@ impl NativeOverlayShell {
             // leaving the flag on would render plain rows inside the grid
             // layout (the "bento stuck" broken-UI bug).
             s.bento_view = false;
+            // The apps view owns the flag while it is active: a typed search
+            // inside it must not eject the user back to the launcher.
+            if !self.inner.keep_all_apps.load(Ordering::Relaxed) {
+                s.all_apps = false;
+            }
             // Update quick_launch_visible based on whether we're showing Quick Launch rows
             s.quick_launch_visible = rows.iter().any(|r| r.role == crate::overlay::model::OverlayRowRole::QuickLaunch);
         });
@@ -743,6 +797,35 @@ impl NativeOverlayShell {
             .filter(|path| !path.is_empty())
             .collect();
         icon_paths.extend(quick_launch_icons);
+        self.queue_icon_prefetch(icon_paths);
+        self.post(UiCommand::Apply);
+    }
+
+    /// Clear the all-apps flag without a push; the next state push carries it.
+    pub fn clear_all_apps(&self) {
+        self.with_state(|s| s.all_apps = false);
+    }
+
+    /// Keep or release the all-apps view across normal result pushes.
+    pub fn set_keep_all_apps(&self, keep: bool) {
+        self.inner.keep_all_apps.store(keep, Ordering::Relaxed);
+    }
+
+    /// Append the rest of the app rows while keeping the all-apps view.
+    ///
+    /// The same reason as [`Self::set_all_apps_view`]: `set_results` clears the
+    /// flag, so the two-phase fill cannot use it.
+    pub fn append_all_apps(&self, rows: &[OverlayRow], selected_index: usize) {
+        let icon_paths: Vec<String> = rows
+            .iter()
+            .map(|row| row.icon_path.clone())
+            .filter(|path| !path.is_empty())
+            .collect();
+        self.with_state(|s| {
+            s.all_apps = true;
+            s.rows = rows.to_vec();
+            s.selected = selected_index.min(s.rows.len().saturating_sub(1));
+        });
         self.queue_icon_prefetch(icon_paths);
         self.post(UiCommand::Apply);
     }

@@ -50,6 +50,9 @@ pub(crate) struct MenuEntry {
 fn ev_show() -> OverlayEvent {
     OverlayEvent::ExternalShow
 }
+fn ev_all_apps() -> OverlayEvent {
+    OverlayEvent::ShowAllApps
+}
 fn ev_settings() -> OverlayEvent {
     OverlayEvent::OpenSettings
 }
@@ -89,6 +92,18 @@ pub(crate) fn menu_entries(game_mode_enabled: bool) -> Vec<MenuEntry> {
             checked: false,
             event: ev_show,
             on_bar: false,
+        },
+        MenuEntry {
+            // The Start button's job with the taskbar gated: every installed app,
+            // browsable without typing. The same event as the dock's apps entry,
+            // so the menu cannot open a different view than the dock does.
+            id: "all-apps",
+            label: "All apps".to_string(),
+            code: 41012,
+            separator_before: false,
+            checked: false,
+            event: ev_all_apps,
+            on_bar: true,
         },
         MenuEntry {
             id: "settings",
@@ -654,6 +669,24 @@ mod tests {
         // a row whose id moved would dispatch to the wrong event.
         let ids: Vec<_> = off.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, on.iter().map(|entry| entry.id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_menu_opens_the_all_apps_view() {
+        // CIQ-340: with the taskbar gated there is no Start button, so the Nex
+        // menu has to reach every installed app on its own.
+        use super::menu_event;
+        use crate::overlay::model::OverlayEvent;
+        let entries = menu_entries(false);
+        let row = entries.iter().find(|entry| entry.id == "all-apps").unwrap();
+        assert!(row.on_bar);
+        assert_eq!(row.label, "All apps");
+        assert_eq!(menu_event("all-apps").map(|event| event()), Some(OverlayEvent::ShowAllApps));
+        // Win32 command ids must stay unique, or a click runs another row.
+        let mut codes: Vec<u32> = entries.iter().map(|entry| entry.code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), entries.len());
     }
 
     #[test]

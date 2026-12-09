@@ -70,6 +70,14 @@ pub enum OverlayEvent {
     ExternalShow,
     ExternalQuit,
     TrayToggleGameMode,
+    /// Open the launcher on the all-apps view (the dock's apps entry).
+    ShowAllApps,
+    /// The dock scanner's ordered app groups, as page JSON.
+    DockGroups(String),
+    /// The dock scanner's active app paths, as page JSON.
+    DockActive(String),
+    /// App paths whose icons should be decoded for the dock.
+    DockPrefetch(Vec<String>),
     /// Turn the dock's pointer auto-hide on or off from the bar.
     SetDockAutoHide(bool),
     TrayCheckForUpdates,
@@ -195,6 +203,9 @@ pub struct ShimState {
     pub hotkey_issue_active: bool,
     pub game_mode_enabled: bool,
     pub grid_view: bool,
+    /// The all-apps view owns the result list: the page forces the grid and
+    /// keeps its search field, and a typed query leaves the view.
+    pub all_apps: bool,
     pub theme: Theme,
     /// System accent color as `#RRGGBB` (from DWM AccentColor), if readable.
     pub accent_color: Option<String>,
@@ -277,6 +288,7 @@ impl Default for ShimState {
             hotkey_issue_active: false,
             game_mode_enabled: false,
             grid_view: false,
+            all_apps: false,
             theme: Theme::Dark,
             accent_color: None,
             rows: Vec::new(),

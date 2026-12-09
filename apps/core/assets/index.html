@@ -423,6 +423,14 @@
          corners, compact height, width from its icons. Shown while the Windows
          taskbar is gated and the launcher is not summoned. -->
     <div id="dock" hidden>
+      <!-- The one fixed entry: everything installed, not just what is running. -->
+      <button id="dock-all-apps" class="dock-item dock-entry" type="button"
+              title="All apps" aria-label="All apps">
+        <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M2 2h5v5H2V2Zm7 0h5v5H9V2ZM2 9h5v5H2V9Zm7 0h5v5H9V9Z"/>
+        </svg>
+      </button>
+      <span class="dock-separator" aria-hidden="true"></span>
       <div id="dock-items" role="group" aria-label="Running applications"></div>
       <div id="dock-windows" role="menu" aria-label="Windows" hidden></div>
     </div>

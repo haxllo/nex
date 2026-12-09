@@ -21,11 +21,13 @@ use super::gpui_widgets::{SearchInput, pill, result_row, tooltip};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::RECT;
 #[cfg(target_os = "windows")]
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWLP_HWNDPARENT, HWND_TOPMOST, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// The GPUI window's HWND, published once the window exists.
@@ -189,6 +191,15 @@ pub(crate) fn set_visible(visible: bool) {
             if interactive_mode() {
                 SetForegroundWindow(spike as _);
             }
+            if only_mode() {
+                // The WebView focus work runs after this hook, and the delayed
+                // FocusReassert at +250 ms after that. Take the foreground back
+                // once both have settled.
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(320));
+                    force_foreground(spike);
+                });
+            }
             crate::logging::info(&format!(
                 "[gpui] panel spike shown over panel rect {},{},{}x{} ok={ok}",
                 rect.left,
@@ -205,9 +216,27 @@ pub(crate) fn set_visible(visible: bool) {
     let _ = visible;
 }
 
+/// Takes the foreground even when Windows' foreground lock says no, by
+/// attaching to the current foreground thread first. Same idea as the app's
+/// `request_foreground`.
 #[cfg(target_os = "windows")]
-fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
-    let interactive = interactive_mode();
+fn force_foreground(hwnd: isize) {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+        let current_thread = GetCurrentThreadId();
+        if foreground_thread != 0 && foreground_thread != current_thread {
+            AttachThreadInput(foreground_thread, current_thread, 1);
+            SetForegroundWindow(hwnd as _);
+            AttachThreadInput(foreground_thread, current_thread, 0);
+        } else {
+            SetForegroundWindow(hwnd as _);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {    let interactive = interactive_mode();
     unsafe {
         // Own it: an owned window always stays above its owner, so the panel
         // can re-assert topmost without burying the GPUI surface.
@@ -234,6 +263,16 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// default because it takes input away from the real panel.
 fn interactive_mode() -> bool {
     std::env::var("NEX_GPUI_SPIKE_INTERACTIVE")
+        .map(|value| value != "0")
+        .unwrap_or(false)
+        || only_mode()
+}
+
+/// `NEX_GPUI_SPIKE_ONLY=1`: hide the WebView child so GPUI is what you see,
+/// for comparing and testing against the real panel. The tao window, glass,
+/// hotkey and tray keep running underneath.
+pub(crate) fn only_mode() -> bool {
+    std::env::var("NEX_GPUI_SPIKE_ONLY")
         .map(|value| value != "0")
         .unwrap_or(false)
 }

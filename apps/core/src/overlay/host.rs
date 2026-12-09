@@ -559,6 +559,16 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // was cached, so settle the capture flag now that both are known.
     sync_capture_exclusion(&state);
 
+    // GPUI migration spike (#528): a second, GPUI-owned panel window beside
+    // the WebView2 one. Opt-in only, so the normal overlay path is untouched.
+    #[cfg(feature = "gpui-panel")]
+    if std::env::var("NEX_GPUI_SPIKE")
+        .map(|value| value != "0")
+        .unwrap_or(false)
+    {
+        crate::overlay::gpui_host::spawn(hwnd as isize);
+    }
+
     // Start suppression comes from the injected menu-mask key (see
     // overlay::hotkey); raw input is registered with RIDEV_INPUTSINK
     // only so registered system hotkeys keep working while nex is
@@ -1568,6 +1578,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     register_raw_input_sink(hwnd);
                     reset_raw_win_state();
                     hide_overlay_window(hwnd, &window, &glass_layer, &state);
+                    #[cfg(feature = "gpui-panel")]
+                    crate::overlay::gpui_host::set_visible(false);
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
                     restore_fg_stack(&mut fg_stack, hwnd);
@@ -1665,6 +1677,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     register_raw_input_sink(hwnd);
                     reset_raw_win_state();
                     hide_overlay_window(hwnd, &window, &glass_layer, &state);
+                    #[cfg(feature = "gpui-panel")]
+                    crate::overlay::gpui_host::set_visible(false);
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
                     restore_fg_stack(&mut fg_stack, hwnd);
@@ -2073,6 +2087,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // composition.
                         set_overlay_cloaked(hwnd, false);
                         sync_window_frame(&window, &state, false);
+                        // GPUI migration spike (#528): mirror the panel's final
+                        // geometry, not its first-visible one.
+                        #[cfg(feature = "gpui-panel")]
+                        crate::overlay::gpui_host::set_visible(true);
                         OVERLAY_VISIBLE.store(true, Ordering::SeqCst);
                         // The window is really on screen now; further hotkey
                         // presses toggle/refocus through the normal paths.

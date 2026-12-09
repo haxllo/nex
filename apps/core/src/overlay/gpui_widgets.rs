@@ -260,6 +260,15 @@ impl SearchInput {
         }
     }
 
+    /// Clears the field (Escape / a host-side reset).
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.content = SharedString::default();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
     /// Current query text.
     pub(crate) fn content(&self) -> &SharedString {
         &self.content

@@ -22,7 +22,7 @@ use raw_window_handle::HasWindowHandle;
 use super::gpui_theme::{Theme, ThemeMode};
 use super::gpui_widgets::{SearchInput, pill, result_row_with_icon, tooltip};
 use super::icons::IconCache;
-use super::model::{OverlayEvent, ShimState};
+use super::model::{OverlayEvent, OverlayRowRole, ShimState};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::RECT;
@@ -47,6 +47,7 @@ struct RowView {
     subtitle: String,
     selected: bool,
     icon_path: String,
+    role: OverlayRowRole,
 }
 
 struct PanelSpike {
@@ -92,6 +93,7 @@ impl PanelSpike {
                                     subtitle: item.subtitle.clone(),
                                     selected: index == state.selected,
                                     icon_path: item.icon_path.clone(),
+                                    role: OverlayRowRole::QuickLaunch,
                                 })
                                 .collect::<Vec<_>>()
                         } else {
@@ -104,6 +106,7 @@ impl PanelSpike {
                                     subtitle: row.path.clone(),
                                     selected: index == state.selected,
                                     icon_path: row.icon_path.clone(),
+                                    role: row.role,
                                 })
                                 .collect::<Vec<_>>()
                         };
@@ -192,21 +195,42 @@ impl PanelSpike {
         }
     }
 
-    fn render_result(&self, index: usize) -> AnyElement {        let row = &self.rows[index];
-        let icon = self.icons.get(&row.icon_path).map(|image| {
-            img(ImageSource::Image(image.clone()))
-                .size(px(16.0))
+    fn render_result(&self, index: usize) -> AnyElement {
+        let row = &self.rows[index];
+        match row.role {
+            // Section headers and status lines are chrome, not rows.
+            OverlayRowRole::Header => div()
+                .pt_2()
+                .pb_1()
+                .px(px(10.0))
+                .text_xs()
+                .text_color(self.theme.text_faint)
+                .child(row.title.clone())
+                .into_any_element(),
+            OverlayRowRole::Status => div()
+                .px(px(10.0))
+                .py(px(4.0))
+                .text_sm()
+                .text_color(self.theme.text_faint)
+                .child(row.title.clone())
+                .into_any_element(),
+            _ => {
+                let icon = self.icons.get(&row.icon_path).map(|image| {
+                    img(ImageSource::Image(image.clone()))
+                        .size(px(16.0))
+                        .into_any_element()
+                });
+                result_row_with_icon(
+                    self.theme,
+                    row.selected,
+                    row.title.clone(),
+                    (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
+                    None,
+                    icon,
+                )
                 .into_any_element()
-        });
-        result_row_with_icon(
-            self.theme,
-            row.selected,
-            row.title.clone(),
-            (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
-            None,
-            icon,
-        )
-        .into_any_element()
+            }
+        }
     }
 }
 
@@ -233,6 +257,7 @@ impl Render for PanelSpike {
                             let _ = this.events.send(OverlayEvent::Submit);
                         }
                         "escape" => {
+                            this.search.update(cx, |input, cx| input.clear(cx));
                             let _ = this.events.send(OverlayEvent::Escape);
                         }
                         _ => {}
@@ -254,7 +279,17 @@ impl Render for PanelSpike {
                     .child(pill(&self.theme, format!("{row_count} rows")))
                     .child(pill(&self.theme, self.query.clone())),
             )
-            .child(
+            .child(if row_count == 0 {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(self.theme.text_faint)
+                    .child("No results")
+                    .into_any_element()
+            } else {
                 uniform_list("results", row_count, cx.processor(
                     |this: &mut PanelSpike,
                      range: std::ops::Range<usize>,
@@ -266,8 +301,9 @@ impl Render for PanelSpike {
                             .collect::<Vec<_>>()
                     },
                 ))
-                .flex_1(),
-            )
+                .flex_1()
+                .into_any_element()
+            })
     }
 }
 

@@ -5040,19 +5040,3 @@ html.glass-native .chat-history {
   padding-top: 2px;
 }
 
-/* The Pinned header names the section; this marks the tile itself, because
-   the grid's first row is not obvious once it scrolls. */
-#panel.apps-view #list .row[data-pinned="true"] {
-  position: relative;
-}
-
-#panel.apps-view #list .row[data-pinned="true"]::after {
-  content: "";
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--accent);
-}

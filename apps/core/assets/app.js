@@ -218,7 +218,6 @@
   let lastRowSig = ""; // content signature — gates entrance stagger re-animation
   let hasAnimatedFirstShow = false; // stagger only fires for the first rows ever shown
   let quickLaunchItems = []; // Quick Launch items for idle state
-  let pinnedIconPaths = new Set(); // icon path of each pinned item, for the apps grid marker
   let compactView = false;
   let quickLaunchPinsKey = null;
   // Active category tab. Filtering is client-side: hidden rows keep their
@@ -354,6 +353,7 @@
       e.stopPropagation();
       e.preventDefault();
       const target = item.url || item.path || item.title;
+      pinIcon.dataset.pinTarget = target;
       if (item.pinned) {
         post('unpin', target);
       } else {
@@ -362,6 +362,24 @@
       input.focus();
     });
     return pinIcon;
+  }
+
+  /// Repaint every trailing pin/add icon after Quick Launch changes.
+  ///
+  /// Rows are reused across state pushes, so an icon created before a pin
+  /// toggle keeps its old glyph unless something redraws it. The pin set is
+  /// the source of truth; this is the redraw.
+  function refreshPinIcons() {
+    if (!list) return;
+    for (const icon of list.querySelectorAll("[data-pin-target]")) {
+      const pinned = isItemPinned(icon.dataset.pinTarget);
+      icon.classList.toggle("pinned", pinned);
+      if (icon.classList.contains("add-icon")) {
+        icon.innerHTML = pinned ? pinIconPinnedSvg : addIconSvg;
+      } else {
+        icon.innerHTML = pinned ? pinIconPinnedSvg : pinIconSvg;
+      }
+    }
   }
 
   function isItemPinned(filePath) {
@@ -387,6 +405,7 @@
     // `filePath` is a real path for apps, which no index row is pinned under,
     // so pin state never matched and the click stored an unusable path.
     const target = item.pinPath || item.url || item.filePath || item.icon;
+    addIcon.dataset.pinTarget = target || "";
     const pinned = isItemPinned(target);
     addIcon.className = 'add-icon' + (pinned ? ' pinned' : '');
     addIcon.innerHTML = pinned ? pinIconPinnedSvg : addIconSvg;
@@ -485,10 +504,6 @@
     li.id = `row-${i}`;
     li.dataset.key = key;
     li.dataset.index = String(i);
-    // In the all-apps grid the pins lead the list; mark them so "first" is not
-    // the only sign that an app is pinned.
-    li.dataset.pinned =
-      allAppsView && r.icon && pinnedIconPaths.has(r.icon) ? "true" : "false";
     if (i === selected) {
       li.classList.add("selected");
       li.setAttribute("aria-selected", "true");
@@ -664,8 +679,6 @@
           // icon are identical by key — leave them untouched.
           li.className = rowClassName(r, isGridView);
           li.dataset.index = String(i);
-          li.dataset.pinned =
-            allAppsView && r.icon && pinnedIconPaths.has(r.icon) ? "true" : "false";
            li.classList.toggle("selected", i === selected);
            li.setAttribute("aria-selected", i === selected ? "true" : "false");
           const trailing = li.querySelector(".pin-icon, .add-icon, .kind");
@@ -5348,10 +5361,10 @@
       // Store Quick Launch items if provided
       if (Array.isArray(state.quickLaunch)) {
         quickLaunchItems = state.quickLaunch;
-        pinnedIconPaths = new Set(
-          quickLaunchItems.filter((item) => item.pinned).map((item) => item.icon),
-        );
         renderQuickLaunchPins();
+        // Rows are not rebuilt when only the pin set changes, so their
+        // trailing pin icons are refreshed from the same state here.
+        refreshPinIcons();
       }
 
       // Placeholder is applied by renderCompletion() (single source of

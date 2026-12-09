@@ -1338,6 +1338,21 @@ impl RuntimeWorker {
         }
     }
 
+    /// Repaint the launcher after a Quick Launch change.
+    ///
+    /// The all-apps grid is a snapshot: a pin moves an item between sections,
+    /// so it is rebuilt rather than waiting for the view to be reopened. Other
+    /// views keep their old behaviour.
+    fn refresh_after_quick_launch_change(&mut self, message: &str) {
+        if self.all_apps_active {
+            self.show_all_apps_view();
+        } else if self.overlay.query_text().trim().is_empty() {
+            self.show_idle_or_quick_launch();
+        } else {
+            self.overlay.set_status_text_and_refresh(message);
+        }
+    }
+
     /// Load Quick Launch items from the database and config.
     /// Called every time the overlay shows idle state to ensure fresh data.
     /// Apply a hotkey change that the live path cannot serve.
@@ -1764,13 +1779,10 @@ impl RuntimeWorker {
                 log_info(&format!("[nex] quick_launch pinned_list={:?}", self.runtime_config.quick_launch.pinned));
                 // Reload Quick Launch items from in-memory config FIRST
                 self.load_quick_launch_items_from_config();
-                // If in Quick Launch mode (empty query), rebuild the rows
-                if self.overlay.query_text().trim().is_empty() {
-                    self.show_idle_or_quick_launch();
-                } else {
-                    // In search mode — just push state (includes updated quickLaunch array for pin icons)
-                    self.overlay.set_status_text_and_refresh(&format!("Pinned '{}' to Quick Launch", title));
-                }
+                self.refresh_after_quick_launch_change(&format!(
+                    "Pinned '{}' to Quick Launch",
+                    title
+                ));
             }
         }
     }
@@ -1795,11 +1807,10 @@ impl RuntimeWorker {
             });
             let _ = self.save_config_and_prevent_reload();
             self.load_quick_launch_items_from_config();
-            if self.overlay.query_text().trim().is_empty() {
-                self.show_idle_or_quick_launch();
-            } else {
-                self.overlay.set_status_text_and_refresh(&format!("Unpinned '{}' from Quick Launch", title));
-            }
+            self.refresh_after_quick_launch_change(&format!(
+                "Unpinned '{}' from Quick Launch",
+                title
+            ));
             log_info(&format!("[nex] quick_launch unpinned '{title}'"));
             return;
         }
@@ -1815,7 +1826,10 @@ impl RuntimeWorker {
             if self.runtime_config.quick_launch.pinned.len() != before {
                 let _ = self.save_config_and_prevent_reload();
                 self.load_quick_launch_items_from_config();
-                self.show_idle_or_quick_launch();
+                self.refresh_after_quick_launch_change(&format!(
+                    "Unpinned '{}' from Quick Launch",
+                    title
+                ));
             }
             return;
         }
@@ -1875,13 +1889,10 @@ impl RuntimeWorker {
             log_info(&format!("[nex] quick_launch pinned_list={:?}", self.runtime_config.quick_launch.pinned));
             // Reload Quick Launch items from in-memory config FIRST
             self.load_quick_launch_items_from_config();
-            // If in Quick Launch mode (empty query), rebuild the rows
-            if self.overlay.query_text().trim().is_empty() {
-                self.show_idle_or_quick_launch();
-            } else {
-                // In search mode — just push state (includes updated quickLaunch array for pin icons)
-                self.overlay.set_status_text_and_refresh(&format!("Unpinned '{}' from Quick Launch", title));
-            }
+            self.refresh_after_quick_launch_change(&format!(
+                "Unpinned '{}' from Quick Launch",
+                title
+            ));
         }
     }
 
@@ -2004,13 +2015,7 @@ impl RuntimeWorker {
                 log_info(&format!("[nex] quick_launch pinned_list={:?}", self.runtime_config.quick_launch.pinned));
                 // Reload Quick Launch items from in-memory config FIRST
                 self.load_quick_launch_items_from_config();
-                // If in Quick Launch mode (empty query), rebuild the rows
-                if self.overlay.query_text().trim().is_empty() {
-                    self.show_idle_or_quick_launch();
-                } else {
-                    // In search mode — just push state (includes updated quickLaunch array for pin icons)
-                    self.overlay.set_status_text_and_refresh(&format!("Added to Quick Launch"));
-                }
+                self.refresh_after_quick_launch_change("Added to Quick Launch");
             }
         } else {
             log_info(&format!("[nex] quick_launch already pinned '{}'", trimmed));

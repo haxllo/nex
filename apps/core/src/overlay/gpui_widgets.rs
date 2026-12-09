@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 
+use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
@@ -19,6 +20,7 @@ use gpui::{
 };
 
 use super::gpui_theme::Theme;
+use super::model::OverlayEvent;
 
 /// Fixed square slot for an app or file icon. The child is the icon itself;
 /// until the icon pipeline lands (#531) callers pass a placeholder element.
@@ -214,10 +216,17 @@ pub(crate) struct SearchInput {
     theme: Theme,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Sends the query to the host, exactly like the WebView's IPC does.
+    events: Option<Sender<OverlayEvent>>,
 }
 
 impl SearchInput {
-    pub(crate) fn new(theme: Theme, placeholder: &str, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        theme: Theme,
+        placeholder: &str,
+        events: Option<Sender<OverlayEvent>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
@@ -228,6 +237,26 @@ impl SearchInput {
             theme,
             last_layout: None,
             last_bounds: None,
+            events,
+        }
+    }
+
+    fn emit_query(&self) {
+        if let Some(events) = &self.events {
+            crate::logging::info(&format!("[gpui] query sent: {:?}", self.content));
+            let _ = events.send(OverlayEvent::QueryChanged(self.content.to_string()));
+        }
+    }
+
+    fn emit_submit(&self) {
+        if let Some(events) = &self.events {
+            let _ = events.send(OverlayEvent::Submit);
+        }
+    }
+
+    fn emit_escape(&self) {
+        if let Some(events) = &self.events {
+            let _ = events.send(OverlayEvent::Escape);
         }
     }
 
@@ -412,6 +441,8 @@ impl SearchInput {
             "right" => self.right(modifiers.shift, cx),
             "home" => self.move_to(0, cx),
             "end" => self.move_to(self.content.len(), cx),
+            "enter" => self.emit_submit(),
+            "escape" => self.emit_escape(),
             "a" if command => self.select_all(cx),
             "v" if command => self.paste(window, cx),
             "c" if command => self.copy(cx),
@@ -669,6 +700,8 @@ impl EntityInputHandler for SearchInput {
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         self.marked_range = None;
+        // Composition finished: now the text is worth searching for.
+        self.emit_query();
     }
 
     fn replace_text_in_range(
@@ -689,6 +722,7 @@ impl EntityInputHandler for SearchInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        self.emit_query();
         cx.notify();
     }
 

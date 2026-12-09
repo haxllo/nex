@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
     IntoElement, Render, SharedString, StatefulInteractiveElement, TitlebarOptions, Window,
@@ -21,7 +22,7 @@ use raw_window_handle::HasWindowHandle;
 use super::gpui_theme::{Theme, ThemeMode};
 use super::gpui_widgets::{SearchInput, pill, result_row_with_icon, tooltip};
 use super::icons::IconCache;
-use super::model::ShimState;
+use super::model::{OverlayEvent, ShimState};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::RECT;
@@ -74,6 +75,8 @@ impl PanelSpike {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
+                #[cfg(target_os = "windows")]
+                mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
                     let (rows, query) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -127,12 +130,19 @@ impl PanelSpike {
                     }
                     if rows != this.rows || query != this.query {
                         let count_changed = rows.len() != this.rows.len();
+                        let query_changed = query != this.query;
                         this.rows = rows;
                         this.query = query;
                         if count_changed {
                             crate::logging::info(&format!(
                                 "[gpui] rows synced from host: {}",
                                 this.rows.len()
+                            ));
+                        }
+                        if query_changed {
+                            crate::logging::info(&format!(
+                                "[gpui] query mirrored: {:?}",
+                                this.query
                             ));
                         }
                         cx.notify();
@@ -204,18 +214,20 @@ impl Render for PanelSpike {
                     .child(pill(&self.theme, format!("{row_count} rows")))
                     .child(pill(&self.theme, self.query.clone())),
             )
-            .child(uniform_list("results", row_count, cx.processor(
-                |this: &mut PanelSpike,
-                 range: std::ops::Range<usize>,
-                 _window,
-                 _cx| {
-                    range
-                        .filter(|ix| *ix < this.rows.len())
-                        .map(|ix| this.render_result(ix))
-                        .collect::<Vec<_>>()
-                },
-            )))
-            .flex_1()
+            .child(
+                uniform_list("results", row_count, cx.processor(
+                    |this: &mut PanelSpike,
+                     range: std::ops::Range<usize>,
+                     _window,
+                     _cx| {
+                        range
+                            .filter(|ix| *ix < this.rows.len())
+                            .map(|ix| this.render_result(ix))
+                            .collect::<Vec<_>>()
+                    },
+                ))
+                .flex_1(),
+            )
     }
 }
 
@@ -225,6 +237,7 @@ pub(crate) fn spawn(
     panel_hwnd: isize,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
+    event_tx: Sender<OverlayEvent>,
 ) {
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
     std::thread::spawn(move || {
@@ -257,8 +270,14 @@ pub(crate) fn spawn(
                     ..Default::default()
                 },
                 |window, cx| {
-                    let search =
-                        cx.new(|cx| SearchInput::new(theme, "Search files, apps, actions...", cx));
+                    let search = cx.new(|cx| {
+                        SearchInput::new(
+                            theme,
+                            "Search files, apps, actions...",
+                            Some(event_tx),
+                            cx,
+                        )
+                    });
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
                     cx.new(move |cx| PanelSpike::new(theme, search, state, icon_cache, cx))
@@ -293,6 +312,53 @@ pub(crate) fn spawn(
             ));
         });
     });
+}
+
+/// Mirrors the panel's rect on every poll tick: the panel grows and shrinks
+/// as the query changes, and a GPUI window stuck at the show-time height has
+/// no room to render the result list.
+#[cfg(target_os = "windows")]
+fn mirror_panel_rect() {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+    let spike = SPIKE_HWND.load(Ordering::SeqCst);
+    let panel = PANEL_HWND.load(Ordering::SeqCst);
+    if spike == 0 || panel == 0 {
+        return;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(panel as _, &mut rect) } == 0 {
+        return;
+    }
+    let current = (
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        // Compare mode inspects the GPUI UI, so keep the full panel height
+        // even while the real overlay is compact or hidden.
+        if only_mode() {
+            (rect.bottom - rect.top).max(426)
+        } else {
+            rect.bottom - rect.top
+        },
+    );
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    if *last == Some(current) {
+        return;
+    }
+    *last = Some(current);
+    unsafe {
+        SetWindowPos(
+            spike as _,
+            HWND_TOPMOST,
+            current.0,
+            current.1,
+            current.2,
+            current.3,
+            SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Mirrors the panel's visibility: hides with it, and on show moves over the
@@ -390,7 +456,14 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {    let inter
         }
         let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
         let topmost = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        let capture = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // Capture exclusion is the shipping behaviour; the spike opt-out is
+        // what lets a screenshot of the GPUI window be taken for UI debugging.
+        let capture = if std::env::var("NEX_GPUI_SPIKE_CAPTURE").is_ok() {
+            crate::logging::info("[gpui] capture exclusion disabled for this run");
+            -1
+        } else {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        };
         crate::logging::info(&format!(
             "[gpui] styles previous_ex=0x{previous:x} interactive={interactive} topmost={topmost} capture_exclusion={capture}"
         ));

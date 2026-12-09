@@ -102,8 +102,11 @@ pub(crate) fn set_capture_exclusion(hwnd: isize, exclude: bool) -> bool {
     let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
     match unsafe { SetWindowDisplayAffinity(HWND(hwnd as *mut _), affinity) } {
         Ok(()) => {
+            // The bar's page goes through here too, so the line names the
+            // window: "main window" for both made a strip that never got
+            // excluded indistinguishable from the panel's (f317bcee).
             crate::logging::info(&format!(
-                "[nex][refract] main window {} capture",
+                "[nex][refract] window {hwnd:x} {} capture",
                 if exclude { "excluded from" } else { "visible to" }
             ));
             true
@@ -1421,6 +1424,97 @@ pub(crate) fn bar_glass_live() -> bool {
 fn set_bar_glass_live(live: bool) {
     if BAR_GLASS_LIVE.swap(live, Ordering::SeqCst) != live {
         crate::logging::info(&format!("[nex][bar] strip glass live={live}"));
+    }
+}
+
+/// Whether the bar's page window is out of the capture right now (CIQ-351).
+///
+/// The bar thread owns the page's affinity and publishes what it applied; the
+/// worker reads it to know which frames were taken without the page, which is
+/// all the blackout guard below needs.
+static BAR_PAGE_EXCLUDED: AtomicBool = AtomicBool::new(false);
+
+/// The guard tripped: excluding the page blacked the strip in the capture, so
+/// the page goes back in for the rest of the session. Sticky on purpose - a
+/// strip that flips between black and glass is worse than the old copy.
+static BAR_EXCLUSION_BLACKOUT: AtomicBool = AtomicBool::new(false);
+
+/// Record the page's applied capture affinity (bar thread).
+pub(crate) fn note_bar_page_excluded(excluded: bool) {
+    BAR_PAGE_EXCLUDED.store(excluded, Ordering::SeqCst);
+}
+
+/// Whether excluding the page was seen to black out the strip (bar thread reads).
+pub(crate) fn bar_exclusion_blacked_out() -> bool {
+    BAR_EXCLUSION_BLACKOUT.load(Ordering::SeqCst)
+}
+
+/// Every pixel of a backdrop sample is black: what the capture holds where a
+/// window it cannot see through used to be. BGRA, alpha ignored; a channel of
+/// 1-2 is still black (the downsample's rounding), 3 and up is a picture.
+fn sample_is_black(pixels: &[u8]) -> bool {
+    !pixels.is_empty()
+        && pixels
+            .chunks_exact(4)
+            .all(|px| px[0] <= 2 && px[1] <= 2 && px[2] <= 2)
+}
+
+/// How long after an exclusion lands before its frames count: DWM applies the
+/// affinity on its next composition, and the frames in between still hold the
+/// page.
+const BLACKOUT_SETTLE_MS: u64 = 250;
+
+/// Consecutive all-black strip frames, after the settle, that prove the blackout.
+/// Few, because the duplicator only delivers a frame when the screen changes and
+/// the strip shows black for as long as the guard waits.
+const BLACKOUT_FRAMES: u32 = 3;
+
+/// Safety net for the page's capture exclusion (CIQ-351).
+///
+/// f317bcee excluded the page and the strip went black; c42519cc put it back.
+/// That page was a redirected window, and the page is a composition window now -
+/// the same kind as the launcher's, whose exclusion has never blacked anything -
+/// but nobody can prove on this side of the hardware that the redirection
+/// surface was the whole story. So the worker watches: if every frame after the
+/// exclusion settles reads pure black over the strip, and the strip was not pure
+/// black before it, the exclusion is what did it, and the page goes back in.
+/// A truly black wallpaper reads black both before and after, so it never trips.
+#[derive(Debug, Default)]
+struct BlackoutGuard {
+    /// When the first frame taken with the page excluded arrived.
+    excluded_since: Option<u64>,
+    black_frames: u32,
+    /// The strip read pure black on the last frame that still held the page.
+    before_black: bool,
+    tripped: bool,
+}
+
+impl BlackoutGuard {
+    /// Feed one presented strip frame. Returns true on the frame that trips.
+    fn observe(&mut self, excluded: bool, black: bool, now_ms: u64) -> bool {
+        if self.tripped {
+            return false;
+        }
+        if !excluded {
+            self.excluded_since = None;
+            self.black_frames = 0;
+            self.before_black = black;
+            return false;
+        }
+        let since = *self.excluded_since.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < BLACKOUT_SETTLE_MS {
+            return false;
+        }
+        if !black || self.before_black {
+            self.black_frames = 0;
+            return false;
+        }
+        self.black_frames += 1;
+        if self.black_frames >= BLACKOUT_FRAMES {
+            self.tripped = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -3847,6 +3941,10 @@ fn worker_main(
     // shared device. Both exist only while the bar does.
     let mut bar_window: Option<GlassWindow> = None;
     let mut bar_engine: Option<Engine> = None;
+    // Watches the strip's frames once the page is out of the capture, and puts
+    // it back if that blacked the strip (see `BlackoutGuard`).
+    let mut bar_blackout = BlackoutGuard::default();
+    let worker_started = Instant::now();
     // Whether the bar's glass has been un-cloaked. `GlassWindow::create` starts
     // cloaked so a hidden window never composes an empty surface; the panel is
     // un-cloaked by the host's reveal handshake, but the bar has no host window
@@ -4769,6 +4867,14 @@ fn worker_main(
                             bar_eng.update_local_tint(
                                 pixels, SAMPLE_W, SAMPLE_H, &bar_material,
                             )?;
+                            let excluded = BAR_PAGE_EXCLUDED.load(Ordering::SeqCst);
+                            let now_ms = worker_started.elapsed().as_millis() as u64;
+                            if bar_blackout.observe(excluded, sample_is_black(pixels), now_ms) {
+                                BAR_EXCLUSION_BLACKOUT.store(true, Ordering::SeqCst);
+                                crate::logging::warn(
+                                    "[nex][bar] strip reads pure black since the page left the capture - putting the page back (CIQ-351 fallback)",
+                                );
+                            }
                         }
                         bar_eng.present(&bar_material, bend)?;
                         // First presented frame: lift the cloak, so the strip shows
@@ -5507,6 +5613,7 @@ mod tests {
         HIDDEN_FAST_RETRY_MS, HIDDEN_FAST_RETRY_WINDOW_MS, capture_retry_delay_ms,
         device_is_wrong, rebuild_allowed, ENGINE_REBUILD_COOLDOWN_MS,
         GEOMETRY_CACHE_DEPTH, RECOVERY_FRAMES, RECOVERY_STABLE_MS,
+        sample_is_black, BlackoutGuard, BLACKOUT_FRAMES, BLACKOUT_SETTLE_MS,
         HIDDEN_POLL_MS, INK_SPAN, MATERIAL_HYSTERESIS, MATERIAL_SWITCH, MIN_FRAME_MS,
         PALETTE_BALANCE, PALETTE_COOLDOWN, PALETTE_DWELL, PALETTE_MARGIN,
         SHOW_REFRESH_WAIT_MS, SWELL_MS, SWELL_START, TINT_MAX_ALPHA, TINT_MIN_ALPHA,
@@ -7839,4 +7946,78 @@ mod tests {
         }
     }
 
+    /// A capture's blacked-out rectangle is exact zeros; the downsample can
+    /// round a channel to 1-2, which is still black. Anything brighter, or any
+    /// coloured pixel, is a picture.
+    #[test]
+    fn black_sample_is_only_black() {
+        assert!(sample_is_black(&bgra(0, 0, 0, 256)));
+        assert!(sample_is_black(&bgra(2, 1, 2, 256)));
+        assert!(!sample_is_black(&bgra(3, 3, 3, 256)));
+        let mut one_lit = bgra(0, 0, 0, 256);
+        one_lit[4 * 100 + 2] = 40;
+        assert!(!sample_is_black(&one_lit), "one red pixel is a picture");
+        assert!(!sample_is_black(&[]), "no sample proves nothing");
+    }
+
+    /// Excluding the page and then seeing nothing but black over the strip is the
+    /// f317bcee failure: the guard trips once the settle has passed and enough
+    /// frames agree, and stays tripped.
+    #[test]
+    fn blackout_guard_trips_on_black_after_exclusion() {
+        let mut guard = BlackoutGuard::default();
+        // The page is in the capture and the strip holds a picture.
+        assert!(!guard.observe(false, false, 0));
+        // Excluded: frames inside the settle do not count, black or not.
+        assert!(!guard.observe(true, true, 1_000));
+        assert!(!guard.observe(true, true, 1_000 + BLACKOUT_SETTLE_MS - 1));
+        let mut tripped_at = None;
+        for i in 0..BLACKOUT_FRAMES {
+            if guard.observe(true, true, 1_000 + BLACKOUT_SETTLE_MS + u64::from(i) * 16) {
+                tripped_at = Some(i);
+            }
+        }
+        assert_eq!(tripped_at, Some(BLACKOUT_FRAMES - 1));
+        // Sticky: it reports once and never again.
+        assert!(!guard.observe(true, true, 5_000));
+        assert!(!guard.observe(false, false, 6_000));
+        assert!(!guard.observe(true, true, 7_000));
+    }
+
+    /// A black wallpaper reads black with the page in the capture too, so the
+    /// exclusion cannot be blamed, and a single picture frame resets the count.
+    #[test]
+    fn blackout_guard_ignores_black_desktops_and_pictures() {
+        let mut wallpaper = BlackoutGuard::default();
+        assert!(!wallpaper.observe(false, true, 0));
+        for i in 0..20 {
+            assert!(!wallpaper.observe(true, true, 1_000 + i * 16));
+        }
+
+        let mut flicker = BlackoutGuard::default();
+        assert!(!flicker.observe(false, false, 0));
+        let t = 1_000 + BLACKOUT_SETTLE_MS;
+        assert!(!flicker.observe(true, true, 1_000));
+        for i in 0..u64::from(BLACKOUT_FRAMES - 1) {
+            assert!(!flicker.observe(true, true, t + i));
+        }
+        assert!(!flicker.observe(true, false, t + 100), "a picture resets the run");
+        for i in 0..u64::from(BLACKOUT_FRAMES - 1) {
+            assert!(!flicker.observe(true, true, t + 200 + i));
+        }
+        assert!(flicker.observe(true, true, t + 300));
+    }
+
+    /// Re-including the page and excluding it again restarts the settle.
+    #[test]
+    fn blackout_guard_restarts_the_settle_per_exclusion() {
+        let mut guard = BlackoutGuard::default();
+        assert!(!guard.observe(false, false, 0));
+        assert!(!guard.observe(true, true, 100));
+        assert!(!guard.observe(false, false, 200));
+        // A new exclusion at 10_000: the old start must not count.
+        for i in 0..u64::from(BLACKOUT_FRAMES) {
+            assert!(!guard.observe(true, true, 10_000 + i));
+        }
+    }
 }

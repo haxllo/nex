@@ -1626,6 +1626,13 @@ fn dispatch_bar_action(
             crate::logging::info("[nex][bar] action search");
             let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
         }
+        BarAction::Power => {
+            // A surface over the launcher's own power panel, so the bar sends the
+            // same lock/sleep/shut down/restart/sign out the panel does - and
+            // the panel's confirmations still guard the destructive ones.
+            crate::logging::info("[nex][bar] action power");
+            let _ = actions.send(crate::overlay::model::OverlayEvent::ShowPowerView);
+        }
         BarAction::DockAutoHide(on) => {
             crate::logging::info(&format!("[nex][bar] dock auto-hide -> {on}"));
             let _ = actions.send(crate::overlay::model::OverlayEvent::SetDockAutoHide(on));

@@ -283,6 +283,17 @@
             </button>
           </section>
         </div>
+        <!-- Power, at the far right where the eye ends the strip: it opens the
+             launcher's own power view (Lock, Sleep, Shut down, Restart, Sign out,
+             with its confirmations), so every power action is two clicks from the
+             bar. The Nex menu's power rows stay as the second path. -->
+        <button id="bar-power" class="bar-icon bar-power" type="button" data-bar-action="power"
+                title="Power" aria-label="Power options">
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
+            <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                  d="M8 1.8v5.6M11.9 4.1a5.6 5.6 0 1 1-7.8 0"/>
+          </svg>
+        </button>
       </div>
     </div>
     <script src="bar.js"></script>

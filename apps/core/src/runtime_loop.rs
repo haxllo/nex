@@ -2800,6 +2800,20 @@ impl RuntimeWorker {
                 self.show_all_apps_view();
                 self.overlay.show_and_focus();
             }
+            OverlayEvent::ShowPowerView => {
+                // The power view replaces whatever the launcher held: the
+                // all-apps grid must not come back under it on the next push.
+                if self.all_apps_active {
+                    self.all_apps_active = false;
+                    self.overlay.set_keep_all_apps(false);
+                }
+                // Same reason as ShowAllApps: Escape and the click-away poll
+                // read this, and this path skips the hotkey branch.
+                self.overlay_state.set_visible(true);
+                // State first, then show: the first frame is already the panel.
+                self.overlay.show_power_view();
+                self.overlay.show_and_focus();
+            }
             // The dock scanner is another thread; these are its results.
             OverlayEvent::DockGroups(json) => self.overlay.set_dock_groups(json),
             OverlayEvent::DockActive(json) => self.overlay.set_dock_active(json),

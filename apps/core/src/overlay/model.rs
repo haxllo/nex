@@ -72,6 +72,8 @@ pub enum OverlayEvent {
     TrayToggleGameMode,
     /// Open the launcher on the all-apps view (the dock's apps entry).
     ShowAllApps,
+    /// Open the launcher on its power view (the bar's power entry).
+    ShowPowerView,
     /// The dock scanner's ordered app groups, as page JSON.
     DockGroups(String),
     /// The dock scanner's active app paths, as page JSON.
@@ -206,6 +208,11 @@ pub struct ShimState {
     /// The all-apps view owns the result list: the page forces the grid and
     /// keeps its search field, and a typed query leaves the view.
     pub all_apps: bool,
+    /// The power view's request number, or 0 when the launcher is not in it.
+    ///
+    /// A number rather than a flag so a second press of the bar's power entry
+    /// while the view is already up still reaches the page as a new request.
+    pub power_view: u64,
     pub theme: Theme,
     /// System accent color as `#RRGGBB` (from DWM AccentColor), if readable.
     pub accent_color: Option<String>,
@@ -289,6 +296,7 @@ impl Default for ShimState {
             game_mode_enabled: false,
             grid_view: false,
             all_apps: false,
+            power_view: 0,
             theme: Theme::Dark,
             accent_color: None,
             rows: Vec::new(),

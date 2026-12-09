@@ -26,6 +26,8 @@ Inside the Launcher surface the page has exactly one **view**:
 - chat
 - What's New
 - clipboard bento
+- power view - the power panel on its own, opened by the bar's power entry
+  (CIQ-352)
 - transient sub-states: power panel, context menu, confirmation card, chat
   picker
 
@@ -153,6 +155,9 @@ Transition table:
 | Dock | hotkey | Launcher(Idle) | cloaked through the switch |
 | Dock | apps entry | Launcher(AllApps) | same switch, grid content in the first push |
 | Any | Nex menu "All apps" | Launcher(AllApps) | the same `ShowAllApps` event as the dock entry |
+| Any | bar power entry | Launcher(Power) | `ShowPowerView`; rows and query cleared, the all-apps flag released |
+| Launcher(Power) | Escape / Back / Lock / Sleep | Dock if armed, else Hidden | the page posts `escape`; the host's hide clears the view |
+| Launcher(Power) | confirmed Shut down / Restart, Sign out | Hidden | the host hides before it runs the action |
 | Dock | pointer leaves keep zone | Hidden (dock auto-hide) | 600 ms dwell |
 | Dock | bar gone / gate off | Hidden | |
 | Launcher | Escape / outside click | Dock if armed, else Hidden | dock returns only after the launcher is hidden |
@@ -162,6 +167,18 @@ Transition table:
 | Launcher(AllApps) | query cleared | Launcher(AllApps) | full grid |
 | Launcher(any) | fullscreen app | Launcher stays; dock not shown | the bar hands its edge over |
 | Any | WebView rebuild | same surface | re-post view and content on ready |
+
+### The power view
+
+`ShimState.power_view` is a request number, 0 when the launcher is not on the
+view. `show_power_view` hands out a new number each time, so a second press of
+the bar's entry reaches the page as a new request; every hide sets it back to 0.
+The page opens its existing power panel when the number changes and *pins* it:
+the closes a later push, an empty row list or the compact bar would make are
+ignored, because the panel is the whole view. Escape, Back and a completed Lock
+or Sleep post `escape`, which takes the normal dismiss path back to the dock.
+The destructive rows keep the panel's own confirmation; the power actions are
+the same `powerAction` messages the launcher's power button sends.
 
 ## 6. Protocol
 

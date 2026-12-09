@@ -46,9 +46,17 @@ activating, so the WebView panel keeps input until GPUI replaces it.
 - The host stays the authority: views ask, the host decides. The JSON state push
   is not replaced yet.
 
-## Known gaps
+## Seeing the GPUI window
 
-- IME candidate positioning: `update_ime_position` is a no-op on Windows in
+The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is
+behind it - the same reason the glass cannot be captured. For UI work on the
+GPUI window only, run with `NEX_GPUI_SPIKE_CAPTURE=1`, which skips that call.
+Then capture just the window rect (`GetWindowRect` on the `Zed::Window` class)
+with `CopyFromScreen` and read the PNG back. This is how the zero-height
+`uniform_list` bug was found: the screenshot showed the search field and no
+rows, and the pixel count confirmed no text below it.
+
+## Known gaps- IME candidate positioning: `update_ime_position` is a no-op on Windows in
   gpui 0.2.2. Composition text itself is handled (`WM_IME_COMPOSITION`), so this
   needs a patch or a vendored GPUI for the caret-following candidate window.
 - Accessibility, text selection across views and rich content came free from

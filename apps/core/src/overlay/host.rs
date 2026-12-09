@@ -566,7 +566,12 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
         .map(|value| value != "0")
         .unwrap_or(false)
     {
-        crate::overlay::gpui_host::spawn(hwnd as isize, state.clone(), icon_cache.clone());
+        crate::overlay::gpui_host::spawn(
+            hwnd as isize,
+            state.clone(),
+            icon_cache.clone(),
+            event_tx.clone(),
+        );
     }
 
     // Start suppression comes from the injected menu-mask key (see

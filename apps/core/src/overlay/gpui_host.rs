@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
-    IntoElement, KeyDownEvent, Render, SharedString, StatefulInteractiveElement, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img,
-    prelude::*, px, size, uniform_list,
+    IntoElement, KeyDownEvent, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div, img, prelude::*, px, size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -73,6 +73,7 @@ struct PanelSpike {
     query: String,
     synced_once: bool,
     events: Sender<OverlayEvent>,
+    scroll: UniformListScrollHandle,
 }
 
 impl PanelSpike {
@@ -189,6 +190,7 @@ impl PanelSpike {
             query: String::new(),
             synced_once: false,
             events,
+            scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -210,6 +212,9 @@ impl PanelSpike {
         };
         if let Some((next, count)) = moved {
             crate::logging::info(&format!("[gpui] selection {next}/{count}"));
+            // shortcut: top-aligns the selection; GPUI 0.2.2 has no
+            // nearest-item strategy, so refine once viewport state is exposed.
+            self.scroll.scroll_to_item(next, ScrollStrategy::Top);
             cx.notify();
         }
     }
@@ -320,6 +325,7 @@ impl Render for PanelSpike {
                             .collect::<Vec<_>>()
                     },
                 ))
+                .track_scroll(self.scroll.clone())
                 .flex_1()
                 .into_any_element()
             })

@@ -85,6 +85,24 @@ fn accept_host_query(host: &str, field: &str) -> bool {
     !field.starts_with(host)
 }
 
+/// Mirrors the page's `tabMatches` for one row.
+fn tab_matches_row(tab: Tab, role: OverlayRowRole, kind: &str) -> bool {
+    match role {
+        OverlayRowRole::Header => tab == Tab::All,
+        OverlayRowRole::Status => true,
+        _ => match tab {
+            Tab::All => true,
+            Tab::Apps => {
+                kind == "app"
+                    || role == OverlayRowRole::QuickLaunch
+                    || role == OverlayRowRole::ShowAllApps
+            }
+            Tab::Files => kind == "file",
+            Tab::Folders => kind == "folder",
+        },
+    }
+}
+
 struct PanelSpike {
     theme: Theme,
     search: Entity<SearchInput>,
@@ -252,20 +270,7 @@ impl PanelSpike {
     /// Same rule as the page's `tabMatches`: headers only in All, status lines
     /// always, otherwise filter by row kind and the Quick Launch roles.
     fn tab_matches(&self, row: &RowView) -> bool {
-        match row.role {
-            OverlayRowRole::Header => self.active_tab == Tab::All,
-            OverlayRowRole::Status => true,
-            _ => match self.active_tab {
-                Tab::All => true,
-                Tab::Apps => {
-                    row.kind == "app"
-                        || row.role == OverlayRowRole::QuickLaunch
-                        || row.role == OverlayRowRole::ShowAllApps
-                }
-                Tab::Files => row.kind == "file",
-                Tab::Folders => row.kind == "folder",
-            },
-        }
+        tab_matches_row(self.active_tab, row.role, &row.kind)
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -695,5 +700,27 @@ mod tests {
         assert!(accept_host_query("abcd", "abc"));
         // An unrelated host change replaces the field.
         assert!(accept_host_query("xyz", "abc"));
+    }
+
+    #[test]
+    fn tab_rules_match_the_page() {
+        use super::tab_matches_row;
+        use crate::overlay::model::OverlayRowRole::*;
+        use crate::overlay::gpui_host::Tab;
+
+        assert!(tab_matches_row(Tab::All, Item, "file"));
+        // Headers only in All, status lines always.
+        assert!(!tab_matches_row(Tab::Files, Header, ""));
+        assert!(tab_matches_row(Tab::Files, Status, ""));
+        // Kind filters.
+        assert!(tab_matches_row(Tab::Apps, Item, "app"));
+        assert!(!tab_matches_row(Tab::Apps, Item, "file"));
+        assert!(tab_matches_row(Tab::Files, Item, "file"));
+        assert!(!tab_matches_row(Tab::Folders, Item, "file"));
+        assert!(tab_matches_row(Tab::Folders, Item, "folder"));
+        // Quick Launch and Show all apps count as apps whatever their kind.
+        assert!(tab_matches_row(Tab::Apps, QuickLaunch, "folder"));
+        assert!(tab_matches_row(Tab::Apps, ShowAllApps, ""));
+        assert!(!tab_matches_row(Tab::Files, QuickLaunch, "file"));
     }
 }

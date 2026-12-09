@@ -138,7 +138,7 @@ impl PanelSpike {
                 #[cfg(target_os = "windows")]
                 mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
-                    let (rows, query) = {
+                    let (rows, query, placeholder_hint) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
                         let rows = if state.rows.is_empty() && state.quick_launch_visible {
                             state
@@ -169,7 +169,7 @@ impl PanelSpike {
                                 })
                                 .collect::<Vec<_>>()
                         };
-                        (rows, state.query.clone())
+                        (rows, state.query.clone(), state.placeholder_hint.clone())
                     };
                     // Resolve icons from the in-memory LRU only: the disk load
                     // belongs on a background task, not the GPUI foreground.
@@ -197,6 +197,10 @@ impl PanelSpike {
                     if accept_host_query(&query, &field) {
                         this.search.update(cx, |input, cx| input.set_content(&query, cx));
                     }
+                    let placeholder = placeholder_hint
+                        .unwrap_or_else(|| "Type to search, Tab to chat".to_string());
+                    this.search
+                        .update(cx, |input, cx| input.set_placeholder(placeholder.into(), cx));
                     if rows != this.rows || query != this.query {
                         let count_changed = rows.len() != this.rows.len();
                         let query_changed = query != this.query;
@@ -466,7 +470,7 @@ pub(crate) fn spawn(
                     let search = cx.new(|cx| {
                         SearchInput::new(
                             theme,
-                            "Search files, apps, actions...",
+                            "Type to search, Tab to chat",
                             Some(event_tx),
                             cx,
                         )

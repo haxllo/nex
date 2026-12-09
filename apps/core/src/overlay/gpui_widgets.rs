@@ -291,6 +291,14 @@ impl SearchInput {
         cx.notify();
     }
 
+    /// Host-driven placeholder (context hint), e.g. "Type to search, Tab to chat".
+    pub(crate) fn set_placeholder(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        if self.placeholder != text {
+            self.placeholder = text;
+            cx.notify();
+        }
+    }
+
     /// Clears the field (Escape / a host-side reset).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.content = SharedString::default();

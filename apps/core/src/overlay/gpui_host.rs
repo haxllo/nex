@@ -5,19 +5,22 @@
 //! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
 //! loop and the glass presenter keep working unchanged.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Entity, Focusable, IntoElement, Render,
-    SharedString, StatefulInteractiveElement, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, size, uniform_list,
+    AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
+    IntoElement, Render, SharedString, StatefulInteractiveElement, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px,
+    size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
 use super::gpui_theme::{Theme, ThemeMode};
-use super::gpui_widgets::{SearchInput, pill, result_row, tooltip};
+use super::gpui_widgets::{SearchInput, pill, result_row_with_icon, tooltip};
+use super::icons::IconCache;
 use super::model::ShimState;
 
 #[cfg(target_os = "windows")]
@@ -42,12 +45,15 @@ struct RowView {
     title: String,
     subtitle: String,
     selected: bool,
+    icon_path: String,
 }
 
 struct PanelSpike {
     theme: Theme,
     search: Entity<SearchInput>,
     state: Arc<Mutex<ShimState>>,
+    icon_cache: Arc<IconCache>,
+    icons: HashMap<String, Arc<gpui::Image>>,
     rows: Vec<RowView>,
     query: String,
     synced_once: bool,
@@ -58,6 +64,7 @@ impl PanelSpike {
         theme: Theme,
         search: Entity<SearchInput>,
         state: Arc<Mutex<ShimState>>,
+        icon_cache: Arc<IconCache>,
         cx: &mut Context<Self>,
     ) -> Self {
         // The host owns the snapshot; this view mirrors it. A 50 ms poll is
@@ -70,23 +77,51 @@ impl PanelSpike {
                 let updated = this.update(cx, |this, cx| {
                     let (rows, query) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
-                        let rows = state
-                            .rows
-                            .iter()
-                            .enumerate()
-                            .map(|(index, row)| RowView {
-                                title: row.title.clone(),
-                                subtitle: row.path.clone(),
-                                selected: index == state.selected,
-                            })
-                            .collect::<Vec<_>>();
+                        let rows = if state.rows.is_empty() && state.quick_launch_visible {
+                            state
+                                .quick_launch_items
+                                .iter()
+                                .map(|item| RowView {
+                                    title: item.title.clone(),
+                                    subtitle: item.subtitle.clone(),
+                                    selected: false,
+                                    icon_path: item.icon_path.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            state
+                                .rows
+                                .iter()
+                                .enumerate()
+                                .map(|(index, row)| RowView {
+                                    title: row.title.clone(),
+                                    subtitle: row.path.clone(),
+                                    selected: index == state.selected,
+                                    icon_path: row.icon_path.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                        };
                         (rows, state.query.clone())
                     };
+                    // Resolve icons from the in-memory LRU only: the disk load
+                    // belongs on a background task, not the GPUI foreground.
+                    // shortcut: memory-only, preload misses off-thread later.
+                    for row in &rows {
+                        if row.icon_path.is_empty() || this.icons.contains_key(&row.icon_path) {
+                            continue;
+                        }
+                        if let Some(bytes) = this.icon_cache.png_bytes_cached(&row.icon_path) {
+                            let image =
+                                gpui::Image::from_bytes(ImageFormat::Png, bytes.as_ref().clone());
+                            this.icons.insert(row.icon_path.clone(), Arc::new(image));
+                        }
+                    }
                     if !this.synced_once {
                         this.synced_once = true;
                         crate::logging::info(&format!(
-                            "[gpui] first host sync: {} rows, query {:?}",
+                            "[gpui] first host sync: {} rows, {} icons, query {:?}",
                             rows.len(),
+                            this.icons.len(),
                             query
                         ));
                     }
@@ -113,6 +148,8 @@ impl PanelSpike {
             theme,
             search,
             state,
+            icon_cache,
+            icons: HashMap::new(),
             rows: Vec::new(),
             query: String::new(),
             synced_once: false,
@@ -121,12 +158,18 @@ impl PanelSpike {
 
     fn render_result(&self, index: usize) -> AnyElement {
         let row = &self.rows[index];
-        result_row(
+        let icon = self.icons.get(&row.icon_path).map(|image| {
+            img(ImageSource::Image(image.clone()))
+                .size(px(16.0))
+                .into_any_element()
+        });
+        result_row_with_icon(
             self.theme,
             row.selected,
             row.title.clone(),
             (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
             None,
+            icon,
         )
         .into_any_element()
     }
@@ -178,7 +221,11 @@ impl Render for PanelSpike {
 
 /// Starts the GPUI panel window on its own thread. Called from the overlay host
 /// once the tao window exists, so both event loops coexist in one process.
-pub(crate) fn spawn(panel_hwnd: isize, state: Arc<Mutex<ShimState>>) {
+pub(crate) fn spawn(
+    panel_hwnd: isize,
+    state: Arc<Mutex<ShimState>>,
+    icon_cache: Arc<IconCache>,
+) {
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -214,7 +261,7 @@ pub(crate) fn spawn(panel_hwnd: isize, state: Arc<Mutex<ShimState>>) {
                         cx.new(|cx| SearchInput::new(theme, "Search files, apps, actions...", cx));
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
-                    cx.new(move |cx| PanelSpike::new(theme, search, state, cx))
+                    cx.new(move |cx| PanelSpike::new(theme, search, state, icon_cache, cx))
                 },
             ) {
                 Ok(window) => window,

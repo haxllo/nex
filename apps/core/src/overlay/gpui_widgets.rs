@@ -11,11 +11,11 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point,
-    Render, SharedString, ShapedLine, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div,
-    fill, point, prelude::*, px, relative, size,
+    AnyElement, AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad,
+    Pixels, Point, Render, SharedString, ShapedLine, Style, TextRun, UTF16Selection, UnderlineStyle,
+    Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use super::gpui_theme::Theme;
@@ -133,8 +133,21 @@ pub(crate) fn result_row(
     theme: Theme,
     selected: bool,
     title: impl Into<SharedString>,
-    subtitle: Option<&str>,
-    trailing: Option<&str>,
+    subtitle: Option<SharedString>,
+    trailing: Option<SharedString>,
+) -> impl IntoElement {
+    result_row_with_icon(theme, selected, title, subtitle, trailing, None)
+}
+
+/// [`result_row`] with a real icon element; the placeholder square is drawn
+/// when the icon pipeline has nothing for the row.
+pub(crate) fn result_row_with_icon(
+    theme: Theme,
+    selected: bool,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    trailing: Option<SharedString>,
+    icon: Option<AnyElement>,
 ) -> impl IntoElement {
     let (background, border) = if selected {
         (theme.sel, theme.sel_border)
@@ -142,6 +155,13 @@ pub(crate) fn result_row(
         (theme.bg, theme.bg)
     };
     let hover = theme.hover;
+    let icon = icon.unwrap_or_else(|| {
+        div()
+            .size(px(14.0))
+            .rounded(px(3.0))
+            .bg(theme.text_faint)
+            .into_any_element()
+    });
     div()
         .flex()
         .items_center()
@@ -153,11 +173,7 @@ pub(crate) fn result_row(
         .border_1()
         .border_color(border)
         .hover(move |style| style.bg(hover))
-        .child(icon_slot(
-            &theme,
-            px(28.0),
-            div().size(px(14.0)).rounded(px(3.0)).bg(theme.text_faint),
-        ))
+        .child(icon_slot(&theme, px(28.0), icon))
         .child(
             div()
                 .flex()
@@ -176,12 +192,12 @@ pub(crate) fn result_row(
                             .text_xs()
                             .text_color(theme.text_faint)
                             .text_ellipsis()
-                            .child(subtitle.to_string()),
+                            .child(subtitle),
                     )
                 }),
         )
         .when_some(trailing, |element, trailing| {
-            element.child(pill(&theme, trailing.to_string()))
+            element.child(pill(&theme, trailing))
         })
 }
 

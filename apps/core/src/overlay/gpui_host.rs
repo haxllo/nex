@@ -566,12 +566,6 @@ pub(crate) fn set_visible(visible: bool) {
     #[cfg(target_os = "windows")]
     unsafe {
         if !visible {
-            if interactive_mode() {
-                // Manual input test: the panel hides as soon as the GPUI
-                // window takes focus, so keep the field alive to type in it.
-                crate::logging::info("[gpui] hide skipped (interactive)");
-                return;
-            }
             ShowWindow(spike as _, SW_HIDE);
             crate::logging::info("[gpui] panel spike hidden");
             return;
@@ -596,7 +590,9 @@ pub(crate) fn set_visible(visible: bool) {
                 // FocusReassert at +250 ms after that. Take the foreground back
                 // once both have settled.
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(320));
+                    // After the panel's own show-time foreground work and its
+                    // +250 ms FocusReassert, so this is the last word.
+                    std::thread::sleep(std::time::Duration::from_millis(700));
                     force_foreground(spike);
                 });
             }

@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Height of the bar at 100% scale, in device-independent pixels.
@@ -397,6 +397,53 @@ fn glass_native(config: &BarConfig) -> bool {
     bar_native(config, crate::overlay::refraction::bar_glass_live())
 }
 
+/// The page window's extended style.
+///
+/// `WS_EX_NOREDIRECTIONBITMAP` is the CIQ-351 half of it: the page window has
+/// no GDI redirection surface, only its WebView2 child's composition - the
+/// same kind of window as the launcher's (`host.rs`, `with_no_redirection_bitmap`)
+/// and the glass panes, the windows whose capture exclusion has never blacked
+/// anything. f317bcee excluded a *redirected* page window and the strip went
+/// black. The rest is the bar's contract: never take focus, stay out of
+/// Alt+Tab, stay on top. Not `WS_EX_LAYERED` and not `WS_EX_TRANSPARENT`: the
+/// page owns its clicks.
+fn bar_ex_style() -> WINDOW_EX_STYLE {
+    WINDOW_EX_STYLE(
+        WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOREDIRECTIONBITMAP.0,
+    )
+}
+
+/// Whether the page must be out of the desktop capture (CIQ-351).
+///
+/// The pane's lens and frost read the one desktop duplication, and the page
+/// draws the strip's icons, text and clock right over it: in the capture, they
+/// are the backdrop the pane bends - the copy of the strip's contents in its own
+/// glass. The launcher never had it because its window is excluded while glass
+/// is live (`host::capture_exclusion_needed`); this is the strip's version of
+/// that rule:
+///
+/// - only while the pane is live and samples the desktop - an `Opaque` look reads
+///   nothing, and a lost pane leaves the page as the strip's only paint - so in
+///   both cases screenshots, OBS and screen sharing still see the bar;
+/// - never under `NEX_BAR_CAPTURE_VISIBLE=1`, which keeps the page readable by a
+///   screenshot for verification runs (the excluded strip shows only the pane);
+/// - never again once the worker saw the exclusion black the strip
+///   (`refraction::BlackoutGuard`).
+fn bar_capture_exclusion_needed(
+    material: PanelMaterial,
+    live: bool,
+    keep_visible: bool,
+    blacked_out: bool,
+) -> bool {
+    live && material != PanelMaterial::Opaque && !keep_visible && !blacked_out
+}
+
+/// `NEX_BAR_CAPTURE_VISIBLE` read once: it is a launch switch, not a setting.
+fn capture_kept_visible() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var_os("NEX_BAR_CAPTURE_VISIBLE").is_some())
+}
+
 /// The strip's palette as the page reads it - the `v` of a `barState` message.
 ///
 /// The page does not decide any of this: the material, the surface from
@@ -614,6 +661,9 @@ fn run(
                 w.restyle(&config, native);
                 last_native = Some(native);
             }
+            // The page leaves the capture while the pane is live and samples it,
+            // so the strip's own contents are never in its own glass (CIQ-351).
+            w.sync_capture_exclusion(look.0);
             if wanted && !shown {
                 if w.show() {
                     shown = true;
@@ -848,6 +898,9 @@ struct BarWindow {
     /// person can see. A list rather than one slot because one click can produce
     /// two: closing a menu and running its row are separate commands.
     pending: std::sync::Arc<std::sync::Mutex<Vec<crate::overlay::ipc::BarCommand>>>,
+    /// The capture affinity last asked for (`Some(true)`: excluded), whether or
+    /// not it landed - a refusal is logged once, not retried every tick.
+    capture_excluded: Option<bool>,
 }
 
 /// The bar's own HWND, wearing the handle trait `wry` asks for.
@@ -914,7 +967,9 @@ impl BarWindow {
         // desktop or the app and deactivate it - the dark frame - while
         // `MA_NOACTIVATE` keeps the click from activating the bar itself. The
         // paint is still the glass beneath; this window only holds the edge.
-        let ex = WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0);
+        // No redirection bitmap: see `bar_ex_style` - it is what lets the page
+        // leave the capture without blacking the strip.
+        let ex = bar_ex_style();
         let hwnd = unsafe {
             CreateWindowExW(
                 ex,
@@ -941,6 +996,7 @@ impl BarWindow {
             menu_rect: None,
             pending_read: std::sync::Arc::new(AtomicBool::new(false)),
             pending: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            capture_excluded: None,
         };
         window.reserve()?;
         window.apply_position()?;
@@ -1333,6 +1389,42 @@ impl BarWindow {
         } else {
             crate::logging::warn("[nex][bar] push skipped: no page");
         }
+    }
+
+    /// Keep the page's capture affinity in step with the pane (CIQ-351).
+    ///
+    /// Cheap and idempotent like the host's `sync_capture_exclusion`: the flag is
+    /// touched only when the answer changes. What landed is published to the
+    /// worker, whose blackout guard needs to know which frames were taken
+    /// without the page.
+    fn sync_capture_exclusion(&mut self, material: PanelMaterial) {
+        let blacked_out = crate::overlay::refraction::bar_exclusion_blacked_out();
+        let want = bar_capture_exclusion_needed(
+            material,
+            crate::overlay::refraction::bar_glass_live(),
+            capture_kept_visible(),
+            blacked_out,
+        );
+        if self.capture_excluded == Some(want) {
+            return;
+        }
+        self.capture_excluded = Some(want);
+        let landed = crate::overlay::refraction::set_capture_exclusion(self.hwnd.0 as isize, want);
+        crate::overlay::refraction::note_bar_page_excluded(want && landed);
+        let why = if want {
+            "the pane samples the desktop"
+        } else if blacked_out {
+            "exclusion blacked the strip"
+        } else if capture_kept_visible() {
+            "NEX_BAR_CAPTURE_VISIBLE (verification only)"
+        } else {
+            "no live lens behind it"
+        };
+        crate::logging::info(&format!(
+            "[nex][bar] page {} capture ({why}){}",
+            if want { "excluded from" } else { "visible to" },
+            if landed { "" } else { " - NOT applied" },
+        ));
     }
 
     /// Put the page above the pane.
@@ -1743,9 +1835,10 @@ unsafe extern "system" fn bar_proc(
 
 #[cfg(test)]
 mod tests {
+    use super::PanelMaterial;
     use super::{
-        bar_colour, bar_height_px, bar_rect, bar_should_show, classify, BarConfig, ScreenOwner,
-        BAR_HEIGHT_DIP,
+        bar_capture_exclusion_needed, bar_colour, bar_ex_style, bar_height_px, bar_rect,
+        bar_should_show, classify, BarConfig, ScreenOwner, BAR_HEIGHT_DIP,
     };
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::Shell::{
@@ -1864,5 +1957,57 @@ mod tests {
             ..cfg(true)
         };
         assert_ne!(bar_colour(&glass_light), bar_colour(&cfg(true)));
+    }
+
+    /// CIQ-351: the page leaves the capture exactly while the pane samples the
+    /// desktop through it - a live lens or acrylic - and stays visible to
+    /// screenshots otherwise.
+    #[test]
+    fn page_leaves_the_capture_only_under_a_live_sampling_pane() {
+        for material in [PanelMaterial::Lens, PanelMaterial::Acrylic] {
+            assert!(bar_capture_exclusion_needed(material, true, false, false));
+            assert!(
+                !bar_capture_exclusion_needed(material, false, false, false),
+                "a lost pane leaves the page as the strip's only paint"
+            );
+            assert!(
+                !bar_capture_exclusion_needed(material, true, true, false),
+                "NEX_BAR_CAPTURE_VISIBLE keeps the strip readable by a screenshot"
+            );
+            assert!(
+                !bar_capture_exclusion_needed(material, true, false, true),
+                "a blacked-out exclusion is never retried"
+            );
+        }
+        assert!(
+            !bar_capture_exclusion_needed(PanelMaterial::Opaque, true, false, false),
+            "a solid fill samples nothing, so the bar stays in screenshots"
+        );
+    }
+
+    /// The page window is a composition window like the launcher's: no GDI
+    /// redirection surface to come out black once it is excluded, and still a
+    /// window that takes its own clicks without focus.
+    #[test]
+    fn page_window_has_no_redirection_surface() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+        let ex = bar_ex_style().0;
+        for (flag, name) in [
+            (WS_EX_NOREDIRECTIONBITMAP.0, "NOREDIRECTIONBITMAP"),
+            (WS_EX_NOACTIVATE.0, "NOACTIVATE"),
+            (WS_EX_TOOLWINDOW.0, "TOOLWINDOW"),
+            (WS_EX_TOPMOST.0, "TOPMOST"),
+        ] {
+            assert_ne!(ex & flag, 0, "missing {name}");
+        }
+        assert_eq!(
+            ex & WS_EX_LAYERED.0,
+            0,
+            "a layered page is a different capture path"
+        );
+        assert_eq!(ex & WS_EX_TRANSPARENT.0, 0, "the page owns its clicks");
     }
 }

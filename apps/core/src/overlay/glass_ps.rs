@@ -119,16 +119,14 @@ impl Look {
     /// bends the strip's own text. 0.15 is 4.5 px, which leaves a centred row
     /// clear of the bend on both edges and still reads as an edge.
     ///
-    /// `zoom` is 1.0 because the strip's page is in the capture its glass reads
-    /// (excluding it blackens the strip, CIQ-351), so whatever the shader
-    /// displaces, it displaces the strip's own icons and clock. The panel's
-    /// 1.03 moves every read toward the centre by `p * (1 - 1 / zoom)`: on the
-    /// panel, which is excluded, that is a gentle magnification of the desktop;
-    /// on a 1536 px strip it is a 21 px shift at the ends, which shows the
-    /// strip's contents again as a displaced copy - beside the clock and the
-    /// Nex menu, and nowhere in the middle where the shift is zero. With zoom
-    /// 1.0 the middle reads the pixel straight behind it, so the strip's own
-    /// copy sits under the real one.
+    /// `zoom` is 1.0 so the middle reads the pixel straight behind it. The
+    /// page normally leaves the capture while this lens is live (CIQ-351,
+    /// `bar::bar_capture_exclusion_needed`), but it is back in under
+    /// `NEX_BAR_CAPTURE_VISIBLE` and after the blackout fallback, and then any
+    /// displacement shows the strip's own icons and clock again: the panel's
+    /// 1.03 moves every read toward the centre by `p * (1 - 1 / zoom)`, ~21 px
+    /// at the ends of a 1536 px strip. A strip has nothing worth magnifying,
+    /// so the guard costs nothing.
     pub fn bar(tint: [f32; 4]) -> Look {
         Look {
             bezel: 0.15,
@@ -669,8 +667,8 @@ mod tests {
         assert_eq!(look.tint, [0.1, 0.2, 0.3, 0.4]);
     }
 
-    /// The strip samples its own page (it cannot be excluded from the capture
-    /// without blackening, CIQ-351), so its lens must not displace the middle:
+    /// Whenever the strip's page is back in the capture (verification runs,
+    /// the CIQ-351 blackout fallback) its lens must not displace the middle:
     /// the panel's 1.03 zoom showed the strip's icons and clock again as a copy
     /// shifted up to ~21 px at the ends. Everything else is the panel's glass
     /// with the strip's narrow rim.

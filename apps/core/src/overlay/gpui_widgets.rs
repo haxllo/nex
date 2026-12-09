@@ -260,6 +260,19 @@ impl SearchInput {
         }
     }
 
+    /// Replaces the field text from the host side (reset, completion).
+    pub(crate) fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content.as_ref() == text {
+            return;
+        }
+        self.content = text.to_string().into();
+        self.marked_range = None;
+        self.selection_reversed = false;
+        let end = self.content.len();
+        self.selected_range = end..end;
+        cx.notify();
+    }
+
     /// Clears the field (Escape / a host-side reset).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.content = SharedString::default();

@@ -50,6 +50,19 @@ struct RowView {
     role: OverlayRowRole,
 }
 
+fn accept_host_query(host: &str, field: &str) -> bool {
+    if host == field {
+        return false;
+    }
+    // An empty host query is always a reset (Escape, view change).
+    if host.is_empty() {
+        return true;
+    }
+    // While typing, the host lags one keystroke behind the field. Catching up
+    // must never rewind what the user already typed.
+    !field.starts_with(host)
+}
+
 struct PanelSpike {
     theme: Theme,
     search: Entity<SearchInput>,
@@ -71,13 +84,15 @@ impl PanelSpike {
         events: Sender<OverlayEvent>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The host owns the snapshot; this view mirrors it. A 50 ms poll is
+        // The host owns the snapshot; this view mirrors it. A 16 ms poll is
         // the cheapest correct bridge while the push channel is still JSON.
         // shortcut: polling, replace with an event channel when the host
         // learns to push into GPUI.
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
+                // Frame cadence: the mirror is the panel's only renderer in
+                // compare mode, so 16 ms keeps state changes within one frame.
+                cx.background_executor().timer(Duration::from_millis(16)).await;
                 #[cfg(target_os = "windows")]
                 mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
@@ -133,6 +148,10 @@ impl PanelSpike {
                             this.icons.len(),
                             query
                         ));
+                    }
+                    let field = this.search.read(cx).content().to_string();
+                    if accept_host_query(&query, &field) {
+                        this.search.update(cx, |input, cx| input.set_content(&query, cx));
                     }
                     if rows != this.rows || query != this.query {
                         let count_changed = rows.len() != this.rows.len();
@@ -566,4 +585,23 @@ pub(crate) fn only_mode() -> bool {
     std::env::var("NEX_GPUI_SPIKE_ONLY")
         .map(|value| value != "0")
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_host_query;
+
+    #[test]
+    fn host_query_sync_rules() {
+        // Nothing to do when they agree.
+        assert!(!accept_host_query("abc", "abc"));
+        // A reset always wins.
+        assert!(accept_host_query("", "abc"));
+        // The host lagging one keystroke behind must not rewind the field.
+        assert!(!accept_host_query("ab", "abc"));
+        // A host-side extension (completion) is accepted.
+        assert!(accept_host_query("abcd", "abc"));
+        // An unrelated host change replaces the field.
+        assert!(accept_host_query("xyz", "abc"));
+    }
 }

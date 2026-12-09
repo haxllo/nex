@@ -6,17 +6,19 @@
 //! loop and the glass presenter keep working unchanged.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, Focusable, IntoElement, Render, StatefulInteractiveElement,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    div, prelude::*, px, size, uniform_list,
+    AnyElement, App, Application, Bounds, Context, Entity, Focusable, IntoElement, Render,
+    SharedString, StatefulInteractiveElement, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
 use super::gpui_theme::{Theme, ThemeMode};
 use super::gpui_widgets::{SearchInput, pill, result_row, tooltip};
+use super::model::ShimState;
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::RECT;
@@ -35,14 +37,104 @@ static SPIKE_HWND: AtomicIsize = AtomicIsize::new(0);
 /// The WebView2 panel HWND, used to mirror its position and size.
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
+#[derive(Clone, PartialEq, Eq)]
+struct RowView {
+    title: String,
+    subtitle: String,
+    selected: bool,
+}
+
 struct PanelSpike {
     theme: Theme,
-    search: gpui::Entity<SearchInput>,
-    selected: usize,
+    search: Entity<SearchInput>,
+    state: Arc<Mutex<ShimState>>,
+    rows: Vec<RowView>,
+    query: String,
+    synced_once: bool,
+}
+
+impl PanelSpike {
+    fn new(
+        theme: Theme,
+        search: Entity<SearchInput>,
+        state: Arc<Mutex<ShimState>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The host owns the snapshot; this view mirrors it. A 50 ms poll is
+        // the cheapest correct bridge while the push channel is still JSON.
+        // shortcut: polling, replace with an event channel when the host
+        // learns to push into GPUI.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let updated = this.update(cx, |this, cx| {
+                    let (rows, query) = {
+                        let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
+                        let rows = state
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .map(|(index, row)| RowView {
+                                title: row.title.clone(),
+                                subtitle: row.path.clone(),
+                                selected: index == state.selected,
+                            })
+                            .collect::<Vec<_>>();
+                        (rows, state.query.clone())
+                    };
+                    if !this.synced_once {
+                        this.synced_once = true;
+                        crate::logging::info(&format!(
+                            "[gpui] first host sync: {} rows, query {:?}",
+                            rows.len(),
+                            query
+                        ));
+                    }
+                    if rows != this.rows || query != this.query {
+                        let count_changed = rows.len() != this.rows.len();
+                        this.rows = rows;
+                        this.query = query;
+                        if count_changed {
+                            crate::logging::info(&format!(
+                                "[gpui] rows synced from host: {}",
+                                this.rows.len()
+                            ));
+                        }
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            theme,
+            search,
+            state,
+            rows: Vec::new(),
+            query: String::new(),
+            synced_once: false,
+        }
+    }
+
+    fn render_result(&self, index: usize) -> AnyElement {
+        let row = &self.rows[index];
+        result_row(
+            self.theme,
+            row.selected,
+            row.title.clone(),
+            (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
+            None,
+        )
+        .into_any_element()
+    }
 }
 
 impl Render for PanelSpike {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_count = self.rows.len();
         div()
             .flex()
             .flex_col()
@@ -59,36 +151,36 @@ impl Render for PanelSpike {
                 div()
                     .flex()
                     .gap_2()
+                    .items_center()
                     .child(
                         div()
                             .id("spike-pill")
                             .child(pill(&self.theme, "GPUI spike"))
                             .tooltip(tooltip(self.theme, "Hover tooltip")),
                     )
-                    .child(pill(&self.theme, "Enter")),
+                    .child(pill(&self.theme, format!("{row_count} rows")))
+                    .child(pill(&self.theme, self.query.clone())),
             )
-            .child(uniform_list("results", 200, cx.processor(|this, range, _window, _cx| {
-                let mut rows = Vec::new();
-                for ix in range {
-                    rows.push(result_row(
-                        this.theme,
-                        ix == this.selected,
-                        format!("Result {}", ix + 1),
-                        Some("virtualized result row"),
-                        Some("12"),
-                    ));
-                }
-                rows
-            })))
+            .child(uniform_list("results", row_count, cx.processor(
+                |this: &mut PanelSpike,
+                 range: std::ops::Range<usize>,
+                 _window,
+                 _cx| {
+                    range
+                        .filter(|ix| *ix < this.rows.len())
+                        .map(|ix| this.render_result(ix))
+                        .collect::<Vec<_>>()
+                },
+            )))
             .flex_1()
     }
 }
 
 /// Starts the GPUI panel window on its own thread. Called from the overlay host
 /// once the tao window exists, so both event loops coexist in one process.
-pub(crate) fn spawn(panel_hwnd: isize) {
+pub(crate) fn spawn(panel_hwnd: isize, state: Arc<Mutex<ShimState>>) {
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let started = Instant::now();
         // Same theme the real panel uses: the system setting, with an env
         // override for side-by-side comparison.
@@ -122,7 +214,7 @@ pub(crate) fn spawn(panel_hwnd: isize) {
                         cx.new(|cx| SearchInput::new(theme, "Search files, apps, actions...", cx));
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
-                    cx.new(move |_cx| PanelSpike { theme, search, selected: 0 })
+                    cx.new(move |cx| PanelSpike::new(theme, search, state, cx))
                 },
             ) {
                 Ok(window) => window,

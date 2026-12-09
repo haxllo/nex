@@ -236,6 +236,9 @@ pub(crate) struct SearchInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// Sends the query to the host, exactly like the WebView's IPC does.
     events: Option<Sender<OverlayEvent>>,
+    /// Text sent but not echoed back by the host yet. While set, host sync
+    /// must not overwrite what the user typed.
+    pending_echo: Option<SharedString>,
 }
 
 impl SearchInput {
@@ -256,14 +259,24 @@ impl SearchInput {
             last_layout: None,
             last_bounds: None,
             events,
+            pending_echo: None,
         }
     }
 
-    fn emit_query(&self) {
+    fn emit_query(&mut self) {
         if let Some(events) = &self.events {
             crate::logging::info(&format!("[gpui] query sent: {:?}", self.content));
+            self.pending_echo = Some(self.content.clone());
             let _ = events.send(OverlayEvent::QueryChanged(self.content.to_string()));
         }
+    }
+
+    pub(crate) fn pending_echo(&self) -> Option<&SharedString> {
+        self.pending_echo.as_ref()
+    }
+
+    pub(crate) fn clear_pending_echo(&mut self) {
+        self.pending_echo = None;
     }
 
     fn emit_submit(&self) {
@@ -283,6 +296,7 @@ impl SearchInput {
         if self.content.as_ref() == text {
             return;
         }
+        self.pending_echo = None;
         self.content = text.to_string().into();
         self.marked_range = None;
         self.selection_reversed = false;
@@ -301,6 +315,7 @@ impl SearchInput {
 
     /// Clears the field (Escape / a host-side reset).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.pending_echo = None;
         self.content = SharedString::default();
         self.selected_range = 0..0;
         self.selection_reversed = false;

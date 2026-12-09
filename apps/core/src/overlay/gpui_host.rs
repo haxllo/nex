@@ -193,9 +193,26 @@ impl PanelSpike {
                             query
                         ));
                     }
-                    let field = this.search.read(cx).content().to_string();
-                    if accept_host_query(&query, &field) {
-                        this.search.update(cx, |input, cx| input.set_content(&query, cx));
+                    let (field, pending) = {
+                        let input = this.search.read(cx);
+                        (
+                            input.content().to_string(),
+                            input.pending_echo().map(|pending| pending.to_string()),
+                        )
+                    };
+                    if pending.as_deref() == Some(query.as_str()) {
+                        // The host caught up with what we sent; nothing to sync.
+                        this.search.update(cx, |input, _cx| input.clear_pending_echo());
+                    } else if pending.is_none() {
+                        // shortcut: a host reset that races an un-echoed
+                        // keystroke is ignored; the next keystroke recovers.
+                        if query.is_empty() {
+                            if !field.is_empty() {
+                                this.search.update(cx, |input, cx| input.set_content("", cx));
+                            }
+                        } else if accept_host_query(&query, &field) {
+                            this.search.update(cx, |input, cx| input.set_content(&query, cx));
+                        }
                     }
                     let placeholder = placeholder_hint
                         .unwrap_or_else(|| "Type to search, Tab to chat".to_string());
@@ -300,7 +317,7 @@ impl PanelSpike {
         cx.notify();
     }
 
-    fn render_result(&self, index: usize) -> AnyElement {
+    fn render_result(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = &self.rows[index];
         match row.role {
             // Section headers and status lines are chrome, not rows.
@@ -325,15 +342,24 @@ impl PanelSpike {
                         .size(px(16.0))
                         .into_any_element()
                 });
-                result_row_with_icon(
+                let element = result_row_with_icon(
                     self.theme,
                     row.selected,
                     row.title.clone(),
                     (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
                     None,
                     icon,
-                )
-                .into_any_element()
+                );
+                div()
+                    .id(index)
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _window, _cx| {
+                            this.set_selected(index);
+                            let _ = this.events.send(OverlayEvent::Submit);
+                        },
+                    ))
+                    .child(element)
+                    .into_any_element()
             }
         }
     }
@@ -412,10 +438,10 @@ impl Render for PanelSpike {
                     move |this: &mut PanelSpike,
                           range: std::ops::Range<usize>,
                           _window,
-                          _cx| {
+                          cx| {
                         range
                             .filter_map(|ix| {
-                                visible.get(ix).map(|&row| this.render_result(row))
+                                visible.get(ix).map(|&row| this.render_result(row, cx))
                             })
                             .collect::<Vec<_>>()
                     },

@@ -296,3 +296,150 @@ impl Theme {
         }
     }
 }
+
+// Keeps the Rust tokens honest against the CSS they were ported from: if
+// style.css changes a value, this test fails until the theme follows.
+#[cfg(test)]
+mod parity {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const CSS: &str = include_str!("../../assets/style.css");
+
+    fn blocks(css: &str) -> HashMap<String, HashMap<String, String>> {
+        let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let mut selector: Option<String> = None;
+        let mut depth = 0usize;
+        for raw in css.lines() {
+            let line = raw.trim();
+            match &selector {
+                None => {
+                    if let Some(rest) = line.strip_suffix('{') {
+                        selector = Some(rest.trim().to_string());
+                        depth = 1;
+                    }
+                }
+                Some(name) => {
+                    if line.starts_with('}') {
+                        depth -= 1;
+                        if depth == 0 {
+                            selector = None;
+                        }
+                    } else if line.ends_with('{') {
+                        depth += 1;
+                    } else if depth == 1
+                        && let Some((prop, value)) = line.split_once(':')
+                        && prop.trim().starts_with("--")
+                    {
+                        out.entry(name.clone()).or_default().insert(
+                            prop.trim().to_string(),
+                            value.trim().trim_end_matches(';').trim().to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn color(value: &str) -> Option<Rgba> {
+        let value = value.trim();
+        if let Some(hex) = value.strip_prefix('#')
+            && hex.len() == 6
+        {
+            let channel = |range: std::ops::Range<usize>| {
+                u8::from_str_radix(&hex[range], 16).ok().map(|v| v as f32 / 255.0)
+            };
+            return Some(Rgba {
+                r: channel(0..2)?,
+                g: channel(2..4)?,
+                b: channel(4..6)?,
+                a: 1.0,
+            });
+        }
+        if let Some(inner) = value.strip_prefix("rgba(").and_then(|v| v.strip_suffix(')')) {
+            let parts: Vec<f32> = inner.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            if let [r, g, b, a] = parts[..] {
+                return Some(Rgba {
+                    r: r / 255.0,
+                    g: g / 255.0,
+                    b: b / 255.0,
+                    a,
+                });
+            }
+        }
+        None
+    }
+
+    fn assert_token(vars: &HashMap<String, String>, token: &str, actual: Rgba) {
+        let Some(value) = vars.get(token) else {
+            return;
+        };
+        // var()/color-mix() entries are dynamic or aliases; not compared here.
+        let Some(expected) = color(value) else {
+            return;
+        };
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(
+            close(expected.r, actual.r)
+                && close(expected.g, actual.g)
+                && close(expected.b, actual.b)
+                && close(expected.a, actual.a),
+            "{token}: style.css has {value}, Rust theme has {actual:?}"
+        );
+    }
+
+    fn compare(vars: &HashMap<String, String>, theme: Theme) {
+        for (token, actual) in [
+            ("--bg", theme.bg),
+            ("--bg-raised", theme.bg_raised),
+            ("--text", theme.text),
+            ("--text-dim", theme.text_dim),
+            ("--text-faint", theme.text_faint),
+            ("--text-select", theme.text_select),
+            ("--accent", theme.accent),
+            ("--accent-fg", theme.accent_fg),
+            ("--border", theme.border),
+            ("--border-strong", theme.border_strong),
+            ("--divider", theme.divider),
+            ("--panel-edge", theme.panel_edge),
+            ("--panel-glint", theme.panel_glint),
+            ("--panel-highlight", theme.panel_highlight),
+            ("--panel-reflection", theme.panel_reflection),
+            ("--hover", theme.hover),
+            ("--hover-strong", theme.hover_strong),
+            ("--pressed", theme.pressed),
+            ("--sel", theme.sel),
+            ("--sel-border", theme.sel_border),
+            ("--focus", theme.focus),
+            ("--danger", theme.danger),
+            ("--danger-border", theme.danger_border),
+            ("--danger-wash", theme.danger_wash),
+            ("--icon-bg", theme.icon_bg),
+            ("--kbd-bg", theme.kbd_bg),
+            ("--track", theme.track),
+            ("--scrollbar-thumb", theme.scrollbar_thumb),
+        ] {
+            assert_token(vars, token, actual);
+        }
+    }
+
+    #[test]
+    fn dark_theme_matches_style_css() {
+        let vars = blocks(CSS).remove(":root").expect(":root block");
+        compare(&vars, Theme::for_mode(ThemeMode::Dark));
+    }
+
+    #[test]
+    fn light_theme_matches_style_css() {
+        let all = blocks(CSS);
+        let mut vars = all.get(":root").cloned().expect(":root block");
+        vars.extend(
+            all.get("html[data-theme=\"light\"]")
+                .cloned()
+                .expect("light block"),
+        );
+        compare(&vars, Theme::for_mode(ThemeMode::Light));
+    }
+}

@@ -30,6 +30,8 @@ pub(crate) mod host;
 pub(crate) mod gpui_host;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 pub(crate) mod gpui_theme;
+#[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+pub(crate) mod gpui_widgets;
 #[cfg(target_os = "windows")]
 pub(crate) mod indexing_progress;
 #[cfg(target_os = "windows")]

@@ -37,7 +37,8 @@ this surface.
 - hotkey press (show / toggle / hide)
 - `Escape`, outside click
 - query input, submit, row selection
-- dock apps entry, dock resize, dock activate / minimise / close
+- dock apps entry, Nex menu "All apps" row (bar and tray), dock resize, dock
+  activate / minimise / close
 - dock auto-hide pointer movement
 - bar shown / hidden / failed / hung
 - taskbar gate on / off, game mode on / off
@@ -151,6 +152,7 @@ Transition table:
 | Hidden | dock armed | Dock | measured width, compact height, bottom |
 | Dock | hotkey | Launcher(Idle) | cloaked through the switch |
 | Dock | apps entry | Launcher(AllApps) | same switch, grid content in the first push |
+| Any | Nex menu "All apps" | Launcher(AllApps) | the same `ShowAllApps` event as the dock entry |
 | Dock | pointer leaves keep zone | Hidden (dock auto-hide) | 600 ms dwell |
 | Dock | bar gone / gate off | Hidden | |
 | Launcher | Escape / outside click | Dock if armed, else Hidden | dock returns only after the launcher is hidden |

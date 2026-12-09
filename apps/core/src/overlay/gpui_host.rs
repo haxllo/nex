@@ -20,7 +20,7 @@ use gpui::{
 use raw_window_handle::HasWindowHandle;
 
 use super::gpui_theme::{Theme, ThemeMode};
-use super::gpui_widgets::{SearchInput, pill, result_row_with_icon, tooltip};
+use super::gpui_widgets::{SearchInput, result_row_with_icon};
 use super::icons::IconCache;
 use super::model::{OverlayEvent, OverlayRowRole, ShimState};
 
@@ -48,6 +48,28 @@ struct RowView {
     selected: bool,
     icon_path: String,
     role: OverlayRowRole,
+    kind: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    All,
+    Apps,
+    Files,
+    Folders,
+}
+
+impl Tab {
+    const ALL: [Tab; 4] = [Tab::All, Tab::Apps, Tab::Files, Tab::Folders];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::All => "All",
+            Tab::Apps => "Apps",
+            Tab::Files => "Files",
+            Tab::Folders => "Folders",
+        }
+    }
 }
 
 fn accept_host_query(host: &str, field: &str) -> bool {
@@ -74,6 +96,7 @@ struct PanelSpike {
     synced_once: bool,
     events: Sender<OverlayEvent>,
     scroll: UniformListScrollHandle,
+    active_tab: Tab,
 }
 
 impl PanelSpike {
@@ -110,6 +133,7 @@ impl PanelSpike {
                                     selected: index == state.selected,
                                     icon_path: item.icon_path.clone(),
                                     role: OverlayRowRole::QuickLaunch,
+                                    kind: item.kind.clone(),
                                 })
                                 .collect::<Vec<_>>()
                         } else {
@@ -123,6 +147,7 @@ impl PanelSpike {
                                     selected: index == state.selected,
                                     icon_path: row.icon_path.clone(),
                                     role: row.role,
+                                    kind: row.kind.clone(),
                                 })
                                 .collect::<Vec<_>>()
                         };
@@ -191,32 +216,79 @@ impl PanelSpike {
             synced_once: false,
             events,
             scroll: UniformListScrollHandle::new(),
+            active_tab: Tab::All,
         }
     }
 
     fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let moved = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let count = if state.rows.is_empty() {
-                state.quick_launch_items.len()
-            } else {
-                state.rows.len()
-            };
-            if count == 0 {
-                None
-            } else {
-                let next = (state.selected as i32 + delta).clamp(0, count as i32 - 1) as usize;
-                state.selected = next;
-                Some((next, count))
-            }
-        };
-        if let Some((next, count)) = moved {
-            crate::logging::info(&format!("[gpui] selection {next}/{count}"));
-            // shortcut: top-aligns the selection; GPUI 0.2.2 has no
-            // nearest-item strategy, so refine once viewport state is exposed.
-            self.scroll.scroll_to_item(next, ScrollStrategy::Top);
-            cx.notify();
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            return;
         }
+        let current = self.selected_index();
+        let position = visible.iter().position(|&index| index == current).unwrap_or(0);
+        let next = (position as i32 + delta).clamp(0, visible.len() as i32 - 1) as usize;
+        self.set_selected(visible[next]);
+        crate::logging::info(&format!("[gpui] selection {next}/{}", visible.len()));
+        // shortcut: top-aligns the selection; GPUI 0.2.2 has no
+        // nearest-item strategy, so refine once viewport state is exposed.
+        self.scroll.scroll_to_item(next, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn selected_index(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.selected)
+            .unwrap_or(0)
+    }
+
+    fn set_selected(&self, index: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.selected = index;
+        }
+    }
+
+    /// Same rule as the page's `tabMatches`: headers only in All, status lines
+    /// always, otherwise filter by row kind and the Quick Launch roles.
+    fn tab_matches(&self, row: &RowView) -> bool {
+        match row.role {
+            OverlayRowRole::Header => self.active_tab == Tab::All,
+            OverlayRowRole::Status => true,
+            _ => match self.active_tab {
+                Tab::All => true,
+                Tab::Apps => {
+                    row.kind == "app"
+                        || row.role == OverlayRowRole::QuickLaunch
+                        || row.role == OverlayRowRole::ShowAllApps
+                }
+                Tab::Files => row.kind == "file",
+                Tab::Folders => row.kind == "folder",
+            },
+        }
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.tab_matches(row))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if tab == self.active_tab {
+            return;
+        }
+        self.active_tab = tab;
+        let visible = self.visible_indices();
+        if !visible.contains(&self.selected_index()) {
+            let next = visible.first().copied().unwrap_or(0);
+            self.set_selected(next);
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
     }
 
     fn render_result(&self, index: usize) -> AnyElement {
@@ -260,18 +332,20 @@ impl PanelSpike {
 
 impl Render for PanelSpike {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row_count = self.rows.len();
+        let theme = self.theme;
+        let visible = self.visible_indices();
+        let row_count = visible.len();
         div()
             .flex()
             .flex_col()
             .gap_2()
             .size_full()
-            .p(self.theme.pad_x)
-            .rounded(self.theme.r_xl)
+            .p(theme.pad_x)
+            .rounded(theme.r_xl)
             .border_1()
-            .bg(self.theme.bg_raised)
-            .border_color(self.theme.border)
-            .text_color(self.theme.text)
+            .bg(theme.bg_raised)
+            .border_color(theme.border)
+            .text_color(theme.text)
             .on_key_down(cx.listener(
                 |this, event: &KeyDownEvent, _window, cx| {
                     match event.keystroke.key.as_str() {
@@ -289,19 +363,30 @@ impl Render for PanelSpike {
                 },
             ))
             .child(self.search.clone())
+            // Same tabs as the page; filtering follows `tabMatches`.
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap_1()
                     .items_center()
-                    .child(
+                    .children(Tab::ALL.map(|tab| {
+                        let active = tab == self.active_tab;
                         div()
-                            .id("spike-pill")
-                            .child(pill(&self.theme, "GPUI spike"))
-                            .tooltip(tooltip(self.theme, "Hover tooltip")),
-                    )
-                    .child(pill(&self.theme, format!("{row_count} rows")))
-                    .child(pill(&self.theme, self.query.clone())),
+                            .id(tab.label())
+                            .px(px(8.0))
+                            .py(px(1.0))
+                            .rounded(theme.r_sm)
+                            .text_xs()
+                            .text_color(if active { theme.text } else { theme.text_faint })
+                            .bg(if active { theme.sel } else { theme.bg })
+                            .hover(move |style| style.bg(theme.hover))
+                            .child(tab.label())
+                            .on_click(cx.listener(
+                                move |this, _: &gpui::ClickEvent, _window, cx| {
+                                    this.set_tab(tab, cx)
+                                },
+                            ))
+                    })),
             )
             .child(if row_count == 0 {
                 div()
@@ -310,18 +395,19 @@ impl Render for PanelSpike {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(self.theme.text_faint)
+                    .text_color(theme.text_faint)
                     .child("No results")
                     .into_any_element()
             } else {
                 uniform_list("results", row_count, cx.processor(
-                    |this: &mut PanelSpike,
-                     range: std::ops::Range<usize>,
-                     _window,
-                     _cx| {
+                    move |this: &mut PanelSpike,
+                          range: std::ops::Range<usize>,
+                          _window,
+                          _cx| {
                         range
-                            .filter(|ix| *ix < this.rows.len())
-                            .map(|ix| this.render_result(ix))
+                            .filter_map(|ix| {
+                                visible.get(ix).map(|&row| this.render_result(row))
+                            })
                             .collect::<Vec<_>>()
                     },
                 ))

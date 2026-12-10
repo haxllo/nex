@@ -126,9 +126,25 @@ results don't repeat their URL as a subtitle. Section labels and status
 lines are separate, shorter virtual rows, and the main search tabs use the
 same visual treatment in list and grid modes. Toggling between the two
 keeps the selected host index; arrow keys still move up and down the list
-and left and right within the search text. Compact idle and the dedicated
-clipboard presentation keep their existing styling. The preview sidebar,
-footer, and launcher header are not part of this pass.
+and left and right within the search text. The dedicated clipboard
+presentation keeps its existing styling. The preview sidebar remains
+WebView-only.
+
+## Launcher search bar and footer (CIQ-374)
+
+Compact idle and expanded results use the same borderless search field,
+20 px search glyph, and 21 px query text. If Compact view is enabled, pinned
+apps stay in the header when a query expands the panel. The overflow arrows
+move by up to three pins, keep whole icons in view, and do not select an app.
+In compact idle, Up/Down still select a pin and Enter launches it. In the
+expanded panel those keys continue to act on results.
+
+The expanded footer uses the Nex brand mark and the same Settings, GitHub,
+and website actions as WebView. The Settings button opens the existing
+settings window. Compact idle has no footer; clipboard history keeps its
+own layout. GPUI does not advertise Tab to chat until it supports the
+shortcut. This change does not cover the desktop top bar, glass, result
+preview, or in-result pin controls.
 
 ## Seeing the GPUI window
 

@@ -570,7 +570,6 @@ impl NativeOverlayShell {
             s.replace_rows(rows);
             s.selected = 0;
             s.bento_view = true;
-            s.grid_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
         });

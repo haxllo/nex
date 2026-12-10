@@ -164,7 +164,22 @@ pub(crate) fn result_row(
     subtitle: Option<SharedString>,
     trailing: Option<SharedString>,
 ) -> impl IntoElement {
-    result_row_with_icon(theme, selected, title, subtitle, trailing, None)
+    result_row_with_icon(
+        theme,
+        selected,
+        title,
+        subtitle,
+        trailing,
+        None,
+        ResultRowLayout::List,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResultRowLayout {
+    List,
+    GridDetail,
+    GridCalculator,
 }
 
 /// [`result_row`] with a real icon element; the placeholder square is drawn
@@ -176,9 +191,18 @@ pub(crate) fn result_row_with_icon(
     subtitle: Option<SharedString>,
     trailing: Option<SharedString>,
     icon: Option<AnyElement>,
+    layout: ResultRowLayout,
 ) -> impl IntoElement {
+    let grid = !matches!(layout, ResultRowLayout::List);
+    let height = if matches!(layout, ResultRowLayout::GridCalculator) {
+        64.0
+    } else {
+        44.0
+    };
     let (background, border) = if selected {
         (theme.sel, theme.sel_border)
+    } else if grid {
+        (gpui::rgba(0), gpui::rgba(0))
     } else {
         (theme.bg, theme.bg)
     };
@@ -190,34 +214,60 @@ pub(crate) fn result_row_with_icon(
             .bg(theme.text_faint)
             .into_any_element()
     });
+    let icon = if grid {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(24.0))
+            .when(!matches!(layout, ResultRowLayout::GridCalculator), |slot| {
+                slot.child(icon)
+            })
+            .into_any_element()
+    } else {
+        icon_slot(&theme, px(28.0), icon).into_any_element()
+    };
     div()
         .flex()
         .items_center()
         .gap_3()
-        .h(px(44.0))
-        .px(px(10.0))
+        .h(px(height))
+        .px(px(if grid { 12.0 } else { 10.0 }))
         .rounded(theme.row_radius)
         .bg(background)
         .border_1()
         .border_color(border)
         .hover(move |style| style.bg(hover))
-        .child(icon_slot(&theme, px(28.0), icon))
+        .child(icon)
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
+                .min_w(px(0.0))
                 .child(
                     div()
                         .text_sm()
+                        .when(grid, |title| {
+                            title.text_size(px(
+                                if matches!(layout, ResultRowLayout::GridCalculator) {
+                                    21.0
+                                } else {
+                                    13.0
+                                },
+                            ))
+                        })
                         .text_color(theme.text)
                         .text_ellipsis()
+                        .when(grid, |title| title.truncate())
                         .child(title.into()),
                 )
                 .when_some(subtitle, |element, subtitle| {
                     element.child(
                         div()
                             .text_xs()
+                            .when(grid, |subtitle| subtitle.text_size(px(11.0)))
                             .text_color(theme.secondary_label())
                             .text_ellipsis()
                             .child(subtitle),
@@ -299,6 +349,10 @@ impl SearchInput {
         let end = self.content.len();
         self.selected_range = end..end;
         cx.notify();
+    }
+
+    pub(crate) fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
     }
 
     /// Host-driven placeholder (context hint), e.g. "Type to search, Tab to chat".

@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
-    IntoElement, KeyDownEvent, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, img, prelude::*, px, size, uniform_list,
+    IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset, ListState, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, img, list, prelude::*, px, size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
+use super::gpui_grid::{self, Band, Direction};
 use super::gpui_theme::{Theme, ThemeMode};
-use super::gpui_widgets::{SearchInput, result_row_with_icon, tooltip};
+use super::gpui_widgets::{ResultRowLayout, SearchInput, icon_slot, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{OverlayEvent, OverlayRowRole, QuickLaunchItem, ShimState};
 
@@ -345,6 +347,25 @@ fn step_selection(indices: &[usize], current: Option<usize>, delta: i32) -> Opti
     indices.get(position).copied()
 }
 
+struct GridLayout {
+    columns: usize,
+    indices: Vec<usize>,
+    bands: Vec<Band>,
+}
+
+fn is_grid_tile(role: OverlayRowRole, kind: &str) -> bool {
+    selectable(role)
+        && (kind == "app"
+            || matches!(
+                role,
+                OverlayRowRole::QuickLaunch | OverlayRowRole::ShowAllApps
+            ))
+}
+
+fn grid_class(row: &RowView) -> (bool, bool) {
+    (is_grid_tile(row.role, &row.kind), selectable(row.role))
+}
+
 struct PanelSpike {
     theme: Theme,
     search: Entity<SearchInput>,
@@ -364,6 +385,10 @@ struct PanelSpike {
     synced_once: bool,
     events: Sender<OverlayEvent>,
     scroll: UniformListScrollHandle,
+    grid_scroll: ListState,
+    grid_layout: Option<GridLayout>,
+    grid_repack: bool,
+    grid_view: bool,
     active_tab: Tab,
     compact: bool,
     pins: Vec<QuickLaunchItem>,
@@ -393,7 +418,15 @@ impl PanelSpike {
                 #[cfg(target_os = "windows")]
                 mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
-                    let (row_snapshot, query, placeholder_hint, compact_view, pins, visible) = {
+                    let (
+                        row_snapshot,
+                        query,
+                        placeholder_hint,
+                        compact_view,
+                        pins,
+                        visible,
+                        grid_view,
+                    ) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
                         let compact_view = state.compact_view
                             && !state.bento_view
@@ -410,6 +443,7 @@ impl PanelSpike {
                             compact_view,
                             pins,
                             state.visible,
+                            state.search_grid_view(),
                         )
                     };
                     let (rows, rows_revision) = row_snapshot;
@@ -442,11 +476,17 @@ impl PanelSpike {
                         || query != this.query.as_ref()
                         || rows_revision != this.rows_revision
                         || compact_view != this.compact
+                        || grid_view != this.grid_view
                         || pins_changed
                         || icons_changed
                     {
                         let count_changed = rows.len() != this.rows.len();
                         let query_changed = query != this.query.as_ref();
+                        this.grid_repack |= count_changed
+                            || rows
+                                .iter()
+                                .zip(&this.rows)
+                                .any(|(next, old)| grid_class(next) != grid_class(old));
                         this.rows = rows;
                         if this.rows_revision != rows_revision {
                             this.rows_revision = rows_revision;
@@ -456,6 +496,7 @@ impl PanelSpike {
                         }
                         this.query = query.into();
                         this.compact = compact_view;
+                        this.grid_view = grid_view;
                         if count_changed {
                             crate::logging::info(&format!(
                                 "[gpui] rows synced from host: {}",
@@ -463,6 +504,7 @@ impl PanelSpike {
                             ));
                         }
                         if query_changed {
+                            this.grid_scroll.scroll_to(ListOffset::default());
                             crate::logging::info(&format!(
                                 "[gpui] query mirrored: {:?}",
                                 this.query
@@ -493,6 +535,10 @@ impl PanelSpike {
             synced_once: false,
             events,
             scroll: UniformListScrollHandle::new(),
+            grid_scroll: ListState::new(0, ListAlignment::Top, px(144.0)),
+            grid_layout: None,
+            grid_repack: false,
+            grid_view: false,
             active_tab: Tab::All,
             compact: false,
             pins: Vec::new(),
@@ -647,6 +693,33 @@ impl PanelSpike {
         }
     }
 
+    fn move_grid_selection(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        let Some(layout) = &self.grid_layout else {
+            return;
+        };
+        let current = layout.indices.binary_search(&self.selected_index()).ok();
+        if let Some(next) = gpui_grid::step(&layout.bands, current, direction) {
+            let band = gpui_grid::locate(&layout.bands, next).expect("slot belongs to a band");
+            let index = layout.indices[next];
+            self.set_selected(index);
+            self.reveal_grid_band(band);
+            cx.notify();
+        }
+    }
+
+    fn reveal_grid_band(&self, band: usize) {
+        if self.grid_scroll.bounds_for_item(band).is_some() {
+            self.grid_scroll.scroll_to_reveal_item(band);
+        } else {
+            // GPUI's reveal calculation needs measured heights. Start at the
+            // destination if the target is beyond the measured viewport.
+            self.grid_scroll.scroll_to(ListOffset {
+                item_ix: band,
+                offset_in_item: px(0.0),
+            });
+        }
+    }
+
     fn selected_index(&self) -> usize {
         self.state.lock().map(|state| state.selected).unwrap_or(0)
     }
@@ -682,7 +755,9 @@ impl PanelSpike {
         if !visible.contains(&selected) || !selectable(self.rows[selected].role) {
             if let Some(position) = visible.iter().position(|&i| selectable(self.rows[i].role)) {
                 self.set_selected(visible[position]);
-                self.scroll.scroll_to_item(position, ScrollStrategy::Top);
+                if !self.grid_view {
+                    self.scroll.scroll_to_item(position, ScrollStrategy::Top);
+                }
             }
         }
         cx.notify();
@@ -721,7 +796,43 @@ impl PanelSpike {
         }
     }
 
+    fn handle_grid_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.grid_view || self.search.read(cx).is_composing() {
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        let direction = match event.keystroke.key.as_str() {
+            "left" if !modifiers.modified() => Direction::Left,
+            "right" if !modifiers.modified() => Direction::Right,
+            "up" if !modifiers.modified() => Direction::Up,
+            "down" if !modifiers.modified() => Direction::Down,
+            "j" if modifiers.control && !modifiers.alt && !modifiers.shift => Direction::Down,
+            "k" if modifiers.control && !modifiers.alt && !modifiers.shift => Direction::Up,
+            _ => return,
+        };
+        // Outside the result grid (or while the host is catching up with
+        // new text), don't steal the search field's horizontal edit keys.
+        let Some(layout) = &self.grid_layout else {
+            return;
+        };
+        if !layout.bands.iter().any(|band| band.selectable)
+            || self.search.read(cx).content().as_ref() != self.query.as_ref()
+        {
+            return;
+        }
+        self.move_grid_selection(direction, cx);
+        cx.stop_propagation();
+    }
+
     fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).is_composing() {
+            return;
+        }
         match event.keystroke.key.as_str() {
             "up" | "down" => {
                 let delta = if event.keystroke.key == "up" { -1 } else { 1 };
@@ -735,7 +846,7 @@ impl PanelSpike {
                         Some(if delta < 0 { self.pins.len() - 1 } else { 0 })
                     };
                     cx.notify();
-                } else {
+                } else if !self.grid_view {
                     self.move_selection(delta, cx);
                 }
                 cx.stop_propagation();
@@ -855,7 +966,211 @@ impl PanelSpike {
             .into_any_element()
     }
 
-    fn render_result(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn activate_element(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        let rows_revision = self.rows_revision;
+        let query = self.query.clone();
+        cx.listener(move |this, _, _, _| this.submit_row(index, rows_revision, query.clone()))
+    }
+
+    fn render_tile(
+        &self,
+        index: usize,
+        width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row = &self.rows[index];
+        let theme = self.theme;
+        let icon = self.icons.get(&row.icon_path).map_or_else(
+            || {
+                let letter = div()
+                    .text_size(px(15.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text_dim)
+                    .child(
+                        row.title
+                            .chars()
+                            .find(|ch| !ch.is_whitespace())
+                            .map(|ch| ch.to_uppercase().to_string())
+                            .unwrap_or_else(|| "?".to_string()),
+                    );
+                icon_slot(&theme, px(36.0), letter).into_any_element()
+            },
+            |icon| {
+                img(ImageSource::Image(icon.image.clone()))
+                    .size(px(36.0))
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .into_any_element()
+            },
+        );
+        let label_width = (width - px(14.0)).max(px(1.0)); // 6px padding and 1px border per side
+        let label = row.title.trim();
+        let first_break = {
+            let mut font = window.text_style().font();
+            font.weight = gpui::FontWeight::MEDIUM;
+            let mut wrapper = cx.text_system().line_wrapper(font, px(12.0));
+            let fragments = [LineFragment::text(label)];
+            wrapper
+                .wrap_line(&fragments, label_width)
+                .next()
+                .map(|boundary| boundary.ix)
+        };
+        let (first, second) = gpui_grid::tile_title_lines(label, first_break);
+        let label_line = |line: &str| {
+            div()
+                .w(label_width)
+                .h(px(15.6))
+                .text_center()
+                .truncate()
+                .child(SharedString::from(line.to_owned()))
+        };
+        div()
+            .id((self.row_element_scope.clone(), index))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .items_center()
+            .overflow_hidden()
+            .w(width)
+            .h(px(gpui_grid::TILE_HEIGHT))
+            .pt(px(10.0))
+            .px(px(6.0))
+            .gap(px(6.0))
+            .rounded(theme.r_lg)
+            .border_1()
+            .border_color(if row.selected {
+                theme.sel_border
+            } else {
+                gpui::rgba(0)
+            })
+            .when(row.selected, |element| element.bg(theme.sel))
+            .hover(move |style| style.bg(theme.hover))
+            .cursor_pointer()
+            .tooltip(tooltip(theme, row.title.clone()))
+            .on_click(self.activate_element(index, cx))
+            .child(icon)
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .text_size(px(12.0))
+                    .line_height(px(15.6))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(label_line(first))
+                    .when_some(second, |label, line| label.child(label_line(line))),
+            )
+            .into_any_element()
+    }
+
+    fn render_grid(
+        &mut self,
+        indices: Vec<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content_width = f32::from(window.viewport_size().width) - 2.0 * gpui_grid::SIDE_INSET;
+        let columns = gpui_grid::columns(content_width);
+        let tile_width =
+            px((content_width - gpui_grid::SCROLLBAR_GUTTER).max(1.0) / columns as f32);
+        let reflow = self.grid_repack
+            || self
+                .grid_layout
+                .as_ref()
+                .is_none_or(|layout| layout.columns != columns || layout.indices != indices);
+        if reflow {
+            let bands = gpui_grid::bands(
+                indices.iter().map(|&index| grid_class(&self.rows[index])),
+                columns,
+            );
+            self.grid_repack = false;
+            self.grid_scroll.reset(bands.len());
+            let selected = self.selected_index();
+            if let Ok(slot) = indices.binary_search(&selected)
+                && let Some(band) = gpui_grid::locate(&bands, slot)
+                && bands[..band].iter().any(|band| band.selectable)
+            {
+                self.grid_scroll.scroll_to(ListOffset {
+                    item_ix: band,
+                    offset_in_item: px(0.0),
+                });
+            }
+            self.grid_layout = Some(GridLayout {
+                columns,
+                indices,
+                bands,
+            });
+        }
+
+        list(
+            self.grid_scroll.clone(),
+            cx.processor(move |this, band: usize, window, cx| {
+                let layout = this
+                    .grid_layout
+                    .as_ref()
+                    .expect("grid layout built before rendering");
+                let band = &layout.bands[band];
+                if band.tiles {
+                    div()
+                        .flex()
+                        .w_full()
+                        .h(px(gpui_grid::TILE_HEIGHT))
+                        .children(
+                            layout.indices[band.slots.clone()]
+                                .iter()
+                                .map(|&index| this.render_tile(index, tile_width, window, cx)),
+                        )
+                        .into_any_element()
+                } else {
+                    let index = layout.indices[band.slots.start];
+                    let row = &this.rows[index];
+                    match row.role {
+                        OverlayRowRole::Header | OverlayRowRole::Status => {
+                            this.render_grid_heading(row, band.slots.start == 0)
+                        }
+                        OverlayRowRole::Calculator => {
+                            this.render_result(index, ResultRowLayout::GridCalculator, cx)
+                        }
+                        _ => this.render_result(index, ResultRowLayout::GridDetail, cx),
+                    }
+                }
+            }),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .pr(px(gpui_grid::SCROLLBAR_GUTTER))
+        .pt(px(4.0))
+        .pb(px(2.0))
+        .into_any_element()
+    }
+
+    fn render_grid_heading(&self, row: &RowView, first: bool) -> AnyElement {
+        div()
+            .h(px(if first { 22.0 } else { 32.0 }))
+            .pt(px(if first { 2.0 } else { 12.0 }))
+            .px(px(12.0))
+            .text_size(px(11.0))
+            .line_height(px(14.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(self.theme.secondary_label())
+            .text_ellipsis()
+            .child(row.title.clone())
+            .into_any_element()
+    }
+
+    fn render_result(
+        &self,
+        index: usize,
+        layout: ResultRowLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = &self.rows[index];
         match row.role {
             // Section headers and status lines are chrome, not rows.
@@ -890,7 +1205,11 @@ impl PanelSpike {
                     ),
                     None => self.icons.get(&row.icon_path).map(|icon| {
                         img(ImageSource::Image(icon.image.clone()))
-                            .size(px(16.0))
+                            .size(px(if matches!(layout, ResultRowLayout::List) {
+                                16.0
+                            } else {
+                                24.0
+                            }))
                             .into_any_element()
                     }),
                 };
@@ -901,23 +1220,24 @@ impl PanelSpike {
                 } else {
                     row.title.clone()
                 };
+                let subtitle =
+                    (!row.subtitle.is_empty()).then(|| SharedString::from(row.subtitle.clone()));
+                let grid_detail = matches!(layout, ResultRowLayout::GridDetail);
                 let element = result_row_with_icon(
                     self.theme,
                     row.selected,
                     title,
-                    (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
+                    if grid_detail { None } else { subtitle.clone() },
                     None,
                     icon,
+                    layout,
                 );
-                let rows_revision = self.rows_revision;
-                let query = self.query.clone();
                 div()
                     .id((self.row_element_scope.clone(), index))
-                    .on_click(
-                        cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
-                            this.submit_row(index, rows_revision, query.clone());
-                        }),
-                    )
+                    .on_click(self.activate_element(index, cx))
+                    .when_some(subtitle.filter(|_| grid_detail), |row, path| {
+                        row.tooltip(tooltip(self.theme, path))
+                    })
                     .child(element)
                     .into_any_element()
             }
@@ -929,6 +1249,7 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         if self.compact_idle() {
+            self.grid_layout = None;
             let count = self.pins.len();
             let page_size = pin_page_size(f32::from(window.viewport_size().width), count);
             let page = pin_page(page_size, count, self.pin_selection);
@@ -976,24 +1297,55 @@ impl Render for PanelSpike {
         }
         let visible = self.visible_indices();
         let row_count = visible.len();
+        if (!self.grid_view || row_count == 0) && self.grid_layout.take().is_some() {
+            let selected = self.selected_index();
+            if let Ok(position) = visible.binary_search(&selected)
+                && selectable(self.rows[selected].role)
+            {
+                self.scroll.scroll_to_item(position, ScrollStrategy::Top);
+            }
+        }
+        // WebView grid uses 6 px side insets. Keep the search field and tabs
+        // at their normal inset while giving the grid the full results width.
+        let grid_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
+        let header_inset = if self.grid_view {
+            theme.pad_x - grid_inset
+        } else {
+            px(0.0)
+        };
         div()
             .flex()
             .flex_col()
             .gap_2()
             .size_full()
             .p(theme.pad_x)
-            .rounded(theme.r_xl)
+            .when(self.grid_view, |panel| panel.px(grid_inset))
+            .rounded(if self.grid_view {
+                theme.radius
+            } else {
+                theme.r_xl
+            })
             .border_1()
-            .bg(theme.bg_raised)
+            .bg(if self.grid_view {
+                theme.panel_surface
+            } else {
+                theme.bg_raised
+            })
             .border_color(theme.border)
             .text_color(theme.text)
+            .capture_key_down(cx.listener(Self::handle_grid_key))
             .on_key_down(cx.listener(Self::handle_key))
-            .child(self.search.clone())
+            .child(div().mx(header_inset).child(self.search.clone()))
             // Same tabs as the page; filtering follows `tabMatches`.
             .child(
                 div()
+                    .mx(if self.grid_view {
+                        px(4.0)
+                    } else {
+                        header_inset
+                    })
                     .flex()
-                    .gap_1()
+                    .gap(if self.grid_view { px(2.0) } else { px(4.0) })
                     .items_center()
                     .children(Tab::ALL.map(|tab| {
                         let active = tab == self.active_tab;
@@ -1003,8 +1355,27 @@ impl Render for PanelSpike {
                             .py(px(1.0))
                             .rounded(theme.r_sm)
                             .text_xs()
-                            .text_color(if active { theme.text } else { theme.text_faint })
-                            .bg(if active { theme.sel } else { theme.bg })
+                            .when(self.grid_view, |tab| {
+                                tab.h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                            })
+                            .text_color(if active {
+                                theme.text
+                            } else if self.grid_view {
+                                theme.secondary_label()
+                            } else {
+                                theme.text_faint
+                            })
+                            .bg(if active {
+                                theme.sel
+                            } else if self.grid_view {
+                                gpui::rgba(0)
+                            } else {
+                                theme.bg
+                            })
                             .hover(move |style| style.bg(theme.hover))
                             .child(tab.label())
                             .on_click(cx.listener(
@@ -1024,6 +1395,8 @@ impl Render for PanelSpike {
                     .text_color(theme.text_faint)
                     .child("No results")
                     .into_any_element()
+            } else if self.grid_view {
+                self.render_grid(visible, window, cx)
             } else {
                 uniform_list(
                     "results",
@@ -1032,7 +1405,9 @@ impl Render for PanelSpike {
                         move |this: &mut PanelSpike, range: std::ops::Range<usize>, _window, cx| {
                             range
                                 .filter_map(|ix| {
-                                    visible.get(ix).map(|&row| this.render_result(row, cx))
+                                    visible.get(ix).map(|&row| {
+                                        this.render_result(row, ResultRowLayout::List, cx)
+                                    })
                                 })
                                 .collect::<Vec<_>>()
                         },
@@ -1327,6 +1702,20 @@ fn switch_enabled(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpui_grid_tiles_match_the_webview_result_roles() {
+        use super::{OverlayRowRole as Role, is_grid_tile};
+
+        assert!(is_grid_tile(Role::Item, "app"));
+        assert!(is_grid_tile(Role::TopHit, "app"));
+        assert!(is_grid_tile(Role::QuickLaunch, ""));
+        assert!(is_grid_tile(Role::ShowAllApps, ""));
+        assert!(!is_grid_tile(Role::Item, "file"));
+        assert!(!is_grid_tile(Role::Calculator, "calculator"));
+        assert!(!is_grid_tile(Role::Header, "app"));
+        assert!(!is_grid_tile(Role::Status, ""));
+    }
+
     use super::{CachedIcon, ICON_LOAD_BATCH, ICON_MISS_RETRY, IconLoads, prune_icons, row_views};
     use crate::overlay::model::{OverlayRow, OverlayRowRole, QuickLaunchItem, ShimState};
     use std::collections::HashMap;

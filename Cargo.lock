@@ -4113,6 +4113,7 @@ dependencies = [
  "tao",
  "tempfile",
  "toml 0.8.23",
+ "unicode-segmentation",
  "ureq",
  "url",
  "walkdir",

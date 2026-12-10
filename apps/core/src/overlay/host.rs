@@ -235,6 +235,8 @@ const DOCK_HEIGHT: f64 = INITIAL_HEIGHT;
 /// touches the edge reads as a taskbar, and the gap is what makes it float.
 const DOCK_MARGIN_DIP: f64 = 6.0;
 const MAX_HEIGHT: f64 = 680.0;
+/// Leave a visible gutter below tall result grids, independent of monitor DPI.
+const LAUNCHER_BOTTOM_GAP_DIP: f64 = 20.0;
 const FOCUS_GRACE_MS: u64 = 400;
 const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
 
@@ -601,7 +603,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
         subscribe_webview2_diagnostics(wv);
         // Oversize the viewport up front so the first show/grow has
         // pre-rasterized content beyond the window edge.
-        keep_webview_viewport_max(wv, WINDOW_WIDTH);
+        keep_webview_viewport_max(&window, wv);
     }
     let mut ready = false;
     // The dock is the launcher window at rest: same window, same glass, same
@@ -1475,7 +1477,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // needs the full-height viewport back or it lays out in a
                     // 60 px strip and clips everything below the search row.
                     if let Some(wv) = webview.as_ref() {
-                        keep_webview_viewport_max(wv, WINDOW_WIDTH);
+                        keep_webview_viewport_max(&window, wv);
                     }
                     // No forced height resize here: the page's first
                     // measurement drives it. Still re-sync the glass so a
@@ -1777,7 +1779,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         return;
                     }
                     let _slow = SlowCmd::new("Resize");
-                    let h = h.clamp(INITIAL_HEIGHT, MAX_HEIGHT);
+                    let h = h.clamp(INITIAL_HEIGHT, launcher_height_limit(&window));
                     // A view-to-view Tab press can produce more than one of
                     // these per keypress, and a second one that lands after
                     // the first is what makes the growth look like a step
@@ -2099,7 +2101,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             request_foreground(hwnd);
                         }
                         if let Some(wv) = webview.as_ref() {
-                            keep_webview_viewport_max(wv, WINDOW_WIDTH);
+                            keep_webview_viewport_max(&window, wv);
                         }
                         sync_window_frame(&window, &state, false);
                         set_webview_child_visible(&window, !gpui_only);
@@ -4442,8 +4444,39 @@ pub(super) fn restore_caption_frame(hwnd: HWND) {
 /// beyond the window edge is always rasterized. Window growth then just
 /// reveals already-painted pixels — no blank webview frame, no acrylic
 /// flash; shrink requires no WebView work at all (the window clips it).
-fn keep_webview_viewport_max(webview: &WebView, width: f64) {
-    keep_webview_viewport(webview, width, MAX_HEIGHT);
+fn keep_webview_viewport_max(window: &Window, webview: &WebView) {
+    keep_webview_viewport(webview, WINDOW_WIDTH, launcher_height_limit(window));
+}
+
+/// The launcher's top stays anchored as results arrive. Budget against the
+/// actual screen work area below that anchor, not the full monitor or a
+/// fixed DIP height. Keep a logical gutter and two physical pixels of slack
+/// for rounding; the cap should not grow or shrink content that already fits.
+fn launcher_height_budget(work_bottom: i32, panel_top: i32, scale: f64) -> f64 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return MAX_HEIGHT;
+    }
+    let physical = work_bottom.saturating_sub(panel_top).saturating_sub(2);
+    (f64::from(physical) / scale - LAUNCHER_BOTTOM_GAP_DIP)
+        .floor()
+        .clamp(INITIAL_HEIGHT, MAX_HEIGHT)
+}
+
+fn launcher_height_limit(window: &Window) -> f64 {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = window.hwnd() as HWND;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return MAX_HEIGHT;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let Some(work) = monitor_work_area(monitor) else {
+        return MAX_HEIGHT;
+    };
+    launcher_height_budget(work.bottom, rect.top.max(work.top), window.scale_factor())
 }
 
 /// Pin the WebView viewport to an exact size.
@@ -4469,13 +4502,15 @@ fn apply_window_height(
     h: f64,
     state: &Arc<Mutex<ShimState>>,
 ) {
+    let limit = launcher_height_limit(window);
+    let h = h.min(limit);
     crate::logging::info(&format!("[nex][resize] apply h={h:.0}"));
     // Second candidate for the stall: resizing the window while the renderer is
     // busy with the same expansion, then re-aligning two native surfaces to it.
     crate::overlay::probe::phase("resize apply", || {
         window.set_inner_size(LogicalSize::new(WINDOW_WIDTH, h));
         if let Some(wv) = webview {
-            keep_webview_viewport_max(wv, WINDOW_WIDTH);
+            keep_webview_viewport(wv, WINDOW_WIDTH, limit);
         }
         // Apply the native frame or fallback regions after Wry has restored its
         // maximum viewport; this leaves both native surfaces in final geometry.
@@ -4624,10 +4659,8 @@ fn animate_window_close(hwnd: HWND) {
 }
 
 fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     let mut cursor = POINT { x: 0, y: 0 };
@@ -4635,16 +4668,21 @@ fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         return None;
     }
     let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    let r = monitor_work_area(monitor)?;
+    Some((r.left, r.top, r.right, r.bottom))
+}
+
+fn monitor_work_area(
+    monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<windows_sys::Win32::Foundation::RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+
     if monitor.is_null() {
         return None;
     }
     let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-        return None;
-    }
-    let r: RECT = info.rcWork;
-    Some((r.left, r.top, r.right, r.bottom))
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.rcWork)
 }
 
 /// Push the current foreground window for later restore. Skips null,
@@ -5487,5 +5525,29 @@ mod glass_timeout_gate_tests {
     fn nothing_arms_when_transparency_is_off_or_glass_has_failed() {
         assert!(!glass_timeout_may_arm(true, true, false, false));
         assert!(!glass_timeout_may_arm(true, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod launcher_height_tests {
+    use super::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, launcher_height_budget};
+
+    #[test]
+    fn full_hd_at_150_percent_reserves_a_dpi_scaled_gap_below_the_footer() {
+        // 1920x1080 minus a 48 px taskbar; launcher starts a quarter down.
+        let bottom = 1032;
+        let top = 258;
+        let height = launcher_height_budget(bottom, top, 1.5);
+        assert_eq!(height, 494.0);
+        let painted_bottom = f64::from(top) + height * 1.5;
+        assert!(f64::from(bottom) - painted_bottom >= LAUNCHER_BOTTOM_GAP_DIP * 1.5);
+        assert_eq!(launcher_height_budget(bottom, top, 1.0), MAX_HEIGHT);
+    }
+
+    #[test]
+    fn height_budget_handles_negative_monitor_origins_and_fractional_scale() {
+        assert_eq!(launcher_height_budget(-40, -800, 1.25), 586.0);
+        assert_eq!(launcher_height_budget(450, 450, 2.0), INITIAL_HEIGHT);
+        assert_eq!(launcher_height_budget(450, 250, f64::NAN), MAX_HEIGHT);
     }
 }

@@ -108,6 +108,23 @@ with an ellipsis on overflow. Full-width detail rows are flat until selection
 or hover; their paths are available on hover rather than as a second line.
 Switching layouts or DPI keeps the selected host result index.
 
+Launcher typography follows WebView's Inter family. WebView uses its
+embedded InterVariable WOFF2; GPUI registers the repository's static Inter
+faces once at startup and retains Windows glyph fallback for unsupported
+scripts. The launcher uses 21 px query text, 13/16 px full-width result
+titles, 11.5/14 px list subtitles, and 12/15.6 px app-tile labels (font size /
+line box). These are logical pixels; the search field retains its taller
+caret/IME line box. In either renderer, full-width results in grid view
+are single-line and ellipsize; only app tiles wrap to two lines.
+
+The compact and expanded headers share the same control center; the
+expanded separator is outside the control row. Both renderers limit
+launcher height to the Windows work area below the search anchor, reserving
+a 20 DIP bottom gutter for tall result grids. The cap reduces the scroll
+viewport, not the tile size, and does not change shorter panels that already
+fit. The native GPUI launcher has no user resize handles; programmatic
+expansion remains.
+
 Unmodified arrow keys move between tiles: Left/Right continue onto the
 adjacent row; Up/Down keep the column where possible and skip headings.
 Shift+Left/Right still select text, and a live IME composition keeps its

@@ -9,13 +9,49 @@
 //!
 //! Keep every value traceable to its CSS name in the field docs.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
-use gpui::{Pixels, Rgba, px};
+use gpui::{App, Pixels, Rgba, px};
 
 use crate::config::PanelBackground;
 
 use super::model::Theme as SystemTheme;
+
+/// Launcher type metrics in logical pixels. See style.css's #query,
+/// .row .title/.subtitle, and .grid-view .row.row-grid .title.
+pub(super) struct LauncherType;
+
+impl LauncherType {
+    pub(super) const FAMILY: &'static str = "Inter";
+    pub(super) const QUERY_SIZE: f32 = 21.0;
+    pub(super) const ROW_TITLE_SIZE: f32 = 13.0;
+    pub(super) const ROW_TITLE_LINE: f32 = 16.0;
+    pub(super) const ROW_SUBTITLE_SIZE: f32 = 11.5;
+    pub(super) const ROW_SUBTITLE_LINE: f32 = 14.0;
+    pub(super) const TILE_SIZE: f32 = 12.0;
+    pub(super) const TILE_LINE: f32 = 15.6;
+}
+
+/// Register the existing static Inter faces once, before any GPUI window
+/// resolves a font. A CSS fallback stack or a WOFF2 can't be passed as a
+/// DirectWrite family. Keep the borrowed buffers alive for DirectWrite.
+pub(super) fn register_launcher_fonts(cx: &App) {
+    const FACES: [&[u8]; 4] = [
+        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Regular.ttf"),
+        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Medium.ttf"),
+        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-SemiBold.ttf"),
+        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Bold.ttf"),
+    ];
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(FACES.into_iter().map(Cow::Borrowed).collect())
+    {
+        eprintln!(
+            "Could not register the GPUI launcher font; using the Windows fallback: {error}"
+        );
+    }
+}
 
 const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     Rgba {
@@ -143,7 +179,6 @@ pub(crate) struct Theme {
     pub pad_x: Pixels,
 
     pub motion: Motion,
-    pub font: &'static str,
     pub font_mono: &'static str,
 }
 
@@ -430,7 +465,6 @@ impl Theme {
                 row_radius: px(8.0),
                 pad_x: px(16.0),
                 motion,
-                font: "InterVariable, Inter, Segoe UI, system-ui, -apple-system, sans-serif",
                 font_mono: "ui-monospace, Cascadia Mono, Consolas, monospace",
             },
             ThemeMode::Light => Self {
@@ -474,7 +508,6 @@ impl Theme {
                 row_radius: px(8.0),
                 pad_x: px(16.0),
                 motion,
-                font: "InterVariable, Inter, Segoe UI, system-ui, -apple-system, sans-serif",
                 font_mono: "ui-monospace, Cascadia Mono, Consolas, monospace",
             },
         }

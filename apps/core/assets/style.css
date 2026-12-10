@@ -465,6 +465,9 @@ html.compact-view #quick-launch-wrap:not([hidden]) {
   position: relative;
   display: flex;
   flex-direction: column;
+  /* The host pins the viewport to the available desktop height. Reserve
+     the 60px search bar and 40px footer; only the results should scroll. */
+  max-height: max(0px, calc(100vh - 100px));
 }
 
 /* Nothing to list: the panel is the search bar and nothing else. Compact
@@ -478,6 +481,7 @@ html.bare #footer {
 /* ── expanded view: tabs + list + preview ─────────────────── */
 #tabs {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 2px;
   padding: 0 10px 6px;
@@ -526,6 +530,7 @@ html.bare #footer {
 
 #body-cols {
   display: flex;
+  min-height: 0;
   align-items: stretch;
   /* Fixed expanded height: six 44px rows. More results scroll inside the
      list instead of growing the panel, so the window never resizes while
@@ -771,11 +776,6 @@ html.bare #footer {
   width: auto;
   text-align: left;
 }
-.grid-view .row.row-list .title {
-  font-size: 13px;
-  font-weight: 400;
-  max-width: none;
-}
 .grid-view .row.row-list .subtitle {
   font-size: 11px;
   max-width: none;
@@ -862,12 +862,13 @@ html[data-theme="light"] img.icon.glyph {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.grid-view .row .title {
+.grid-view .row.row-grid .title {
   font-size: 12px;
   font-weight: 500;
   max-width: 100%;
-  /* Two-line wrap: long names no longer clip mid-word. */
+  /* Only app tiles wrap. Full-width results keep their one-line ellipsis. */
   white-space: normal;
+  overflow-wrap: anywhere;
   line-height: 1.3;
   display: -webkit-box;
   -webkit-line-clamp: 2;

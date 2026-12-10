@@ -9,6 +9,7 @@
 //! `unicode-segmentation` when that matters.
 
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
 use gpui::{
@@ -20,7 +21,7 @@ use gpui::{
 };
 
 use super::gpui_theme::Theme;
-use super::model::OverlayEvent;
+use super::model::{OverlayEvent, ShimState};
 
 /// Clamps an index into `text` down to the nearest char boundary.
 fn clamp_boundary(text: &str, index: usize) -> usize {
@@ -221,6 +222,19 @@ pub(crate) fn result_row_with_icon(
         })
 }
 
+/// The runtime reads the shared query when it accepts results. Publish
+/// the text before waking the worker, just as the WebView IPC handler does.
+fn publish_query_edit(state: &Mutex<ShimState>, events: &Sender<OverlayEvent>, query: &str) {
+    {
+        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+        if !state.visible {
+            return;
+        }
+        state.query = query.to_owned();
+    }
+    let _ = events.send(OverlayEvent::QueryChanged(query.to_owned()));
+}
+
 /// The panel's search field: editable text with selection, clipboard and IME
 /// composition, rendered through a custom element so the platform can hand
 /// text input to it.
@@ -234,18 +248,16 @@ pub(crate) struct SearchInput {
     theme: Theme,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
-    /// Sends the query to the host, exactly like the WebView's IPC does.
-    events: Option<Sender<OverlayEvent>>,
-    /// Text sent but not echoed back by the host yet. While set, host sync
-    /// must not overwrite what the user typed.
-    pending_echo: Option<SharedString>,
+    state: Arc<Mutex<ShimState>>,
+    events: Sender<OverlayEvent>,
 }
 
 impl SearchInput {
     pub(crate) fn new(
         theme: Theme,
         placeholder: &str,
-        events: Option<Sender<OverlayEvent>>,
+        state: Arc<Mutex<ShimState>>,
+        events: Sender<OverlayEvent>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -258,45 +270,22 @@ impl SearchInput {
             theme,
             last_layout: None,
             last_bounds: None,
+            state,
             events,
-            pending_echo: None,
         }
     }
 
-    fn emit_query(&mut self) {
-        if let Some(events) = &self.events {
-            crate::logging::info(&format!("[gpui] query sent: {:?}", self.content));
-            self.pending_echo = Some(self.content.clone());
-            let _ = events.send(OverlayEvent::QueryChanged(self.content.to_string()));
-        }
+    fn emit_query(&self) {
+        publish_query_edit(&self.state, &self.events, &self.content);
     }
 
-    pub(crate) fn pending_echo(&self) -> Option<&SharedString> {
-        self.pending_echo.as_ref()
-    }
-
-    pub(crate) fn clear_pending_echo(&mut self) {
-        self.pending_echo = None;
-    }
-
-    fn emit_submit(&self) {
-        if let Some(events) = &self.events {
-            let _ = events.send(OverlayEvent::Submit);
-        }
-    }
-
-    fn emit_escape(&self) {
-        if let Some(events) = &self.events {
-            let _ = events.send(OverlayEvent::Escape);
-        }
-    }
-
-    /// Replaces the field text from the host side (reset, completion).
-    pub(crate) fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.content.as_ref() == text {
+    /// Applies a host reset or completion without overwriting live IME text.
+    pub(crate) fn sync_host_content(&mut self, text: &str, visible: bool, cx: &mut Context<Self>) {
+        if (visible && self.marked_range.is_some())
+            || (self.marked_range.is_none() && self.content.as_ref() == text)
+        {
             return;
         }
-        self.pending_echo = None;
         self.content = text.to_string().into();
         self.marked_range = None;
         self.selection_reversed = false;
@@ -315,7 +304,6 @@ impl SearchInput {
 
     /// Clears the field (Escape / a host-side reset).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.pending_echo = None;
         self.content = SharedString::default();
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -870,6 +858,42 @@ impl EntityInputHandler for SearchInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_first_edit_reaches_shared_query_before_search_event() {
+        let state = Mutex::new(ShimState {
+            visible: true,
+            ..ShimState::default()
+        });
+        let (events, received) = crossbeam_channel::unbounded();
+
+        publish_query_edit(&state, &events, "notepad");
+        assert_eq!(
+            received.try_recv().unwrap(),
+            OverlayEvent::QueryChanged("notepad".into())
+        );
+        assert_eq!(state.lock().unwrap().query, "notepad");
+
+        publish_query_edit(&state, &events, "");
+        assert_eq!(
+            received.try_recv().unwrap(),
+            OverlayEvent::QueryChanged(String::new())
+        );
+        assert!(state.lock().unwrap().query.is_empty());
+    }
+
+    #[test]
+    fn gpui_hidden_edit_cannot_replace_reset_query() {
+        let state = Mutex::new(ShimState::default());
+        let (events, received) = crossbeam_channel::unbounded();
+
+        publish_query_edit(&state, &events, "stale");
+        assert_eq!(
+            received.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+        assert!(state.lock().unwrap().query.is_empty());
+    }
 
     #[test]
     fn clamp_range_stays_on_char_boundaries() {

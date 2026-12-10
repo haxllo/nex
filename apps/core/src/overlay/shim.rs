@@ -856,6 +856,10 @@ impl NativeOverlayShell {
             .and_then(|s| if s.rows.is_empty() { None } else { Some(s.selected) })
     }
 
+    pub(crate) fn resolve_result_action(&self, request: super::result_context::ResultActionRequest) -> Option<OverlayEvent> {
+        self.inner.state.lock().ok()?.resolve_result_action(request)
+    }
+
     pub(crate) fn select_gpui_row(
         &self,
         revision: u64,

@@ -3094,6 +3094,15 @@ fn handle_ipc(
             };
             let _ = event_tx.send(event);
         }
+        OverlayMessage::ResultAction(p) => {
+            let request = super::result_context::ResultActionRequest {
+                rows_revision: p.v.revision,
+                index: p.v.index as usize,
+                query: p.v.query.into(),
+                action: p.v.action,
+            };
+            let _ = event_tx.send(OverlayEvent::ResultAction(request));
+        }
         OverlayMessage::ContextAction(p) => {
             let _ = event_tx.send(OverlayEvent::ContextAction(p.v.action, p.v.title, p.v.path));
         }
@@ -3836,7 +3845,8 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
     let rows: Vec<serde_json::Value> = s
         .rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(index, r)| {
             let role = match r.role {
                 OverlayRowRole::Header => "header",
                 OverlayRowRole::Status => "status",
@@ -3899,6 +3909,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
                 "filePath": file_path,
                 "selectable": selectable,
                 "resultIndex": r.result_index,
+                "contextActions": s.result_context(index).map(|entry| entry.actions().collect::<Vec<_>>()),
                 "clipboardThumbnail": r.clipboard_thumbnail,
                 "clipboardFullImage": r.clipboard_full_image,
                 "tileSize": tile_size,
@@ -3932,6 +3943,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
 
     serde_json::json!({
         "query": s.query,
+        "rowsRevision": s.rows_revision,
         "rows": rows,
         "selected": s.selected,
         "status": s.status_text,

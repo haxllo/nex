@@ -53,6 +53,8 @@ pub(crate) mod icon_disk_cache;
 #[cfg(target_os = "windows")]
 pub(crate) mod model;
 #[cfg(target_os = "windows")]
+pub(crate) mod result_context;
+#[cfg(target_os = "windows")]
 pub(crate) mod platform;
 
 pub(crate) mod probe;

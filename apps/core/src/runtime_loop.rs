@@ -2261,6 +2261,12 @@ impl RuntimeWorker {
     }
 
     fn on_event(&mut self, event: OverlayEvent) {
+        // Resolve a menu intent on the owning worker. Never use the current
+        // hover selection or a path provided by a renderer for this action.
+        let event = if let OverlayEvent::ResultAction(request) = event {
+            let Some(event) = self.overlay.resolve_result_action(request) else { return };
+            event
+        } else { event };
         self.hotkey_check_counter = self.hotkey_check_counter.wrapping_add(1);
 
         // Keep the helper's game-mode verdict current. It has to be pushed

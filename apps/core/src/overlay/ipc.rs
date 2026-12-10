@@ -44,17 +44,9 @@ pub(crate) const MAX_RESULT_INDEX: u64 = 10_000;
 /// Power actions the overlay page may request.
 pub(crate) const KNOWN_POWER_ACTIONS: &[&str] =
     &["lock", "sleep", "shutdown", "restart", "signout"];
-/// Context-menu actions the overlay page may request. Mirrors the arms
-/// of `handle_context_action` in `runtime_loop.rs`.
-pub(crate) const KNOWN_CONTEXT_ACTIONS: &[&str] = &[
-    "runas",
-    "openfolder",
-    "openpath",
-    "copypath",
-    "uninstall",
-    "pin",
-    "unpin",
-];
+/// Transcript cards can open a displayed attachment path. Result menus use
+/// typed, revision-checked resultAction, not renderer-provided shell targets.
+pub(crate) const KNOWN_CONTEXT_ACTIONS: &[&str] = &["openpath"];
 
 /// Why an IPC message was rejected. Returned to both call sites so they
 /// can log a one-line reason; the page itself gets no error channel
@@ -365,6 +357,21 @@ pub(crate) struct ContextPayload {
     pub v: ContextInner,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResultActionInner {
+    pub revision: u64,
+    pub index: u64,
+    pub query: String,
+    pub action: super::result_context::ResultAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResultActionPayload {
+    pub v: ResultActionInner,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavePayload {
@@ -418,6 +425,8 @@ pub(crate) enum OverlayMessage {
     PowerAction(TextPayload),
     #[serde(rename = "contextAction")]
     ContextAction(ContextPayload),
+    #[serde(rename = "resultAction")]
+    ResultAction(ResultActionPayload),
     #[serde(rename = "settings")]
     Settings(NoPayload),
     #[serde(rename = "checkUpdates")]
@@ -543,6 +552,7 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         "launchQuickLaunch",
         "powerAction",
         "contextAction",
+        "resultAction",
         "settings",
         "checkUpdates",
         "mediaToggle",
@@ -580,9 +590,9 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         let text = e.to_string();
         if tag.is_empty() {
             IpcReject::Malformed(text)
-        } else if text.contains("unknown variant") {
-            IpcReject::UnknownType(tag)
         } else {
+            // The envelope tag has already passed KNOWN. A serde "unknown
+            // variant" here can be a nested enum (such as a result verb).
             IpcReject::BadPayload(text)
         }
     })?;
@@ -751,6 +761,12 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
                     p.v
                 )));
             }
+        }
+        OverlayMessage::ResultAction(p) => {
+            if p.v.index > MAX_RESULT_INDEX {
+                return Err(IpcReject::BadPayload("result action index out of range".into()));
+            }
+            check_len(&p.v.query, MAX_QUERY_CHARS, "menu query").map_err(IpcReject::BadPayload)?;
         }
         OverlayMessage::ContextAction(p) => {
             check_len(&p.v.action, 64, "context action").map_err(IpcReject::BadPayload)?;
@@ -1281,10 +1297,37 @@ mod tests {
         assert!(parse_overlay(r#"{"t":"powerAction","v":"lock"}"#).is_ok());
         assert!(
             parse_overlay(
-                r#"{"t":"contextAction","v":{"action":"copypath","title":"a","path":"b"}}"#
+                r#"{"t":"contextAction","v":{"action":"openpath","title":"a","path":"b"}}"#
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn gpui_result_menu_ipc_only_accepts_bounded_identity_and_typed_verb() {
+        let payload = r#"{"revision":42,"index":3,"query":"term","action":"open"}"#;
+        let envelope = |v: &str| format!(r#"{{"t":"resultAction","v":{v}}}"#);
+        assert!(matches!(
+            parse_overlay(&envelope(payload)),
+            Ok(OverlayMessage::ResultAction(_))
+        ));
+        for bad in [
+            payload.replace("42,", "42,\"path\":\"caller-chosen\","),
+            payload.replace("3,", "99999,"),
+            payload.replace("open", "openpath"),
+            payload.replace("term", &"x".repeat(MAX_QUERY_CHARS + 1)),
+        ] {
+            assert!(matches!(
+                parse_overlay(&envelope(&bad)),
+                Err(IpcReject::BadPayload(_))
+            ));
+        }
+        for action in ["runas", "uninstall", "openfolder", "copypath"] {
+            let old = format!(
+                r#"{{"t":"contextAction","v":{{"action":"{action}","title":"a","path":"b"}}}}"#
+            );
+            assert!(matches!(parse_overlay(&old), Err(IpcReject::BadPayload(_))));
+        }
     }
 
     #[test]

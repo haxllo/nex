@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
 use gpui::{
-    AnyElement, AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad,
-    Pixels, Point, Render, SharedString, ShapedLine, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window, div, fill, point, prelude::*, px, relative, size,
+    AnyElement, AnyView, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
+    MouseDownEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use super::gpui_theme::Theme;
@@ -39,6 +39,12 @@ fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
     let start = clamp_boundary(text, range.start);
     let end = clamp_boundary(text, range.end).max(start);
     start..end
+}
+
+fn utf16_offset(text: &str, byte_offset: usize) -> usize {
+    text[..clamp_boundary(text, byte_offset)]
+        .encode_utf16()
+        .count()
 }
 
 /// Fixed square slot for an app or file icon. The child is the icon itself:
@@ -248,7 +254,7 @@ pub(crate) struct SearchInput {
     marked_range: Option<Range<usize>>,
     theme: Theme,
     last_layout: Option<ShapedLine>,
-    last_bounds: Option<Bounds<Pixels>>,
+    last_viewport: Option<InputViewport>,
     state: Arc<Mutex<ShimState>>,
     events: Sender<OverlayEvent>,
 }
@@ -270,7 +276,7 @@ impl SearchInput {
             marked_range: None,
             theme,
             last_layout: None,
-            last_bounds: None,
+            last_viewport: None,
             state,
             events,
         }
@@ -339,16 +345,7 @@ impl SearchInput {
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.content.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
+        utf16_offset(&self.content, offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -468,23 +465,18 @@ impl SearchInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(bounds), Some(layout)) = (self.last_bounds, self.last_layout.as_ref()) else {
+        let (Some(viewport), Some(layout)) = (self.last_viewport, self.last_layout.as_ref()) else {
             return;
         };
-        let Some(origin) = bounds.localize(&event.position) else {
-            return;
-        };
-        if let Some(index) = layout.index_for_x(origin.x) {
+        if let Some(x) = viewport.line_x_at(event.position) {
+            // A click beyond the visible text should still place the caret
+            // at the end, not leave it at an unrelated previous position.
+            let index = clamp_boundary(&self.content, layout.closest_index_for_x(x));
             self.move_to(index, cx);
         }
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
         let command = modifiers.control || modifiers.platform;
@@ -520,6 +512,8 @@ impl Render for SearchInput {
         div()
             .flex()
             .items_center()
+            .w_full()
+            .min_w(px(0.0))
             .h(px(36.0))
             .px(px(10.0))
             .rounded(self.theme.r_md)
@@ -549,7 +543,44 @@ impl IntoElement for SearchInputElement {
     }
 }
 
+const CARET_WIDTH: Pixels = px(2.0);
+
+#[derive(Clone, Copy)]
+struct InputViewport {
+    bounds: Bounds<Pixels>,
+    scroll_x: Pixels,
+}
+
+impl InputViewport {
+    fn following_caret(
+        bounds: Bounds<Pixels>,
+        line_width: Pixels,
+        caret_x: Pixels,
+        previous_scroll: Pixels,
+    ) -> Self {
+        // Reserve the caret's width so it remains fully inside the field,
+        // including at End. The scroll cannot overshoot shortened text.
+        let visible = (bounds.size.width - CARET_WIDTH).max(px(0.0));
+        let max_scroll = (line_width - visible).max(px(0.0));
+        let scroll_x = previous_scroll
+            .max(caret_x - visible)
+            .min(caret_x)
+            .clamp(px(0.0), max_scroll);
+        Self { bounds, scroll_x }
+    }
+
+    fn line_x_at(self, position: Point<Pixels>) -> Option<Pixels> {
+        // Bounds::localize already subtracts the screen-space origin.
+        Some(self.bounds.localize(&position)?.x + self.scroll_x)
+    }
+
+    fn screen_x(self, line_x: Pixels) -> Pixels {
+        self.bounds.left() + line_x - self.scroll_x
+    }
+}
+
 struct PrepaintState {
+    viewport: InputViewport,
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
@@ -576,6 +607,7 @@ impl Element for SearchInputElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
+        style.min_size.width = px(0.0).into();
         style.size.height = window.line_height().into();
         (window.request_layout(style, [], cx), ())
     }
@@ -597,7 +629,8 @@ impl Element for SearchInputElement {
         let theme = input.theme;
         let style = window.text_style();
 
-        let (display_text, text_color) = if content.is_empty() {
+        let is_placeholder = content.is_empty();
+        let (display_text, text_color) = if is_placeholder {
             (input.placeholder.clone(), theme.text_faint)
         } else {
             (content, theme.text)
@@ -649,14 +682,29 @@ impl Element for SearchInputElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
         let cursor_x = line.x_for_index(cursor);
+        let viewport = if is_placeholder {
+            // Keep the start of the placeholder visible regardless of its
+            // length; placeholder glyphs are not part of the editable text.
+            InputViewport {
+                bounds,
+                scroll_x: px(0.0),
+            }
+        } else {
+            InputViewport::following_caret(
+                bounds,
+                line.width,
+                cursor_x,
+                input.last_viewport.map_or(px(0.0), |last| last.scroll_x),
+            )
+        };
 
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_x, bounds.top()),
-                        size(px(2.0), bounds.bottom() - bounds.top()),
+                        point(viewport.screen_x(cursor_x), bounds.top()),
+                        size(CARET_WIDTH, bounds.bottom() - bounds.top()),
                     ),
                     theme.accent,
                 )),
@@ -666,11 +714,11 @@ impl Element for SearchInputElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            viewport.screen_x(line.x_for_index(selected_range.start)),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            viewport.screen_x(line.x_for_index(selected_range.end)),
                             bounds.bottom(),
                         ),
                     ),
@@ -681,6 +729,7 @@ impl Element for SearchInputElement {
         };
 
         PrepaintState {
+            viewport,
             line: Some(line),
             cursor,
             selection,
@@ -703,20 +752,28 @@ impl Element for SearchInputElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection);
-        }
         let line = prepaint.line.take().expect("prepainted line");
-        line.paint(bounds.origin, window.line_height(), window, cx)
+        let viewport = prepaint.viewport;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection);
+            }
+            line.paint(
+                point(viewport.screen_x(px(0.0)), bounds.top()),
+                window.line_height(),
+                window,
+                cx,
+            )
             .expect("paint search input line");
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
+            input.last_viewport = Some(viewport);
         });
     }
 }
@@ -830,16 +887,21 @@ impl EntityInputHandler for SearchInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
+        let viewport = InputViewport {
+            bounds,
+            ..self.last_viewport?
+        };
         let range = clamp_range(&self.content, self.range_from_utf16(&range_utf16));
+        let screen_x = |index| {
+            viewport
+                .screen_x(last_layout.x_for_index(index))
+                .clamp(bounds.left(), bounds.right())
+        };
+        let start = screen_x(range.start);
+        let end = screen_x(range.end);
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(start.min(end), bounds.top()),
+            point(start.max(end), bounds.bottom()),
         ))
     }
 
@@ -849,9 +911,11 @@ impl EntityInputHandler for SearchInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&point)?;
-        let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let x = self.last_viewport?.line_x_at(point)?;
+        if self.content.is_empty() {
+            return Some(0);
+        }
+        let utf8_index = self.last_layout.as_ref()?.index_for_x(x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -894,6 +958,49 @@ mod tests {
             Err(crossbeam_channel::TryRecvError::Empty)
         );
         assert!(state.lock().unwrap().query.is_empty());
+    }
+
+    #[test]
+    fn gpui_input_point_uses_local_x_and_horizontal_scroll() {
+        let bounds = Bounds::new(point(px(123.0), px(30.0)), size(px(80.0), px(20.0)));
+        let viewport = InputViewport::following_caret(bounds, px(150.0), px(110.0), px(0.0));
+        assert_eq!(viewport.scroll_x, px(32.0));
+        assert_eq!(
+            viewport.line_x_at(point(px(135.0), px(35.0))),
+            Some(px(44.0))
+        );
+        assert_eq!(
+            viewport.line_x_at(point(px(170.0), px(35.0))),
+            Some(px(79.0))
+        );
+        assert_eq!(viewport.screen_x(px(79.0)), px(170.0));
+        assert_eq!(viewport.line_x_at(point(px(204.0), px(35.0))), None);
+        assert_eq!(viewport.line_x_at(point(px(135.0), px(51.0))), None);
+    }
+
+    #[test]
+    fn gpui_input_scroll_follows_caret_and_clamps_after_shortening() {
+        let bounds = Bounds::new(point(px(10.0), px(0.0)), size(px(80.0), px(20.0)));
+        let end = InputViewport::following_caret(bounds, px(200.0), px(200.0), px(0.0));
+        assert_eq!(end.scroll_x, px(122.0));
+        assert_eq!(end.screen_x(px(200.0)) + CARET_WIDTH, bounds.right());
+        let home = InputViewport::following_caret(bounds, px(200.0), px(0.0), end.scroll_x);
+        assert_eq!(home.scroll_x, px(0.0));
+        let short = InputViewport::following_caret(bounds, px(20.0), px(20.0), end.scroll_x);
+        assert_eq!(short.scroll_x, px(0.0));
+        let held = InputViewport::following_caret(bounds, px(200.0), px(90.0), px(50.0));
+        assert_eq!(held.scroll_x, px(50.0));
+        let left = InputViewport::following_caret(bounds, px(200.0), px(30.0), held.scroll_x);
+        assert_eq!(left.scroll_x, px(30.0));
+    }
+
+    #[test]
+    fn gpui_input_ime_offsets_count_utf16_units_not_utf8_bytes() {
+        let text = "a😀é";
+        assert_eq!(utf16_offset(text, 1), 1);
+        assert_eq!(utf16_offset(text, 3), 1); // inside the emoji's UTF-8 bytes
+        assert_eq!(utf16_offset(text, 5), 3); // past the UTF-16 surrogate pair
+        assert_eq!(utf16_offset(text, text.len()), 4);
     }
 
     #[test]

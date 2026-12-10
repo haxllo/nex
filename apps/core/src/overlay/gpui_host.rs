@@ -720,10 +720,6 @@ impl PanelSpike {
                 .await
             {
                 let updated = this.update(cx, |this, cx| {
-                    #[cfg(target_os = "windows")]
-                    if tick.visible.get() {
-                        mirror_panel_rect(this.media_height_dip());
-                    }
                     let (
                         rows_key,
                         row_snapshot,
@@ -874,9 +870,23 @@ impl PanelSpike {
                         }
                         cx.notify();
                     }
+                    #[cfg(target_os = "windows")]
+                    {
+                        this.media_height_dip()
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {}
                 });
-                if updated.is_err() {
+                let Ok(_media_height) = updated else {
                     break;
+                };
+                // SetWindowPos dispatches WM_SIZE synchronously. GPUI's resize
+                // callback must be free to borrow the app again to update its
+                // viewport; resizing inside the entity update clips the view
+                // to the previous client height. Use the post-sync media state.
+                #[cfg(target_os = "windows")]
+                if tick.visible.get() {
+                    mirror_panel_rect(_media_height);
                 }
             }
         })

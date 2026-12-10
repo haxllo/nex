@@ -562,10 +562,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // GPUI migration spike (#528): a second, GPUI-owned panel window beside
     // the WebView2 one. Opt-in only, so the normal overlay path is untouched.
     #[cfg(feature = "gpui-panel")]
-    if std::env::var("NEX_GPUI_SPIKE")
-        .map(|value| value != "0")
-        .unwrap_or(false)
-    {
+    if crate::overlay::gpui_host::enabled() {
         crate::overlay::gpui_host::spawn(
             hwnd as isize,
             state.clone(),
@@ -1441,6 +1438,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     {
                         deferred_hide_armed.store(false, Ordering::SeqCst);
                         deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
+                        #[cfg(feature = "gpui-panel")]
+                        if crate::overlay::gpui_host::only_mode() {
+                            crate::overlay::gpui_host::focus_visible();
+                            return;
+                        }
                         request_foreground(hwnd);
                         window.set_focus();
                         focus_input(&webview);

@@ -154,6 +154,12 @@ worker checks the query, row revision, and canonical indexed path or URL
 before applying the change, so a replaced row cannot redirect a click.
 Clipboard items, files, and non-web actions do not get this button.
 
+## Query diagnostics (CIQ-381)
+
+GPUI host-sync diagnostics log row and icon counts, not typed or pasted
+queries. Editing the input does not emit a per-query log record. Existing
+entries from older builds are unchanged.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

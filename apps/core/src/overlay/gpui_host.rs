@@ -5,6 +5,9 @@
 //! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
 //! loop and the glass presenter keep working unchanged.
 
+mod power;
+
+use super::power_menu::{Page as PowerPage, Snapshot as PowerSnapshot};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
@@ -689,6 +692,12 @@ struct PanelSpike {
     active_tab: Tab,
     compact: bool,
     pins: Vec<QuickLaunchItem>,
+    power_snapshot: Option<PowerSnapshot>,
+    power_focus: gpui::FocusHandle,
+    power_choice: usize,
+    power_keyboard: bool,
+    power_animate: bool,
+    restore_power_focus: bool,
     pin_selection: Option<usize>,
     first_pin: usize,
     last_pointer: Option<Point<Pixels>>,
@@ -729,6 +738,7 @@ impl PanelSpike {
                         status_change,
                         content_pending,
                         compact_view,
+                        power_snapshot,
                         pins,
                         visible,
                         grid_view,
@@ -763,6 +773,7 @@ impl PanelSpike {
                                 .then(|| state.status_text.clone()),
                             state.content_pending,
                             compact_view,
+                            only_mode().then(|| state.power_snapshot()).flatten(),
                             pins,
                             state.visible,
                             state.search_grid_view(),
@@ -774,6 +785,13 @@ impl PanelSpike {
                             ),
                         )
                     };
+                    if this.power_snapshot != power_snapshot {
+                        let was_open = this.power_snapshot.is_some_and(|s| s.page != PowerPage::Closed);
+                        this.power_snapshot = power_snapshot;
+                        this.power_choice = usize::from(power_snapshot.is_some_and(|s| matches!(s.page, PowerPage::Confirm(_))));
+                        this.restore_power_focus = visible && was_open && power_snapshot.is_none_or(|s| s.page == PowerPage::Closed);
+                        cx.notify();
+                    }
                     this.apply_palette(mode, cx);
                     let presentation_changed =
                         status_change.is_some() || content_pending != this.content_pending;
@@ -904,6 +922,12 @@ impl PanelSpike {
             active_tab: Tab::All,
             compact: false,
             pins: Vec::new(),
+            power_snapshot: None,
+            power_focus: cx.focus_handle(),
+            power_keyboard: false,
+            power_choice: 0,
+            power_animate: super::platform::animations_enabled(),
+            restore_power_focus: false,
             pin_selection: None,
             first_pin: 0,
             last_pointer: None,
@@ -1183,6 +1207,9 @@ impl PanelSpike {
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
         // Use the real window show transition, not a polling edge. A fast
         // hide/reopen can occur entirely between two mirror ticks.
+        self.power_snapshot = None;
+        self.power_keyboard = false;
+        self.restore_power_focus = false;
         self.active_tab = Tab::All;
         self.results_scroll.scroll_to(ListOffset::default());
         self.pin_selection = None;
@@ -1329,7 +1356,7 @@ impl PanelSpike {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.read(cx).is_composing() {
+        if self.power_shortcut(event, window, cx) || self.search.read(cx).is_composing() {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -1520,6 +1547,7 @@ impl PanelSpike {
                     .h_full()
                     .child(self.search.clone()),
             )
+            .when_some(self.power_snapshot, |bar, snapshot| bar.child(self.power_button(snapshot, cx)))
             .when(count > 0, |bar| {
                 let overflow = count > capacity;
                 bar.child(
@@ -2046,6 +2074,13 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        if let Some(power) = self.power_snapshot.filter(|p| p.page != PowerPage::Closed) {
+            if !self.power_focus.is_focused(window) { window.focus(&self.power_focus); }
+            return self.render_power(power, cx);
+        }
+        if std::mem::take(&mut self.restore_power_focus) {
+            window.focus(&self.search.read(cx).focus_handle(cx));
+        }
         let visible = self.visible_indices();
         let content = launcher_content(
             self.rows.iter().any(|row| selectable(row.role)),

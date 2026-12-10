@@ -124,6 +124,8 @@ pub enum OverlayEvent {
     PowerMenuShutdown,
     /// Restart requested from the power menu after in-overlay confirmation.
     PowerMenuRestart,
+    /// Request a transition, never an already-confirmed native command.
+    GpuiPower(super::power_menu::Snapshot, super::power_menu::Intent),
     /// Refocus the overlay search input without showing/reshowing the overlay.
     FocusSearchInput,
     SearchResultsReady,
@@ -287,6 +289,7 @@ pub struct ShimState {
     /// Monotonic show identifier echoed by the page's painted acknowledgement
     /// so a delayed acknowledgement from an older show cannot reveal this one.
     pub show_id: u64,
+    pub(crate) power_menu: super::power_menu::Snapshot,
     /// Whether the cursor is inside the panel at show. The page keeps the
     /// pointer position from the previous session to keep the selection
     /// under a stationary mouse; if the pointer is elsewhere, remembering
@@ -333,6 +336,11 @@ pub(crate) fn command_completion_suffix<'a>(query: &str, title: &'a str) -> Opti
 }
 
 impl ShimState {
+    pub(crate) fn power_snapshot(&self) -> Option<super::power_menu::Snapshot> {
+        (self.visible && !self.bento_view && !self.compact_view && !self.chat_file_picker_open && !self.chat_file_picker_pending)
+            .then(|| self.power_menu.current(self.show_id))
+    }
+
     /// Clipboard temporarily owns the results surface but must not overwrite
     /// the configured search layout when the user returns to search.
     pub(crate) fn search_grid_view(&self) -> bool {
@@ -607,6 +615,7 @@ impl Default for ShimState {
             glass_frame_ready: false,
             glass_show_fallback: false,
             show_id: 0,
+            power_menu: Default::default(),
             glass_light: false,
             glass_ink: 0,
             panel_background: crate::config::PanelBackground::Black,

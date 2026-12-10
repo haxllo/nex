@@ -315,6 +315,18 @@ impl NativeOverlayShell {
         self.inner.icon_cache.clone()
     }
 
+    pub(crate) fn apply_power_intent(&self, expected: super::power_menu::Snapshot, intent: super::power_menu::Intent) -> Option<super::power_menu::Action> {
+        let effect = {
+            let mut s = self.inner.state.lock().ok()?;
+            let current = s.power_snapshot()?;
+            if current != expected { return None; }
+            s.power_menu = current;
+            s.power_menu.apply(expected, intent)?
+        };
+        if effect.is_none() { self.post(UiCommand::SyncGpuiPowerHeight); }
+        effect
+    }
+
     pub fn is_visible(&self) -> bool {
         self.inner
             .state
@@ -386,6 +398,7 @@ impl NativeOverlayShell {
     pub fn hide(&self) {
         self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             s.set_query("");
             s.clear_rows();
@@ -402,6 +415,7 @@ impl NativeOverlayShell {
     pub fn hide_now(&self) {
         self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             // Full cleanup, same as hide(): hide_now callers (settings
             // open, lock/sleep) do not reset the session afterwards, so a
@@ -420,6 +434,7 @@ impl NativeOverlayShell {
 
     pub fn hide_sync(&self) {        self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             s.set_query("");
             s.clear_rows();
@@ -581,7 +596,15 @@ impl NativeOverlayShell {
     }
 
     pub fn set_compact_view(&self, enabled: bool) {
-        self.with_state(|s| s.compact_view = enabled);
+        let mut was_open = false;
+        self.with_state(|s| {
+            if s.compact_view != enabled {
+                was_open = s.power_snapshot().is_some_and(|p| p.page.height().is_some());
+                s.power_menu.reset();
+            }
+            s.compact_view = enabled;
+        });
+        if was_open { self.post(UiCommand::SyncGpuiPowerHeight); }
         self.post(UiCommand::Apply);
     }
 
@@ -596,6 +619,7 @@ impl NativeOverlayShell {
                 return;
             }
             s.selected = 0;
+            s.power_menu.reset();
             s.bento_view = true;
             s.clear_completion();
             s.placeholder_hint = None;

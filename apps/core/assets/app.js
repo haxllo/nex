@@ -1637,7 +1637,7 @@
   // grows/shrinks the overlay window with it.
   function makePowerUi(btn, panel, menu, confirm, title, yes) {
     let open = false;
-    let confirmAction = null; // "shutdown" | "restart" | null
+    let confirmAction = null; // "shutdown" | "restart" | "signout" | null
     const api = {
       closeMenu() {
         open = false;
@@ -1679,6 +1679,7 @@
     });
 
     menu.addEventListener("click", (e) => {
+      if (!open || confirmAction || e.detail > 1) return;
       const b = e.target.closest("button");
       if (!b) return;
       const action = b.dataset.power;
@@ -1690,13 +1691,13 @@
         return;
       }
       // Destructive actions need an in-overlay confirm panel first.
-      if (action === "shutdown" || action === "restart") {
+      if (action === "shutdown" || action === "restart" || action === "signout") {
         e.stopPropagation(); // keep this click from closing the panel we're about to open
         confirmAction = action;
         menu.classList.add("hidden");
-        const isShutdown = action === "shutdown";
-        title.textContent = isShutdown ? "Shut down now?" : "Restart now?";
-        yes.querySelector("span").textContent = isShutdown ? "Shut down" : "Restart";
+        const label = action === "shutdown" ? "Shut down" : action === "signout" ? "Log out" : "Restart";
+        title.textContent = label + " now?";
+        yes.querySelector("span").textContent = label;
         confirm.classList.remove("hidden");
         measure();
         return;
@@ -1706,11 +1707,13 @@
     });
 
     confirm.addEventListener("click", (e) => {
+      if (!open || !confirmAction || e.detail > 1) return;
       const b = e.target.closest("button");
       if (!b) return;
       if (b.dataset.confirm === "yes") {
         const action = confirmAction;
         api.closeConfirm();
+        api.closeMenu();
         post("powerAction", action);
       } else {
         api.closeConfirm();

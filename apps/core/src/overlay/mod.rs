@@ -55,6 +55,9 @@ pub(crate) mod model;
 #[cfg(target_os = "windows")]
 pub(crate) mod platform;
 
+#[cfg(target_os = "windows")]
+pub(crate) mod power_menu;
+
 pub(crate) mod probe;
 #[cfg(target_os = "windows")]
 pub(crate) mod shim;

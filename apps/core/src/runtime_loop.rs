@@ -2896,6 +2896,27 @@ impl RuntimeWorker {
                 }
                 self.overlay.set_status_text(&text);
             }
+            OverlayEvent::GpuiPower(expected, intent) => {
+                if self.pending_confirmation.is_some() && intent != crate::overlay::power_menu::Intent::Back { return; }
+                if let Some(action) = self.overlay.apply_power_intent(expected, intent) {
+                    // Same typed command executor used by command search. The host's state
+                    // machine has already consumed a current, explicit confirmation for
+                    // restart, shutdown and log out; there is no UI-provided command text.
+                    self.overlay.hide_sync();
+                    self.overlay_state.on_escape();
+                    let item = SearchItem::new(action.id(), "action", "", "");
+                    match execute_action_selection(&self.runtime_config, &self.plugin_registry, &item, &self.overlay) {
+                        Ok(_) => {
+                            reset_overlay_session(&self.overlay, &mut self.current_results, &mut self.selected_index);
+                            self.last_query.clear();
+                            self.last_sent_generation = 0;
+                            self.search_session.clear();
+                            self.search_worker.clear_session();
+                        }
+                        Err(error) => self.report_action_failure(&format!("Power action failed: {error}")),
+                    }
+                }
+            }
             OverlayEvent::TrayLock => {
                 std::thread::spawn(move || {
                     if let Err(error) = crate::power_actions::lock() {

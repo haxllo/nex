@@ -398,6 +398,8 @@ pub(crate) enum UiCommand {
     /// Adaptive text ink for the current glass surface: 0 keeps the
     /// palette base, 100 pushes body text to pure white/black.
     GlassInk(u8),
+    /// A host-validated native Power transition changed the active surface.
+    SyncGpuiPowerHeight,
     /// The page measured its content height (CSS px); resize to hug it.
     Resize {
         h: f64,
@@ -650,6 +652,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // calls set_inner_size). Shrink requests and immediate-flagged
     // resizes bypass debounce entirely and apply immediately.
     let mut pending_resize: Option<f64> = None;
+    let mut last_search_height = INITIAL_HEIGHT;
     let mut last_applied_height: f64 = INITIAL_HEIGHT;
     // First resize after show bypasses debounce so content appears
     // immediately instead of showing search bar → 100ms wait → items.
@@ -1771,13 +1774,22 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
 
-                UiCommand::Resize { h, immediate, src } => {
+                resize @ (UiCommand::Resize { .. } | UiCommand::SyncGpuiPowerHeight) => {
                     if dock_mode && !launcher_active {
                         // While the dock is the surface on screen it sizes itself
                         // with DockResize. Once the launcher is shown its own
                         // measurement owns the window again.
                         return;
                     }
+                    let (h, immediate, src) = match resize {
+                        UiCommand::Resize { h, immediate, src } => {
+                            last_search_height = h;
+                            (h, immediate, src)
+                        }
+                        _ => (last_search_height, true, "gpui-power"),
+                    };
+                    let power_height = state.lock().ok().and_then(|s| s.power_snapshot()?.page.height());
+                    let (h, immediate) = power_height.map_or((h, immediate), |h| (h, true));
                     let _slow = SlowCmd::new("Resize");
                     let h = h.clamp(INITIAL_HEIGHT, launcher_height_limit(&window));
                     // A view-to-view Tab press can produce more than one of

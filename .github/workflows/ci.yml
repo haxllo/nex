@@ -159,11 +159,19 @@ jobs:
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
-      # The default build never compiles the GPUI migration code, which is
-      # behind `gpui-panel`. Check it here so it cannot rot silently.
-      - name: Check GPUI panel feature
+      # Build and link the actual Windows UI executable with GPUI enabled.
+      # The debug artifact exercises the feature without replacing the default
+      # release build or requiring the release-only FXC shader compiler.
+      - name: Build GPUI-enabled UI executable
         timeout-minutes: 60
-        run: cargo check --locked -p nex --features gpui-panel
+        run: cargo build --locked --target-dir target -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+
+      # Exercise process startup and CLI dispatch without starting the tray,
+      # touching the active launcher, or depending on an interactive desktop.
+      - name: Smoke-test GPUI-enabled UI executable
+        timeout-minutes: 2
+        shell: pwsh
+        run: ./scripts/windows/test-gpui-entry-point.ps1 -Executable ./target/debug/NexUIProcess.exe
 
       # The feature-gated tests never run in the default suite. Filter to the
       # gpui modules so this stays a small, targeted run.

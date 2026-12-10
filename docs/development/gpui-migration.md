@@ -46,6 +46,16 @@ activating, so the WebView panel keeps input until GPUI replaces it.
 - The host stays the authority: views ask, the host decides. The JSON state push
   is not replaced yet.
 
+## Compact search bar (CIQ-361)
+
+In compact mode the idle bar shows only pinned Quick Launch items beside the
+search field, not the expanded feed's suggested items. Pins keep a fixed icon
+size, with a letter fallback until a cached icon arrives. The arrow buttons
+page through overflow without changing the input width. Up and Down select
+pins; Enter launches the highlighted pin. Clicking a pin launches that exact
+target. Explicit views such as clipboard history still open the panel body.
+Grid layout and command completion are separate parity work.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

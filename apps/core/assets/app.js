@@ -208,6 +208,8 @@
   // Rows snapshot for event handlers on reused nodes (they must read the
   // CURRENT row for the live index, not the row captured at creation).
   let currentRows = [];
+  let paintedRowsRevision = null;
+  let paintedQuery = "";
   let selected = 0;
   let queryEcho = ""; // last query Rust pushed back (avoid input clobber)
   let lastQuerySent = "";
@@ -613,12 +615,6 @@
       const idx = Number(li.dataset.index);
       setSelected(idx, false);
       post("submit", idx);
-    });
-    li.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      const idx = Number(li.dataset.index);
-      setSelected(idx, false);
-      showContextMenu(e.clientX, e.clientY, currentRows[idx]);
     });
     return li;
   }
@@ -1356,6 +1352,50 @@
   });
   document.addEventListener("scroll", hideTip, true);
 
+  // Register before the launcher's Escape handler. Closing a menu must not
+  // also dismiss the launcher or dispatch Enter to the hovered result.
+  let menuConsumedKey = null;
+  window.addEventListener("keydown", (e) => {
+    if (!e.repeat) menuConsumedKey = null;
+    if (e.repeat && menuConsumedKey === e.key && !e.isComposing &&
+        !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!ctxTarget) return;
+    if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) {
+      hideContextMenu();
+      return;
+    }
+    if (e.key === "Escape" || e.key === "Tab") {
+      menuConsumedKey = e.key;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      hideContextMenu();
+      input.focus();
+    } else if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const buttons = [...contextMenu.querySelectorAll("button:not(.hidden)")];
+      if (!buttons.length) return;
+      const current = buttons.indexOf(document.activeElement);
+      if (e.key === "Enter" || e.key === " ") {
+        if (current >= 0 && !e.repeat) {
+          menuConsumedKey = e.key;
+          buttons[current].click();
+        }
+      } else {
+        const next = current < 0 ? (e.key === "ArrowDown" ? 0 : buttons.length - 1)
+          : (current + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+        buttons[next].focus();
+      }
+    } else {
+      hideContextMenu();
+      input.focus();
+    }
+  }, true);
+
   // ── keyboard ─────────────────────────────────────────────
   window.addEventListener(
     "keydown",
@@ -1727,13 +1767,10 @@
   document.addEventListener("click", (e) => {
     if (topPower.hasConfirm() && !topPower.isConfirmTarget(e.target)) topPower.closeConfirm();
     if (topPower.isOpen() && !topPower.isMenuTarget(e.target)) topPower.closeMenu();
-    if (!contextMenu.classList.contains("hidden") && !contextMenu.contains(e.target)) {
-      hideContextMenu();
-    }
   });
 
   // ── context menu ──────────────────────────────────────────
-  let ctxRow = null; // the row the context menu was opened on
+  let ctxTarget = null; // index, query and revision from the same painted snapshot
 
   function isWebResult(row) {
     const target = row.url || row.filePath || row.icon || row.subtitle || "";
@@ -1748,53 +1785,55 @@
     return row.url || row.filePath || row.icon || row.subtitle || "";
   }
 
-  // Capture before WebView2/Chromium can open its native menu. Row-local
-  // handlers remain for selection, but this guarantees reused/child nodes
-  // cannot leak the browser context menu.
+  function captureResultAction(index, row, revision, query) {
+    if (!row || !Array.isArray(row.contextActions) || !row.contextActions.length ||
+        !Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(index) || index < 0) {
+      return null;
+    }
+    return { index, revision, query, uninstallRevision: row.uninstallRevision };
+  }
+
+  // Capture before Chromium can open its native menu. The index is the
+  // original (unfiltered) row index even when the visible layout is a grid.
   document.addEventListener("contextmenu", (e) => {
-    const row = e.target.closest?.(".row");
-    if (!row) return;
+    const node = e.target.closest?.(".row");
+    if (!node) return;
     e.preventDefault();
     e.stopPropagation();
-    const idx = Number(row.dataset.index);
-    setSelected(idx, false);
-    showContextMenu(e.clientX, e.clientY, currentRows[idx]);
+    const index = Number(node.dataset.index);
+    const row = currentRows[index];
+    const target = captureResultAction(index, row, paintedRowsRevision, paintedQuery);
+    hideContextMenu();
+    if (!target || !menuMatchesInput(target.query)) return;
+    setSelected(index, false);
+    showContextMenu(e.clientX, e.clientY, row, target);
   }, true);
 
-  function showContextMenu(x, y, row) {
-    // Synthetic entry — no context actions.
-    if (row.role === "show_all_apps") return;
-    ctxRow = row;
-    // Determine which actions are relevant
-    const isWebAction = row.kind === "action" && isWebResult(row);
-    const isApp = row.kind === "app" || row.role === "quick_launch" || (row.kind === "action" && !isWebAction && !row.title.startsWith("Search Web"));
-    const isFile = row.kind === "file" || row.kind === "folder" || (row.subtitle && row.subtitle.length > 0 && row.kind !== "action");
-    const isBookmark = row.kind === "bookmark";
+  // Dismiss before a row or footer control can handle the same click.
+  document.addEventListener("click", (e) => {
+    if (!ctxTarget || contextMenu.contains(e.target)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    hideContextMenu();
+    input.focus();
+  }, true);
 
+  function showContextMenu(x, y, row, target) {
     const el = contextMenu;
-    const btns = el.querySelectorAll("button");
-
-    // Show/hide buttons based on item kind
-    btns.forEach(b => {
+    const pinned = row.contextActions.includes("pin") && isItemPinned(row.pinPath || itemTarget(row));
+    ctxTarget = { ...target, actions: row.contextActions, pinned };
+    el.querySelectorAll("button").forEach(b => {
       const action = b.dataset.action;
-      if (action === "open") b.classList.toggle("hidden", false);
-      else if (action === "runas") b.classList.toggle("hidden", isWebAction || (!isApp && !isFile) || row.kind === "folder");
-      else if (action === "openfolder") b.classList.toggle("hidden", !row.subtitle);
-      else if (action === "copypath") b.classList.toggle("hidden", !row.subtitle);
-      else if (action === "pin") {
-        const target = row.pinPath || itemTarget(row);
-        const pinned = isItemPinned(target);
+      b.classList.toggle("hidden", !row.contextActions.includes(action));
+      if (action === "pin") {
         b.textContent = pinned ? "Unpin from Quick Launch" : "Pin to Quick Launch";
-        b.classList.toggle("hidden", row.kind !== "app" && !isWebAction && !isBookmark);
       }
-      else if (action === "uninstall") b.classList.toggle("hidden", row.kind !== "app");
-      if ((isBookmark || isWebAction) && action !== "open" && action !== "pin") b.classList.add("hidden");
     });
 
     // Hide dividers whose adjacent sections are empty (e.g. pin/uninstall
     // are app-only, so files/folders must not show trailing gaps).
     const pinVisible = el.querySelector('button[data-action="pin"]')?.classList.contains("hidden") === false;
-    const uninstallVisible = el.querySelector('button[data-action="uninstall"]')?.classList.contains("hidden") === false;
+    const uninstallVisible = ["uninstall", "managepackage"].some(action => row.contextActions.includes(action));
     el.querySelector('hr[data-divider="1"]')?.classList.toggle("hidden", !pinVisible && !uninstallVisible);
     el.querySelector('hr[data-divider="2"]')?.classList.toggle("hidden", !uninstallVisible);
 
@@ -1828,49 +1867,42 @@
 
   function hideContextMenu() {
     contextMenu.classList.add("hidden");
-    ctxRow = null;
+    ctxTarget = null;
+  }
+
+  function menuMatchesInput(query) {
+    if (typeof query !== "string") return false;
+    return (inCommandMode ? "@" : "") + input.value === query.replace(/^>/, "@");
+  }
+
+  function applyContextCapabilities(updates, revision, painted, rows) {
+    if (revision !== painted) return;
+    for (const update of updates) {
+      const row = rows[update.index];
+      if (row) {
+        row.contextActions = update.actions;
+        row.uninstallRevision = update.revision;
+      }
+    }
+  }
+
+  function chosenResultAction(target, action, revision, query) {
+    if (!target || target.revision !== revision || target.query !== query ||
+        !target.actions.includes(action)) return null;
+    if (action === "uninstall" || action === "managepackage") {
+      if (!Number.isSafeInteger(target.uninstallRevision)) return null;
+      return { index: target.index, revision, query, action, uninstallRevision: target.uninstallRevision };
+    }
+    return { index: target.index, revision, query, action: action === "pin" && target.pinned ? "unpin" : action };
   }
 
   contextMenu.addEventListener("click", (e) => {
-    const b = e.target.closest("button");
-    if (!b || !ctxRow) return;
-    const action = b.dataset.action;
-    if (!action) return;
-
-    const title = ctxRow.title || "";
-    const path = itemTarget(ctxRow);
-    // Pin/unpin need the canonical index path (`pinPath`); `path` is the
-    // resolved launch target, which is a real file for apps — pinning that
-    // stores a path no index row matches, so the unpin label and the tile
-    // resolve to an unrelated folder.
-    const pinPath = ctxRow.pinPath || path;
-    const pinned = isItemPinned(pinPath);
-
-    if (action === "open") {
-      hideContextMenu();
-      post("submit", selected);
-    } else if (action === "pin") {
-      hideContextMenu();
-      if (pinned) {
-        post("unpin", pinPath || title);
-      } else {
-        post("pin", pinPath || title);
-      }
-    } else {
-      // All other actions sent to Rust
-      hideContextMenu();
-      post("contextAction", { action, title, path });
-    }
+    const action = e.target.closest("button")?.dataset.action;
+    const request = chosenResultAction(ctxTarget, action, paintedRowsRevision, paintedQuery);
+    hideContextMenu();
+    if (request && menuMatchesInput(request.query)) post("resultAction", request);
     input.focus();
   });
-
-  // Close context menu on Escape
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !contextMenu.classList.contains("hidden")) {
-      hideContextMenu();
-      input.focus();
-    }
-  }, true);
 
   // ── Chat view ─────────────────────────────────────────────
   function loadChatConversations() {
@@ -5012,6 +5044,13 @@
         return;
       }
 
+      // Catalogues can finish while this list is open. Patch only metadata;
+      // never rearrange an already-open menu beneath the pointer.
+      if (Array.isArray(state.contextCapabilities)) {
+        applyContextCapabilities(state.contextCapabilities, state.rowsRevision, paintedRowsRevision, currentRows);
+        return;
+      }
+
       // Icon data message: {"icons": {"path": "data:...", ...}}
       // Sent as a separate PostWebMessageAsJson after the state message.
       // Early return before closing footer menu — icons-only pushes must not
@@ -5047,7 +5086,10 @@
       // (show, hide, query change, etc.)
       topPower.closeMenu();
       topPower.closeConfirm();
-      hideContextMenu();
+      if (state.showPending || state.bentoView || (Array.isArray(state.rows) &&
+          (state.rowsRevision !== paintedRowsRevision || state.query !== paintedQuery))) {
+        hideContextMenu();
+      }
 
       // Lightweight selection-only update (no rows = incremental).
       if (!Array.isArray(state.rows) && typeof state.selected === "number") {
@@ -5262,6 +5304,8 @@
       const prevHadInline = rows.some(r => r.kind === "file" || r.kind === "folder");
       const prevHadApp = rows.some(r => r.kind === "app");
 
+      paintedRowsRevision = state.rowsRevision;
+      paintedQuery = state.query;
       rows = Array.isArray(state.rows) ? state.rows : [];
       selected = typeof state.selected === "number" ? state.selected : 0;
 

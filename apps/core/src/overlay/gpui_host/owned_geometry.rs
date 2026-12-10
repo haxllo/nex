@@ -1,0 +1,199 @@
+//! Logical renderer measurements become physical pixels exactly once, for the
+//! monitor chosen by this show (not the old window's DPI or the primary screen).
+use super::super::launcher_metrics::{
+    INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, WINDOW_WIDTH,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+/// The top-level GPUI HWND has its own (DPI- and OS-dependent) non-client
+/// insets. The renderer and work-area budget describe *client* pixels.
+/// Translate and expand by measured extents, including on negative monitors.
+pub(super) fn outer_for_client(target: Rect, outer: Rect, client: Rect) -> Option<Rect> {
+    if client.width <= 0 || client.height <= 0 {
+        return None;
+    }
+    let left = client.left.checked_sub(outer.left)?;
+    let top = client.top.checked_sub(outer.top)?;
+    let extra_width = outer.width.checked_sub(client.width)?;
+    let extra_height = outer.height.checked_sub(client.height)?;
+    if !(0..=extra_width).contains(&left) || !(0..=extra_height).contains(&top) {
+        return None;
+    }
+    Some(Rect {
+        left: target.left.checked_sub(left)?,
+        top: target.top.checked_sub(top)?,
+        width: target.width.checked_add(extra_width)?,
+        height: target.height.checked_add(extra_height)?,
+    })
+}
+
+pub(super) const SEARCH: f64 = INITIAL_HEIGHT;
+const CHROME: f64 = SEARCH + 9. + 32. + 40.; // divider/margin, tabs, footer
+const MAX_GRID_BODY: f64 = 410.;
+pub(super) const WIDTH: f64 = WINDOW_WIDTH;
+
+#[derive(Clone, Copy)]
+pub(super) enum BandHeight {
+    Tile,
+    Full(f64),
+}
+
+pub(super) fn grid_height(
+    columns: usize,
+    tile_height: f64,
+    rows: impl Iterator<Item = BandHeight>,
+) -> f64 {
+    let mut occupied = 0;
+    let mut body: f64 = 6.; // grid's vertical padding
+    for row in rows {
+        match row {
+            BandHeight::Tile => {
+                if occupied == 0 {
+                    body += tile_height;
+                }
+                occupied = (occupied + 1) % columns.max(1);
+            }
+            BandHeight::Full(h) => {
+                occupied = 0;
+                body += h;
+            }
+        }
+        if body >= MAX_GRID_BODY {
+            break;
+        }
+    }
+    CHROME + body.min(MAX_GRID_BODY) + 6. // list bottom margin
+}
+
+pub(super) fn list_height() -> f64 {
+    CHROME + 276.
+}
+pub(super) fn filtered_grid_height() -> f64 {
+    CHROME + 64.
+}
+pub(super) fn status_height(lines: usize) -> f64 {
+    CHROME + 48. + lines.clamp(1, 16) as f64 * 16.
+}
+
+pub(super) fn placement(work: Rect, dpi: u32, desired: f64) -> Option<Rect> {
+    if work.width <= 0 || work.height <= 0 || dpi == 0 {
+        return None;
+    }
+    let px = |dip: f64| (dip * f64::from(dpi) / 96.).round() as i32;
+    let width = px(WIDTH).clamp(1, work.width);
+    let gap = px(LAUNCHER_BOTTOM_GAP_DIP).saturating_add(2);
+    let desired = if desired.is_finite() {
+        desired.clamp(SEARCH, MAX_HEIGHT)
+    } else {
+        SEARCH
+    };
+    // Keep the existing quarter-height anchor except on an exceptionally short work area.
+    let dy =
+        (work.height / 4).min((work.height.saturating_sub(px(SEARCH)).saturating_sub(gap)).max(0));
+    let height = px(desired).clamp(
+        1,
+        (work.height.saturating_sub(dy).saturating_sub(gap)).max(1),
+    );
+    Some(Rect {
+        left: work.left.saturating_add((work.width - width) / 2),
+        top: work.top.saturating_add(dy),
+        width,
+        height,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_client_keeps_its_anchor_and_full_size_with_an_asymmetric_frame() {
+        let work = Rect {
+            left: -1920,
+            top: -200,
+            width: 1920,
+            height: 1040,
+        };
+        for (dpi, side, top, bottom) in [
+            (96, 8, 1, 8),
+            (120, 10, 1, 10),
+            (144, 12, 2, 12),
+            (96, 0, 0, 0),
+        ] {
+            let target = placement(work, dpi, SEARCH).unwrap();
+            let outer = Rect {
+                left: 560,
+                top: 280,
+                width: 760,
+                height: 60,
+            };
+            let client = Rect {
+                left: 560 + side,
+                top: 280 + top,
+                width: 760 - 2 * side,
+                height: 60 - top - bottom,
+            };
+            let actual = outer_for_client(target, outer, client).unwrap();
+            assert_eq!(
+                (actual.left + side, actual.top + top),
+                (target.left, target.top)
+            );
+            assert_eq!(
+                (actual.width - 2 * side, actual.height - top - bottom),
+                (760 * dpi as i32 / 96, 60 * dpi as i32 / 96)
+            );
+        }
+    }
+
+    #[test]
+    fn gpui_owned_bounds_use_target_dpi_and_taskbar_work_area() {
+        for dpi in [96, 120, 144] {
+            let work = Rect {
+                left: -1920,
+                top: -160,
+                width: 1920,
+                height: 1040,
+            };
+            let bare = placement(work, dpi, SEARCH).unwrap();
+            let list = placement(work, dpi, list_height()).unwrap();
+            let tall = placement(work, dpi, 680.).unwrap();
+            assert_eq!(bare.width, 760 * dpi as i32 / 96);
+            assert_eq!(bare.height, 60 * dpi as i32 / 96);
+            assert_eq!(bare.top, 100);
+            assert_eq!(bare.left, work.left + (1920 - bare.width) / 2);
+            assert_eq!((bare.left, bare.top), (list.left, list.top));
+            assert!(tall.height >= list.height);
+            assert!(tall.top + tall.height <= work.top + work.height - 20 * dpi as i32 / 96 - 2);
+        }
+    }
+    #[test]
+    fn gpui_owned_short_work_area_clips_inside_and_grid_grows_to_its_cap() {
+        use BandHeight::*;
+        let work = Rect {
+            left: 2000,
+            top: 300,
+            width: 600,
+            height: 270,
+        };
+        let panel = placement(work, 144, 680.).unwrap();
+        assert_eq!(panel.width, 600);
+        assert!(panel.top + panel.height <= work.top + work.height - 32);
+        assert_eq!(list_height(), 417.);
+        assert_eq!(status_height(1), 205.);
+        assert_eq!(filtered_grid_height(), 205.);
+        assert_eq!(
+            grid_height(3, 96., [Tile, Tile, Full(44.), Tile].into_iter()),
+            389.
+        );
+        assert_eq!(
+            grid_height(2, 96., std::iter::repeat(Tile).take(1000)),
+            557.
+        );
+        assert_eq!(placement(work, 0, SEARCH), None);
+    }
+}

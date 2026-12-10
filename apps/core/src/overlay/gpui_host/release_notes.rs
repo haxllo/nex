@@ -7,22 +7,7 @@ mod document;
 mod scroll;
 mod state;
 use document::{Block, Document, Line, Mark};
-use state::Reader;
-
-const SCROLL_MAX: f32 = 470.;
-const FOOTER: f32 = 47.;
-const FRAME: f32 = 2.;
-const OPEN_HEIGHT: f32 = SCROLL_MAX + FOOTER + FRAME;
-thread_local! { static PAGE_HEIGHT: Cell<u32> = const {Cell::new(0)}; }
-
-pub(super) fn surface_height() -> Option<f64> {
-    let height = PAGE_HEIGHT.with(Cell::get);
-    (height != 0).then_some(f64::from(height))
-}
-
-fn set_height(height: f32) {
-    PAGE_HEIGHT.with(|h| h.set(height.ceil() as u32));
-}
+use state::{FOOTER, FRAME, Reader};
 
 pub(super) struct Page {
     reader: Reader,
@@ -139,8 +124,10 @@ impl PanelSpike {
         if let Some(version) = self.notes.reader.close() {
             let _ = self.events.send(OverlayEvent::GpuiWhatsNewSeen(version));
         }
-        set_height(0.);
         cx.notify();
+    }
+    pub(super) fn notes_height_dip(&self) -> Option<f64> {
+        self.notes.reader.height()
     }
     pub(super) fn notes_open(&self) -> bool {
         self.notes.reader.session.is_some()
@@ -180,7 +167,9 @@ impl PanelSpike {
                     this.notes.expanded.clear();
                     this.notes.scroll = ScrollHandle::new();
                     this.notes.grab = Default::default();
-                    set_height(OPEN_HEIGHT);
+                    // The reader replaces the result surface; don't restore a
+                    // stale context menu when the user returns to search.
+                    this.result_menu = None;
                     window.focus(&this.search.read(cx).focus_handle(cx));
                     cx.notify();
                 }
@@ -379,6 +368,7 @@ impl PanelSpike {
                 }),
             );
         let painted = session.painted.clone();
+        let measured_height = session.height.clone();
         let state = self.state.clone();
         div()
             .relative()
@@ -409,13 +399,15 @@ impl PanelSpike {
                     .child(
                         div()
                             .size_full()
-                            .on_children_prepainted(|bounds, _, _| {
+                            .on_children_prepainted(move |bounds, _, _| {
                                 if let Some(inner) = bounds.first() {
-                                    set_height(
-                                        f32::from(inner.size.height).min(SCROLL_MAX)
-                                            + FOOTER
-                                            + FRAME,
-                                    );
+                                    let desired =
+                                        Reader::measured_height(f32::from(inner.size.height));
+                                    if measured_height.replace(desired) != desired && only_mode() {
+                                        // Posts a coalesced relayout: do not call SetWindowPos
+                                        // while GPUI is painting. Compare reads the cell on its tick.
+                                        owned_window::request_height(f64::from(desired));
+                                    }
                                 }
                             })
                             .id("notes-scroll")

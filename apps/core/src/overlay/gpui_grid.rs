@@ -8,8 +8,15 @@ use unicode_segmentation::UnicodeSegmentation;
 // Match the WebView's repeat(auto-fill, minmax(104px, 1fr)) and scrollbar gutter.
 pub(super) const MIN_TILE_WIDTH: f32 = 104.0;
 pub(super) const SIDE_INSET: f32 = 6.0;
+pub(super) const PANEL_FRAME: f32 = 1.0;
 pub(super) const SCROLLBAR_GUTTER: f32 = 10.0;
 pub(super) const TILE_HEIGHT: f32 = 96.0;
+
+/// The GPUI frame consumes one DIP of the WebView's 6 DIP list padding.
+pub(super) fn band_insets(reserve_gutter: bool) -> (f32, f32) {
+    let inset = SIDE_INSET - PANEL_FRAME;
+    (inset, inset + if reserve_gutter { SCROLLBAR_GUTTER } else { 0.0 })
+}
 
 pub(super) fn columns(content_width: f32) -> usize {
     (((content_width - SCROLLBAR_GUTTER) / MIN_TILE_WIDTH) as usize).max(1)
@@ -158,6 +165,20 @@ mod tests {
             tile_title_lines(title, Some("A 👩".len())),
             ("A", Some("👩‍💻 Tools"))
         );
+    }
+
+    #[test]
+    fn gpui_result_band_excludes_the_webview_gutter_and_its_inner_padding() {
+        // #list measured at width 760: row 6..744, gutter 750..760.
+        for scale in [1., 1.25, 1.5] {
+            let (left, right) = band_insets(true);
+            assert_eq!((PANEL_FRAME + left) * scale, 6. * scale);
+            let row_end = 760. - PANEL_FRAME - right;
+            assert_eq!(row_end * scale, 744. * scale);
+            assert_eq!((760. - SCROLLBAR_GUTTER - row_end) * scale, 6. * scale);
+            let (_, short_right) = band_insets(false);
+            assert_eq!((760. - PANEL_FRAME - short_right) * scale, 754. * scale);
+        }
     }
 
     #[test]

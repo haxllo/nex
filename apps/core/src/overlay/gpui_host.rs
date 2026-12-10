@@ -20,6 +20,7 @@ use gpui::{
 };
 use raw_window_handle::HasWindowHandle;
 
+use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
 use super::gpui_theme::{Theme, ThemeMode};
 use super::gpui_widgets::{ResultRowLayout, SearchInput, icon_slot, result_row_with_icon, tooltip};
@@ -307,21 +308,23 @@ fn tab_matches_row(tab: Tab, role: OverlayRowRole, kind: &str) -> bool {
     }
 }
 
+// Match #search-row and #footer in style.css. The body expands between them.
+const SEARCH_HEIGHT: f32 = 60.0;
+const FOOTER_HEIGHT: f32 = 40.0;
+const PIN_NAV_STEP: usize = 3;
 const PIN_SIZE: f32 = 36.0;
 const PIN_GAP: f32 = 2.0;
 const PIN_NAV_WIDTH: f32 = 18.0;
 
-fn compact_pins(items: &[QuickLaunchItem]) -> Vec<QuickLaunchItem> {
+fn compact_pins(items: &[QuickLaunchItem]) -> impl Iterator<Item = &QuickLaunchItem> {
     items
         .iter()
         .filter(|item| item.is_pinned && !item.path.is_empty())
-        .cloned()
-        .collect()
 }
 
 fn pin_page_size(width: f32, count: usize) -> usize {
     // WebView parity: leave the majority of the bar to the search input.
-    let available = ((width - 18.0).max(0.0)) * 0.4;
+    let available = (width - 34.0).max(0.0) * 0.4;
     let pitch = PIN_SIZE + PIN_GAP;
     let capacity = ((available + PIN_GAP) / pitch) as usize;
     if count > capacity {
@@ -331,10 +334,20 @@ fn pin_page_size(width: f32, count: usize) -> usize {
     }
 }
 
-fn pin_page(page_size: usize, count: usize, selected: Option<usize>) -> std::ops::Range<usize> {
-    let selected = selected.unwrap_or(0).min(count.saturating_sub(1));
-    let first = selected / page_size * page_size;
-    first..(first + page_size).min(count)
+fn pin_window(capacity: usize, count: usize, first: usize) -> std::ops::Range<usize> {
+    let first = first.min(count.saturating_sub(capacity));
+    first..(first + capacity).min(count)
+}
+
+fn reveal_pin(capacity: usize, count: usize, first: usize, selected: usize) -> usize {
+    let visible = pin_window(capacity, count, first);
+    if selected < visible.start {
+        selected
+    } else if selected >= visible.end {
+        (selected + 1).saturating_sub(capacity)
+    } else {
+        visible.start
+    }
 }
 
 fn selectable(role: OverlayRowRole) -> bool {
@@ -397,6 +410,7 @@ struct PanelSpike {
     compact: bool,
     pins: Vec<QuickLaunchItem>,
     pin_selection: Option<usize>,
+    first_pin: usize,
 }
 
 impl PanelSpike {
@@ -436,11 +450,16 @@ impl PanelSpike {
                         let compact_view = state.compact_view
                             && !state.bento_view
                             && !state.rows.iter().any(|row| selectable(row.role));
-                        let pins = if compact_view && state.query.is_empty() && state.visible {
-                            compact_pins(&state.quick_launch_items)
+                        let show_pins = state.compact_view && !state.bento_view && state.visible;
+                        let items = if show_pins {
+                            state.quick_launch_items.as_slice()
                         } else {
-                            Vec::new()
+                            &[]
                         };
+                        // Polling an unchanged launcher must not clone its pins.
+                        let pins = compact_pins(items)
+                            .ne(this.pins.iter())
+                            .then(|| compact_pins(items).cloned().collect());
                         (
                             (row_views(&state), state.rows_revision),
                             state.query.clone(),
@@ -453,13 +472,22 @@ impl PanelSpike {
                         )
                     };
                     let (rows, rows_revision) = row_snapshot;
-                    let icons_changed = this.sync_icons(&rows, &pins, cx);
-                    this.sync_thumbnails(&rows, cx);
-                    let pins_changed = pins != this.pins;
-                    if pins_changed || !visible {
+                    let pins_changed = pins.is_some();
+                    if let Some(pins) = pins {
+                        this.pins = pins;
+                    }
+                    if pins_changed || !visible || !query.is_empty() {
                         this.pin_selection = None;
                     }
+                    if !visible {
+                        this.first_pin = 0;
+                    }
+                    // sync_icons needs mutable access to the view. Move the existing
+                    // allocation out briefly instead of copying the pin metadata.
+                    let pins = std::mem::take(&mut this.pins);
+                    let icons_changed = this.sync_icons(&rows, &pins, cx);
                     this.pins = pins;
+                    this.sync_thumbnails(&rows, cx);
                     if !this.synced_once {
                         this.synced_once = true;
                         crate::logging::info(&format!(
@@ -476,6 +504,7 @@ impl PanelSpike {
                     // resets or completions that arrive before the next tick.
                     this.search.update(cx, |input, cx| {
                         input.sync_host_content(&query, visible, cx);
+                        input.set_boxed(bento_view, cx);
                         input.set_placeholder(placeholder.into(), cx);
                     });
                     if rows != this.rows
@@ -552,6 +581,7 @@ impl PanelSpike {
             compact: false,
             pins: Vec::new(),
             pin_selection: None,
+            first_pin: 0,
         }
     }
 
@@ -803,11 +833,19 @@ impl PanelSpike {
         }
     }
 
-    fn launch_pin(&self, index: usize) {
-        if let Some(pin) = self.pins.get(index) {
+    fn launch_pin(&self, path: &str) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.visible
+            && state.compact_view
+            && !state.bento_view
+            && state
+                .quick_launch_items
+                .iter()
+                .any(|pin| pin.is_pinned && pin.path == path)
+        {
             let _ = self
                 .events
-                .send(OverlayEvent::LaunchQuickLaunch(pin.path.clone()));
+                .send(OverlayEvent::LaunchQuickLaunch(path.to_owned()));
         }
     }
 
@@ -844,7 +882,7 @@ impl PanelSpike {
         cx.stop_propagation();
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.read(cx).is_composing() {
             return;
         }
@@ -860,6 +898,12 @@ impl PanelSpike {
                     } else {
                         Some(if delta < 0 { self.pins.len() - 1 } else { 0 })
                     };
+                    if let Some(index) = self.pin_selection {
+                        let count = self.pins.len();
+                        let capacity =
+                            pin_page_size(f32::from(window.viewport_size().width), count);
+                        self.first_pin = reveal_pin(capacity, count, self.first_pin, index);
+                    }
                     cx.notify();
                 } else if !self.grid_view {
                     self.move_selection(delta, cx);
@@ -871,8 +915,9 @@ impl PanelSpike {
                     // An edit can reach the input before the host snapshot.
                     // Don't launch an idle pin while the first query is pending.
                     if self.search.read(cx).content().is_empty() {
-                        if let Some(index) = self.pin_selection {
-                            self.launch_pin(index);
+                        if let Some(pin) = self.pin_selection.and_then(|index| self.pins.get(index))
+                        {
+                            self.launch_pin(&pin.path);
                         }
                     }
                 } else if self.search.read(cx).content().as_ref() == self.query.as_ref() {
@@ -932,16 +977,14 @@ impl PanelSpike {
             .bg(if self.pin_selection == Some(index) {
                 theme.sel
             } else {
-                theme.bg_raised
+                gpui::rgba(0)
             })
-            .hover(move |style| style.bg(theme.hover))
+            .hover(move |style| style.bg(theme.sel))
             .tooltip(tooltip(theme, pin.title.clone()))
             .child(icon)
             .on_click(
                 cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
-                    let _ = this
-                        .events
-                        .send(OverlayEvent::LaunchQuickLaunch(path.clone()));
+                    this.launch_pin(&path);
                 }),
             )
             .into_any_element()
@@ -972,13 +1015,139 @@ impl PanelSpike {
                 element
                     .cursor_pointer()
                     .hover(move |style| style.bg(theme.hover))
-                    .child(if forward { "›" } else { "‹" })
-                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, cx| {
-                        this.pin_selection = Some(index);
+                    .child(glyph(
+                        if forward {
+                            "pin-next.svg"
+                        } else {
+                            "pin-prev.svg"
+                        },
+                        14.0,
+                        theme.text_faint,
+                    ))
+                    .tooltip(tooltip(
+                        theme,
+                        if forward {
+                            "More pinned apps"
+                        } else {
+                            "Previous pinned apps"
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                        this.first_pin = index;
+                        this.pin_selection = None;
+                        window.focus(&this.search.read(cx).focus_handle(cx));
                         cx.notify();
                     }))
             })
             .into_any_element()
+    }
+
+    fn render_search_row(
+        &mut self,
+        expanded: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let count = self.pins.len();
+        let capacity = pin_page_size(f32::from(window.viewport_size().width), count);
+        let page = pin_window(capacity, count, self.first_pin);
+        self.first_pin = page.start;
+        let step = PIN_NAV_STEP.min(capacity);
+        let prev = (page.start > 0).then(|| page.start.saturating_sub(step));
+        let next =
+            (page.end < count).then(|| (page.start + step).min(count.saturating_sub(capacity)));
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(SEARCH_HEIGHT - 1.0))
+            .px(theme.pad_x)
+            .gap(px(12.0))
+            .when(expanded, |bar| bar.border_b_1().border_color(theme.divider))
+            .child(glyph("search.svg", 20.0, theme.text_faint))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .child(self.search.clone()),
+            )
+            .when(count > 0, |bar| {
+                let overflow = count > capacity;
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .when(overflow, |strip| {
+                            strip.child(self.render_pin_nav(false, prev, cx))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(PIN_GAP))
+                                .children(page.map(|index| self.render_pin(index, cx))),
+                        )
+                        .when(overflow, |strip| {
+                            strip.child(self.render_pin_nav(true, next, cx))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let mark_color = gpui::Rgba {
+            a: 0.1,
+            ..theme.text
+        };
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .h(px(FOOTER_HEIGHT - 1.0))
+            .px(theme.pad_x)
+            .border_t_1()
+            .border_color(theme.divider)
+            .child(glyph("brand.svg", 24.0, mark_color))
+            .child(
+                div().flex().gap(px(2.0)).children(
+                    [
+                        ("settings.svg", "Settings", None),
+                        (
+                            "github.svg",
+                            "GitHub",
+                            Some("https://github.com/haxllo/nex"),
+                        ),
+                        ("website.svg", "Website", Some("https://nexapp.live")),
+                    ]
+                    .map(|(icon, label, url)| {
+                        div()
+                            .id(label)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(26.0))
+                            .rounded(theme.r_sm)
+                            .cursor_pointer()
+                            .hover(move |button| button.bg(theme.hover_strong))
+                            .child(glyph(icon, 15.0, theme.text_faint))
+                            .tooltip(tooltip(theme, label))
+                            .on_click(cx.listener(
+                                move |this, _: &gpui::ClickEvent, _window, _cx| {
+                                    let event = url.map_or(OverlayEvent::OpenSettings, |url| {
+                                        OverlayEvent::OpenExternal(url.to_owned())
+                                    });
+                                    let _ = this.events.send(event);
+                                },
+                            ))
+                    }),
+                ),
+            )
     }
 
     fn activate_element(
@@ -1292,49 +1461,16 @@ impl Render for PanelSpike {
         let theme = self.theme;
         if self.compact_idle() {
             self.results_layout = None;
-            let count = self.pins.len();
-            let page_size = pin_page_size(f32::from(window.viewport_size().width), count);
-            let page = pin_page(page_size, count, self.pin_selection);
-            let first = page.start;
-            let end = page.end;
-            let strip_width =
-                px((page_size.min(count) as f32 * (PIN_SIZE + PIN_GAP) - PIN_GAP).max(0.0));
             return div()
-                .flex()
-                .items_center()
-                .gap_2()
                 .size_full()
                 .overflow_hidden()
-                .p(px(8.0))
-                .rounded(theme.r_xl)
-                .bg(theme.bg_raised)
+                .rounded(theme.radius)
+                .bg(theme.panel_surface)
                 .border_1()
                 .border_color(theme.border)
                 .text_color(theme.text)
                 .on_key_down(cx.listener(Self::handle_key))
-                .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
-                .when(count > 0, |bar| {
-                    let mut pins = div().flex().flex_shrink_0().items_center();
-                    if count > page_size {
-                        pins = pins.child(self.render_pin_nav(
-                            false,
-                            first.checked_sub(page_size),
-                            cx,
-                        ));
-                    }
-                    pins = pins.child(
-                        div()
-                            .flex()
-                            .gap(px(PIN_GAP))
-                            .w(strip_width)
-                            .children((first..end).map(|index| self.render_pin(index, cx))),
-                    );
-                    if count > page_size {
-                        pins =
-                            pins.child(self.render_pin_nav(true, (end < count).then_some(end), cx));
-                    }
-                    bar.child(pins)
-                })
+                .child(self.render_search_row(false, window, cx))
                 .into_any_element();
         }
         let visible = self.visible_indices();
@@ -1348,21 +1484,18 @@ impl Render for PanelSpike {
                 self.scroll.scroll_to_item(position, ScrollStrategy::Top);
             }
         }
-        // Match the 6 px result inset in WebView; the search field keeps
-        // its independent inset. Dedicated views keep their existing chrome.
         let result_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
-        let header_inset = if styled_search {
-            theme.pad_x - result_inset
+        let header = if styled_search {
+            self.render_search_row(true, window, cx)
         } else {
-            px(0.0)
+            self.search.clone().into_any_element()
         };
         div()
             .flex()
             .flex_col()
-            .gap_2()
             .size_full()
-            .p(theme.pad_x)
-            .when(styled_search, |panel| panel.px(result_inset))
+            .overflow_hidden()
+            .when(!styled_search, |panel| panel.gap_2().p(theme.pad_x))
             .rounded(if styled_search {
                 theme.radius
             } else {
@@ -1378,12 +1511,15 @@ impl Render for PanelSpike {
             .text_color(theme.text)
             .capture_key_down(cx.listener(Self::handle_grid_key))
             .on_key_down(cx.listener(Self::handle_key))
-            .child(div().mx(header_inset).child(self.search.clone()))
+            .child(header)
             // Same tabs as the page; filtering follows `tabMatches`.
             .child(
                 div()
-                    .mx(if styled_search { px(4.0) } else { header_inset })
+                    .when(styled_search, |tabs| {
+                        tabs.px(px(9.0)).pt(px(9.0)).pb(px(6.0))
+                    })
                     .flex()
+                    .flex_shrink_0()
                     .gap(if styled_search { px(2.0) } else { px(4.0) })
                     .items_center()
                     .children(Tab::ALL.map(|tab| {
@@ -1400,6 +1536,7 @@ impl Render for PanelSpike {
                                     .flex()
                                     .items_center()
                                     .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                             })
                             .text_color(if active {
                                 theme.text
@@ -1435,7 +1572,15 @@ impl Render for PanelSpike {
                     .child("No results")
                     .into_any_element()
             } else if styled_search {
-                self.render_results(visible, window, cx)
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .px(result_inset)
+                    .pb(px(6.0))
+                    .child(self.render_results(visible, window, cx))
+                    .into_any_element()
             } else {
                 uniform_list(
                     "results",
@@ -1456,6 +1601,7 @@ impl Render for PanelSpike {
                 .flex_1()
                 .into_any_element()
             })
+            .when(styled_search, |panel| panel.child(self.render_footer(cx)))
             .into_any_element()
     }
 }
@@ -1486,7 +1632,8 @@ pub(crate) fn spawn(
             },
         };
         let theme = Theme::for_mode(mode);
-        Application::new().run(move |cx: &mut App| {
+        let app = Application::new().with_assets(LauncherAssets);
+        app.run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let window = match cx.open_window(
                 WindowOptions {
@@ -2005,7 +2152,7 @@ mod tests {
 
     #[test]
     fn gpui_compact_pins_follow_webview_filter_and_allow_more_than_one_page() {
-        use super::{QuickLaunchItem, compact_pins, pin_page, pin_page_size};
+        use super::{QuickLaunchItem, compact_pins, pin_page_size, pin_window, reveal_pin};
 
         let items: Vec<_> = (0..12)
             .map(|index| QuickLaunchItem {
@@ -2021,18 +2168,50 @@ mod tests {
                 is_pinned: index != 1,
             })
             .collect();
-        let pins = compact_pins(&items);
+        let pins: Vec<_> = compact_pins(&items).collect();
         assert_eq!(pins.len(), 10);
         assert_eq!(pins[0].path, "app-0");
         assert_eq!(pins[1].path, "app-3");
         assert_eq!(pins.last().unwrap().path, "app-11");
         let size = pin_page_size(760.0, pins.len());
         assert_eq!(size, 6);
-        assert_eq!(pin_page(size, pins.len(), None), 0..6);
-        assert_eq!(pin_page(size, pins.len(), Some(6)), 6..10);
-        assert_eq!(pin_page(size, 0, Some(6)), 0..0);
+        assert_eq!(pin_window(size, pins.len(), 0), 0..6);
+        assert_eq!(pin_window(size, pins.len(), 3), 3..9);
+        assert_eq!(pin_window(size, pins.len(), 6), 4..10);
+        assert_eq!(reveal_pin(size, pins.len(), 0, 6), 1);
+        assert_eq!(reveal_pin(size, pins.len(), 4, 2), 2);
+        assert_eq!(pin_window(size, 0, 6), 0..0);
         assert_eq!(pin_page_size(760.0, 7), 7);
         assert_eq!(pin_page_size(100.0, pins.len()), 1);
+    }
+
+    #[test]
+    fn gpui_pin_windows_keep_whole_icons_and_reach_the_end() {
+        use super::{PIN_GAP, PIN_NAV_STEP, PIN_NAV_WIDTH, PIN_SIZE, pin_page_size, pin_window};
+
+        for width in [360.0, 560.0, 760.0, 1000.0] {
+            for count in 1..32 {
+                let capacity = pin_page_size(width, count);
+                let end = count.saturating_sub(capacity);
+                let visible = pin_window(capacity, count, usize::MAX);
+                assert_eq!(visible.start, end);
+                assert_eq!(visible.end, count);
+                let strip_width = visible.len() as f32 * (PIN_SIZE + PIN_GAP) - PIN_GAP;
+                let arrows = if count > capacity {
+                    2.0 * PIN_NAV_WIDTH
+                } else {
+                    0.0
+                };
+                assert!(strip_width + arrows <= (width - 34.0) * 0.4);
+                let mut first = 0;
+                while first < end {
+                    let next = (first + PIN_NAV_STEP.min(capacity)).min(end);
+                    assert!(next > first && next <= first + capacity);
+                    first = next;
+                }
+                assert_eq!(pin_window(capacity, count, first).end, count);
+            }
+        }
     }
 
     #[test]

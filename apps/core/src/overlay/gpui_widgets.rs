@@ -337,6 +337,7 @@ pub(crate) struct SearchInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    boxed: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -359,6 +360,7 @@ impl SearchInput {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
             placeholder: placeholder.to_string().into(),
+            boxed: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -393,7 +395,15 @@ impl SearchInput {
         self.marked_range.is_some()
     }
 
-    /// Host-driven placeholder (context hint), e.g. "Type to search, Tab to chat".
+    /// Dedicated views retain their original boxed field.
+    pub(crate) fn set_boxed(&mut self, boxed: bool, cx: &mut Context<Self>) {
+        if self.boxed != boxed {
+            self.boxed = boxed;
+            cx.notify();
+        }
+    }
+
+    /// Host-driven placeholder for the active search mode.
     pub(crate) fn set_placeholder(&mut self, text: SharedString, cx: &mut Context<Self>) {
         if self.placeholder != text {
             self.placeholder = text;
@@ -606,16 +616,23 @@ impl Render for SearchInput {
             .items_center()
             .w_full()
             .min_w(px(0.0))
-            .h(px(36.0))
-            .px(px(10.0))
-            .rounded(self.theme.r_md)
-            .bg(self.theme.bg)
-            .border_1()
-            .border_color(border)
+            .overflow_hidden()
+            .when(self.boxed, |field| {
+                field
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(self.theme.r_md)
+                    .bg(self.theme.bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_sm()
+            })
+            .when(!self.boxed, |field| {
+                field.h_full().text_size(px(21.0)).line_height(px(26.0))
+            })
             .key_context("SearchInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
-            .text_sm()
             .text_color(self.theme.text)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_key_down(cx.listener(Self::on_key_down))

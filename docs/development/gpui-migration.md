@@ -299,3 +299,22 @@ rows, and the pixel count confirmed no text below it.
 When every view is ported and the parity gates pass, the webview stack
 (`wry`, `tao`, WebView2), the embedded HTML assets and the `nexasset` protocol
 are removed, and ADR-0001 is superseded by a new ADR.
+
+## Search result highlight and scroll affordance (CIQ-356)
+
+In the GPUI launcher, pointer motion and keyboard navigation update the
+same validated result selection. The selected fill and outline are the only
+search-row highlight. A pointer parked over the previous tile does not
+leave a second highlight or override the selection fill. Bento and the
+separate bookmark/pin controls retain their own interaction styling.
+
+The result viewport keeps the WebView's 6 DIP padding **between** a row
+and the scrollbar. The 10 DIP `scrollbar-width: thin` gutter is at the
+outer edge, with a rounded 6 DIP thumb and a transparent track. Grid
+always reserves this gutter; a list without overflow gets the width back.
+The virtual list still receives the wheel everywhere, including over the
+rail, without measuring offscreen items. Only a real pointer move or a
+changed scroll position reveals the thumb. The color eases in over 300 ms
+and fades out over 300 ms after 1.4 s idle; Windows reduced motion skips
+both transitions. Dragging or paging does not activate a result or move
+the text caret. Short lists, status and compact views have no thumb.

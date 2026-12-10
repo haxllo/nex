@@ -559,11 +559,12 @@ impl PanelSpike {
                     this.rows = rows;
                     if !this.synced_once {
                         this.synced_once = true;
+                        // Search text can contain credentials or private paths.
+                        // Log only counters, never the input or pasted text.
                         crate::logging::info(&format!(
-                            "[gpui] first host sync: {} rows, {} icons, query {:?}",
+                            "[gpui] first host sync: {} rows, {} icons",
                             this.rows.len(),
-                            this.icons.len(),
-                            query
+                            this.icons.len()
                         ));
                     }
                     let placeholder =
@@ -605,10 +606,6 @@ impl PanelSpike {
                         }
                         if query_changed {
                             this.results_scroll.scroll_to(ListOffset::default());
-                            crate::logging::info(&format!(
-                                "[gpui] query mirrored: {:?}",
-                                this.query
-                            ));
                         }
                         cx.notify();
                     }

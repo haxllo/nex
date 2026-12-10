@@ -762,7 +762,10 @@ impl NativeOverlayShell {
                     .map(|row| row.icon_path.clone())
                     .filter(|path| !path.is_empty()),
             );
-            s.quick_launch_items = items;
+            if s.quick_launch_items != items {
+                s.quick_launch_items = items;
+                s.quick_launch_revision = s.quick_launch_revision.wrapping_add(1);
+            }
         });
         self.queue_icon_prefetch(icon_paths);
         let warm_pinned_icons: Vec<String> = pinned_icon_paths
@@ -833,6 +836,18 @@ impl NativeOverlayShell {
         query: &str,
     ) -> Option<GpuiRowTarget> {
         self.inner.state.lock().ok()?.select_gpui_row(revision, index, query)
+    }
+
+    pub(crate) fn gpui_result_pin_is_current(
+        &self,
+        revision: u64,
+        index: usize,
+        query: &str,
+        target: &str,
+    ) -> bool {
+        self.inner.state.lock().is_ok_and(|state| {
+            state.gpui_result_pin_is_current(revision, index, query, target)
+        })
     }
 
     /// Drain `event_rx` and call `on_event` for each event. Loops

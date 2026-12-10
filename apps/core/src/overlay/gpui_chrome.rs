@@ -32,6 +32,14 @@ const GLYPHS: &[(&str, &str)] = &[
         "pin-next.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>"#,
     ),
+    (
+        "bookmark.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="none" stroke="white" stroke-width="1.5" stroke-linejoin="round"><path d="M5 3V15L9 11L13 15V3Z"/></svg>"#,
+    ),
+    (
+        "bookmark-filled.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="white"><path d="M5 3V15L9 11L13 15V3Z"/></svg>"#,
+    ),
 ];
 
 pub(super) struct LauncherAssets;

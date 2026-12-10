@@ -169,7 +169,7 @@ pub(crate) fn result_row(
         selected,
         title,
         subtitle,
-        trailing,
+        trailing.map(|label| pill(&theme, label).into_any_element()),
         None,
         ResultRowLayout::List,
     )
@@ -205,7 +205,7 @@ pub(crate) fn result_row_with_icon(
     selected: bool,
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
-    trailing: Option<SharedString>,
+    trailing: Option<AnyElement>,
     icon: Option<AnyElement>,
     layout: ResultRowLayout,
 ) -> impl IntoElement {
@@ -312,9 +312,7 @@ pub(crate) fn result_row_with_icon(
                     )
                 }),
         )
-        .when_some(trailing, |element, trailing| {
-            element.child(pill(&theme, trailing))
-        })
+        .when_some(trailing, |element, trailing| element.child(trailing))
 }
 
 /// The runtime reads the shared query when it accepts results. Publish

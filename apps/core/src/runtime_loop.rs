@@ -1231,6 +1231,7 @@ impl RuntimeWorker {
                         .into_iter()
                         .map(|row| quick_launch_item(row, &self.runtime_config))
                         .collect();
+                    self.quick_launch_loaded = true;
                     self.overlay.set_quick_launch_items(self.quick_launch_items.clone());
                     Self::save_ql_snapshot_to(&Self::ql_snapshot_path(), &self.quick_launch_items);
                     log_info(&format!(
@@ -1243,6 +1244,8 @@ impl RuntimeWorker {
                     log_warn(&format!("[nex] quick_launch reload failed: {error}"));
                 }
             }
+        } else {
+            self.quick_launch_loaded = false;
         }
     }
 
@@ -1640,6 +1643,25 @@ impl RuntimeWorker {
                 // In search mode — just push state (includes updated quickLaunch array for pin icons)
                 self.overlay.set_status_text_and_refresh(&format!("Unpinned '{}' from Quick Launch", title));
             }
+        }
+    }
+
+    /// Remove the exact native result pin without a title/URL guess.
+    fn unpin_gpui_target(&mut self, target: &str, key: &str) {
+        use crate::overlay::model::{is_web_pin_target, quick_launch_pin_key};
+        self.runtime_config.quick_launch.pinned.retain(|path| quick_launch_pin_key(path) != key);
+        if is_web_pin_target(target) {
+            self.runtime_config.web_bookmarks.retain(|bookmark| quick_launch_pin_key(&bookmark.url) != key);
+        }
+        if let Err(error) = self.save_config_and_prevent_reload() {
+            log_warn(&format!("[nex] quick_launch unpin save failed: {error}"));
+            return;
+        }
+        self.load_quick_launch_items_from_config();
+        if self.overlay.query_text().trim().is_empty() {
+            self.show_idle_or_quick_launch();
+        } else {
+            self.overlay.set_status_text_and_refresh("Unpinned from Quick Launch");
         }
     }
 
@@ -2217,12 +2239,9 @@ impl RuntimeWorker {
         // Retry a quick-launch load deferred by a busy indexer. The show
         // path opens the overlay immediately even when the service lock is
         // contended, so fill the idle view as soon as the lock frees.
-        if !self.quick_launch_loaded
-            && self.overlay.is_visible()
-            && self.overlay.query_text().trim().is_empty()
-        {
+        if !self.quick_launch_loaded && self.overlay.is_visible() {
             self.load_quick_launch_items();
-            if self.quick_launch_loaded {
+            if self.quick_launch_loaded && self.overlay.query_text().trim().is_empty() {
                 self.overlay.set_content_pending(false);
                 self.show_idle_or_quick_launch();
             }
@@ -3692,6 +3711,27 @@ impl RuntimeWorker {
             OverlayEvent::LaunchQuickLaunch(path) => {
                 self.launch_quick_launch_item(&path);
             }
+            OverlayEvent::SetGpuiResultPin { rows_revision, row_index, query, target, pinned } => {
+                // No selection change. Recheck the displayed identity on the
+                // worker, because new results may land after the mouse click.
+                if !self.overlay.gpui_result_pin_is_current(rows_revision, row_index, &query, &target) {
+                    return;
+                }
+                use crate::overlay::model::{is_web_pin_target, quick_launch_pin_key};
+                let key = quick_launch_pin_key(&target);
+                let currently_pinned = self.runtime_config.quick_launch.pinned.iter()
+                    .any(|path| quick_launch_pin_key(path) == key);
+                if pinned == currently_pinned {
+                    return;
+                }
+                if !pinned {
+                    self.unpin_gpui_target(&target, &key);
+                } else if is_web_pin_target(&target) {
+                    self.pin_app_to_quick_launch(&target);
+                } else {
+                    self.add_to_quick_launch(&target);
+                }
+            }
             OverlayEvent::PinApp(title) => {
                 self.pin_app_to_quick_launch(&title);
             }
@@ -3749,6 +3789,7 @@ fn wants_housekeeping(event: &OverlayEvent) -> bool {
     matches!(
         event,
         OverlayEvent::Tick
+            | OverlayEvent::SetGpuiResultPin { .. }
             | OverlayEvent::PinApp(_)
             | OverlayEvent::UnpinApp(_)
             | OverlayEvent::AddToQuickLaunch(_)

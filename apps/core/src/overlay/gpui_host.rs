@@ -25,7 +25,9 @@ use super::gpui_grid::{self, Band, Direction};
 use super::gpui_theme::{Theme, ThemeMode};
 use super::gpui_widgets::{ResultRowLayout, SearchInput, icon_slot, result_row_with_icon, tooltip};
 use super::icons::IconCache;
-use super::model::{OverlayEvent, OverlayRowRole, QuickLaunchItem, ShimState};
+use super::model::{
+    OverlayEvent, OverlayRowRole, QuickLaunchItem, ShimState, quick_launch_pin_key,
+};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::RECT;
@@ -111,9 +113,39 @@ struct RowView {
     role: OverlayRowRole,
     kind: String,
     quick_launch_path: Option<String>,
+    pin: Option<PinControl>,
     /// A clipboard image's thumbnail as PNG bytes (CIQ-360). Never a data
     /// URI: nothing on the GPUI side decodes base64.
     thumbnail: Option<Thumbnail>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PinControl {
+    target: Arc<str>,
+    pinned: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowsKey {
+    revision: u64,
+    quick_launch_revision: u64,
+    selected: usize,
+    quick_launch_visible: bool,
+    query_empty: bool,
+    bento_view: bool,
+}
+
+impl RowsKey {
+    fn from_state(state: &ShimState) -> Self {
+        Self {
+            revision: state.rows_revision,
+            quick_launch_revision: state.quick_launch_revision,
+            selected: state.selected,
+            quick_launch_visible: state.quick_launch_visible,
+            query_empty: state.query.is_empty(),
+            bento_view: state.bento_view,
+        }
+    }
 }
 
 /// Thumbnail bytes and their clipboard entry id. An unchanged snapshot
@@ -135,6 +167,18 @@ impl Eq for Thumbnail {}
 /// The rows the view shows for a host snapshot: the result list, or the
 /// Quick Launch items when the list is empty, as the page does.
 fn row_views(state: &ShimState) -> Vec<RowView> {
+    let pinned: HashSet<_> = state
+        .quick_launch_items
+        .iter()
+        .filter(|item| item.is_pinned)
+        .map(|item| quick_launch_pin_key(&item.path))
+        .collect();
+    let pin_for = |index| {
+        state.gpui_pin_target(index).map(|target| PinControl {
+            target: Arc::from(target),
+            pinned: !pinned.is_empty() && pinned.contains(&quick_launch_pin_key(target)),
+        })
+    };
     if state.rows.is_empty() && state.quick_launch_visible {
         return state
             .quick_launch_items
@@ -149,6 +193,7 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
                 role: OverlayRowRole::QuickLaunch,
                 kind: item.kind.clone(),
                 quick_launch_path: Some(item.path.clone()),
+                pin: pin_for(index),
                 thumbnail: None,
             })
             .collect();
@@ -166,6 +211,7 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
             role: row.role,
             kind: row.kind.clone(),
             quick_launch_path: None,
+            pin: pin_for(index),
             thumbnail: row.clipboard_thumbnail_png.as_ref().map(|png| Thumbnail {
                 key: row.path.clone(),
                 png: png.clone(),
@@ -395,6 +441,8 @@ struct PanelSpike {
     /// Clipboard thumbnails by `Thumbnail::key`, for the rows on screen.
     thumbnails: HashMap<String, CachedThumbnail>,
     rows: Vec<RowView>,
+    rows_key: Option<RowsKey>,
+    rows_query: Arc<str>,
     query: Arc<str>,
     rows_revision: u64,
     row_element_scope: SharedString,
@@ -437,6 +485,7 @@ impl PanelSpike {
                 mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
                     let (
+                        rows_key,
                         row_snapshot,
                         query,
                         placeholder_hint,
@@ -460,8 +509,13 @@ impl PanelSpike {
                         let pins = compact_pins(items)
                             .ne(this.pins.iter())
                             .then(|| compact_pins(items).cloned().collect());
+                        let rows_key = RowsKey::from_state(&state);
+                        // Idle ticks reuse the row views, including normalized pin keys.
+                        let row_snapshot =
+                            (Some(rows_key) != this.rows_key).then(|| row_views(&state));
                         (
-                            (row_views(&state), state.rows_revision),
+                            rows_key,
+                            row_snapshot,
                             state.query.clone(),
                             state.placeholder_hint.clone(),
                             compact_view,
@@ -471,7 +525,20 @@ impl PanelSpike {
                             state.bento_view,
                         )
                     };
-                    let (rows, rows_revision) = row_snapshot;
+                    let rows_revision = rows_key.revision;
+                    this.rows_key = Some(rows_key);
+                    let rows_changed = row_snapshot.as_ref().is_some_and(|rows| *rows != this.rows);
+                    let count_changed = row_snapshot
+                        .as_ref()
+                        .is_some_and(|rows| rows.len() != this.rows.len());
+                    if let Some(rows) = row_snapshot {
+                        this.results_repack |= count_changed
+                            || rows
+                                .iter()
+                                .zip(&this.rows)
+                                .any(|(next, old)| grid_class(next) != grid_class(old));
+                        this.rows = rows;
+                    }
                     let pins_changed = pins.is_some();
                     if let Some(pins) = pins {
                         this.pins = pins;
@@ -485,14 +552,16 @@ impl PanelSpike {
                     // sync_icons needs mutable access to the view. Move the existing
                     // allocation out briefly instead of copying the pin metadata.
                     let pins = std::mem::take(&mut this.pins);
+                    let rows = std::mem::take(&mut this.rows);
                     let icons_changed = this.sync_icons(&rows, &pins, cx);
                     this.pins = pins;
                     this.sync_thumbnails(&rows, cx);
+                    this.rows = rows;
                     if !this.synced_once {
                         this.synced_once = true;
                         crate::logging::info(&format!(
                             "[gpui] first host sync: {} rows, {} icons, query {:?}",
-                            rows.len(),
+                            this.rows.len(),
                             this.icons.len(),
                             query
                         ));
@@ -507,7 +576,7 @@ impl PanelSpike {
                         input.set_boxed(bento_view, cx);
                         input.set_placeholder(placeholder.into(), cx);
                     });
-                    if rows != this.rows
+                    if rows_changed
                         || query != this.query.as_ref()
                         || rows_revision != this.rows_revision
                         || compact_view != this.compact
@@ -516,16 +585,10 @@ impl PanelSpike {
                         || pins_changed
                         || icons_changed
                     {
-                        let count_changed = rows.len() != this.rows.len();
                         let query_changed = query != this.query.as_ref();
-                        this.results_repack |= count_changed
-                            || rows
-                                .iter()
-                                .zip(&this.rows)
-                                .any(|(next, old)| grid_class(next) != grid_class(old));
-                        this.rows = rows;
                         if this.rows_revision != rows_revision {
                             this.rows_revision = rows_revision;
+                            this.rows_query = Arc::from(query.as_str());
                             // GPUI stores a pending mouse-down by element id.
                             // A replacement row must not inherit that press.
                             this.row_element_scope = format!("gpui-result-{rows_revision}").into();
@@ -566,6 +629,8 @@ impl PanelSpike {
             icon_loads: IconLoads::default(),
             thumbnails: HashMap::new(),
             rows: Vec::new(),
+            rows_key: None,
+            rows_query: Arc::from(""),
             query: Arc::from(""),
             rows_revision: 0,
             row_element_scope: "gpui-result-0".into(),
@@ -1160,6 +1225,67 @@ impl PanelSpike {
         cx.listener(move |this, _, _, _| this.submit_row(index, rows_revision, query.clone()))
     }
 
+    fn render_pin_control(
+        &self,
+        index: usize,
+        pin: &PinControl,
+        tile: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let pinned = pin.pinned;
+        let selected = self.rows[index].selected;
+        let target = pin.target.clone();
+        let query = self.rows_query.clone();
+        let rows_revision = self.rows_revision;
+        let label = if pinned {
+            "Unpin from Quick Launch"
+        } else {
+            "Pin to Quick Launch"
+        };
+        div()
+            .id("result-pin")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(22.0))
+            .rounded(theme.r_xs)
+            .when(tile, |button| button.absolute().top(px(2.0)).right(px(2.0)))
+            .block_mouse_except_scroll()
+            .cursor_pointer()
+            .opacity(if pinned {
+                if selected { 1.0 } else { 0.55 }
+            } else {
+                0.0
+            })
+            .group_hover("pin-result", |style| style.opacity(1.0))
+            .hover(move |style| style.bg(theme.hover_strong).opacity(1.0))
+            .tooltip(tooltip(theme, label))
+            .child(glyph(
+                if pinned {
+                    "bookmark-filled.svg"
+                } else {
+                    "bookmark.svg"
+                },
+                18.0,
+                theme.text_faint,
+            ))
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                // The child owns this hit. Don't bubble to the result launch.
+                cx.stop_propagation();
+                window.focus(&this.search.read(cx).focus_handle(cx));
+                let _ = this.events.send(OverlayEvent::SetGpuiResultPin {
+                    rows_revision,
+                    row_index: index,
+                    query: query.clone(),
+                    target: target.clone(),
+                    pinned: !pinned,
+                });
+            }))
+            .into_any_element()
+    }
+
     fn render_tile(
         &self,
         index: usize,
@@ -1215,6 +1341,9 @@ impl PanelSpike {
         };
         div()
             .id((self.row_element_scope.clone(), index))
+            .when(row.pin.is_some(), |tile| {
+                tile.relative().group("pin-result")
+            })
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -1251,6 +1380,9 @@ impl PanelSpike {
                     .child(label_line(first))
                     .when_some(second, |label, line| label.child(label_line(line))),
             )
+            .when_some(row.pin.as_ref(), |tile, pin| {
+                tile.child(self.render_pin_control(index, pin, true, cx))
+            })
             .into_any_element()
     }
 
@@ -1429,6 +1561,10 @@ impl PanelSpike {
                     layout,
                     ResultRowLayout::SearchList | ResultRowLayout::SearchCalculator
                 );
+                let pin = row
+                    .pin
+                    .as_ref()
+                    .filter(|_| !matches!(layout, ResultRowLayout::List));
                 let element = result_row_with_icon(
                     self.theme,
                     row.selected,
@@ -1438,12 +1574,13 @@ impl PanelSpike {
                     } else {
                         subtitle.clone()
                     },
-                    None,
+                    pin.map(|pin| self.render_pin_control(index, pin, false, cx)),
                     icon,
                     layout,
                 );
                 div()
                     .id((self.row_element_scope.clone(), index))
+                    .when(pin.is_some(), |row| row.group("pin-result"))
                     .on_click(self.activate_element(index, cx))
                     .when(search_list, |row| row.cursor_pointer())
                     .when_some(subtitle.filter(|_| grid_detail), |row, path| {
@@ -2041,6 +2178,107 @@ mod tests {
         let target = state.select_gpui_row(state.rows_revision, 0, "").unwrap();
         assert_eq!(target.role, OverlayRowRole::ClipboardHistory);
         assert_eq!(target.clipboard_entry.as_deref(), Some("clipboard-id"));
+    }
+
+    #[test]
+    fn gpui_result_pin_uses_canonical_path_without_selecting_or_launching() {
+        let first = row("Same name", "Publisher", r"C:\a\same.lnk");
+        let second = row("Same name", "Publisher", r"C:\b\same.lnk");
+        let mut state = ShimState {
+            visible: true,
+            query: "same".into(),
+            selected: 1,
+            ..Default::default()
+        };
+        state.replace_rows(vec![first.clone(), second.clone()]);
+        state.quick_launch_items.push(QuickLaunchItem {
+            title: "Same name".into(),
+            kind: "app".into(),
+            path: "c:/a/same.lnk".into(),
+            subtitle: String::new(),
+            icon_path: String::new(),
+            is_pinned: true,
+        });
+        let view = row_views(&state);
+        let first_pin = view[0].pin.as_ref().unwrap();
+        assert!(first_pin.pinned);
+        assert!(!view[1].pin.as_ref().unwrap().pinned);
+        assert_eq!(first_pin.target.as_ref(), r"C:\a\same.lnk");
+        let revision = state.rows_revision;
+        assert!(state.gpui_result_pin_is_current(revision, 0, "same", &first_pin.target));
+        assert_eq!(state.selected, 1);
+        assert!(!state.gpui_result_pin_is_current(revision, 0, "new query", &first_pin.target));
+        state.replace_rows(vec![second, first]);
+        assert!(!state.gpui_result_pin_is_current(revision, 0, "same", &first_pin.target));
+        assert!(!state.gpui_result_pin_is_current(
+            state.rows_revision,
+            0,
+            "same",
+            &first_pin.target
+        ));
+        state.visible = false;
+        assert!(!state.gpui_result_pin_is_current(
+            state.rows_revision,
+            1,
+            "same",
+            &first_pin.target
+        ));
+    }
+
+    #[test]
+    fn gpui_result_pin_matches_web_url_and_excludes_dedicated_rows() {
+        let mut web = row("Open site", "Title, not a URL", "image.png");
+        web.kind = "action".into();
+        web.url = Some("https://Example.com".into());
+        let mut file = row("Document", "A file", r"C:\doc.txt");
+        file.kind = "file".into();
+        file.url = Some("https://example.com/".into());
+        let mut clipboard = row("Clip", "Clipboard", "thumbnail");
+        clipboard.role = OverlayRowRole::ClipboardHistory;
+        let mut state = ShimState {
+            query: "example".into(),
+            ..Default::default()
+        };
+        state.replace_rows(vec![web, file, clipboard]);
+        state.quick_launch_items.push(QuickLaunchItem {
+            title: "Example".into(),
+            kind: "bookmark".into(),
+            path: "https://example.com/".into(),
+            subtitle: String::new(),
+            icon_path: String::new(),
+            is_pinned: true,
+        });
+        let views = row_views(&state);
+        assert!(views[0].pin.as_ref().unwrap().pinned);
+        assert!(views[1].pin.is_none());
+        assert!(views[2].pin.is_none());
+        state.bento_view = true;
+        assert!(row_views(&state).iter().all(|row| row.pin.is_none()));
+    }
+
+    #[test]
+    fn gpui_quick_launch_pin_rejects_replaced_idle_items() {
+        let mut idle = row("App", "Publisher", "app.lnk");
+        idle.role = OverlayRowRole::QuickLaunch;
+        idle.result_index = Some(0);
+        let item = QuickLaunchItem {
+            title: idle.title.clone(),
+            kind: idle.kind.clone(),
+            path: r"C:\app.lnk".into(),
+            subtitle: String::new(),
+            icon_path: idle.icon_path.clone(),
+            is_pinned: false,
+        };
+        let mut state = ShimState {
+            visible: true,
+            quick_launch_items: vec![item],
+            ..Default::default()
+        };
+        state.replace_rows(vec![idle]);
+        assert_eq!(state.gpui_pin_target(0), Some(r"C:\app.lnk"));
+        state.quick_launch_items[0].path = r"D:\same-title-and-icon.lnk".into();
+        state.quick_launch_revision += 1;
+        assert!(state.gpui_pin_target(0).is_none());
     }
 
     #[test]

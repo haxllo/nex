@@ -12,21 +12,69 @@ pub(super) struct Launcher {
     pub registered_command: Option<String>,
 }
 
-fn path_key(raw: &str) -> Option<String> {
-    let text = raw
-        .trim()
-        .trim_matches('"')
-        .replace('/', "\\")
-        .to_lowercase();
+// Validate before hitting the filesystem, and again after Windows supplies
+// the on-disk spelling. Only ordinary drive-qualified paths are evidence.
+fn dos_path(raw: &str) -> Option<String> {
+    let text = raw.trim().trim_matches('"').replace('/', "\\");
     let path = text.trim_end_matches('\\');
     let bytes = path.as_bytes();
     (bytes.len() > 3
         && bytes[0].is_ascii_alphabetic()
         && &bytes[1..3] == b":\\"
         && path[3..].split('\\').all(|s| {
-            !s.is_empty() && s != "." && s != ".." && !s.contains([':', '"', '*', '?', '%'])
+            !s.is_empty()
+                && !s.ends_with(['.', ' '])
+                && !s.contains([':', '"', '*', '?', '%', '<', '>', '|'])
+                && !s.chars().any(char::is_control)
         }))
     .then(|| path.to_owned())
+}
+
+fn path_key(raw: &str) -> Option<String> {
+    let path = dos_path(raw)?;
+    #[cfg(target_os = "windows")]
+    let path = {
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW};
+        const DRIVE_REMOTE: u32 = 4; // Win32 GetDriveTypeW return value.
+        let drive = [u16::from(path.as_bytes()[0]), b':' as u16, b'\\' as u16, 0];
+        if unsafe { GetDriveTypeW(drive.as_ptr()) } == DRIVE_REMOTE {
+            return None;
+        }
+        match query_path_spelling(&path, GetLongPathNameW) {
+            Some(long) => dos_path(&long)?,
+            // Missing paths are common in ARP. Keep an ordinary lexical path,
+            // but don't trust an unexpanded alias as a product-scoped root.
+            None if path[3..].contains('~') => return None,
+            None => path,
+        }
+    };
+    Some(path.to_lowercase())
+}
+
+/// Use GetLongPathNameW (or GetShortPathNameW in tests), not canonicalize:
+/// this is an 8.3 spelling conversion, not a symlink-following match.
+/// Called in the off-thread catalogue/fresh-authorization paths.
+#[cfg(target_os = "windows")]
+fn query_path_spelling(
+    path: &str,
+    query: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
+) -> Option<String> {
+    let input: Vec<_> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buffer = [0_u16; 260];
+    let len = unsafe { query(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    match len {
+        0 => None,
+        n if n < buffer.len() => String::from_utf16(&buffer[..n]).ok(),
+        n if n <= 32_768 => {
+            let mut buffer = vec![0; n];
+            let len =
+                unsafe { query(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+            (len > 0 && len < buffer.len())
+                .then(|| String::from_utf16(&buffer[..len]).ok())
+                .flatten()
+        }
+        _ => None,
+    }
 }
 
 fn executable(raw: &str) -> Option<String> {
@@ -260,14 +308,21 @@ impl<'a> Registration<'a> {
     }
 }
 
+pub(super) struct SystemRoot(String);
+
+impl SystemRoot {
+    pub(super) fn new(windows: &str) -> Option<Self> {
+        path_key(windows).map(Self)
+    }
+}
+
 pub(super) fn matching<'a>(
     profiles: &[Registration<'a>],
     title: &str,
     launcher: &Launcher,
-    windows: &str,
+    system: &SystemRoot,
 ) -> Option<&'a UninstallEntry> {
-    let system = path_key(windows)?;
-    if launcher.exe.as_deref().is_some_and(|p| below(p, &system))
+    if launcher.exe.as_deref().is_some_and(|p| below(p, &system.0))
         || launcher.id.as_deref().is_some_and(|id| {
             id.contains('!')
                 || matches!(
@@ -312,7 +367,7 @@ pub(super) fn resolve(path: &str, roots: &[(String, PathBuf)]) -> Option<Launche
                 return None;
             }
             root.join(tail).to_str()?.to_string()
-        } else if path_key(id).is_some() {
+        } else if dos_path(id).is_some() {
             id.to_owned()
         } else {
             if id.is_empty() || id.contains(['\\', '/', ':']) {
@@ -422,7 +477,7 @@ mod coverage {
     }
     fn owner<'a>(entries: &'a [UninstallEntry], title: &str, row: &Launcher) -> Option<&'a str> {
         let profiles = entries.iter().map(Registration::new).collect::<Vec<_>>();
-        matching(&profiles, title, row, r"C:\Windows").map(|e| e.token.as_str())
+        matching(&profiles, title, row, &SystemRoot::new(r"C:\Windows")?).map(|e| e.token.as_str())
     }
     #[test]
     fn gpui_squirrel_updater_versioned_binary_and_opaque_start_id_share_one_registered_owner() {
@@ -501,16 +556,68 @@ mod coverage {
         }
         let actual = resolve(shortcut.to_str().unwrap(), &[]).unwrap();
         assert_eq!(actual.exe, executable(exe.to_str().unwrap()));
-        let registered = [application(
-            "ExampleApp",
-            root.to_str().unwrap(),
-            "",
-            "hkcu:ExampleApp",
-            &format!(r#""{}" --uninstall"#, exe.display()),
-        )];
+        let exe = exe.to_str().unwrap();
+        let root = root.to_str().unwrap();
+        let existing = |root: &str, exe: &str| {
+            [application(
+                "ExampleApp",
+                root,
+                "",
+                "hkcu:ExampleApp",
+                &format!(r#""{exe}" --uninstall"#),
+            )]
+        };
+        let registered = existing(root, exe);
         assert_eq!(
             owner(&registered, "ExampleApp", &actual),
             Some("hkcu:ExampleApp")
+        );
+
+        use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+        let long_root = query_path_spelling(root, GetLongPathNameW).unwrap();
+        let long_exe = query_path_spelling(exe, GetLongPathNameW).unwrap();
+        let long = existing(&long_root, &long_exe);
+        assert_eq!(owner(&long, "ExampleApp", &actual), Some("hkcu:ExampleApp"));
+        // Windows may have disabled creation of short names on this volume.
+        // If it supplies a distinct spelling, exercise both directions.
+        if let (Some(short_root), Some(short_exe)) = (
+            query_path_spelling(root, GetShortPathNameW),
+            query_path_spelling(exe, GetShortPathNameW),
+        ) && !short_exe.eq_ignore_ascii_case(&long_exe)
+        {
+            assert_eq!(
+                owner(&existing(&short_root, &short_exe), "ExampleApp", &actual),
+                Some("hkcu:ExampleApp")
+            );
+            assert_eq!(
+                owner(&long, "ExampleApp", &row(&short_exe)),
+                Some("hkcu:ExampleApp")
+            );
+        }
+        let other_root = temp.path().join("DifferentApp");
+        std::fs::create_dir(&other_root).unwrap();
+        let other = other_root.join("Update.exe");
+        std::fs::write(&other, b"unrelated; never run").unwrap();
+        assert!(owner(&registered, "ExampleApp", &row(other.to_str().unwrap())).is_none());
+    }
+
+    #[test]
+    fn gpui_uninstall_path_key_rejects_device_unc_traversal_and_alternate_streams() {
+        for path in [
+            r"\\server\share\Example.exe",
+            r"\\?\C:\Apps\Example.exe",
+            r"\\.\C:\Apps\Example.exe",
+            r"C:\Apps\..\Example.exe",
+            r"C:\Apps.\Example.exe",
+            r"C:\Apps \Example.exe",
+            r"C:\Apps\Example.exe:other.exe",
+            "C:\\Apps\\Example\0.exe",
+        ] {
+            assert!(path_key(path).is_none(), "accepted {path:?}");
+        }
+        assert_eq!(
+            dos_path(r#""C:/Apps/Example.exe""#).as_deref(),
+            Some(r"C:\Apps\Example.exe")
         );
     }
 

@@ -130,11 +130,11 @@ impl SnapshotApps {
         let mut next = Capabilities::new();
         if !self.rows.is_empty()
             && let Ok(entries) = super::load_registry_entries_cached_with(self.dirty)
-            && let Some(windows_dir) = std::env::var_os("SystemRoot")
+            && let Some(system) = std::env::var_os("SystemRoot")
+                .and_then(|dir| desktop::SystemRoot::new(&dir.to_string_lossy()))
         {
             let profiles: Vec<_> = entries.iter().map(desktop::Registration::new).collect();
             let roots = crate::app_target::known_folder_roots();
-            let system = windows_dir.to_string_lossy();
             for (title, path) in self.rows.values() {
                 if let Some(launcher) = desktop::resolve(path, &roots)
                     && let Some(entry) = desktop::matching(&profiles, title, &launcher, &system)
@@ -174,9 +174,8 @@ impl ContextUninstall {
         let entries = super::load_registry_entries_cached_with(true).ok()?;
         let launcher = desktop::resolve(&self.path, &crate::app_target::known_folder_roots())?;
         let profiles: Vec<_> = entries.iter().map(desktop::Registration::new).collect();
-        let system = std::env::var_os("SystemRoot")?;
-        let entry =
-            desktop::matching(&profiles, &self.title, &launcher, &system.to_string_lossy())?;
+        let system = desktop::SystemRoot::new(&std::env::var_os("SystemRoot")?.to_string_lossy())?;
+        let entry = desktop::matching(&profiles, &self.title, &launcher, &system)?;
         (entry.token.as_str() == self.token.as_ref()).then(|| entry.clone())
     }
 
@@ -225,7 +224,12 @@ mod tests {
             .map(desktop::Registration::new)
             .collect();
         let launcher = desktop::test_executable(raw)?;
-        desktop::matching(&profiles, title, &launcher, system)
+        desktop::matching(
+            &profiles,
+            title,
+            &launcher,
+            &desktop::SystemRoot::new(system)?,
+        )
     }
 
     #[test]

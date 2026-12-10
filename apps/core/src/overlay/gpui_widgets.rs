@@ -393,6 +393,11 @@ impl SearchInput {
         self.marked_range.is_some()
     }
 
+    pub(super) fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
     /// Dedicated views retain their original boxed field.
     pub(crate) fn set_boxed(&mut self, boxed: bool, cx: &mut Context<Self>) {
         if self.boxed != boxed {

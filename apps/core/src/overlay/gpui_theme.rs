@@ -13,6 +13,10 @@ use std::time::Duration;
 
 use gpui::{Pixels, Rgba, px};
 
+use crate::config::PanelBackground;
+
+use super::model::Theme as SystemTheme;
+
 const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     Rgba {
         r: r as f32 / 255.0,
@@ -43,6 +47,25 @@ const fn hex(v: u32) -> Rgba {
 pub(crate) enum ThemeMode {
     Dark,
     Light,
+}
+
+impl ThemeMode {
+    /// Match WebView's opaque palette precedence. The environment override
+    /// remains available only for explicit renderer comparisons.
+    pub(super) fn for_panel(
+        background: PanelBackground,
+        system: SystemTheme,
+        comparison_override: Option<Self>,
+    ) -> Self {
+        comparison_override.unwrap_or_else(|| match background {
+            PanelBackground::Black => Self::Dark,
+            PanelBackground::White => Self::Light,
+            PanelBackground::Glass | PanelBackground::Acrylic => match system {
+                SystemTheme::Light => Self::Light,
+                SystemTheme::Dark => Self::Dark,
+            },
+        })
+    }
 }
 
 /// Motion tokens: `--dur-fast`, `--dur`, `--dur-slow`, `--ease`, `--ease-out`.
@@ -191,6 +214,54 @@ fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_opaque_panel_palette_overrides_system_theme() {
+        for system in [SystemTheme::Light, SystemTheme::Dark] {
+            assert_eq!(
+                ThemeMode::for_panel(PanelBackground::Black, system, None),
+                ThemeMode::Dark
+            );
+            assert_eq!(
+                ThemeMode::for_panel(PanelBackground::White, system, None),
+                ThemeMode::Light
+            );
+        }
+    }
+
+    #[test]
+    fn gpui_translucent_panel_fallback_follows_the_system_palette() {
+        for background in [PanelBackground::Glass, PanelBackground::Acrylic] {
+            assert_eq!(
+                ThemeMode::for_panel(background, SystemTheme::Light, None),
+                ThemeMode::Light
+            );
+            assert_eq!(
+                ThemeMode::for_panel(background, SystemTheme::Dark, None),
+                ThemeMode::Dark
+            );
+        }
+    }
+
+    #[test]
+    fn gpui_explicit_comparison_palette_remains_pinned() {
+        assert_eq!(
+            ThemeMode::for_panel(
+                PanelBackground::Black,
+                SystemTheme::Dark,
+                Some(ThemeMode::Light)
+            ),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::for_panel(
+                PanelBackground::White,
+                SystemTheme::Light,
+                Some(ThemeMode::Dark)
+            ),
+            ThemeMode::Dark
+        );
+    }
 
     #[test]
     fn mix_interpolates_between_endpoints() {

@@ -176,6 +176,16 @@ neither should launch the old app. Once settled, both should open the new
 app. Also check idle Quick Launch and opening/copying a harmless clipboard
 entry from `@clip`; no extra reopen or keypress should be needed.
 
+## Opaque launcher palette (CIQ-380)
+
+The GPUI launcher follows the Appearance setting: Dark (`black` in config)
+uses the dark palette, and Light (`white`) uses the light palette, regardless
+of the Windows app theme. Changes apply from the shared host settings without restarting,
+including the search field, selection, result rows, pins, and footer. The
+optional `NEX_GPUI_SPIKE_THEME` comparison override still takes precedence.
+Clear it when comparing the actual setting. Liquid glass and acrylic rendering
+are unchanged.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

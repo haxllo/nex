@@ -1,3 +1,4 @@
+pub(crate) mod context;
 use crate::model::{normalize_for_search, SearchItem};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,7 @@ struct UninstallEntry {
     display_icon: String,
     install_location: String,
     source: UninstallSource,
+    no_remove: bool,
 }
 
 #[derive(Debug, Default)]
@@ -757,6 +759,7 @@ fn collect_appx_packages(out: &mut Vec<UninstallEntry>) -> Result<(), String> {
             display_icon: String::new(),
             install_location: String::new(),
             source: UninstallSource::Package,
+            no_remove: false,
         });
     }
     Ok(())
@@ -802,6 +805,7 @@ fn read_uninstall_entry(
     let release_type = read_reg_string_value(app_key, "ReleaseType").unwrap_or_default();
     let parent_key = read_reg_string_value(app_key, "ParentKeyName").unwrap_or_default();
     let system_component = read_reg_dword_value(app_key, "SystemComponent").unwrap_or(0);
+    let no_remove = read_reg_dword_value(app_key, "NoRemove").unwrap_or(0);
 
     unsafe {
         RegCloseKey(app_key);
@@ -840,6 +844,7 @@ fn read_uninstall_entry(
         display_icon,
         install_location,
         source: UninstallSource::Registry,
+        no_remove: no_remove != 0,
     }))
 }
 
@@ -1254,6 +1259,7 @@ mod tests {
             display_icon: String::new(),
             install_location: String::new(),
             source: UninstallSource::Package,
+            no_remove: false,
         };
 
         let action = uninstall_entry_to_action(&entry);
@@ -1343,6 +1349,7 @@ mod tests {
             display_icon: String::new(),
             install_location: String::new(),
             source: UninstallSource::Registry,
+            no_remove: false,
         }
     }
 
@@ -1429,6 +1436,7 @@ mod tests {
                 display_icon: String::new(),
                 install_location: String::new(),
                 source: UninstallSource::Registry,
+                no_remove: false,
             },
             UninstallEntry {
                 token: "2".to_string(),
@@ -1439,6 +1447,7 @@ mod tests {
                 display_icon: String::new(),
                 install_location: String::new(),
                 source: UninstallSource::Registry,
+                no_remove: false,
             },
             UninstallEntry {
                 token: "3".to_string(),
@@ -1449,6 +1458,7 @@ mod tests {
                 display_icon: String::new(),
                 install_location: String::new(),
                 source: UninstallSource::Registry,
+                no_remove: false,
             },
         ];
 

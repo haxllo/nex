@@ -52,6 +52,21 @@ describe("captured result menu", () => {
     expect(globals.post).toHaveBeenCalledExactlyOnceWith("resultAction", { revision: 10, index: 0, query: "query", action: "open" });
   });
 
+  it("binds Uninstall to the rendered registration revision, not a title or shell path", () => {
+    const { globals, rightClick, choose } = fixture();
+    const row = globals.currentRows[0];
+    row.contextActions.push("uninstall");
+    rightClick(); choose("uninstall");
+    expect(globals.post).not.toHaveBeenCalled();
+    Object.assign(row, { uninstallRevision: 5 });
+    rightClick();
+    Object.assign(row, { uninstallRevision: 6 });
+    choose("uninstall");
+    expect(globals.post).toHaveBeenCalledExactlyOnceWith("resultAction", {
+      index: 0, revision: 10, query: "query", action: "uninstall", uninstallRevision: 5,
+    });
+  });
+
   it("sends an explicit unpin without a title, filesystem path or URL", () => {
     const { globals, rightClick, choose } = fixture();
     rightClick();

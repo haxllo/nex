@@ -3100,6 +3100,7 @@ fn handle_ipc(
                 index: p.v.index as usize,
                 query: p.v.query.into(),
                 action: p.v.action,
+                uninstall_revision: p.v.uninstall_revision,
             };
             let _ = event_tx.send(OverlayEvent::ResultAction(request));
         }
@@ -3886,6 +3887,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
             } else {
                 serde_json::Value::String(resolved.unwrap_or(raw_target))
             };
+            let context = s.result_context(index);
             let tile_size = r.tile_size.as_ref().map(|t| match t {
                 TileSize::Small => "small",
                 TileSize::Medium => "medium",
@@ -3909,7 +3911,8 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
                 "filePath": file_path,
                 "selectable": selectable,
                 "resultIndex": r.result_index,
-                "contextActions": s.result_context(index).map(|entry| entry.actions().collect::<Vec<_>>()),
+                "uninstallRevision": context.as_ref().and_then(|entry| entry.uninstall_revision()),
+                "contextActions": context.map(|entry| entry.actions().collect::<Vec<_>>()),
                 "clipboardThumbnail": r.clipboard_thumbnail,
                 "clipboardFullImage": r.clipboard_full_image,
                 "tileSize": tile_size,

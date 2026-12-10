@@ -364,6 +364,8 @@ pub(crate) struct ResultActionInner {
     pub index: u64,
     pub query: String,
     pub action: super::result_context::ResultAction,
+    #[serde(default, rename = "uninstallRevision")]
+    pub uninstall_revision: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

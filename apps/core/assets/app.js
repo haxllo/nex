@@ -1772,7 +1772,7 @@
         !Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(index) || index < 0) {
       return null;
     }
-    return { index, revision, query };
+    return { index, revision, query, uninstallRevision: row.uninstallRevision };
   }
 
   // Capture before Chromium can open its native menu. The index is the
@@ -1860,6 +1860,10 @@
   function chosenResultAction(target, action, revision, query) {
     if (!target || target.revision !== revision || target.query !== query ||
         !target.actions.includes(action)) return null;
+    if (action === "uninstall") {
+      if (!Number.isSafeInteger(target.uninstallRevision)) return null;
+      return { index: target.index, revision, query, action, uninstallRevision: target.uninstallRevision };
+    }
     return { index: target.index, revision, query, action: action === "pin" && target.pinned ? "unpin" : action };
   }
 

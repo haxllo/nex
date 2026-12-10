@@ -242,3 +242,5 @@ The user-facing syntax is documented in
 - [architecture.md](architecture.md) for how the indexer relates to the UI
 - [configuration.md](configuration.md) for the caps and their validation ranges
 - [../adr/](../adr/) for why MFT and Tantivy were chosen
+
+The UI snapshot receiver also derives [result-menu uninstall eligibility](gpui-result-actions.md) from already-published application rows, off the rendering thread. It does not run app discovery or alter search ranking.

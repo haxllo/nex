@@ -144,6 +144,8 @@ pub enum OverlayEvent {
     ResultAction(super::result_context::ResultActionRequest),
     /// Resolved shell action, or an attachment open request.
     ContextAction(String, String, String),
+    /// Uninstaller identity is resolved by the host, never supplied through IPC.
+    ContextUninstall(crate::uninstall_registry::context::ContextUninstall),
     /// Periodic 250ms heartbeat to drive config reload and dead-listener
     /// recovery even when no user events are arriving.
     Tick,
@@ -745,6 +747,7 @@ mod tests {
             index: 0,
             query: "term".into(),
             action: ResultAction::Open,
+            uninstall_revision: None,
         };
         s.selected = 1;
         let Some(OverlayEvent::SubmitGpui {
@@ -798,10 +801,10 @@ mod tests {
             rows_revision: revision,
             index,
             query: "term".into(),
+            uninstall_revision: None,
             action,
         };
         for (index, action, name, path) in [
-            (0, Uninstall, "uninstall", r"C:\apps\real.lnk"),
             (0, RunAs, "runas", r"C:\apps\real.lnk"),
             (1, CopyPath, "copypath", r"C:\docs\note.txt"),
             (1, OpenFolder, "openfolder", r"C:\docs\note.txt"),
@@ -816,6 +819,7 @@ mod tests {
             );
         }
         for (index, action) in [
+            (0, Uninstall), // no verified installation for this synthetic app
             (1, RunAs),
             (1, Pin),
             (2, Uninstall),

@@ -32,6 +32,7 @@ pub(crate) enum ConfirmationKind {
 pub(crate) struct PendingConfirmation {
     pub(crate) kind: ConfirmationKind,
     pub(crate) uninstall_action: Option<SearchItem>,
+    pub(crate) context_uninstall: Option<crate::uninstall_registry::context::ContextUninstall>,
     pub(crate) previous_results: Vec<SearchItem>,
     pub(crate) previous_selected_index: usize,
     pub(crate) previous_command_mode: bool,

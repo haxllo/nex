@@ -47,6 +47,7 @@ pub struct ResultActionRequest {
     pub index: usize,
     pub query: Arc<str>,
     pub action: ResultAction,
+    pub uninstall_revision: Option<u32>,
 }
 
 pub(super) struct ResultContext<'a> {
@@ -55,6 +56,7 @@ pub(super) struct ResultContext<'a> {
     pin_path: Option<&'a str>,
     app: bool,
     filesystem: bool,
+    uninstall_token: Option<(u32, Arc<str>)>,
 }
 
 impl ResultContext<'_> {
@@ -65,8 +67,12 @@ impl ResultContext<'_> {
             RunAs => self.app && self.filesystem,
             OpenFolder | CopyPath => self.filesystem,
             Pin | Unpin => self.pin_path.is_some(),
-            Uninstall => self.app && !self.title.is_empty(),
+            Uninstall => self.uninstall_token.is_some(),
         }
+    }
+
+    pub(super) fn uninstall_revision(&self) -> Option<u32> {
+        self.uninstall_token.as_ref().map(|(revision, _)| *revision)
     }
 
     pub(super) fn actions(&self) -> impl Iterator<Item = ResultAction> + '_ {
@@ -114,6 +120,11 @@ impl ShimState {
             pin_path,
             app,
             filesystem,
+            uninstall_token: if app {
+                crate::uninstall_registry::context::cached_token(title, path)
+            } else {
+                None
+            },
         })
     }
 
@@ -122,7 +133,10 @@ impl ShimState {
             return None;
         }
         let row = self.result_context(req.index)?;
-        if !row.allows(req.action) {
+        if !row.allows(req.action)
+            || (req.action == ResultAction::Uninstall
+                && req.uninstall_revision != row.uninstall_revision())
+        {
             return None;
         }
         use ResultAction::*;
@@ -139,12 +153,18 @@ impl ShimState {
                 target: Arc::from(row.pin_path?),
                 pinned: req.action == Pin,
             },
+            Uninstall => OverlayEvent::ContextUninstall(
+                crate::uninstall_registry::context::ContextUninstall {
+                    title: row.title.into(),
+                    path: row.path.into(),
+                    token: row.uninstall_token?.1,
+                },
+            ),
             action => {
                 let name = match action {
                     RunAs => "runas",
                     OpenFolder => "openfolder",
                     CopyPath => "copypath",
-                    Uninstall => "uninstall",
                     _ => unreachable!(),
                 };
                 OverlayEvent::ContextAction(name.into(), row.title.into(), row.path.into())

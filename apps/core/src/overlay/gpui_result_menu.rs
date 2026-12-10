@@ -48,7 +48,7 @@ impl PanelSpike {
                 .get(index)
                 .and_then(|row| row.pin.as_ref())
                 .is_some_and(|pin| pin.pinned);
-            let actions = {
+            let (actions, uninstall_revision) = {
                 let Ok(state) = this.state.lock() else { return };
                 if !state.gpui_snapshot_is_current(revision, &query) {
                     return;
@@ -56,7 +56,8 @@ impl PanelSpike {
                 let Some(row) = state.result_context(index) else {
                     return;
                 };
-                row.actions()
+                let actions = row
+                    .actions()
                     .map(|action| {
                         if pinned && action == ResultAction::Pin {
                             ResultAction::Unpin
@@ -64,7 +65,8 @@ impl PanelSpike {
                             action
                         }
                     })
-                    .collect()
+                    .collect();
+                (actions, row.uninstall_revision())
             };
             this.result_menu = Some(ResultMenu {
                 request: ResultActionRequest {
@@ -72,6 +74,7 @@ impl PanelSpike {
                     rows_revision: revision,
                     query: query.clone(),
                     action: ResultAction::Open,
+                    uninstall_revision,
                 },
                 actions,
                 active: None,

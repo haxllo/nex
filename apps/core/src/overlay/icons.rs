@@ -240,9 +240,9 @@ impl IconCache {
                     verified_at: Instant::now(),
                 },
             );
-            // `push` also hands back the old value when the key was already
-            // present; only a different key means something was evicted.
-            if evicted.is_some_and(|(old, _)| old != key) {
+            // GPUI must release both evictions and a replaced image under
+            // the same key (for example when two background loads raced).
+            if evicted.is_some() {
                 inner.removals += 1;
             }
             inner.uri.remove(&key);
@@ -501,10 +501,24 @@ impl IconCache {
         self.inner.lock().map(|inner| inner.removals).unwrap_or(0)
     }
 
+    /// Read the current bytes without refreshing LRU order.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn peek_png_bytes(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        if path.is_empty() {
+            return None;
+        }
+        self.inner
+            .lock()
+            .ok()?
+            .png
+            .peek(&cache_key(path))
+            .map(|entry| entry.bytes.clone())
+    }
+
     /// Whether the memory LRU still holds `path`. Unlike `png_bytes_cached`
     /// it does not count as a use, so a retention check never keeps an icon
     /// alive on its own.
-    #[cfg(feature = "gpui-panel")]
+    #[cfg(all(feature = "gpui-panel", test))]
     pub(crate) fn holds(&self, path: &str) -> bool {
         if path.is_empty() {
             return false;

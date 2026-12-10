@@ -56,27 +56,18 @@ The GPUI window never does: it reads PNG bytes and hands them to GPUI as
 fingerprinted disk tier and its invalidation are unchanged; both surfaces
 read the same cache.
 
-- **Warm icons.** On each 16 ms poll, `PanelSpike::sync_icons` takes rows
-  whose icon is already in the memory LRU (`IconCache::png_bytes_cached`).
-- **Cache misses load off-thread.** The rest are queued by `IconLoads` and
-  resolved by `IconCache::load_batch_off_thread` on GPUI's background
-  executor: memory, then disk, then a decode, the same chain as
-  `png_bytes`. One batch of at most 32 paths runs at a time. COM is entered
-  for the batch and left again, because the executor lends pool threads. A
-  path that loads nothing is not asked for again for 5 s. The foreground
-  never touches the disk or the shell. Each batch logs
-  `[gpui] icon preload: N of M loaded off-thread in ...`.
-- **Retention follows the cache.** Any time an entry leaves the LRU
-  (eviction, `trim_unused`, `retain_recent` on warm-release, revalidation,
-  clear), the LRU bumps a counter, `IconCache::removal_epoch`. When it
-  moves, the view drops its images for paths the cache no longer
-  `holds` and calls `Image::remove_asset`, so GPUI's decoded copy goes too.
-  `holds` does not count as a use, so it never keeps an icon alive.
-  The log line is `[gpui] icons released with the cache: N (kept M)`.
-- **Clipboard thumbnails.** `OverlayRow.clipboard_thumbnail_png` carries
-  the thumbnail's PNG bytes beside the `clipboard_thumbnail` data URI. The
-  view builds images from the bytes, keyed by entry id and size, and keeps
-  them only for rows on screen.
+- **Warm icons.** On each poll, the view takes warm icons for result rows
+  and compact pins from the shared memory cache.
+- **Cache misses load off-thread.** One batch of at most 32 paths runs at a
+  time on GPUI's background executor. It uses the same memory, disk, and
+  decode chain as the WebView. A miss is retried after 5 seconds. The
+  foreground never touches the disk or the shell.
+- **Retention follows the cache.** GPUI drops icons removed or replaced in
+  the shared cache and discards stale results from in-flight batches. The
+  retention check does not touch LRU order.
+- **Clipboard thumbnails.** The view keeps thumbnail PNGs keyed by clipboard
+  entry id for the current rows. Changed pixels refresh the image even when
+  the PNG byte count is unchanged.
 - **Base64 stays on the page path only.** `data_uri_unsent`, the `icon`
   and `clipboardThumbnail` JSON fields and the `ApplyIcons` push remain for
   the WebView until cutover (#538). Nothing GPUI-side decodes base64.
@@ -84,6 +75,23 @@ read the same cache.
   GPUI view to show it, so it still exists only as a data URI. Add raw
   bytes for it when the clipboard view is ported, rather than duplicating
   full-resolution images in every row today.
+
+## Compact search bar (CIQ-361)
+
+In compact mode the idle bar shows only pinned Quick Launch items beside the
+search field, not the expanded feed's suggested items. Pins keep a fixed icon
+size, with a letter fallback until a cached icon arrives. The arrow buttons
+page through overflow without changing the input width. Up and Down select
+pins; Enter launches the highlighted pin. Clicking a pin launches that exact
+target. Explicit views such as clipboard history still open the panel body.
+Grid layout and command completion are separate parity work.
+
+For first-open search checks, start a fresh `NexUIProcess` with
+`NEX_GPUI_SPIKE=1` and `NEX_GPUI_SPIKE_ONLY=1`. Open the launcher once and
+type a known app name without clicking the field or reopening. The GPUI field
+writes the query into the shared snapshot before dispatch; the search worker
+uses that snapshot to distinguish a live query from stale results after hide.
+In GPUI-only mode the hidden WebView does not take focus during reveal.
 
 ## Seeing the GPUI window
 

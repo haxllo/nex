@@ -1550,6 +1550,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::FocusInput => {
+                    #[cfg(feature = "gpui-panel")]
+                    if crate::overlay::gpui_host::only_mode() {
+                        crate::overlay::gpui_host::focus_visible();
+                        return;
+                    }
                     // Start/Explorer can reassert foreground after the
                     // initial show. Treat refocus as a complete native focus
                     // handoff, not only a WebView DOM focus request.
@@ -2063,7 +2068,13 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // can receive WM_CHAR while no editable element owns
                         // WebView focus (Windows beeps for those unhandled
                         // characters).
-                        focus_input(&webview);
+                        #[cfg(feature = "gpui-panel")]
+                        let gpui_only = crate::overlay::gpui_host::only_mode();
+                        #[cfg(not(feature = "gpui-panel"))]
+                        let gpui_only = false;
+                        if !gpui_only {
+                            focus_input(&webview);
+                        }
                         // The first Tao set_visible(true) does more than show
                         // the HWND: it reapplies native styles and sends a
                         // frame change. Wry handles the resulting parent size
@@ -2082,10 +2093,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // inactive fallback on the first visible frame.
                         // Compare mode (#529): GPUI owns the foreground, so
                         // the panel must not take it back.
-                        #[cfg(feature = "gpui-panel")]
-                        let gpui_only = crate::overlay::gpui_host::only_mode();
-                        #[cfg(not(feature = "gpui-panel"))]
-                        let gpui_only = false;
                         if !gpui_only {
                             request_foreground(hwnd);
                         }
@@ -2093,13 +2100,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             keep_webview_viewport_max(wv, WINDOW_WIDTH);
                         }
                         sync_window_frame(&window, &state, false);
-                        set_webview_child_visible(&window, true);
-                        // Compare mode (#529): keep the WebView invisible so
-                        // the GPUI window is what the panel shows.
-                        #[cfg(feature = "gpui-panel")]
-                        if crate::overlay::gpui_host::only_mode() {
-                            set_webview_child_visible(&window, false);
-                        }
+                        set_webview_child_visible(&window, !gpui_only);
                         // Uncloaking can rebuild the non-client frame. Restore
                         // the DWM attributes after the region is applied, and
                         // leave this as the last geometry operation before
@@ -2140,7 +2141,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // Foreground activation alone can leave focus on the
                         // previous window or the host HWND during first show.
                         let t_focus = std::time::Instant::now();
-                        let _ = window.set_focus();
+                        if !gpui_only {
+                            let _ = window.set_focus();
+                        }
                         reveal_focus_us = t_focus.elapsed().as_micros() as u64;
                         // Re-assert topmost Z-position. When the overlay
                         // Explorer from exposing the taskbar. Depending on
@@ -2171,9 +2174,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                             );
                         }
-                        let t_input = std::time::Instant::now();
-                        focus_input(&webview);
-                        reveal_input_us = t_input.elapsed().as_micros() as u64;
+                        if !gpui_only {
+                            let t_input = std::time::Instant::now();
+                            focus_input(&webview);
+                            reveal_input_us = t_input.elapsed().as_micros() as u64;
+                        }
                         // CIQ-236: the reveal tail runs on the UI thread, and a
                         // WebView2 call that waits on the renderer blocks the
                         // whole loop - including the low-level hook, which
@@ -2203,11 +2208,13 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // initial force_foreground above often loses that race.
                         // A second attempt after 250ms catches Explorer once
                         // it has settled.
-                        let proxy_reassert = proxy.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(250));
-                            try_send_ui(&proxy_reassert, UiCommand::FocusReassert);
-                        });
+                        if !gpui_only {
+                            let proxy_reassert = proxy.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(250));
+                                try_send_ui(&proxy_reassert, UiCommand::FocusReassert);
+                            });
+                        }
                     }
                 }
                 UiCommand::FocusReassert => {

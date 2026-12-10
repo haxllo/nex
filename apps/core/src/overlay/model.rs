@@ -239,6 +239,8 @@ pub struct ShimState {
     pub accent_color: Option<String>,
     pub rows: Vec<OverlayRow>,
     pub rows_revision: u64,
+    pub(crate) query_revision: QueryRevision,
+    pub(crate) rows_query_revision: QueryRevision,
     /// Quick Launch generation used by the displayed feed rows.
     pub(crate) rows_quick_launch_revision: u64,
     pub selected: usize,
@@ -310,12 +312,17 @@ pub struct ShimState {
     pub content_pending: bool,
 }
 
+/// A search input generation, distinct from both worker and rendered-list revisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueryRevision(u64);
+
 /// Data needed to dispatch the acknowledged GPUI row without consulting a
 /// selection that another renderer can change while the request is queued.
 pub(crate) struct GpuiRowTarget {
     pub role: OverlayRowRole,
     pub result_index: Option<usize>,
     pub clipboard_entry: Option<String>,
+    pub quick_launch_path: Option<String>,
 }
 
 impl ShimState {
@@ -325,52 +332,99 @@ impl ShimState {
         self.grid_view && !self.bento_view
     }
 
-    pub(crate) fn replace_rows(&mut self, rows: Vec<OverlayRow>) {
-        self.rows = rows;
+    pub(crate) fn set_query(&mut self, query: &str) -> QueryRevision {
+        // Search deduplicates trimmed input. An edit which only changes the
+        // surrounding whitespace has no replacement request to wait for.
+        if self.query.trim() != query.trim() {
+            self.query_revision.0 = self.query_revision.0.wrapping_add(1);
+        }
+        query.clone_into(&mut self.query);
+        self.query_revision
+    }
+
+    /// A late result/refresh may arrive after its last runtime-side check.
+    /// Check under the same lock as installation, before cloning any rows.
+    pub(crate) fn replace_rows(
+        &mut self,
+        rows: impl Into<Vec<OverlayRow>>,
+        source: QueryRevision,
+    ) -> bool {
+        if source != self.query_revision {
+            return false;
+        }
+        self.rows_query_revision = source;
+        self.rows = rows.into();
         self.rows_quick_launch_revision = self.quick_launch_revision;
         self.rows_revision = self.rows_revision.wrapping_add(1);
+        true
     }
 
     pub(crate) fn clear_rows(&mut self) {
         self.rows.clear();
+        self.rows_query_revision = self.query_revision;
         self.rows_revision = self.rows_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn replace_quick_launch_items(&mut self, items: Vec<QuickLaunchItem>) {
+        if self.quick_launch_items != items {
+            if self.rows.is_empty() && self.quick_launch_visible {
+                // These items ARE the GPUI result list in the idle fallback.
+                self.rows_revision = self.rows_revision.wrapping_add(1);
+            }
+            self.quick_launch_items = items;
+            self.quick_launch_revision = self.quick_launch_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn clipboard_owns_current_query(&self) -> bool {
+        self.bento_view && self.rows_query_revision == self.query_revision
+    }
+
+    fn gpui_idle_path(&self, index: usize) -> Option<&str> {
+        if self.bento_view || !self.query.trim().is_empty() {
+            return None;
+        }
+        let item = if self.rows.is_empty() && self.quick_launch_visible {
+            self.quick_launch_items.get(index)?
+        } else {
+            let row = self.rows.get(index)?;
+            if row.role != OverlayRowRole::QuickLaunch
+                || self.rows_quick_launch_revision != self.quick_launch_revision
+            {
+                return None;
+            }
+            // Don't redirect an old feed row to its new positional neighbor.
+            let item = self.quick_launch_items.get(row.result_index?)?;
+            if item.title != row.title || item.icon_path != row.icon_path {
+                return None;
+            }
+            item
+        };
+        let path = item.path.trim();
+        (!path.is_empty()).then_some(path)
     }
 
     pub(crate) fn gpui_pin_target(&self, index: usize) -> Option<&str> {
         if self.bento_view {
             return None;
         }
-        let target =
-            if self.rows.is_empty() && self.quick_launch_visible && self.query.is_empty() {
-                self.quick_launch_items.get(index)?.path.as_str()
-            } else {
-                let row = self.rows.get(index)?;
-                match row.role {
-                    OverlayRowRole::QuickLaunch
-                        if self.query.is_empty()
-                            && self.rows_quick_launch_revision == self.quick_launch_revision =>
-                    {
-                        // The feed can be rebuilt after the items are refreshed.
-                        // Don't redirect an old row to its new positional neighbor.
-                        let item = self.quick_launch_items.get(row.result_index?)?;
-                        if item.title != row.title || item.icon_path != row.icon_path {
-                            return None;
-                        }
-                        item.path.as_str()
-                    }
-                    OverlayRowRole::Item | OverlayRowRole::TopHit | OverlayRowRole::ShowAllApps => {
-                        if row.kind.eq_ignore_ascii_case("app") {
-                            &row.icon_path
-                        } else if matches!(row.kind.as_str(), "action" | "bookmark") {
-                            row.url.as_deref().filter(|url| is_web_pin_target(url))?
-                        } else {
-                            return None;
-                        }
-                    }
-                    _ => return None,
+        let Some(row) = self.rows.get(index) else {
+            return self.gpui_idle_path(index);
+        };
+        let target = match row.role {
+            OverlayRowRole::QuickLaunch => return self.gpui_idle_path(index),
+            OverlayRowRole::Item | OverlayRowRole::TopHit | OverlayRowRole::ShowAllApps => {
+                if row.kind.eq_ignore_ascii_case("app") {
+                    &row.icon_path
+                } else if matches!(row.kind.as_str(), "action" | "bookmark") {
+                    row.url.as_deref().filter(|url| is_web_pin_target(url))?
+                } else {
+                    return None;
                 }
             }
-            .trim();
+            _ => return None,
+        }
+        .trim();
         (!target.is_empty()).then_some(target)
     }
 
@@ -381,10 +435,15 @@ impl ShimState {
         query: &str,
         target: &str,
     ) -> bool {
+        self.gpui_snapshot_is_current(revision, query)
+            && self.gpui_pin_target(index) == Some(target)
+    }
+
+    fn gpui_snapshot_is_current(&self, revision: u64, query: &str) -> bool {
         self.visible
             && self.rows_revision == revision
             && self.query == query
-            && self.gpui_pin_target(index) == Some(target)
+            && self.rows_query_revision == self.query_revision
     }
 
     pub(crate) fn select_gpui_row(
@@ -393,8 +452,20 @@ impl ShimState {
         index: usize,
         query: &str,
     ) -> Option<GpuiRowTarget> {
-        if !self.visible || revision != self.rows_revision || query != self.query {
+        if !self.gpui_snapshot_is_current(revision, query) {
             return None;
+        }
+        // The idle feed may be synthesized directly from Quick Launch before
+        // actual rows arrive. Validate it here too, not just on the UI thread.
+        if self.rows.is_empty() {
+            let path = self.gpui_idle_path(index)?.to_owned();
+            self.selected = index;
+            return Some(GpuiRowTarget {
+                role: OverlayRowRole::QuickLaunch,
+                result_index: None,
+                clipboard_entry: None,
+                quick_launch_path: Some(path),
+            });
         }
         let row = self.rows.get(index)?;
         if matches!(row.role, OverlayRowRole::Header | OverlayRowRole::Status) {
@@ -403,6 +474,11 @@ impl ShimState {
         let target = GpuiRowTarget {
             role: row.role,
             result_index: row.result_index,
+            quick_launch_path: if row.role == OverlayRowRole::QuickLaunch {
+                Some(self.gpui_idle_path(index)?.to_owned())
+            } else {
+                None
+            },
             clipboard_entry: (row.role == OverlayRowRole::ClipboardHistory)
                 .then(|| row.path.clone()),
         };
@@ -425,6 +501,8 @@ impl Default for ShimState {
             accent_color: None,
             rows: Vec::new(),
             rows_revision: 0,
+            query_revision: QueryRevision::default(),
+            rows_query_revision: QueryRevision::default(),
             rows_quick_launch_revision: 0,
             selected: 0,
             visible: false,
@@ -460,6 +538,169 @@ impl Default for ShimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app(title: &str, index: usize) -> OverlayRow {
+        OverlayRow {
+            role: OverlayRowRole::Item,
+            result_index: Some(index),
+            kind: "app".into(),
+            title: title.into(),
+            path: title.into(),
+            icon_path: format!("{title}.lnk"),
+            url: None,
+            clipboard_thumbnail: None,
+            clipboard_full_image: None,
+            clipboard_thumbnail_png: None,
+            tile_size: None,
+            command_kind: String::new(),
+            launch_count: 0,
+            last_launched_at: 0,
+        }
+    }
+
+    #[test]
+    fn gpui_retained_rows_cannot_dispatch_until_their_search_is_current() {
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let a = state.set_query("alpha");
+        assert!(state.replace_rows(vec![app("Alpha", 0), app("Alpine", 1)], a));
+        let painted = state.rows_revision;
+        state.selected = 1;
+
+        // Both Enter and click submit the painted revision + the text that
+        // the panel currently mirrors. Record indices only; do not launch.
+        let mut dispatched = Vec::new();
+        let mut submit = |state: &mut ShimState, revision, query: &str| {
+            if let Some(target) = state.select_gpui_row(revision, 0, query) {
+                dispatched.push(target.result_index.unwrap());
+            }
+        };
+        let b = state.set_query("beta");
+        submit(&mut state, painted, "alpha"); // old click before next frame
+        submit(&mut state, painted, "beta"); // Enter/repainted row after mirror
+        assert_eq!(state.selected, 1);
+        assert!(!state.gpui_result_pin_is_current(painted, 0, "beta", "Alpha.lnk"));
+        assert!(!state.replace_rows(vec![app("Late alpha refresh", 7)], a));
+        assert_eq!(state.rows[0].title, "Alpha"); // busy/pending display stays
+        assert_eq!(state.rows_revision, painted);
+
+        assert!(state.replace_rows(vec![app("Beta", 2)], b));
+        let fresh = state.rows_revision;
+        submit(&mut state, painted, "beta"); // queued old click cannot redirect
+        submit(&mut state, fresh, "beta");
+        assert_eq!(dispatched, [2]);
+        assert!(state.gpui_result_pin_is_current(fresh, 0, "beta", "Beta.lnk"));
+    }
+
+    #[test]
+    fn gpui_retyped_query_waits_for_new_reply_but_whitespace_reuses_warm_rows() {
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let old = state.set_query("app");
+        state.replace_rows(vec![app("Old", 0)], old);
+        let painted = state.rows_revision;
+        let middle = state.set_query("other");
+        let latest = state.set_query("app");
+        assert_ne!(old, latest);
+        assert!(state.select_gpui_row(painted, 0, "app").is_none());
+        // Late results (including a republished stale row set) did not gain
+        // the current identity just because the input text is identical.
+        assert!(!state.replace_rows(vec![app("Old", 0)], old));
+        assert!(!state.replace_rows(vec![app("Intermediate", 1)], middle));
+        assert!(state.replace_rows(vec![app("Fresh", 2)], latest));
+        let fresh = state.rows_revision;
+        assert!(state.select_gpui_row(painted, 0, "app").is_none());
+        assert_eq!(state.set_query(" app "), latest);
+        assert_eq!(
+            state
+                .select_gpui_row(fresh, 0, " app ")
+                .unwrap()
+                .result_index,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn gpui_clipboard_borrows_opening_action_generation_not_later_input() {
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let open = state.set_query("@clip");
+        state.replace_rows(vec![app("Clipboard history", 4)], open);
+        let action = state
+            .select_gpui_row(state.rows_revision, 0, "@clip")
+            .unwrap();
+        assert_eq!(action.result_index, Some(4));
+        let mut clip = app("Harmless clipboard text", 0);
+        clip.role = OverlayRowRole::ClipboardHistory;
+        clip.path = "entry-17".into();
+        assert!(state.replace_rows(vec![clip.clone()], state.rows_query_revision));
+        state.bento_view = true;
+        assert!(state.clipboard_owns_current_query());
+        let bento = state.rows_revision;
+        assert_eq!(
+            state
+                .select_gpui_row(bento, 0, "@clip")
+                .unwrap()
+                .clipboard_entry
+                .as_deref(),
+            Some("entry-17")
+        );
+        state.set_query("different");
+        state.set_query("@clip");
+        assert!(!state.clipboard_owns_current_query());
+        assert!(state.select_gpui_row(bento, 0, "@clip").is_none());
+        assert!(!state.replace_rows(vec![clip], open));
+    }
+
+    #[test]
+    fn gpui_idle_quick_launch_uses_painted_path_for_synthetic_and_feed_rows() {
+        let mut state = ShimState {
+            visible: true,
+            quick_launch_visible: true,
+            ..Default::default()
+        };
+        let mut item = QuickLaunchItem {
+            kind: "app".into(),
+            title: "Notes".into(),
+            path: "notes.lnk".into(),
+            subtitle: String::new(),
+            icon_path: "Notes.lnk".into(),
+            is_pinned: true,
+        };
+        state.replace_quick_launch_items(vec![item.clone()]);
+        let synthetic = state.rows_revision;
+        assert_eq!(
+            state
+                .select_gpui_row(synthetic, 0, "")
+                .unwrap()
+                .quick_launch_path
+                .as_deref(),
+            Some("notes.lnk")
+        );
+        item.path = "other.lnk".into();
+        state.replace_quick_launch_items(vec![item.clone()]);
+        assert!(state.select_gpui_row(synthetic, 0, "").is_none());
+        let mut feed = app("Notes", 0);
+        feed.role = OverlayRowRole::QuickLaunch;
+        state.replace_rows(vec![feed], state.query_revision);
+        let painted = state.rows_revision;
+        assert_eq!(
+            state
+                .select_gpui_row(painted, 0, "")
+                .unwrap()
+                .quick_launch_path
+                .as_deref(),
+            Some("other.lnk")
+        );
+        state.set_query("not");
+        assert!(state.select_gpui_row(painted, 0, "not").is_none());
+    }
 
     #[test]
     fn content_pending_defaults_false() {

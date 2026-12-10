@@ -3012,7 +3012,7 @@ fn handle_ipc(
                 ));
             }
             if let Ok(mut s) = state.lock() {
-                s.query = q.clone();
+                s.set_query(&q);
             }
             let _ = event_tx.send(OverlayEvent::QueryChanged(q));
         }

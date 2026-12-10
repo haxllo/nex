@@ -688,8 +688,9 @@ pub(crate) fn abbreviate_path(path: &str) -> String {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn set_idle_overlay_state(overlay: &NativeOverlayShell) {
+    let Some(source) = overlay.query_revision_for("") else { return };
     overlay.clear_placeholder_hint();
-    overlay.set_results(&[], 0);
+    overlay.set_results(&[], 0, source);
     overlay.set_status_text("");
 }
 
@@ -752,9 +753,10 @@ pub(crate) fn set_quick_launch_overlay_state(
     overlay: &NativeOverlayShell,
     quick_launch_items: &[crate::overlay::model::QuickLaunchItem],
 ) {
+    let Some(source) = overlay.query_revision_for("") else { return };
     overlay.clear_placeholder_hint();
     let rows = build_quick_launch_rows(quick_launch_items);
-    overlay.set_results(&rows, 0);
+    overlay.set_results(&rows, 0, source);
     overlay.set_status_text("");
 }
 
@@ -851,7 +853,15 @@ fn base64_encode(data: &[u8]) -> String {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn set_status_row_overlay_state(overlay: &NativeOverlayShell, message: &str) {
-    overlay.clear_placeholder_hint();
+    set_status_row_overlay_state_for_query(overlay, message, overlay.query_snapshot().1);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_status_row_overlay_state_for_query(
+    overlay: &NativeOverlayShell,
+    message: &str,
+    source: crate::overlay::model::QueryRevision,
+) -> bool {
     let rows = [OverlayRow {
         role: OverlayRowRole::Status,
         result_index: None,
@@ -868,8 +878,11 @@ pub(crate) fn set_status_row_overlay_state(overlay: &NativeOverlayShell, message
         clipboard_thumbnail_png: None,
         tile_size: None,
     }];
-    overlay.set_results(&rows, 0);
+    if !overlay.set_results(&rows, 0, source) {
+        return false;
+    }
     overlay.set_status_text("");
+    true
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

@@ -112,7 +112,6 @@ struct RowView {
     icon_path: String,
     role: OverlayRowRole,
     kind: String,
-    quick_launch_path: Option<String>,
     pin: Option<PinControl>,
     /// A clipboard image's thumbnail as PNG bytes (CIQ-360). Never a data
     /// URI: nothing on the GPUI side decodes base64.
@@ -192,7 +191,6 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
                 icon_path: item.icon_path.clone(),
                 role: OverlayRowRole::QuickLaunch,
                 kind: item.kind.clone(),
-                quick_launch_path: Some(item.path.clone()),
                 pin: pin_for(index),
                 thumbnail: None,
             })
@@ -210,7 +208,6 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
             icon_path: row.icon_path.clone(),
             role: row.role,
             kind: row.kind.clone(),
-            quick_launch_path: None,
             pin: pin_for(index),
             thumbnail: row.clipboard_thumbnail_png.as_ref().map(|png| Thumbnail {
                 key: row.path.clone(),
@@ -442,7 +439,6 @@ struct PanelSpike {
     thumbnails: HashMap<String, CachedThumbnail>,
     rows: Vec<RowView>,
     rows_key: Option<RowsKey>,
-    rows_query: Arc<str>,
     query: Arc<str>,
     rows_revision: u64,
     row_element_scope: SharedString,
@@ -589,7 +585,6 @@ impl PanelSpike {
                         let query_changed = query != this.query.as_ref();
                         if this.rows_revision != rows_revision {
                             this.rows_revision = rows_revision;
-                            this.rows_query = Arc::from(query.as_str());
                             // GPUI stores a pending mouse-down by element id.
                             // A replacement row must not inherit that press.
                             this.row_element_scope = format!("gpui-result-{rows_revision}").into();
@@ -627,7 +622,6 @@ impl PanelSpike {
             thumbnails: HashMap::new(),
             rows: Vec::new(),
             rows_key: None,
-            rows_query: Arc::from(""),
             query: Arc::from(""),
             rows_revision: 0,
             row_element_scope: "gpui-result-0".into(),
@@ -878,21 +872,11 @@ impl PanelSpike {
         if rows_revision != self.rows_revision || query != self.query {
             return;
         }
-        let Some(row) = self.rows.get(index) else {
-            return;
-        };
-        if let Some(path) = &row.quick_launch_path {
-            // Synthetic Quick Launch rows already identify the exact target.
-            let _ = self
-                .events
-                .send(OverlayEvent::LaunchQuickLaunch(path.clone()));
-        } else {
-            let _ = self.events.send(OverlayEvent::SubmitGpui {
-                rows_revision,
-                row_index: index,
-                query,
-            });
-        }
+        let _ = self.events.send(OverlayEvent::SubmitGpui {
+            rows_revision,
+            row_index: index,
+            query,
+        });
     }
 
     fn launch_pin(&self, path: &str) {
@@ -1233,7 +1217,7 @@ impl PanelSpike {
         let pinned = pin.pinned;
         let selected = self.rows[index].selected;
         let target = pin.target.clone();
-        let query = self.rows_query.clone();
+        let query = self.query.clone();
         let rows_revision = self.rows_revision;
         let label = if pinned {
             "Unpin from Quick Launch"
@@ -2126,9 +2110,9 @@ mod tests {
         };
         let first = row("Alpha", "alpha.exe", "");
         let second = row("Beta", "beta.exe", "");
-        state.replace_rows(vec![first.clone(), second.clone()]);
+        state.replace_rows(vec![first.clone(), second.clone()], state.query_revision);
         let painted_revision = state.rows_revision;
-        state.replace_rows(vec![second, first]);
+        state.replace_rows(vec![second, first], state.query_revision);
         state.selected = 1;
 
         assert!(state.select_gpui_row(painted_revision, 0, "app").is_none());
@@ -2150,7 +2134,7 @@ mod tests {
         };
         let mut header = row("Apps", "", "");
         header.role = OverlayRowRole::Header;
-        state.replace_rows(vec![row("App", "app.exe", ""), header]);
+        state.replace_rows(vec![row("App", "app.exe", ""), header], state.query_revision);
         let revision = state.rows_revision;
         assert!(state.select_gpui_row(revision, 0, "old").is_none());
         assert!(state.select_gpui_row(revision, 1, "new").is_none());
@@ -2159,7 +2143,7 @@ mod tests {
         assert!(state.select_gpui_row(revision, 0, "new").is_none());
         state.clear_rows();
         state.visible = true;
-        state.replace_rows(vec![row("App", "app.exe", "")]);
+        state.replace_rows(vec![row("App", "app.exe", "")], state.query_revision);
         assert!(state.select_gpui_row(revision, 0, "new").is_none());
     }
 
@@ -2171,7 +2155,7 @@ mod tests {
         };
         let mut clip = row("Clip", "clipboard-id", "");
         clip.role = OverlayRowRole::ClipboardHistory;
-        state.replace_rows(vec![clip]);
+        state.replace_rows(vec![clip], state.query_revision);
         let target = state.select_gpui_row(state.rows_revision, 0, "").unwrap();
         assert_eq!(target.role, OverlayRowRole::ClipboardHistory);
         assert_eq!(target.clipboard_entry.as_deref(), Some("clipboard-id"));
@@ -2187,7 +2171,7 @@ mod tests {
             selected: 1,
             ..Default::default()
         };
-        state.replace_rows(vec![first.clone(), second.clone()]);
+        state.replace_rows(vec![first.clone(), second.clone()], state.query_revision);
         state.quick_launch_items.push(QuickLaunchItem {
             title: "Same name".into(),
             kind: "app".into(),
@@ -2205,7 +2189,7 @@ mod tests {
         assert!(state.gpui_result_pin_is_current(revision, 0, "same", &first_pin.target));
         assert_eq!(state.selected, 1);
         assert!(!state.gpui_result_pin_is_current(revision, 0, "new query", &first_pin.target));
-        state.replace_rows(vec![second, first]);
+        state.replace_rows(vec![second, first], state.query_revision);
         assert!(!state.gpui_result_pin_is_current(revision, 0, "same", &first_pin.target));
         assert!(!state.gpui_result_pin_is_current(
             state.rows_revision,
@@ -2236,7 +2220,7 @@ mod tests {
             query: "example".into(),
             ..Default::default()
         };
-        state.replace_rows(vec![web, file, clipboard]);
+        state.replace_rows(vec![web, file, clipboard], state.query_revision);
         state.quick_launch_items.push(QuickLaunchItem {
             title: "Example".into(),
             kind: "bookmark".into(),
@@ -2271,7 +2255,7 @@ mod tests {
             quick_launch_items: vec![item],
             ..Default::default()
         };
-        state.replace_rows(vec![idle]);
+        state.replace_rows(vec![idle], state.query_revision);
         assert_eq!(state.gpui_pin_target(0), Some(r"C:\app.lnk"));
         state.quick_launch_items[0].path = r"D:\same-title-and-icon.lnk".into();
         state.quick_launch_revision += 1;

@@ -24,7 +24,7 @@ use tao::event_loop::EventLoopProxy;
 
 use crate::overlay::host::UiCommand;
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{GpuiRowTarget, OverlayEvent, OverlayRow, QuickLaunchItem, ShimState};
+use crate::overlay::model::{GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, ShimState};
 
 /// A safe-to-clone handle to the WebView overlay. Cheap to clone
 /// (`Arc` inside) so callers like `runtime_loop.rs` can hold one
@@ -387,7 +387,7 @@ impl NativeOverlayShell {
         self.with_state(|s| {
             s.visible = false;
             s.has_focus = false;
-            s.query.clear();
+            s.set_query("");
             s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
@@ -406,7 +406,7 @@ impl NativeOverlayShell {
             // Full cleanup, same as hide(): hide_now callers (settings
             // open, lock/sleep) do not reset the session afterwards, so a
             // stale query/rows/bento would still be on screen next show.
-            s.query.clear();
+            s.set_query("");
             s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
@@ -421,7 +421,7 @@ impl NativeOverlayShell {
     pub fn hide_sync(&self) {        self.with_state(|s| {
             s.visible = false;
             s.has_focus = false;
-            s.query.clear();
+            s.set_query("");
             s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
@@ -449,9 +449,30 @@ impl NativeOverlayShell {
             .unwrap_or_default()
     }
 
-    pub fn set_query_text(&self, query: &str) {
-        self.with_state(|s| s.query = query.to_string());
+    pub(crate) fn query_snapshot(&self) -> (String, QueryRevision) {
+        let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.query.clone(), s.query_revision)
+    }
+
+    pub(crate) fn query_revision_for(&self, query: &str) -> Option<QueryRevision> {
+        let s = self.inner.state.lock().ok()?;
+        (s.query.trim() == query.trim()).then_some(s.query_revision)
+    }
+
+    pub(crate) fn replace_query_if_current(
+        &self,
+        source: QueryRevision,
+        query: &str,
+    ) -> Option<QueryRevision> {
+        let revision = {
+            let mut s = self.inner.state.lock().ok()?;
+            if s.query_revision != source {
+                return None;
+            }
+            s.set_query(query)
+        };
         self.post(UiCommand::Apply);
+        Some(revision)
     }
 
     /// Request a now-playing media refresh. Only wakes the media worker —
@@ -566,22 +587,29 @@ impl NativeOverlayShell {
 
     /// Show clipboard history in bento grid view.
     pub fn show_clipboard_history(&self, rows: Vec<OverlayRow>) {
-        self.with_state(|s| {
-            s.replace_rows(rows);
+        {
+            let Ok(mut s) = self.inner.state.lock() else { return };
+            // The clipboard view is opened from a validated action. Typing
+            // while history loads must not relabel that action's result.
+            let source = s.rows_query_revision;
+            if !s.replace_rows(rows, source) {
+                return;
+            }
             s.selected = 0;
             s.bento_view = true;
             s.placeholder_hint = None;
             s.status_text.clear();
-        });
+        }
         self.post(UiCommand::Apply);
     }
 
-    /// True while the clipboard bento grid owns the result list.
-    pub fn is_bento_view(&self) -> bool {
+    /// Drop search replies for the edit that opened the clipboard grid, but
+    /// allow a new edit (even one returning to the same text) to replace it.
+    pub(crate) fn clipboard_owns_current_query(&self) -> bool {
         self.inner
             .state
             .lock()
-            .map(|s| s.bento_view)
+            .map(|s| s.clipboard_owns_current_query())
             .unwrap_or(false)
     }
 
@@ -691,7 +719,9 @@ impl NativeOverlayShell {
     }
 
     pub fn clear_query_text(&self) {
-        self.with_state(|s| s.query.clear());
+        self.with_state(|s| {
+            s.set_query("");
+        });
         self.post(UiCommand::Apply);
     }
 
@@ -709,22 +739,17 @@ impl NativeOverlayShell {
         self.post(UiCommand::SettingsHotkeyRecorded { combo });
     }
 
-    pub fn set_results(&self, rows: &[OverlayRow], selected_index: usize) {
+    pub(crate) fn set_results(
+        &self,
+        rows: &[OverlayRow],
+        selected_index: usize,
+        source: QueryRevision,
+    ) -> bool {
         let quick_launch_icons = {
-            let mut paths = Vec::new();
-            if let Ok(state) = self.inner.state.lock() {
-                paths.extend(
-                    state
-                        .quick_launch_items
-                        .iter()
-                        .filter(|item| item.is_pinned)
-                        .map(|item| item.icon_path.clone()),
-                );
+            let Ok(mut s) = self.inner.state.lock() else { return false };
+            if !s.replace_rows(rows, source) {
+                return false;
             }
-            paths
-        };
-        self.with_state(|s| {
-            s.replace_rows(rows.to_vec());
             s.selected = selected_index.min(s.rows.len().saturating_sub(1));
             s.placeholder_hint = None;
             // Any regular results push replaces the clipboard bento grid —
@@ -733,7 +758,11 @@ impl NativeOverlayShell {
             s.bento_view = false;
             // Update quick_launch_visible based on whether we're showing Quick Launch rows
             s.quick_launch_visible = rows.iter().any(|r| r.role == crate::overlay::model::OverlayRowRole::QuickLaunch);
-        });
+            s.quick_launch_items.iter()
+                .filter(|item| item.is_pinned)
+                .map(|item| item.icon_path.clone())
+                .collect::<Vec<_>>()
+        };
         // Queue result icons first, then pinned icons for the compact bar.
         // Extraction stays on the prefetch thread, away from input handling.
         let mut icon_paths: Vec<String> = rows
@@ -744,6 +773,7 @@ impl NativeOverlayShell {
         icon_paths.extend(quick_launch_icons);
         self.queue_icon_prefetch(icon_paths);
         self.post(UiCommand::Apply);
+        true
     }
 
     /// Set Quick Launch items for idle state display.
@@ -762,10 +792,7 @@ impl NativeOverlayShell {
                     .map(|row| row.icon_path.clone())
                     .filter(|path| !path.is_empty()),
             );
-            if s.quick_launch_items != items {
-                s.quick_launch_items = items;
-                s.quick_launch_revision = s.quick_launch_revision.wrapping_add(1);
-            }
+            s.replace_quick_launch_items(items);
         });
         self.queue_icon_prefetch(icon_paths);
         let warm_pinned_icons: Vec<String> = pinned_icon_paths

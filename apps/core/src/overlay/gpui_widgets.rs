@@ -645,9 +645,12 @@ impl SearchInput {
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A mouse click in the editor should recover logical search focus
+        // even if another control previously owned it.
+        window.focus(&self.focus_handle);
         let (Some(viewport), Some(layout)) = (self.last_viewport, self.last_layout.as_ref()) else {
             return;
         };

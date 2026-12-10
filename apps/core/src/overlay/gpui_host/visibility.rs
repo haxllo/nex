@@ -1,0 +1,115 @@
+//! Coalesce owner-thread commands without letting a stale reveal or focus retry
+//! cross an authoritative host show generation. Independent of UI/Win32.
+#[derive(Clone, Copy)]
+pub(super) enum PanelCommand {
+    Visibility(bool),
+    /// Authoritative host show ID; stale owner work must never refocus a later session.
+    OwnedShow(u64),
+    Refocus,
+    RetryFocus(u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PanelAction {
+    None,
+    Show(u64),
+    Hide,
+    Focus,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct PanelVisibility {
+    visible: bool,
+    generation: u64,
+    show_id: Option<u64>,
+}
+
+impl PanelVisibility {
+    pub(super) fn accepts_native(&self, requested: bool, id: u64) -> bool {
+        requested && self.visible && self.show_id == Some(id)
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        commands: impl IntoIterator<Item = PanelCommand>,
+    ) -> PanelAction {
+        let previous = *self;
+        let mut focus = None;
+        for command in commands {
+            match command {
+                PanelCommand::OwnedShow(id) if self.show_id != Some(id) || !self.visible => {
+                    self.visible = true;
+                    self.show_id = Some(id);
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                PanelCommand::Visibility(visible) if visible != self.visible => {
+                    self.visible = visible;
+                    self.show_id = None;
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                PanelCommand::Refocus if self.visible => focus = Some(self.generation),
+                PanelCommand::RetryFocus(generation)
+                    if self.visible && generation == self.generation =>
+                {
+                    focus = Some(generation);
+                }
+                _ => {}
+            }
+        }
+        if self.visible && self.generation != previous.generation {
+            PanelAction::Show(self.generation)
+        } else if !self.visible && previous.visible {
+            PanelAction::Hide
+        } else if self.visible && focus == Some(self.generation) {
+            PanelAction::Focus
+        } else {
+            PanelAction::None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gpui_owned_show_is_cancelled_by_hide_or_a_new_host_generation() {
+        let mut owner = PanelVisibility::default();
+        assert_eq!(
+            owner.apply([PanelCommand::OwnedShow(42)]),
+            PanelAction::Show(1)
+        );
+        assert!(owner.accepts_native(true, 42));
+        assert!(!owner.accepts_native(false, 42)); // hide requested while preparing
+        assert!(!owner.accepts_native(true, 43)); // reopened before this owner turn
+        assert_eq!(
+            owner.apply([PanelCommand::Visibility(false), PanelCommand::OwnedShow(43)]),
+            PanelAction::Show(3)
+        );
+        assert_eq!(
+            owner.apply([PanelCommand::RetryFocus(1)]),
+            PanelAction::None
+        );
+        assert!(owner.accepts_native(true, 43));
+        assert_eq!(
+            owner.apply([PanelCommand::OwnedShow(43)]),
+            PanelAction::None
+        );
+    }
+    #[test]
+    fn cold_native_hide_and_stale_refocus_never_reveal() {
+        let mut owner = PanelVisibility::default();
+        assert_eq!(
+            owner.apply([
+                PanelCommand::OwnedShow(1),
+                PanelCommand::Refocus,
+                PanelCommand::Visibility(false)
+            ]),
+            PanelAction::None
+        );
+        assert!(!owner.accepts_native(true, 1));
+        assert_eq!(
+            owner.apply([PanelCommand::RetryFocus(1)]),
+            PanelAction::None
+        );
+    }
+}

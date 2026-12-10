@@ -1,9 +1,15 @@
 //! GPUI panel spike for the migration (#528).
 //!
 //! Opens a GPUI window with the overlay's Win32 styling on a secondary thread,
-//! beside the existing WebView2 panel. Nothing is replaced yet: the feature is
-//! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
-//! loop and the glass presenter keep working unchanged.
+//! beside the WebView2 panel in compare mode, or as the independent launcher
+//! in GPUI-only mode. Tao continues to dispatch raw input and auxiliary windows.
+
+mod owned_focus;
+mod owned_geometry;
+mod owned_window;
+mod visibility;
+
+use visibility::{PanelAction, PanelCommand, PanelVisibility};
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -58,58 +64,31 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Only the GPUI owner thread applies native window commands. The sender is
 /// installed before window creation, so a cold show can be queued safely.
-static PANEL_COMMANDS: OnceLock<async_channel::Sender<PanelCommand>> = OnceLock::new();
+type Packet = (PanelCommand, Option<std::sync::mpsc::Sender<()>>);
+static PANEL_COMMANDS: OnceLock<async_channel::Sender<Packet>> = OnceLock::new();
+static NATIVE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[derive(Clone, Copy)]
-enum PanelCommand {
-    Visibility(bool),
-    Refocus,
-    RetryFocus(u64),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum PanelAction {
-    None,
-    Show(u64),
-    Hide,
-    Focus,
-}
-
-#[derive(Default, Clone, Copy)]
-struct PanelVisibility {
-    visible: bool,
-    generation: u64,
-}
-
-impl PanelVisibility {
-    fn apply(&mut self, commands: impl IntoIterator<Item = PanelCommand>) -> PanelAction {
-        let previous = *self;
-        let mut focus = None;
-        for command in commands {
-            match command {
-                PanelCommand::Visibility(visible) if visible != self.visible => {
-                    self.visible = visible;
-                    self.generation = self.generation.wrapping_add(1);
+/// Release the host from waiting even when the native runtime exits before
+/// open_window (unsupported adapter, creation error, or a thread unwind).
+struct OwnerGuard(Option<tao::event_loop::EventLoopProxy<super::host::UiCommand>>);
+impl Drop for OwnerGuard {
+    fn drop(&mut self) {
+        if let Some(proxy) = self.0.take() {
+            NATIVE_FAILED.store(true, Ordering::Release);
+            let hwnd = SPIKE_HWND.swap(0, Ordering::AcqRel);
+            if hwnd != 0 {
+                owned_window::hide();
+                unsafe {
+                    ShowWindow(hwnd as _, SW_HIDE);
                 }
-                PanelCommand::Refocus if self.visible => focus = Some(self.generation),
-                PanelCommand::RetryFocus(generation)
-                    if self.visible && generation == self.generation =>
-                {
-                    focus = Some(generation);
-                }
-                _ => {}
             }
-        }
-        if self.visible && self.generation != previous.generation {
-            PanelAction::Show(self.generation)
-        } else if !self.visible && previous.visible {
-            PanelAction::Hide
-        } else if self.visible && focus == Some(self.generation) {
-            PanelAction::Focus
-        } else {
-            PanelAction::None
+            let _ = proxy.send_event(super::host::UiCommand::NativeFailed);
         }
     }
+}
+pub(super) fn owner_hwnd() -> Option<isize> {
+    let hwnd = SPIKE_HWND.load(Ordering::Acquire);
+    (only_mode() && hwnd != 0).then_some(hwnd)
 }
 
 const VISIBLE_MIRROR_TICK: Duration = Duration::from_millis(16);
@@ -747,167 +726,10 @@ impl PanelSpike {
                 .await
             {
                 #[cfg(target_os = "windows")]
-                if tick.visible.get() {
+                if tick.visible.get() && !only_mode() {
                     mirror_panel_rect();
                 }
-                let updated = this.update(cx, |this, cx| {
-                    let (
-                        rows_key,
-                        row_snapshot,
-                        query,
-                        completion,
-                        placeholder_hint,
-                        status_change,
-                        content_pending,
-                        compact_view,
-                        pins,
-                        visible,
-                        grid_view,
-                        bento_view,
-                        mode,
-                    ) = {
-                        let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
-                        let compact_view = state.compact_view
-                            && !state.bento_view
-                            && !state.rows.iter().any(|row| selectable(row.role));
-                        let show_pins = state.compact_view && !state.bento_view && state.visible;
-                        let items = if show_pins {
-                            state.quick_launch_items.as_slice()
-                        } else {
-                            &[]
-                        };
-                        // Polling an unchanged launcher must not clone its pins.
-                        let pins = compact_pins(items)
-                            .ne(this.pins.iter())
-                            .then(|| compact_pins(items).cloned().collect());
-                        let rows_key = RowsKey::from_state(&state);
-                        // Idle ticks reuse the row views, including normalized pin keys.
-                        let row_snapshot =
-                            (Some(rows_key) != this.rows_key).then(|| row_views(&state));
-                        (
-                            rows_key,
-                            row_snapshot,
-                            state.query.clone(),
-                            state.completion().map(str::to_owned),
-                            state.placeholder_hint.clone(),
-                            (state.status_text != this.status_text)
-                                .then(|| state.status_text.clone()),
-                            state.content_pending,
-                            compact_view,
-                            pins,
-                            state.visible,
-                            state.search_grid_view(),
-                            state.bento_view,
-                            ThemeMode::for_panel(
-                                state.panel_background,
-                                state.theme,
-                                this.comparison_theme,
-                            ),
-                        )
-                    };
-                    this.apply_palette(mode, cx);
-                    let presentation_changed =
-                        status_change.is_some() || content_pending != this.content_pending;
-                    if let Some(status) = status_change {
-                        this.status_text = status;
-                    }
-                    this.content_pending = content_pending;
-                    let rows_revision = rows_key.revision;
-                    this.rows_key = Some(rows_key);
-                    let rows_changed = row_snapshot.as_ref().is_some_and(|rows| *rows != this.rows);
-                    let count_changed = row_snapshot
-                        .as_ref()
-                        .is_some_and(|rows| rows.len() != this.rows.len());
-                    if let Some(rows) = row_snapshot {
-                        this.results_repack |= count_changed
-                            || rows
-                                .iter()
-                                .zip(&this.rows)
-                                .any(|(next, old)| {
-                                    grid_class(next) != grid_class(old)
-                                        || (next.role == OverlayRowRole::Calculator)
-                                            != (old.role == OverlayRowRole::Calculator)
-                                });
-                        this.rows = rows;
-                    }
-                    let pins_changed = pins.is_some();
-                    if let Some(pins) = pins {
-                        this.pins = pins;
-                    }
-                    if pins_changed || !visible || !query.is_empty() {
-                        this.pin_selection = None;
-                    }
-                    if !visible {
-                        if this.results_bar.read(cx).is_active() {
-                            this.results_bar.update(cx, |bar, _| bar.reset());
-                        }
-                        this.first_pin = 0;
-                        this.last_pointer = None;
-                        this.pointer_active = false;
-                        this.probe_on_render = false;
-                    }
-                    // sync_icons needs mutable access to the view. Move the existing
-                    // allocation out briefly instead of copying the pin metadata.
-                    let pins = std::mem::take(&mut this.pins);
-                    let rows = std::mem::take(&mut this.rows);
-                    let icons_changed = this.sync_icons(&rows, &pins, cx);
-                    this.pins = pins;
-                    this.sync_thumbnails(&rows, cx);
-                    this.rows = rows;
-                    if !this.synced_once {
-                        this.synced_once = true;
-                        // Search text can contain credentials or private paths.
-                        // Log only counters, never the input or pasted text.
-                        crate::logging::info(&format!(
-                            "[gpui] first host sync: {} rows, {} icons",
-                            this.rows.len(),
-                            this.icons.len()
-                        ));
-                    }
-                    let placeholder =
-                        placeholder_hint.unwrap_or_else(|| "Type to search".to_string());
-                    // Edits are already recorded in the shared snapshot on
-                    // the GPUI thread. Read it back directly, including host
-                    // resets or suggestions that arrive before the next tick.
-                    this.search.update(cx, |input, cx| {
-                        input.sync_host_content(&query, completion, visible, cx);
-                        input.set_boxed(bento_view, cx);
-                        input.set_placeholder(placeholder.into(), cx);
-                    });
-                    if rows_changed
-                        || presentation_changed
-                        || query != this.query.as_ref()
-                        || rows_revision != this.rows_revision
-                        || compact_view != this.compact
-                        || grid_view != this.grid_view
-                        || bento_view != this.bento_view
-                        || pins_changed
-                        || icons_changed
-                    {
-                        let query_changed = query != this.query.as_ref();
-                        if this.rows_revision != rows_revision {
-                            this.rows_revision = rows_revision;
-                            this.probe_on_render = visible && this.pointer_active;
-                            // GPUI stores a pending mouse-down by element id.
-                            // A replacement row must not inherit that press.
-                            this.row_element_scope = format!("gpui-result-{rows_revision}").into();
-                        }
-                        this.query = query.into();
-                        this.compact = compact_view;
-                        this.grid_view = grid_view;
-                        this.bento_view = bento_view;
-                        if count_changed {
-                            crate::logging::info(&format!(
-                                "[gpui] rows synced from host: {}",
-                                this.rows.len()
-                            ));
-                        }
-                        if query_changed {
-                            this.results_scroll.scroll_to(ListOffset::default());
-                        }
-                        cx.notify();
-                    }
-                });
+                let updated = this.update(cx, Self::sync_host);
                 if updated.is_err() {
                     break;
                 }
@@ -952,6 +774,158 @@ impl PanelSpike {
             pointer_active: false,
             probe_on_render: false,
             pointer_probe: None,
+        }
+    }
+
+    fn sync_host(&mut self, cx: &mut Context<Self>) {
+        let (
+            rows_key,
+            row_snapshot,
+            query,
+            completion,
+            placeholder_hint,
+            status_change,
+            content_pending,
+            compact_view,
+            pins,
+            visible,
+            grid_view,
+            bento_view,
+            mode,
+        ) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let compact_view = state.compact_view
+                && !state.bento_view
+                && !state.rows.iter().any(|row| selectable(row.role));
+            let show_pins = state.compact_view && !state.bento_view && state.visible;
+            let items = if show_pins {
+                state.quick_launch_items.as_slice()
+            } else {
+                &[]
+            };
+            // Polling an unchanged launcher must not clone its pins.
+            let pins = compact_pins(items)
+                .ne(self.pins.iter())
+                .then(|| compact_pins(items).cloned().collect());
+            let rows_key = RowsKey::from_state(&state);
+            // Idle ticks reuse the row views, including normalized pin keys.
+            let row_snapshot = (Some(rows_key) != self.rows_key).then(|| row_views(&state));
+            (
+                rows_key,
+                row_snapshot,
+                state.query.clone(),
+                state.completion().map(str::to_owned),
+                state.placeholder_hint.clone(),
+                (state.status_text != self.status_text).then(|| state.status_text.clone()),
+                state.content_pending,
+                compact_view,
+                pins,
+                state.visible,
+                state.search_grid_view(),
+                state.bento_view,
+                ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
+            )
+        };
+        self.apply_palette(mode, cx);
+        let presentation_changed =
+            status_change.is_some() || content_pending != self.content_pending;
+        if let Some(status) = status_change {
+            self.status_text = status;
+        }
+        self.content_pending = content_pending;
+        let rows_revision = rows_key.revision;
+        self.rows_key = Some(rows_key);
+        let rows_changed = row_snapshot.as_ref().is_some_and(|rows| *rows != self.rows);
+        let count_changed = row_snapshot
+            .as_ref()
+            .is_some_and(|rows| rows.len() != self.rows.len());
+        if let Some(rows) = row_snapshot {
+            self.results_repack |= count_changed
+                || rows
+                    .iter()
+                    .zip(&self.rows)
+                    .any(|(next, old)| {
+                        grid_class(next) != grid_class(old)
+                            || (next.role == OverlayRowRole::Calculator)
+                                != (old.role == OverlayRowRole::Calculator)
+                    });
+            self.rows = rows;
+        }
+        let pins_changed = pins.is_some();
+        if let Some(pins) = pins {
+            self.pins = pins;
+        }
+        if pins_changed || !visible || !query.is_empty() {
+            self.pin_selection = None;
+        }
+        if !visible {
+            if self.results_bar.read(cx).is_active() {
+                self.results_bar.update(cx, |bar, _| bar.reset());
+            }
+            self.first_pin = 0;
+            self.last_pointer = None;
+            self.pointer_active = false;
+            self.probe_on_render = false;
+        }
+        // sync_icons needs mutable access to the view. Move the existing
+        // allocation out briefly instead of copying the pin metadata.
+        let pins = std::mem::take(&mut self.pins);
+        let rows = std::mem::take(&mut self.rows);
+        let icons_changed = self.sync_icons(&rows, &pins, cx);
+        self.pins = pins;
+        self.sync_thumbnails(&rows, cx);
+        self.rows = rows;
+        if !self.synced_once {
+            self.synced_once = true;
+            // Search text can contain credentials or private paths.
+            // Log only counters, never the input or pasted text.
+            crate::logging::info(&format!(
+                "[gpui] first host sync: {} rows, {} icons",
+                self.rows.len(),
+                self.icons.len()
+            ));
+        }
+        let placeholder = placeholder_hint.unwrap_or_else(|| "Type to search".to_string());
+        // Edits are already recorded in the shared snapshot on
+        // the GPUI thread. Read it back directly, including host
+        // resets or suggestions that arrive before the next tick.
+        self.search.update(cx, |input, cx| {
+            input.sync_host_content(&query, completion, visible, cx);
+            input.set_boxed(bento_view, cx);
+            input.set_placeholder(placeholder.into(), cx);
+        });
+        if rows_changed
+            || presentation_changed
+            || query != self.query.as_ref()
+            || rows_revision != self.rows_revision
+            || compact_view != self.compact
+            || grid_view != self.grid_view
+            || bento_view != self.bento_view
+            || pins_changed
+            || icons_changed
+        {
+            let query_changed = query != self.query.as_ref();
+            if self.rows_revision != rows_revision {
+                self.rows_revision = rows_revision;
+                self.probe_on_render = visible && self.pointer_active;
+                // GPUI stores a pending mouse-down by element id.
+                // A replacement row must not inherit that press.
+                self.row_element_scope = format!("gpui-result-{rows_revision}").into();
+            }
+            self.query = query.into();
+            self.compact = compact_view;
+            self.grid_view = grid_view;
+            self.bento_view = bento_view;
+            if count_changed {
+                crate::logging::info(&format!(
+                    "[gpui] rows synced from host: {}",
+                    self.rows.len()
+                ));
+            }
+            if query_changed {
+                self.results_scroll.scroll_to(ListOffset::default());
+            }
+            cx.notify();
         }
     }
 
@@ -1223,6 +1197,55 @@ impl PanelSpike {
                 .rows
                 .iter()
                 .any(|row| row.role == OverlayRowRole::Status && !row.title.trim().is_empty())
+    }
+
+    /// DIPs for the surface being drawn. Dedicated views can override this
+    /// one value; monitor anchoring, clipping, focus and hide remain shared.
+    fn owned_height_dip(&self, content: &LauncherContent, visible: &[usize], width: f32) -> f64 {
+        use owned_geometry::{BandHeight, SEARCH, grid_height, list_height, status_height};
+        match content {
+            LauncherContent::Bare | LauncherContent::Waiting if !self.bento_view => SEARCH,
+            LauncherContent::Status(text) => status_height(text.lines().count()),
+            LauncherContent::Filtered if self.grid_view => owned_geometry::filtered_grid_height(),
+            _ if !self.grid_view => list_height(),
+            _ => {
+                let cols = gpui_grid::columns(width - 2. * gpui_grid::SIDE_INSET);
+                grid_height(
+                    cols,
+                    f64::from(gpui_grid::TILE_HEIGHT),
+                    visible.iter().enumerate().map(|(slot, &i)| {
+                        let row = &self.rows[i];
+                        if is_grid_tile(row.role, &row.kind) {
+                            BandHeight::Tile
+                        } else {
+                            // The scrollbar and native window must agree on the
+                            // height of the same virtual result band.
+                            BandHeight::Full(f64::from(result_band_height(
+                                false,
+                                row.role,
+                                slot == 0,
+                                true,
+                            )))
+                        }
+                    }),
+                )
+            }
+        }
+    }
+
+    fn content_for(&self, visible: &[usize]) -> LauncherContent {
+        launcher_content(
+            self.rows.iter().any(|row| selectable(row.role)),
+            visible
+                .iter()
+                .any(|&index| selectable(self.rows[index].role)),
+            self.rows
+                .iter()
+                .filter(|row| row.role == OverlayRowRole::Status)
+                .map(|row| row.title.as_str()),
+            &self.status_text,
+            self.content_pending,
+        )
     }
 
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
@@ -2131,18 +2154,14 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let visible = self.visible_indices();
-        let content = launcher_content(
-            self.rows.iter().any(|row| selectable(row.role)),
-            visible
-                .iter()
-                .any(|&index| selectable(self.rows[index].role)),
-            self.rows
-                .iter()
-                .filter(|row| row.role == OverlayRowRole::Status)
-                .map(|row| row.title.as_str()),
-            &self.status_text,
-            self.content_pending,
-        );
+        let content = self.content_for(&visible);
+        if only_mode() {
+            owned_window::request_height(self.owned_height_dip(
+                &content,
+                &visible,
+                f32::from(window.viewport_size().width),
+            ));
+        }
         if !self.bento_view && matches!(content, LauncherContent::Bare | LauncherContent::Waiting) {
             if self.results_layout.take().is_some() {
                 self.results_bar.update(cx, |bar, _| bar.reset());
@@ -2296,6 +2315,7 @@ impl Render for PanelSpike {
 /// once the tao window exists, so both event loops coexist in one process.
 pub(crate) fn spawn(
     panel_hwnd: isize,
+    proxy: tao::event_loop::EventLoopProxy<super::host::UiCommand>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
     event_tx: Sender<OverlayEvent>,
@@ -2305,6 +2325,7 @@ pub(crate) fn spawn(
         return;
     }
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
+    let mut guard = OwnerGuard(only_mode().then(|| proxy.clone()));
     std::thread::spawn(move || {
         let started = Instant::now();
         let comparison_theme = match std::env::var("NEX_GPUI_SPIKE_THEME").ok().as_deref() {
@@ -2325,6 +2346,7 @@ pub(crate) fn spawn(
             let (mirror_wake, mirror_tick) = MirrorWake::channel();
             register_launcher_fonts(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
+            let host_state = state.clone();
             let window = match cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2350,7 +2372,23 @@ pub(crate) fn spawn(
                     });
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
-                    cx.new(move |cx| {
+                    cx.new(move |cx: &mut Context<PanelSpike>| {
+                        if only_mode() {
+                            cx.observe_window_activation(window, |panel, _, _| {
+                                // WM_ACTIVATE may arrive after our foreground request.
+                                // Trust the actual foreground/focus HWNDs, not a stale
+                                // GPUI activation callback, and never steal foreground here.
+                                let visible = panel.state.lock().is_ok_and(|s| s.visible);
+                                let focused = visible && owner_hwnd().is_some_and(|hwnd| {
+                                    owned_focus::focus_if_foreground(&mut OwnerKeyboard(hwnd as _))
+                                });
+                                if let Ok(mut s) = panel.state.lock() {
+                                    s.has_focus = s.visible && focused;
+                                    super::hotkey::set_overlay_focus(s.has_focus);
+                                }
+                            })
+                            .detach();
+                        }
                         PanelSpike::new(
                             theme,
                             comparison_theme,
@@ -2382,27 +2420,126 @@ pub(crate) fn spawn(
                 .unwrap_or(0);
             #[cfg(target_os = "windows")]
             if hwnd != 0 {
+                if only_mode() && !owned_window::install(hwnd) {
+                    crate::logging::warn(
+                        "[gpui] could not install native launcher geometry; falling back",
+                    );
+                    return;
+                }
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
+                if only_mode() {
+                    let tx = commands.clone();
+                    cx.on_window_closed(move |cx| {
+                        if cx.windows().is_empty() {
+                            tx.close();
+                        }
+                    })
+                    .detach();
+                }
+                // Once installed the receiver owns fallback for its whole lifetime.
+                let owner_guard = OwnerGuard(guard.0.take());
                 cx.spawn(async move |cx| {
+                    let _owner_guard = owner_guard;
                     let mut visibility = PanelVisibility::default();
                     while let Ok(command) = incoming.recv().await {
                         // Apply only the newest pending intent. In particular, a
                         // show followed by hide during creation must stay hidden.
-                        let queued = std::iter::once(command)
-                            .chain(std::iter::from_fn(|| incoming.try_recv().ok()));
-                        match visibility.apply(queued) {
+                        // HideSync is a barrier: if an immediate reopen follows
+                        // it, the native HWND must actually hide before we ack.
+                        let mut first = Some(command);
+                        let mut ack = None;
+                        let action = visibility.apply(std::iter::from_fn(|| {
+                            if ack.is_some() {
+                                return None;
+                            }
+                            let (command, barrier) =
+                                first.take().or_else(|| incoming.try_recv().ok())?;
+                            ack = barrier;
+                            Some(command)
+                        }));
+                        match action {
                             PanelAction::None => {}
                             PanelAction::Hide => {
+                                owned_window::hide();
                                 unsafe { ShowWindow(hwnd as _, SW_HIDE) };
                                 mirror_wake.set_visible(false);
                             }
-                            PanelAction::Focus => focus_native_panel(hwnd),
+                            PanelAction::Focus => {
+                                if !only_mode()
+                                    || host_state.lock().is_ok_and(|s| {
+                                        visibility.accepts_native(s.visible, s.show_id)
+                                    })
+                                {
+                                    focus_native_panel(hwnd);
+                                }
+                            }
                             PanelAction::Show(generation) => {
                                 // A reopen can arrive between mirror ticks. Use the
                                 // latest host palette before requesting native reveal.
-                                let _ = window.update(cx, |panel, _, cx| panel.prepare_show(cx));
-                                show_native_panel(hwnd);
+                                if only_mode() {
+                                    let show = window.update(cx, |panel, window, cx| {
+                                        let id = {
+                                            let s = panel.state.lock().ok()?;
+                                            visibility
+                                                .accepts_native(s.visible, s.show_id)
+                                                .then_some(s.show_id)?
+                                        };
+                                        panel.sync_host(cx);
+                                        panel.prepare_show(cx);
+                                        window.focus(&panel.search.read(cx).focus_handle(cx));
+                                        let indices = panel.visible_indices();
+                                        let height = panel.owned_height_dip(
+                                            &panel.content_for(&indices),
+                                            &indices,
+                                            owned_geometry::WIDTH as f32,
+                                        );
+                                        Some((id, height))
+                                    });
+                                    let (id, height) = match show {
+                                        Ok(Some(layout)) => layout,
+                                        Ok(None) => continue,
+                                        Err(_) => return, // owner guard resumes the fallback
+                                    };
+                                    if host_state.lock().is_ok_and(|s| {
+                                        visibility.accepts_native(s.visible, s.show_id)
+                                    }) {
+                                        if !owned_window::show(hwnd, height) {
+                                            crate::logging::warn(
+                                                "[gpui] native placement failed; falling back",
+                                            );
+                                            unsafe {
+                                                ShowWindow(hwnd as _, SW_HIDE);
+                                            }
+                                            return;
+                                        }
+                                        // Never hold the host mutex across Win32 focus/placement;
+                                        // either can synchronously dispatch activation callbacks.
+                                        if !host_state.lock().is_ok_and(|mut s| {
+                                            if !visibility.accepts_native(s.visible, s.show_id) {
+                                                return false;
+                                            }
+                                            s.hwnd = hwnd;
+                                            true
+                                        }) {
+                                            owned_window::hide();
+                                            unsafe {
+                                                ShowWindow(hwnd as _, SW_HIDE);
+                                            }
+                                            continue;
+                                        }
+                                        super::hotkey::set_overlay_hwnd(hwnd);
+                                        focus_native_panel(hwnd);
+                                        let _ = proxy
+                                            .send_event(super::host::UiCommand::NativeShown(id));
+                                    } else {
+                                        continue;
+                                    }
+                                } else {
+                                    let _ =
+                                        window.update(cx, |panel, _, cx| panel.prepare_show(cx));
+                                    show_native_panel(hwnd);
+                                }
                                 mirror_wake.set_visible(true);
                                 if only_mode() {
                                     // Explorer may take foreground back after Win.
@@ -2414,11 +2551,14 @@ pub(crate) fn spawn(
                                         .spawn(async move {
                                             delay.await;
                                             let _ =
-                                                tx.try_send(PanelCommand::RetryFocus(generation));
+                                                tx.try_send((PanelCommand::RetryFocus(generation), None));
                                         })
                                         .detach();
                                 }
                             }
+                        }
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
                         }
                     }
                 })
@@ -2475,8 +2615,21 @@ fn mirror_panel_rect() {
 
 fn send_panel_command(command: PanelCommand) {
     if let Some(tx) = PANEL_COMMANDS.get() {
-        let _ = tx.try_send(command);
+        let _ = tx.try_send((command, None));
     }
+}
+
+pub(super) fn hide_ack(ack: std::sync::mpsc::Sender<()>) {
+    if let Some(tx) = PANEL_COMMANDS.get() {
+        // A dropped receiver also releases the waiter's recv_timeout.
+        let _ = tx.try_send((PanelCommand::Visibility(false), Some(ack)));
+    } else {
+        let _ = ack.send(());
+    }
+}
+
+pub(super) fn show_owned(id: u64) {
+    send_panel_command(PanelCommand::OwnedShow(id));
 }
 
 pub(crate) fn set_visible(visible: bool) {
@@ -2515,8 +2668,43 @@ fn show_native_panel(spike: isize) {
 
 #[cfg(target_os = "windows")]
 fn focus_native_panel(spike: isize) {
+    if only_mode() {
+        let mut target = OwnerKeyboard(spike as _);
+        if !owned_focus::acquire(&mut target) {
+            crate::logging::info("[gpui] native keyboard focus not acquired");
+        }
+        return;
+    }
     if unsafe { IsWindowVisible(spike as _) != 0 && GetForegroundWindow() != spike as _ } {
         force_foreground(spike);
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OwnerKeyboard(windows_sys::Win32::Foundation::HWND);
+
+#[cfg(target_os = "windows")]
+impl owned_focus::Target for OwnerKeyboard {
+    fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.0) != 0 }
+    }
+    fn foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.0 }
+    }
+    fn bring_forward(&mut self) {
+        force_foreground(self.0 as isize);
+    }
+    fn active(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() == self.0 }
+    }
+    fn activate(&mut self) {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(self.0); }
+    }
+    fn focused(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.0 }
+    }
+    fn focus(&mut self) {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.0); }
     }
 }
 
@@ -2526,16 +2714,21 @@ fn focus_native_panel(spike: isize) {
 #[cfg(target_os = "windows")]
 fn force_foreground(hwnd: isize) {
     unsafe {
+        SetForegroundWindow(hwnd as _);
         let foreground = GetForegroundWindow();
+        if foreground == hwnd as _ || foreground.is_null() {
+            return;
+        }
         let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
         let current_thread = GetCurrentThreadId();
-        if foreground_thread != 0 && foreground_thread != current_thread {
-            AttachThreadInput(foreground_thread, current_thread, 1);
+        if foreground_thread != 0 && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, 1) != 0
+        {
             SetForegroundWindow(hwnd as _);
-            AttachThreadInput(foreground_thread, current_thread, 0);
-        } else {
-            SetForegroundWindow(hwnd as _);
+            AttachThreadInput(current_thread, foreground_thread, 0);
         }
+        // SetActiveWindow/SetFocus are applied *after* we are back on the
+        // owner's own queue, not on a temporarily attached external queue.
     }
 }
 
@@ -2546,7 +2739,9 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
         // Own it: an owned window always stays above its owner, so the panel
         // can re-assert topmost without burying the GPUI surface.
         let panel = PANEL_HWND.load(Ordering::SeqCst);
-        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, panel);
+        if !only_mode() {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, panel);
+        }
         let mut ex_style = WS_EX_TOOLWINDOW as isize | WS_EX_TOPMOST as isize;
         if !interactive {
             // Placeholder only: click-through and never activating, so the
@@ -2554,8 +2749,20 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
             // GPUI actually replaces it.
             ex_style |= WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize;
         }
+        let owner = only_mode();
+        if owner {
+            // GPUI sets its own composition flags. Only override the flags
+            // controlling popup activation/hit-testing.
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
+            ex_style |= GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                & !((WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as isize);
+        }
         let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-        let topmost = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE;
+        if owner {
+            flags |= SWP_NOACTIVATE | windows_sys::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED;
+        }
+        let topmost = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         // Capture exclusion is the shipping behaviour; the spike opt-out is
         // what lets a screenshot of the GPUI window be taken for UI debugging.
         let capture = if std::env::var("NEX_GPUI_SPIKE_CAPTURE").is_ok() {
@@ -2585,9 +2792,13 @@ pub(crate) fn enabled() -> bool {
     only_mode() || switch_enabled(std::env::var("NEX_GPUI_SPIKE").ok().as_deref())
 }
 
-/// In GPUI-only compare mode the WebView child does not take focus.
+/// Native ownership is opt-in. Once failed, keep the WebView fallback for this run.
 pub(crate) fn only_mode() -> bool {
-    switch_enabled(std::env::var("NEX_GPUI_SPIKE_ONLY").ok().as_deref())
+    requested_only() && !NATIVE_FAILED.load(Ordering::Acquire)
+}
+pub(super) fn requested_only() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| switch_enabled(std::env::var("NEX_GPUI_SPIKE_ONLY").ok().as_deref()))
 }
 
 fn switch_enabled(value: Option<&str>) -> bool {

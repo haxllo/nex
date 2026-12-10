@@ -2678,6 +2678,12 @@ impl RuntimeWorker {
                     let _ = self.event_tx.send(OverlayEvent::WhatsNewReady(json));
                 }
             }
+            OverlayEvent::GpuiWhatsNewSeen(version) => {
+                if self.overlay.whats_new_pending().as_deref() == Some(version.as_str()) {
+                    crate::whats_new::mark_seen(&version);
+                    self.overlay.clear_whats_new_pending();
+                }
+            }
             OverlayEvent::WhatsNewSeen => {
                 // The page has been on screen with the panel visible.
                 if let Some(version) = self.overlay.whats_new_pending() {

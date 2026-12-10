@@ -5,6 +5,8 @@
 //! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
 //! loop and the glass presenter keep working unchanged.
 
+mod release_notes;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
@@ -661,6 +663,7 @@ fn grid_class(row: &RowView) -> (bool, bool) {
 struct PanelSpike {
     theme: Theme,
     comparison_theme: Option<ThemeMode>,
+    notes: release_notes::Page,
     search: Entity<SearchInput>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
@@ -720,6 +723,7 @@ impl PanelSpike {
                     mirror_panel_rect();
                 }
                 let updated = this.update(cx, |this, cx| {
+                    let notes_change;
                     let (
                         rows_key,
                         row_snapshot,
@@ -736,6 +740,7 @@ impl PanelSpike {
                         mode,
                     ) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
+                        notes_change = this.notes_change(&state);
                         let compact_view = state.compact_view
                             && !state.bento_view
                             && !state.rows.iter().any(|row| selectable(row.role));
@@ -774,6 +779,12 @@ impl PanelSpike {
                             ),
                         )
                     };
+                    this.sync_notes(visible, notes_change, cx);
+                    if this.notes_open()
+                        && (query != this.query.as_ref() || this.search.read(cx).is_composing())
+                    {
+                        this.close_notes(cx);
+                    }
                     this.apply_palette(mode, cx);
                     let presentation_changed =
                         status_change.is_some() || content_pending != this.content_pending;
@@ -878,6 +889,7 @@ impl PanelSpike {
         .detach();
         Self {
             theme,
+            notes: Default::default(),
             comparison_theme,
             search,
             state,
@@ -1183,6 +1195,7 @@ impl PanelSpike {
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
         // Use the real window show transition, not a polling edge. A fast
         // hide/reopen can occur entirely between two mirror ticks.
+        self.close_notes(cx);
         self.active_tab = Tab::All;
         self.results_scroll.scroll_to(ListOffset::default());
         self.pin_selection = None;
@@ -1520,6 +1533,7 @@ impl PanelSpike {
                     .h_full()
                     .child(self.search.clone()),
             )
+            .when(self.notes_offered(), |bar| bar.child(self.render_notes_pill(cx)))
             .when(count > 0, |bar| {
                 let overflow = count > capacity;
                 bar.child(
@@ -2046,6 +2060,9 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        if self.notes_open() {
+            return self.render_notes(window, cx);
+        }
         let visible = self.visible_indices();
         let content = launcher_content(
             self.rows.iter().any(|row| selectable(row.role)),
@@ -2092,6 +2109,14 @@ impl Render for PanelSpike {
         let result_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
         let header = if styled_search {
             self.render_search_row(true, window, cx)
+        } else if self.notes_offered() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().flex_1().min_w(px(0.)).child(self.search.clone()))
+                .child(self.render_notes_pill(cx))
+                .into_any_element()
         } else {
             self.search.clone().into_any_element()
         };
@@ -2368,7 +2393,9 @@ fn mirror_panel_rect() {
         rect.left,
         rect.top,
         rect.right - rect.left,
-        rect.bottom - rect.top,
+        release_notes::surface_height().map_or(rect.bottom - rect.top, |requested| {
+            super::host::bounded_native_surface_height(panel as _, &rect, requested)
+        }),
     );
     let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
     if *last == Some(current) {

@@ -40,6 +40,14 @@ const GLYPHS: &[(&str, &str)] = &[
         "bookmark-filled.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="white"><path d="M5 3V15L9 11L13 15V3Z"/></svg>"#,
     ),
+    (
+        "release-notes.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>"#,
+    ),
+    (
+        "release-down.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 9 7 7 7-7"/></svg>"#,
+    ),
     // Launcher result glyphs use the same paths as the legacy WebView.
     (
         "command-clipboard.svg",

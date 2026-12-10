@@ -5,6 +5,35 @@ use crate::overlay::power_menu::{Action, Intent, Page, Snapshot};
 use gpui::{Animation, AnimationExt, ClickEvent, FontWeight, MouseButton, rgb};
 
 impl PanelSpike {
+    pub(super) fn power_open(&self) -> bool {
+        self.power_snapshot.is_some_and(|s| s.page != Page::Closed)
+    }
+
+    pub(super) fn sync_power(
+        &mut self,
+        visible: bool,
+        next: Option<Snapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.power_snapshot == next {
+            return;
+        }
+        let was_open = self.power_open();
+        self.power_snapshot = next;
+        self.power_choice = next.map_or(0, |s| s.page.initial_choice());
+        self.restore_power_focus = visible && was_open && !self.power_open();
+        if !was_open && self.power_open() {
+            // Host-validated Power owns the surface, even if a rapid input
+            // landed on the old search frame while the request was in flight.
+            self.close_notes(cx);
+            self.result_menu = None;
+            self.pointer_active = false;
+            self.probe_on_render = false;
+            self.pointer_probe = None;
+        }
+        cx.notify();
+    }
+
     pub(super) fn power_button(&self, snapshot: Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         div()
@@ -84,8 +113,13 @@ impl PanelSpike {
                         })
                         % n;
                 }
-                "escape" if !event.is_held => self.send_power(s, Intent::Back),
+                "escape" if !event.is_held => {
+                    self.consumed_surface_key = Some("escape");
+                    self.send_power(s, Intent::Back);
+                }
                 "enter" | "space" if !event.is_held => {
+                    self.consumed_surface_key =
+                        Some(if key.key == "enter" { "enter" } else { "space" });
                     if let Some(intent) = s.page.at(self.power_choice) {
                         self.send_power(s, intent);
                     }

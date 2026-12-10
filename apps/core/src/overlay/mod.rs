@@ -25,6 +25,8 @@
 //!   * [`refraction`] — native glass spike: D3D11 child beneath WebView.
 
 #[cfg(target_os = "windows")]
+mod launcher_metrics;
+#[cfg(target_os = "windows")]
 pub(crate) mod host;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 mod gpui_artwork;
@@ -32,6 +34,8 @@ mod gpui_artwork;
 mod gpui_chrome;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 mod gpui_grid;
+#[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+mod gpui_scrollbar;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 pub(crate) mod gpui_host;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
@@ -52,6 +56,8 @@ pub(crate) mod icons;
 pub(crate) mod icon_disk_cache;
 #[cfg(target_os = "windows")]
 pub(crate) mod model;
+#[cfg(target_os = "windows")]
+pub(crate) mod result_context;
 #[cfg(target_os = "windows")]
 pub(crate) mod platform;
 

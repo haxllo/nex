@@ -20,6 +20,8 @@ and costs a fraction of the memory:
 These are one-machine numbers from the spike (#526); re-measure before quoting
 them as final.
 
+See [native Now Playing and the Windows comparison checklist](gpui-media-switcher.md) for the media source switcher.
+
 ## Where the code lives
 
 Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:
@@ -33,29 +35,63 @@ Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:
 - `overlay/icons.rs` - the shared icon cache; `load_batch_off_thread`,
   `removal_epoch` and `holds` exist for the GPUI view and are feature-gated.
 
-Run it with `NEX_GPUI_SPIKE=1`; the window is click-through and never
-activating, so the WebView panel keeps input until GPUI replaces it.
+## Window ownership (CIQ-357)
 
-## Architecture during the migration
+- Default: the Tao/WebView2 launcher is unchanged.
+- `NEX_GPUI_SPIKE=1`: compare mode. The WebView owns input and geometry;
+  the click-through GPUI window mirrors its rect.
+- `NEX_GPUI_SPIKE_ONLY=1`: the native GPUI HWND owns launcher visibility,
+  size, focus and hit testing. The host does not create a launcher WebView or
+  wait for a page-ready/painted message. The hidden Tao HWND is still required
+  for raw input, instance messages and auxiliary windows. Settings and the
+  optional dock still use WebView2; a WebView2 process alone is not evidence
+  that the launcher uses it. If native creation or initial placement fails,
+  the host falls back to the WebView launcher for the rest of that run.
+  The separate glass presenter and acrylic appearance are not migrated here.
 
-- GPUI runs its event loop on a secondary thread. The tao loop stays the owner
-  of the panel HWND, hotkeys, tray and glass presenter.
-- The GPUI window mirrors the panel's final rect on show and hides with it
-  (`gpui_host::set_visible`, called from the show/hide paths in
-  `overlay/host.rs`).
-- The glass is a separate top-level window and is unchanged; the GPUI window is
-  a sibling above the panel.
-- The host stays the authority: views ask, the host decides. The JSON state push
-  is not replaced yet.
+Each native show chooses the cursor's monitor and centers the 760 DIP panel
+horizontally at the quarter-height work-area anchor. The search row is 60 DIP;
+normal results reserve 417 DIP; grid rows grow to the content cap (557 DIP
+including chrome). Height is clipped to the monitor work area with footer
+clearance; on narrow screens width is clipped too. Typing does not switch the
+anchor or monitor. DPI, work-area and display changes reapply the current
+layout. Layout changes never request keyboard focus.
+
+### Checking a Windows build
+
+1. Build the UI with the `gpui-panel` feature and launch a **fresh**
+   `NexUIProcess` with only `NEX_GPUI_SPIKE_ONLY=1`. Disable the optional
+   dock for this first check. Look for “no launcher WebView created” in the
+   log. Cold-open via hotkey; type without clicking or reopening. No launcher
+   page-ready/painted notification should be needed.
+2. Escape and reopen quickly, then click outside and type in another app.
+   No delayed reveal or focus retry should reclaim the keyboard. Reopen from
+   the tray, then open Settings and the optional dock. Both auxiliary surfaces
+   should work; closing the launcher should leave the dock in its resting mode.
+3. At 100%, 125% and 150%, compare compact, list and grid at 1920×1080,
+   including a taskbar. On differently scaled monitors put the pointer on each
+   in turn before opening. The window should start on that monitor, grow
+   without jumping, keep its footer clear, and not resize by dragging an edge.
+4. Restart with neither flag: the WebView launcher should work. Restart with
+   just `NEX_GPUI_SPIKE=1`: the native comparison window should follow it
+   without taking focus.
+
+For a read-only measurement on Windows, run
+`./scripts/windows/check-gpui-owner.ps1` with the compact launcher closed.
+Open it via the hotkey, then type a known app name when prompted. The probe
+checks the **client** (not the outer HWND), keyboard focus, and expansion; it
+does not send input or read the query. At 100%, 125% and 150%, compact should
+measure 760×60, 950×75 and 1140×90 physical pixels, respectively, unless the
+work area is narrower. Repeat once by typing immediately on cold open without
+the probe, and confirm Escape or clicking outside does not steal focus back.
 
 ## Hidden launcher cadence (CIQ-359)
 
-Native show and hide notifications wake the GPUI mirror immediately. It
-still follows host state and window geometry at frame cadence while
-visible. While hidden, it skips Tao window-rectangle queries and checks
-host state at most once a second between visibility notifications, so
-invalidated icon references can still be dropped. This is an idle-cost
-reduction, not the replacement of the host-state bridge.
+The shared host-state bridge is sampled at frame cadence while visible and
+at most once per second while hidden between notifications. The native owner
+synchronizes state immediately on show and does **not** poll the Tao window's
+rect. Only the comparison renderer follows the visible WebView's geometry.
+This does not replace the existing search/state bridge.
 
 ## Icon pipeline (CIQ-360, #531)
 
@@ -100,7 +136,7 @@ For first-open search checks, start a fresh `NexUIProcess` with
 type a known app name without clicking the field or reopening. The GPUI field
 writes the query into the shared snapshot before dispatch; the search worker
 uses that snapshot to distinguish a live query from stale results after hide.
-In GPUI-only mode the hidden WebView does not take focus during reveal. An early
+In GPUI-only mode there is no launcher WebView in the reveal path. An early
 show or hide is queued until the native GPUI window is ready, and a delayed
 focus retry only applies to the show that scheduled it. The GPUI-only flag
 also starts the GPUI renderer when set on its own.
@@ -278,7 +314,9 @@ with `CopyFromScreen` and read the PNG back. This is how the zero-height
 `uniform_list` bug was found: the screenshot showed the search field and no
 rows, and the pixel count confirmed no text below it.
 
-## Known gaps- IME candidate positioning: `update_ime_position` is a no-op on Windows in
+## Known gaps
+
+- IME candidate positioning: `update_ime_position` is a no-op on Windows in
   gpui 0.2.2. Composition text itself is handled (`WM_IME_COMPOSITION`), so this
   needs a patch or a vendored GPUI for the caret-following candidate window.
 - Accessibility, text selection across views and rich content came free from
@@ -299,3 +337,22 @@ rows, and the pixel count confirmed no text below it.
 When every view is ported and the parity gates pass, the webview stack
 (`wry`, `tao`, WebView2), the embedded HTML assets and the `nexasset` protocol
 are removed, and ADR-0001 is superseded by a new ADR.
+
+## Search result highlight and scroll affordance (CIQ-356)
+
+In the GPUI launcher, pointer motion and keyboard navigation update the
+same validated result selection. The selected fill and outline are the only
+search-row highlight. A pointer parked over the previous tile does not
+leave a second highlight or override the selection fill. Bento and the
+separate bookmark/pin controls retain their own interaction styling.
+
+The result viewport keeps the WebView's 6 DIP padding **between** a row
+and the scrollbar. The 10 DIP `scrollbar-width: thin` gutter is at the
+outer edge, with a rounded 6 DIP thumb and a transparent track. Grid
+always reserves this gutter; a list without overflow gets the width back.
+The virtual list still receives the wheel everywhere, including over the
+rail, without measuring offscreen items. Only a real pointer move or a
+changed scroll position reveals the thumb. The color eases in over 300 ms
+and fades out over 300 ms after 1.4 s idle; Windows reduced motion skips
+both transitions. Dragging or paging does not activate a result or move
+the text caret. Short lists, status and compact views have no thumb.

@@ -142,8 +142,14 @@ pub enum OverlayEvent {
     BookmarkIconReady(String, String),
     /// Add an app to Quick Launch by path.
     AddToQuickLaunch(String),
-    /// Context menu action: { action, title, path }.
+    /// Menu choice for a specific painted row; resolved by the runtime.
+    ResultAction(super::result_context::ResultActionRequest),
+    /// Resolved shell action, or an attachment open request.
     ContextAction(String, String, String),
+    /// Uninstaller identity is resolved by the host, never supplied through IPC.
+    ContextUninstall(crate::uninstall_registry::context::ContextUninstall),
+    ManagePackage { request: super::result_context::ResultActionRequest, path: String, token: std::sync::Arc<str> },
+    PackageSettingsChecked { request: super::result_context::ResultActionRequest, token: std::sync::Arc<str>, uri: Option<String> },
     /// Periodic 250ms heartbeat to drive config reload and dead-listener
     /// recovery even when no user events are arriving.
     Tick,
@@ -164,6 +170,8 @@ pub enum OverlayEvent {
     WhatsNewReady(String),
     /// The notes page was on screen; the running version is now read.
     WhatsNewSeen,
+    /// Native acknowledgements identify the version whose page actually painted.
+    GpuiWhatsNewSeen(String),
     /// The page asked for the release it is describing. Opened in the
     /// default browser; the URL is built here, not in the page, so the page
     /// does not need to know where the source lives.
@@ -184,6 +192,9 @@ pub enum OverlayEvent {
     OpenExternal(String),
     /// Media transport controls from the media widget.
     MediaToggle,
+    /// Native transport is bound to the session the user saw, not a later fallback.
+    #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+    MediaTransportFor(String, crate::media::Transport),
     MediaNext,
     MediaPrev,
     /// The media view was opened — push a fresh now-playing snapshot.
@@ -337,7 +348,12 @@ pub(crate) fn command_completion_suffix<'a>(query: &str, title: &'a str) -> Opti
 
 impl ShimState {
     pub(crate) fn power_snapshot(&self) -> Option<super::power_menu::Snapshot> {
-        (self.visible && !self.bento_view && !self.compact_view && !self.chat_file_picker_open && !self.chat_file_picker_pending)
+        (self.visible
+            && !self.bento_view
+            && !self.compact_view
+            && !self.chat_file_picker_open
+            && !self.chat_file_picker_pending
+            && !self.chat_action_pending)
             .then(|| self.power_menu.current(self.show_id))
     }
 
@@ -502,6 +518,7 @@ impl ShimState {
 
     pub(crate) fn gpui_snapshot_is_current(&self, revision: u64, query: &str) -> bool {
         self.visible
+            && self.power_menu.current(self.show_id).page == super::power_menu::Page::Closed
             && self.rows_revision == revision
             && self.query == query
             && self.rows_query_revision == self.query_revision
@@ -775,6 +792,22 @@ mod tests {
     }
 
     #[test]
+    fn gpui_power_rejects_search_actions_queued_behind_the_modal() {
+        use super::super::power_menu::Intent;
+        let mut state = ShimState { visible: true, ..Default::default() };
+        let query = state.set_query("app");
+        state.replace_rows(vec![app("App", 0)], query);
+        let painted = state.rows_revision;
+        let closed = state.power_snapshot().unwrap();
+        assert_eq!(state.power_menu.apply(closed, Intent::Open), Some(None));
+        assert!(state.select_gpui_row(painted, 0, "app").is_none());
+        assert!(state.highlight_gpui_row(painted, 0, "app").is_none());
+        let choices = state.power_snapshot().unwrap();
+        assert_eq!(state.power_menu.apply(choices, Intent::Back), Some(None));
+        assert_eq!(state.select_gpui_row(painted, 0, "app").unwrap().result_index, Some(0));
+    }
+
+    #[test]
     fn gpui_clipboard_borrows_opening_action_generation_not_later_input() {
         let mut state = ShimState {
             visible: true,
@@ -850,6 +883,109 @@ mod tests {
         );
         state.set_query("not");
         assert!(state.select_gpui_row(painted, 0, "not").is_none());
+    }
+
+    #[test]
+    fn gpui_result_menu_uses_painted_row_not_hover_or_replacement() {
+        use super::super::result_context::{ResultAction, ResultActionRequest};
+        let mut s = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let generation = s.set_query("term");
+        s.replace_rows(vec![app("Original", 22), app("Hovered", 98)], generation);
+        let req = ResultActionRequest {
+            rows_revision: s.rows_revision,
+            index: 0,
+            query: "term".into(),
+            action: ResultAction::Open,
+            uninstall_revision: None,
+        };
+        s.selected = 1;
+        let Some(OverlayEvent::SubmitGpui {
+            rows_revision,
+            row_index,
+            query,
+        }) = s.resolve_result_action(req.clone())
+        else {
+            panic!("expected a guarded submit");
+        };
+        assert_eq!(
+            s.select_gpui_row(rows_revision, row_index, &query)
+                .unwrap()
+                .result_index,
+            Some(22)
+        );
+        s.replace_rows(vec![app("Reused index", 55)], generation);
+        assert!(s.resolve_result_action(req.clone()).is_none());
+
+        let fresh = ResultActionRequest {
+            rows_revision: s.rows_revision,
+            ..req
+        };
+        s.set_query("other");
+        s.set_query("term"); // even the same query text is a different generation
+        assert!(s.resolve_result_action(fresh).is_none());
+    }
+
+    #[test]
+    fn gpui_result_menu_actions_derive_from_host_kind_and_canonical_path() {
+        use super::super::result_context::{ResultAction::*, ResultActionRequest};
+        let mut s = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let generation = s.set_query("term");
+        let mut a = app("Original", 3);
+        a.icon_path = r"C:\apps\real.lnk".into();
+        a.path = "Display publisher".into();
+        let mut file = app("Document", 5);
+        file.kind = "file".into();
+        file.icon_path = r"C:\docs\note.txt".into();
+        let mut web = app("Website", 7);
+        web.kind = "action".into();
+        web.url = Some("https://example.org/".into());
+        let mut header = app("Apps", 8);
+        header.role = OverlayRowRole::Header;
+        s.replace_rows(vec![a, file, web, header], generation);
+        let revision = s.rows_revision;
+        let req = |index, action| ResultActionRequest {
+            rows_revision: revision,
+            index,
+            query: "term".into(),
+            uninstall_revision: None,
+            action,
+        };
+        for (index, action, name, path) in [
+            (0, RunAs, "runas", r"C:\apps\real.lnk"),
+            (1, CopyPath, "copypath", r"C:\docs\note.txt"),
+            (1, OpenFolder, "openfolder", r"C:\docs\note.txt"),
+        ] {
+            assert!(
+                matches!(s.resolve_result_action(req(index, action)), Some(OverlayEvent::ContextAction(ref verb, _, ref p)) if verb == name && p == path)
+            );
+        }
+        for action in [Pin, Unpin] {
+            assert!(
+                matches!(s.resolve_result_action(req(2, action)), Some(OverlayEvent::SetGpuiResultPin { target, pinned, .. }) if &*target == "https://example.org/" && pinned == (action == Pin))
+            );
+        }
+        for (index, action) in [
+            (0, Uninstall), // no verified installation for this synthetic app
+            (1, RunAs),
+            (1, Pin),
+            (2, Uninstall),
+            (2, OpenFolder),
+            (3, Open),
+            (99, Open),
+        ] {
+            assert!(s.resolve_result_action(req(index, action)).is_none());
+        }
+        s.bento_view = true;
+        assert!(s.resolve_result_action(req(0, Open)).is_none());
+        s.bento_view = false;
+        s.visible = false;
+        assert!(s.resolve_result_action(req(0, RunAs)).is_none());
     }
 
     #[test]

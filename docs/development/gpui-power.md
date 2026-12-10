@@ -19,8 +19,10 @@ WebView menu also confirms Log out instead of immediately ending a session.
 
 The menu and confirmation measure 157 and 189 logical pixels respectively in
 the WebView reference. While either is open, the window uses its corresponding
-height subject to the existing monitor work-area clamp. It retains and restores
-the latest search height on exit.
+height through the same native window owner as Now Playing and What’s New,
+subject to the monitor work-area limit. On return, the launcher measures its
+current search layout rather than replaying a saved height. The Tao coordinator
+never resizes for a native Power transition.
 
 Safe Windows review (no actual power operation is needed):
 

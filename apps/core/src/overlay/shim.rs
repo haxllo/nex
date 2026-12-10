@@ -97,6 +97,8 @@ struct Inner {
     /// the host event-loop thread (a slow session wedges the overlay).
     media_dirty: Arc<AtomicBool>,
     media_notify_tx: Sender<()>,
+    #[cfg(feature = "gpui-panel")]
+    media_controls: Option<Sender<(String, crate::media::Transport)>>,
 
 }
 
@@ -123,9 +125,29 @@ impl NativeOverlayShell {
         let proxy: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>> = Arc::new(Mutex::new(None));
         let proxy_for_thread = proxy.clone();
         let proxy_for_media = proxy.clone();
+        #[cfg(feature = "gpui-panel")]
+        let publish_native_media = super::gpui_host::enabled();
         let (media_notify_tx, media_notify_for_thread) =
             crossbeam_channel::bounded::<()>(1);
         let media_dirty: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        // One bounded FIFO only for the opted-in renderer. A hung SMTC
+        // source cannot accumulate commands or spawn an unbounded thread pool.
+        #[cfg(feature = "gpui-panel")]
+        let media_controls = if publish_native_media {
+            let (tx, rx) = crossbeam_channel::bounded::<(String, crate::media::Transport)>(8);
+            let dirty = media_dirty.clone();
+            let refresh = media_notify_tx.clone();
+            std::thread::Builder::new().name("nex-media-controls".into()).spawn(move || {
+                for (key, intent) in rx {
+                    if let Err(error) = intent.run(&key) {
+                        crate::logging::warn(&format!("[nex] media control failed: {error}"));
+                    }
+                    dirty.store(true, Ordering::SeqCst);
+                    let _ = refresh.try_send(());
+                }
+            }).map_err(|e| format!("native media worker: {e}"))?;
+            Some(tx)
+        } else { None };
         let media_dirty_for_thread = media_dirty.clone();
         // A hung WinRT call abandons its snapshot thread (see the 3s timeout
         // below). Without this flag every 500ms tick would spawn another
@@ -152,13 +174,15 @@ impl NativeOverlayShell {
                     continue;
                 }
                 let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+                #[cfg(feature = "gpui-panel")]
+                let started = crate::media::unix_millis();
                 let inflight_for_snapshot = media_inflight_for_thread.clone();
                 if std::thread::Builder::new()
                     .name("nex-media-snapshot".into())
                     .spawn(move || {
                         let state = crate::media::snapshot();
                         let json = serde_json::json!({ "media": state }).to_string();
-                        let _ = snapshot_tx.send(json);
+                        let _ = snapshot_tx.send((state, json));
                         inflight_for_snapshot.store(false, Ordering::SeqCst);
                     })
                     .is_err()
@@ -170,7 +194,7 @@ impl NativeOverlayShell {
                 }
                 // A hung WinRT call must not wedge the worker: abandon the
                 // snapshot (and its thread) and try again on next refresh.
-                let Ok(json) = snapshot_rx.recv_timeout(Duration::from_secs(3)) else {
+                let Ok((_media_state, json)) = snapshot_rx.recv_timeout(Duration::from_secs(3)) else {
                     crate::logging::warn("[nex] media snapshot timed out; skipping refresh");
                     // Flag stays set: the hung thread clears it when (if) its
                     // WinRT call returns. Clearing here would spawn a fresh
@@ -178,6 +202,10 @@ impl NativeOverlayShell {
                     // pile-up this flag exists to prevent.
                     continue;
                 };
+                #[cfg(feature = "gpui-panel")]
+                if publish_native_media {
+                    super::gpui_host::publish_media(_media_state, started);
+                }
                 if let Ok(slot) = proxy_for_media.lock() {
                     if let Some(proxy) = slot.as_ref() {
                         let _ = proxy.send_event(UiCommand::ApplyMediaData(json));
@@ -262,6 +290,8 @@ impl NativeOverlayShell {
                 prefetch_notify_tx,
                 media_dirty,
                 media_notify_tx,
+                #[cfg(feature = "gpui-panel")]
+                media_controls,
             }),
         })
     }
@@ -315,16 +345,29 @@ impl NativeOverlayShell {
         self.inner.icon_cache.clone()
     }
 
-    pub(crate) fn apply_power_intent(&self, expected: super::power_menu::Snapshot, intent: super::power_menu::Intent) -> Option<super::power_menu::Action> {
-        let effect = {
-            let mut s = self.inner.state.lock().ok()?;
-            let current = s.power_snapshot()?;
-            if current != expected { return None; }
-            s.power_menu = current;
-            s.power_menu.apply(expected, intent)?
-        };
-        if effect.is_none() { self.post(UiCommand::SyncGpuiPowerHeight); }
-        effect
+    pub(crate) fn observe_context_capabilities(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        crate::uninstall_registry::context::on_changed(move || {
+            if let Some(inner) = weak.upgrade() {
+                let shell = Self { inner };
+                if shell.is_visible() { shell.post(UiCommand::ApplyContextCapabilities); }
+            }
+        });
+    }
+
+    pub(crate) fn apply_power_intent(
+        &self,
+        expected: super::power_menu::Snapshot,
+        intent: super::power_menu::Intent,
+    ) -> Option<super::power_menu::Action> {
+        if !super::host::native_owner() { return None; }
+        let mut state = self.inner.state.lock().ok()?;
+        let current = state.power_snapshot()?;
+        if current != expected { return None; }
+        state.power_menu = current;
+        // The visible GPUI owner picks up this revision on its existing tick.
+        // The hidden Tao coordinator must not resize the native launcher.
+        state.power_menu.apply(expected, intent)?
     }
 
     pub fn is_visible(&self) -> bool {
@@ -490,6 +533,15 @@ impl NativeOverlayShell {
         Some(revision)
     }
 
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn queue_media_transport(&self, key: String, intent: crate::media::Transport) {
+        if let Some(tx) = &self.inner.media_controls {
+            // If the worker stalls, discard excess key repeat rather than
+            // playing a long backlog after the launcher has closed.
+            let _ = tx.try_send((key, intent));
+        }
+    }
+
     /// Request a now-playing media refresh. Only wakes the media worker —
     /// the snapshot runs off the event-loop thread and posts back ready
     /// JSON, so this never blocks the caller.
@@ -596,15 +648,12 @@ impl NativeOverlayShell {
     }
 
     pub fn set_compact_view(&self, enabled: bool) {
-        let mut was_open = false;
         self.with_state(|s| {
             if s.compact_view != enabled {
-                was_open = s.power_snapshot().is_some_and(|p| p.page.height().is_some());
                 s.power_menu.reset();
             }
             s.compact_view = enabled;
         });
-        if was_open { self.post(UiCommand::SyncGpuiPowerHeight); }
         self.post(UiCommand::Apply);
     }
 
@@ -708,7 +757,12 @@ impl NativeOverlayShell {
         // on screen: it is the only surface that can approve or cancel it, so
         // losing focus to another app must not dismiss it.
         if let Some(pending) = pending_action_state(&json) {
-            self.with_state(|s| s.chat_action_pending = pending);
+            self.with_state(|s| {
+                if pending && !s.chat_action_pending {
+                    s.power_menu.reset();
+                }
+                s.chat_action_pending = pending;
+            });
         }
         self.post(UiCommand::ChatData(json));
     }
@@ -874,6 +928,10 @@ impl NativeOverlayShell {
             .lock()
             .ok()
             .and_then(|s| if s.rows.is_empty() { None } else { Some(s.selected) })
+    }
+
+    pub(crate) fn resolve_result_action(&self, request: super::result_context::ResultActionRequest) -> Option<OverlayEvent> {
+        self.inner.state.lock().ok()?.resolve_result_action(request)
     }
 
     pub(crate) fn select_gpui_row(

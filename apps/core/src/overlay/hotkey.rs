@@ -890,6 +890,15 @@ fn emit_outside_click_if_outside(source: &str) {
         return;
     }
 
+    // In interactive comparison, the actual native reader can extend below
+    // the WebView panel. Do not classify its own input as a desktop click.
+    #[cfg(feature = "gpui-panel")]
+    if super::gpui_host::mirror_input::owns(|| unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(cursor)
+    }) {
+        return;
+    }
+
     let clock = OUTSIDE_CLICK_CLOCK.get_or_init(Instant::now);
     let now_ms = clock.elapsed().as_millis() as u64;
     let last_ms = LAST_OUTSIDE_CLICK_MS.swap(now_ms, Ordering::SeqCst);

@@ -61,6 +61,11 @@ impl Page {
         }
     }
 
+    /// The first selection is non-destructive on every menu page.
+    pub(crate) fn initial_choice(self) -> usize {
+        usize::from(matches!(self, Self::Confirm(_)))
+    }
+
     pub(crate) fn entries(self) -> usize {
         match self {
             Self::Closed => 0,
@@ -165,6 +170,20 @@ mod tests {
             assert_eq!(state.page, Page::Closed);
         }
     }
+    #[test]
+    fn gpui_power_default_choice_always_backs_out_without_executing() {
+        for page in std::iter::once(Page::Choices).chain(Action::ALL.into_iter().map(Page::Confirm))
+        {
+            let mut state = Snapshot {
+                page,
+                ..Default::default()
+            };
+            let choice = page.at(page.initial_choice()).unwrap();
+            assert_eq!(choice, Intent::Back);
+            assert_eq!(state.apply(state, choice), Some(None));
+        }
+    }
+
     #[test]
     fn gpui_power_cannot_confirm_across_hide_reopen_or_after_reset() {
         let mut state = Snapshot::default().current(4);

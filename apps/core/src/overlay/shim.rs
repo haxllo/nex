@@ -355,6 +355,21 @@ impl NativeOverlayShell {
         });
     }
 
+    pub(crate) fn apply_power_intent(
+        &self,
+        expected: super::power_menu::Snapshot,
+        intent: super::power_menu::Intent,
+    ) -> Option<super::power_menu::Action> {
+        if !super::host::native_owner() { return None; }
+        let mut state = self.inner.state.lock().ok()?;
+        let current = state.power_snapshot()?;
+        if current != expected { return None; }
+        state.power_menu = current;
+        // The visible GPUI owner picks up this revision on its existing tick.
+        // The hidden Tao coordinator must not resize the native launcher.
+        state.power_menu.apply(expected, intent)?
+    }
+
     pub fn is_visible(&self) -> bool {
         self.inner
             .state
@@ -426,6 +441,7 @@ impl NativeOverlayShell {
     pub fn hide(&self) {
         self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             s.set_query("");
             s.clear_rows();
@@ -442,6 +458,7 @@ impl NativeOverlayShell {
     pub fn hide_now(&self) {
         self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             // Full cleanup, same as hide(): hide_now callers (settings
             // open, lock/sleep) do not reset the session afterwards, so a
@@ -460,6 +477,7 @@ impl NativeOverlayShell {
 
     pub fn hide_sync(&self) {        self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             s.set_query("");
             s.clear_rows();
@@ -630,7 +648,12 @@ impl NativeOverlayShell {
     }
 
     pub fn set_compact_view(&self, enabled: bool) {
-        self.with_state(|s| s.compact_view = enabled);
+        self.with_state(|s| {
+            if s.compact_view != enabled {
+                s.power_menu.reset();
+            }
+            s.compact_view = enabled;
+        });
         self.post(UiCommand::Apply);
     }
 
@@ -645,6 +668,7 @@ impl NativeOverlayShell {
                 return;
             }
             s.selected = 0;
+            s.power_menu.reset();
             s.bento_view = true;
             s.clear_completion();
             s.placeholder_hint = None;
@@ -733,7 +757,12 @@ impl NativeOverlayShell {
         // on screen: it is the only surface that can approve or cancel it, so
         // losing focus to another app must not dismiss it.
         if let Some(pending) = pending_action_state(&json) {
-            self.with_state(|s| s.chat_action_pending = pending);
+            self.with_state(|s| {
+                if pending && !s.chat_action_pending {
+                    s.power_menu.reset();
+                }
+                s.chat_action_pending = pending;
+            });
         }
         self.post(UiCommand::ChatData(json));
     }

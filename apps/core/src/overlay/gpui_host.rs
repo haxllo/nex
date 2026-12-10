@@ -13,6 +13,9 @@ use visibility::{PanelAction, PanelCommand, PanelVisibility};
 
 pub(super) mod mirror_input;
 mod release_notes;
+mod power;
+
+use super::power_menu::Snapshot as PowerSnapshot;
 mod media_view;
 pub(super) use media_view::publish_media;
 
@@ -675,10 +678,23 @@ fn grid_class(row: &RowView) -> (bool, bool) {
     (is_grid_tile(row.role, &row.kind), selectable(row.role))
 }
 
+/// Only one secondary surface can own the input and requested client height.
+enum SecondarySurface {
+    Power(PowerSnapshot),
+    Notes,
+    Media,
+}
+
 struct PanelSpike {
     theme: Theme,
     comparison_theme: Option<ThemeMode>,
     notes: release_notes::Page,
+    power_snapshot: Option<PowerSnapshot>,
+    power_focus: gpui::FocusHandle,
+    power_choice: usize,
+    power_keyboard: bool,
+    power_animate: bool,
+    restore_power_focus: bool,
     media: media_view::MediaPage,
     search: Entity<SearchInput>,
     result_menu: Option<result_menu::ResultMenu>,
@@ -739,7 +755,7 @@ impl PanelSpike {
             {
                 let Ok(surface_height) = this.update(cx, |this, cx| {
                     this.sync_host(cx);
-                    this.surface_height_dip()
+                    this.secondary_surface().map(|(_, height)| height)
                 }) else {
                     break;
                 };
@@ -758,6 +774,12 @@ impl PanelSpike {
         Self {
             theme,
             notes: Default::default(),
+            power_snapshot: None,
+            power_focus: cx.focus_handle(),
+            power_choice: 0,
+            power_keyboard: false,
+            power_animate: super::platform::animations_enabled(),
+            restore_power_focus: false,
             comparison_theme,
             media: Default::default(),
             search,
@@ -800,6 +822,7 @@ impl PanelSpike {
     fn sync_host(&mut self, cx: &mut Context<Self>) {
         let (
             notes_change,
+            power_snapshot,
             rows_key,
             row_snapshot,
             query,
@@ -833,6 +856,7 @@ impl PanelSpike {
             let row_snapshot = (Some(rows_key) != self.rows_key).then(|| row_views(&state));
             (
                 self.notes_change(&state),
+                only_mode().then(|| state.power_snapshot()).flatten(),
                 rows_key,
                 row_snapshot,
                 state.query.clone(),
@@ -848,13 +872,14 @@ impl PanelSpike {
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
             )
         };
+        self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
         if self.notes_open()
             && (query != self.query.as_ref() || self.search.read(cx).is_composing())
         {
             self.close_notes(cx);
         }
-        self.sync_media(visible && !bento_view, &query, cx);
+        self.sync_media(visible && !bento_view && !self.power_open(), &query, cx);
         self.apply_palette(mode, cx);
         let presentation_changed =
             status_change.is_some() || content_pending != self.content_pending;
@@ -1277,8 +1302,16 @@ impl PanelSpike {
         )
     }
 
-    fn surface_height_dip(&self) -> Option<f64> {
-        self.notes_height_dip().or_else(|| self.media_height_dip())
+    fn secondary_surface(&self) -> Option<(SecondarySurface, f64)> {
+        if let Some(snapshot) = self.power_snapshot
+            && let Some(height) = snapshot.page.height()
+        {
+            Some((SecondarySurface::Power(snapshot), height))
+        } else if let Some(height) = self.notes_height_dip() {
+            Some((SecondarySurface::Notes, height))
+        } else {
+            self.media_height_dip().map(|height| (SecondarySurface::Media, height))
+        }
     }
 
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
@@ -1286,6 +1319,9 @@ impl PanelSpike {
         // hide/reopen can occur entirely between two mirror ticks.
         self.close_notes(cx);
         self.media.close();
+        self.power_snapshot = None;
+        self.power_keyboard = false;
+        self.restore_power_focus = false;
         self.consumed_surface_key = None;
         self.active_tab = Tab::All;
         self.results_bar.update(cx, |bar, _| bar.prepare_show());
@@ -1436,7 +1472,7 @@ impl PanelSpike {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.read(cx).is_composing() {
+        if self.power_shortcut(event, window, cx) || self.search.read(cx).is_composing() {
             return;
         }
         if event.keystroke.key == "tab"
@@ -1637,6 +1673,7 @@ impl PanelSpike {
                     .h_full()
                     .child(self.search.clone()),
             )
+            .when_some(self.power_snapshot, |bar, snapshot| bar.child(self.power_button(snapshot, cx)))
             .when(self.notes_offered(), |bar| bar.child(self.render_notes_pill(cx)))
             .when(count > 0, |bar| {
                 let overflow = count > capacity;
@@ -2207,18 +2244,23 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         self.prune_result_menu();
-        if let Some(height) = self.notes_height_dip() {
+        if let Some((surface, height)) = self.secondary_surface() {
             if only_mode() {
                 owned_window::request_height(height);
             }
-            return self.render_notes(window, cx);
+            return match surface {
+                SecondarySurface::Power(snapshot) => {
+                    if !self.power_focus.is_focused(window) {
+                        window.focus(&self.power_focus);
+                    }
+                    self.render_power(snapshot, cx)
+                }
+                SecondarySurface::Notes => self.render_notes(window, cx),
+                SecondarySurface::Media => self.render_media(cx),
+            };
         }
-        if let Some(height) = self.media_height_dip() {
-            // Resize after render; returning to results recomputes the current grid/list.
-            if only_mode() {
-                owned_window::request_height(height);
-            }
-            return self.render_media(cx);
+        if std::mem::take(&mut self.restore_power_focus) {
+            window.focus(&self.search.read(cx).focus_handle(cx));
         }
         let visible = self.visible_indices();
         let content = self.content_for(&visible);

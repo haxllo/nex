@@ -463,7 +463,7 @@ pub(crate) struct Host {
 
 /// The Tao HWND still receives raw keyboard/instance signals and owns
 /// auxiliary WebViews. It is not the visible launcher in native-only mode.
-fn native_owner() -> bool {
+pub(super) fn native_owner() -> bool {
     #[cfg(feature = "gpui-panel")]
     {
         super::gpui_host::only_mode()
@@ -797,6 +797,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     crate::overlay::hotkey::set_overlay_hwnd(hwnd as isize);
                     let visible = state.lock().is_ok_and(|mut s| {
                         s.hwnd = hwnd as isize;
+                        s.power_menu.reset();
                         s.has_focus = false;
                         s.visible
                     });
@@ -1064,6 +1065,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         .lock()
                         .map(|mut s| {
                             if s.visible && !s.chat_file_picker_open && !s.chat_file_picker_pending {
+                                s.power_menu.reset();
                                 s.chat_file_picker_open = true;
                                 true
                             } else {

@@ -323,6 +323,7 @@ pub(crate) enum UiCommand {
     ApplyIcons(Vec<String>),
     /// Only the selected index changed — send a lightweight update.
     SelectChanged(usize),
+    ApplyContextCapabilities,
     /// Ready now-playing media JSON from the background media worker.
     /// Posted, never computed, on the event-loop thread.
     ApplyMediaData(String),
@@ -1401,6 +1402,23 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 ),
                             }
                         }
+                    }
+                }
+                UiCommand::ApplyContextCapabilities => {
+                    if ready && let Some(wv) = webview.as_ref() {
+                        let payload = state.lock().ok().filter(|s| s.visible).map(|s| {
+                            let updates: Vec<_> = s.rows.iter().enumerate().filter_map(|(index, row)| {
+                                (row.kind == "app").then(|| {
+                                    let context = s.result_context(index);
+                                    serde_json::json!({
+                                        "index": index, "actions": context.as_ref().map(|c| c.actions().collect::<Vec<_>>()),
+                                        "revision": context.and_then(|c| c.uninstall_revision())
+                                    })
+                                })
+                            }).collect();
+                            serde_json::json!({"rowsRevision":s.rows_revision,"contextCapabilities":updates})
+                        });
+                        if let Some(payload) = payload { post_json(wv, &payload.to_string()); }
                     }
                 }
                 UiCommand::SelectChanged(idx) => {
@@ -3203,6 +3221,16 @@ fn handle_ipc(
             };
             let _ = event_tx.send(event);
         }
+        OverlayMessage::ResultAction(p) => {
+            let request = super::result_context::ResultActionRequest {
+                rows_revision: p.v.revision,
+                index: p.v.index as usize,
+                query: p.v.query.into(),
+                action: p.v.action,
+                uninstall_revision: p.v.uninstall_revision,
+            };
+            let _ = event_tx.send(OverlayEvent::ResultAction(request));
+        }
         OverlayMessage::ContextAction(p) => {
             let _ = event_tx.send(OverlayEvent::ContextAction(p.v.action, p.v.title, p.v.path));
         }
@@ -3958,7 +3986,8 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
     let rows: Vec<serde_json::Value> = s
         .rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(index, r)| {
             let role = match r.role {
                 OverlayRowRole::Header => "header",
                 OverlayRowRole::Status => "status",
@@ -3998,6 +4027,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
             } else {
                 serde_json::Value::String(resolved.unwrap_or(raw_target))
             };
+            let context = s.result_context(index);
             let tile_size = r.tile_size.as_ref().map(|t| match t {
                 TileSize::Small => "small",
                 TileSize::Medium => "medium",
@@ -4021,6 +4051,8 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
                 "filePath": file_path,
                 "selectable": selectable,
                 "resultIndex": r.result_index,
+                "uninstallRevision": context.as_ref().and_then(|entry| entry.uninstall_revision()),
+                "contextActions": context.map(|entry| entry.actions().collect::<Vec<_>>()),
                 "clipboardThumbnail": r.clipboard_thumbnail,
                 "clipboardFullImage": r.clipboard_full_image,
                 "tileSize": tile_size,
@@ -4054,6 +4086,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
 
     serde_json::json!({
         "query": s.query,
+        "rowsRevision": s.rows_revision,
         "rows": rows,
         "selected": s.selected,
         "status": s.status_text,

@@ -57,6 +57,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+#[path = "gpui_result_menu.rs"]
+mod result_menu;
+
 /// The GPUI window's HWND, published once the window exists.
 static SPIKE_HWND: AtomicIsize = AtomicIsize::new(0);
 /// The WebView2 panel HWND, used to mirror its position and size.
@@ -671,6 +674,8 @@ struct PanelSpike {
     theme: Theme,
     comparison_theme: Option<ThemeMode>,
     search: Entity<SearchInput>,
+    result_menu: Option<result_menu::ResultMenu>,
+    result_menu_consumed_key: Option<&'static str>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
     icons: HashMap<String, CachedIcon>,
@@ -757,6 +762,8 @@ impl PanelSpike {
             rows_revision: 0,
             row_element_scope: "gpui-result-0".into(),
             synced_once: false,
+            result_menu: None,
+            result_menu_consumed_key: None,
             events,
             scroll: UniformListScrollHandle::new(),
             results_scroll,
@@ -1260,6 +1267,7 @@ impl PanelSpike {
         self.pointer_active = false;
         self.probe_on_render = false;
         self.pointer_probe = None;
+        self.result_menu = None;
         self.refresh_palette_before_show(cx);
         cx.notify();
     }
@@ -1297,6 +1305,7 @@ impl PanelSpike {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_result_menu_key(event, window, cx) { return; }
         if self.search.read(cx).is_composing()
             || self.compact_idle()
             || self.search.read(cx).content().as_ref() != self.query.as_ref()
@@ -1816,6 +1825,7 @@ impl PanelSpike {
             .cursor_pointer()
             .tooltip(tooltip(theme, row.title.clone()))
             .on_mouse_move(self.highlight_on_pointer_move(index, cx))
+            .on_mouse_up(gpui::MouseButton::Right, self.result_menu_opener(index, cx))
             .on_click(self.activate_element(index, cx))
             .child(icon)
             .child(
@@ -2135,6 +2145,9 @@ impl PanelSpike {
                     .id((self.row_element_scope.clone(), index))
                     .when(pin.is_some(), |row| row.group("pin-result"))
                     .on_mouse_move(self.highlight_on_pointer_move(index, cx))
+                    .when(!self.bento_view, |row| row.on_mouse_up(
+                        gpui::MouseButton::Right, self.result_menu_opener(index, cx),
+                    ))
                     .on_click(self.activate_element(index, cx))
                     .when(search_list, |row| row.cursor_pointer())
                     .when_some(subtitle.filter(|_| grid_detail), |row, path| {
@@ -2153,6 +2166,7 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        self.prune_result_menu();
         let visible = self.visible_indices();
         let content = self.content_for(&visible);
         if only_mode() {
@@ -2307,6 +2321,7 @@ impl Render for PanelSpike {
                 }
             })
             .when(styled_search, |panel| panel.child(self.render_footer(cx)))
+            .when_some(self.render_result_menu(window, cx), |panel, menu| panel.relative().child(menu))
             .into_any_element()
     }
 }

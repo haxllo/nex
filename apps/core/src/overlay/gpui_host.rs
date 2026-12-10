@@ -31,9 +31,10 @@ use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadI
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 /// The GPUI window's HWND, published once the window exists.
@@ -71,19 +72,6 @@ impl Tab {
             Tab::Folders => "Folders",
         }
     }
-}
-
-fn accept_host_query(host: &str, field: &str) -> bool {
-    if host == field {
-        return false;
-    }
-    // An empty host query is always a reset (Escape, view change).
-    if host.is_empty() {
-        return true;
-    }
-    // While typing, the host lags one keystroke behind the field. Catching up
-    // must never rewind what the user already typed.
-    !field.starts_with(host)
 }
 
 /// Mirrors the page's `tabMatches` for one row.
@@ -270,34 +258,14 @@ impl PanelSpike {
                             query
                         ));
                     }
-                    let (field, pending) = {
-                        let input = this.search.read(cx);
-                        (
-                            input.content().to_string(),
-                            input.pending_echo().map(|pending| pending.to_string()),
-                        )
-                    };
-                    if pending.as_deref() == Some(query.as_str()) {
-                        // The host caught up with what we sent; nothing to sync.
-                        this.search
-                            .update(cx, |input, _cx| input.clear_pending_echo());
-                    } else if pending.is_none() {
-                        // shortcut: a host reset that races an un-echoed
-                        // keystroke is ignored; the next keystroke recovers.
-                        if query.is_empty() {
-                            if !field.is_empty() {
-                                this.search
-                                    .update(cx, |input, cx| input.set_content("", cx));
-                            }
-                        } else if accept_host_query(&query, &field) {
-                            this.search
-                                .update(cx, |input, cx| input.set_content(&query, cx));
-                        }
-                    }
                     let placeholder =
                         placeholder_hint.unwrap_or_else(|| "Type to search".to_string());
+                    // Edits are already recorded in the shared snapshot on
+                    // the GPUI thread. Read it back directly, including host
+                    // resets or completions that arrive before the next tick.
                     this.search.update(cx, |input, cx| {
-                        input.set_placeholder(placeholder.into(), cx)
+                        input.sync_host_content(&query, visible, cx);
+                        input.set_placeholder(placeholder.into(), cx);
                     });
                     if rows != this.rows
                         || query != this.query
@@ -775,8 +743,10 @@ pub(crate) fn spawn(
                 },
                 |window, cx| {
                     let events = event_tx.clone();
-                    let search =
-                        cx.new(|cx| SearchInput::new(theme, "Type to search", Some(event_tx), cx));
+                    let query_state = state.clone();
+                    let search = cx.new(|cx| {
+                        SearchInput::new(theme, "Type to search", query_state, event_tx, cx)
+                    });
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
                     cx.new(move |cx| PanelSpike::new(theme, search, state, icon_cache, events, cx))
@@ -881,16 +851,16 @@ pub(crate) fn set_visible(visible: bool) {
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            if interactive_mode() {
-                SetForegroundWindow(spike as _);
-            }
             if only_mode() {
+                focus_visible();
+                // Explorer may reassert foreground after the Win key. Never
+                // reactivate a panel the user has already dismissed.
                 std::thread::spawn(move || {
-                    // After the panel's own show-time foreground work and its
-                    // +250 ms FocusReassert, so this is the last word.
-                    std::thread::sleep(std::time::Duration::from_millis(700));
-                    force_foreground(spike);
+                    std::thread::sleep(Duration::from_millis(250));
+                    focus_visible();
                 });
+            } else if interactive_mode() {
+                SetForegroundWindow(spike as _);
             }
             crate::logging::info(&format!(
                 "[gpui] panel spike shown over panel rect {},{},{}x{}",
@@ -906,6 +876,16 @@ pub(crate) fn set_visible(visible: bool) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = visible;
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn focus_visible() {
+    let spike = SPIKE_HWND.load(Ordering::SeqCst);
+    if spike != 0
+        && unsafe { IsWindowVisible(spike as _) != 0 && GetForegroundWindow() != spike as _ }
+    {
+        force_foreground(spike);
+    }
 }
 
 /// Takes the foreground even when Windows' foreground lock says no, by
@@ -979,22 +959,6 @@ pub(crate) fn only_mode() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::accept_host_query;
-
-    #[test]
-    fn host_query_sync_rules() {
-        // Nothing to do when they agree.
-        assert!(!accept_host_query("abc", "abc"));
-        // A reset always wins.
-        assert!(accept_host_query("", "abc"));
-        // The host lagging one keystroke behind must not rewind the field.
-        assert!(!accept_host_query("ab", "abc"));
-        // A host-side extension (completion) is accepted.
-        assert!(accept_host_query("abcd", "abc"));
-        // An unrelated host change replaces the field.
-        assert!(accept_host_query("xyz", "abc"));
-    }
-
     #[test]
     fn gpui_compact_pins_follow_webview_filter_and_allow_more_than_one_page() {
         use super::{QuickLaunchItem, compact_pins, pin_page, pin_page_size};
@@ -1063,6 +1027,8 @@ mod tests {
         // Quick Launch and Show all apps count as apps whatever their kind.
         assert!(tab_matches_row(Tab::Apps, QuickLaunch, "folder"));
         assert!(tab_matches_row(Tab::Apps, ShowAllApps, ""));
-        assert!(!tab_matches_row(Tab::Files, QuickLaunch, "file"));
+        // Files and Folders filter by kind, even for Quick Launch rows.
+        assert!(tab_matches_row(Tab::Files, QuickLaunch, "file"));
+        assert!(!tab_matches_row(Tab::Files, QuickLaunch, "folder"));
     }
 }

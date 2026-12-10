@@ -56,6 +56,13 @@ pins; Enter launches the highlighted pin. Clicking a pin launches that exact
 target. Explicit views such as clipboard history still open the panel body.
 Grid layout and command completion are separate parity work.
 
+For first-open search checks, start a fresh `NexUIProcess` with
+`NEX_GPUI_SPIKE=1` and `NEX_GPUI_SPIKE_ONLY=1`. Open the launcher once and
+type a known app name without clicking the field or reopening. The GPUI field
+writes the query into the shared snapshot before dispatch; the search worker
+uses that snapshot to distinguish a live query from stale results after hide.
+In GPUI-only mode the hidden WebView does not take focus during reveal.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

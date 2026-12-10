@@ -771,11 +771,6 @@ html.bare #footer {
   width: auto;
   text-align: left;
 }
-.grid-view .row.row-list .title {
-  font-size: 13px;
-  font-weight: 400;
-  max-width: none;
-}
 .grid-view .row.row-list .subtitle {
   font-size: 11px;
   max-width: none;
@@ -862,12 +857,13 @@ html[data-theme="light"] img.icon.glyph {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.grid-view .row .title {
+.grid-view .row.row-grid .title {
   font-size: 12px;
   font-weight: 500;
   max-width: 100%;
-  /* Two-line wrap: long names no longer clip mid-word. */
+  /* Only app tiles wrap. Full-width results keep their one-line ellipsis. */
   white-space: normal;
+  overflow-wrap: anywhere;
   line-height: 1.3;
   display: -webkit-box;
   -webkit-line-clamp: 2;

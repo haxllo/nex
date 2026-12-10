@@ -25,7 +25,7 @@ use raw_window_handle::HasWindowHandle;
 
 use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
-use super::gpui_theme::{Theme, ThemeMode};
+use super::gpui_theme::{LauncherType, Theme, ThemeMode, register_launcher_fonts};
 use super::gpui_widgets::{ResultRowLayout, SearchInput, icon_slot, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{
@@ -1583,8 +1583,11 @@ impl PanelSpike {
         let label = row.title.trim();
         let first_break = {
             let mut font = window.text_style().font();
+            font.family = LauncherType::FAMILY.into();
             font.weight = gpui::FontWeight::MEDIUM;
-            let mut wrapper = cx.text_system().line_wrapper(font, px(12.0));
+            let mut wrapper = cx
+                .text_system()
+                .line_wrapper(font, px(LauncherType::TILE_SIZE));
             let fragments = [LineFragment::text(label)];
             wrapper
                 .wrap_line(&fragments, label_width)
@@ -1595,7 +1598,7 @@ impl PanelSpike {
         let label_line = |line: &str| {
             div()
                 .w(label_width)
-                .h(px(15.6))
+                .h(px(LauncherType::TILE_LINE))
                 .text_center()
                 .truncate()
                 .child(SharedString::from(line.to_owned()))
@@ -1633,8 +1636,8 @@ impl PanelSpike {
                 div()
                     .w_full()
                     .text_center()
-                    .text_size(px(12.0))
-                    .line_height(px(15.6))
+                    .text_size(px(LauncherType::TILE_SIZE))
+                    .line_height(px(LauncherType::TILE_LINE))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1908,6 +1911,7 @@ impl Render for PanelSpike {
                 .border_1()
                 .border_color(theme.border)
                 .text_color(theme.text)
+                .font_family(LauncherType::FAMILY)
                 .on_key_down(cx.listener(Self::handle_key))
                 .child(self.render_search_row(false, window, cx))
                 .into_any_element();
@@ -1950,6 +1954,7 @@ impl Render for PanelSpike {
             })
             .border_color(theme.border)
             .text_color(theme.text)
+            .font_family(LauncherType::FAMILY)
             .capture_key_down(cx.listener(Self::capture_result_key))
             .on_mouse_move(cx.listener(Self::remember_pointer))
             .on_key_down(cx.listener(Self::handle_key))
@@ -2072,6 +2077,7 @@ pub(crate) fn spawn(
         };
         let app = Application::new().with_assets(LauncherAssets);
         app.run(move |cx: &mut App| {
+            register_launcher_fonts(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let window = match cx.open_window(
                 WindowOptions {

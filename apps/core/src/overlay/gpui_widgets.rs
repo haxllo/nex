@@ -20,7 +20,7 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
-use super::gpui_theme::Theme;
+use super::gpui_theme::{LauncherType, Theme};
 use super::model::{OverlayEvent, ShimState};
 
 /// Clamps an index into `text` down to the nearest char boundary.
@@ -94,6 +94,7 @@ impl Render for TooltipView {
             .border_1()
             .border_color(self.theme.border_strong)
             .text_xs()
+            .font_family(LauncherType::FAMILY)
             .text_color(self.theme.text_dim)
             .child(self.label.clone())
     }
@@ -275,14 +276,20 @@ pub(crate) fn result_row_with_icon(
                                 } else if calculator {
                                     15.0
                                 } else {
-                                    13.0
+                                    LauncherType::ROW_TITLE_SIZE
                                 },
                             ))
                         })
                         .text_color(theme.text)
                         .text_ellipsis()
                         .when(search, |title| title.truncate())
-                        .when(list, |title| title.line_height(px(17.0)))
+                        .when(
+                            matches!(
+                                layout,
+                                ResultRowLayout::SearchList | ResultRowLayout::GridDetail
+                            ),
+                            |title| title.line_height(px(LauncherType::ROW_TITLE_LINE)),
+                        )
                         .when(
                             matches!(layout, ResultRowLayout::SearchCalculator),
                             |title| title.font_weight(gpui::FontWeight::MEDIUM),
@@ -302,8 +309,8 @@ pub(crate) fn result_row_with_icon(
                             )
                             .when(list, |subtitle| {
                                 subtitle
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.0))
+                                    .text_size(px(LauncherType::ROW_SUBTITLE_SIZE))
+                                    .line_height(px(LauncherType::ROW_SUBTITLE_LINE))
                                     .truncate()
                             })
                             .text_color(theme.secondary_label())
@@ -548,18 +555,14 @@ impl SearchInput {
     fn copy(&mut self, cx: &mut Context<Self>) {
         let range = clamp_range(&self.content, self.selected_range.clone());
         if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[range].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
         }
     }
 
     fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let range = clamp_range(&self.content, self.selected_range.clone());
         if !range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[range].to_string(),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
             self.replace_text_in_range(None, "", window, cx);
         }
     }
@@ -631,7 +634,10 @@ impl Render for SearchInput {
                     .text_sm()
             })
             .when(!self.boxed, |field| {
-                field.h_full().text_size(px(21.0)).line_height(px(26.0))
+                field
+                    .h_full()
+                    .text_size(px(LauncherType::QUERY_SIZE))
+                    .line_height(px(26.0))
             })
             .key_context("SearchInput")
             .track_focus(&self.focus_handle)

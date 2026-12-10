@@ -3198,10 +3198,24 @@ impl RuntimeWorker {
                 self.overlay
                     .set_results(&self.current_rows, self.selected_index);
             }
-            OverlayEvent::Submit => {
+            submit @ (OverlayEvent::Submit | OverlayEvent::SubmitGpui { .. }) => {
+                // Keep the validated index and query local to this dispatch.
+                // A later renderer selection must not redirect this action.
+                let (list_selection, submit_query, gpui_target) = match submit {
+                    OverlayEvent::SubmitGpui { rows_revision, row_index, query } => {
+                        let Some(target) = self.overlay.select_gpui_row(rows_revision, row_index, &query) else {
+                            return;
+                        };
+                        (Some(row_index), query.to_string(), Some(target))
+                    }
+                    _ => (self.overlay.selected_index(), self.overlay.query_text(), None),
+                };
                 // Check if we're in Quick Launch mode (empty query, Quick Launch visible)
-                if self.overlay.query_text().trim().is_empty() && !self.quick_launch_items.is_empty() {
-                    if let Some(list_selection) = self.overlay.selected_index() {
+                if submit_query.trim().is_empty()
+                    && !self.quick_launch_items.is_empty()
+                    && gpui_target.as_ref().is_none_or(|row| row.role == OverlayRowRole::QuickLaunch)
+                {
+                    if let Some(list_selection) = list_selection {
                         if list_selection < self.quick_launch_items.len() {
                             let path = self.quick_launch_items[list_selection].path.clone();
                             self.launch_quick_launch_item(&path);
@@ -3210,63 +3224,69 @@ impl RuntimeWorker {
                     }
                 }
 
+                // A disappearing Quick Launch target is not a normal
+                // search result at the same index.
+                if gpui_target.as_ref().is_some_and(|row| row.role == OverlayRowRole::QuickLaunch) {
+                    return;
+                }
+
                 // "Show all apps" entry — re-run the query apps-only.
-                if let Some(list_selection) = self.overlay.selected_index() {
-                    if self.current_rows.get(list_selection).map(|r| r.role)
-                        == Some(OverlayRowRole::ShowAllApps)
-                    {
+                if let Some(list_selection) = list_selection {
+                    let role = match gpui_target.as_ref() {
+                        Some(row) => Some(row.role),
+                        None => self.current_rows.get(list_selection).map(|r| r.role),
+                    };
+                    if role == Some(OverlayRowRole::ShowAllApps) {
                         self.expand_all_apps();
                         return;
                     }
                 }
 
-                // Bento tile click — copy clipboard entry to system clipboard.
-                // Rows come from the overlay itself: show_clipboard_history
-                // bypasses `current_rows` (which only tracks search results).
-                if let Some(list_selection) = self.overlay.selected_index() {
-                    let overlay_rows = self.overlay.rows();
-                    if overlay_rows
-                        .get(list_selection)
-                        .map(|r| r.role)
-                        == Some(OverlayRowRole::ClipboardHistory)
-                    {
-                        if let Some(row) = overlay_rows.get(list_selection) {
-                            let entry_id = row.path.clone();
-                            self.overlay.hide();
-                            self.overlay_state.on_escape();
-                            self.bento_query = None;
-                            match clipboard_history::copy_result_to_clipboard(
-                                &self.runtime_config,
-                                &format!("clipboard:{entry_id}"),
-                            ) {
-                                Ok(()) => {}
-                                Err(error) => {
-                                    self.report_action_failure(&format!(
-                                        "Copy failed: {error}"
-                                    ));
-                                }
-                            }
-                            reset_overlay_session(
-                                &self.overlay,
-                                &mut self.current_results,
-                                &mut self.selected_index,
-                            );
-                            self.last_query.clear();
-                            self.last_sent_generation = 0;
-                            self.search_session.clear();
-                            self.search_worker.clear_session();
-                            return;
+                // Clipboard rows are separate from search results. GPUI
+                // carries the id validated in the snapshot, even with an
+                // empty query and populated Quick Launch.
+                let clipboard_entry = match gpui_target.as_ref() {
+                    Some(row) => row.clipboard_entry.clone(),
+                    None => list_selection.and_then(|index| {
+                        self.overlay.rows().get(index)
+                            .filter(|row| row.role == OverlayRowRole::ClipboardHistory)
+                            .map(|row| row.path.clone())
+                    }),
+                };
+                if let Some(entry_id) = clipboard_entry {
+                    self.overlay.hide();
+                    self.overlay_state.on_escape();
+                    self.bento_query = None;
+                    match clipboard_history::copy_result_to_clipboard(
+                        &self.runtime_config,
+                        &format!("clipboard:{entry_id}"),
+                    ) {
+                        Ok(()) => {}
+                        Err(error) => {
+                            self.report_action_failure(&format!(
+                                "Copy failed: {error}"
+                            ));
                         }
                     }
+                    reset_overlay_session(
+                        &self.overlay,
+                        &mut self.current_results,
+                        &mut self.selected_index,
+                    );
+                    self.last_query.clear();
+                    self.last_sent_generation = 0;
+                    self.search_session.clear();
+                    self.search_worker.clear_session();
+                    return;
                 }
 
                 if self.current_results.is_empty() {
-                    if self.overlay.query_text().trim().is_empty() {
+                    if submit_query.trim().is_empty() {
                         set_idle_overlay_state(&self.overlay);
                         self.overlay.show_placeholder_hint(STATUS_ROW_TYPE_TO_SEARCH);
                     } else {
                         let parsed_query = ParsedQuery::parse(
-                            self.overlay.query_text().trim(),
+                            submit_query.trim(),
                             self.runtime_config.search_dsl_enabled,
                         );
                         set_status_row_overlay_state(
@@ -3281,12 +3301,16 @@ impl RuntimeWorker {
                     return;
                 }
 
-                if let Some(list_selection) = self.overlay.selected_index() {
-                    let mapped = self
-                        .current_rows
-                        .get(list_selection)
-                        .and_then(|r| r.result_index)
-                        .unwrap_or(list_selection);
+                if let Some(list_selection) = list_selection {
+                    let mapped = match gpui_target.as_ref() {
+                        Some(row) => row.result_index.unwrap_or(list_selection),
+                        None => self.current_rows.get(list_selection)
+                            .and_then(|r| r.result_index)
+                            .unwrap_or(list_selection),
+                    };
+                    if gpui_target.is_some() && mapped >= self.current_results.len() {
+                        return;
+                    }
                     self.selected_index = mapped.min(self.current_results.len() - 1);
                 }
 

@@ -63,7 +63,7 @@ use crate::search_worker::SearchWorker;
 #[cfg(target_os = "windows")]
 use crate::overlay::host::Host;
 #[cfg(target_os = "windows")]
-use crate::overlay::model::QueryRevision;
+use crate::overlay::model::{QueryRevision, command_completion_suffix};
 #[cfg(target_os = "windows")]
 use crate::overlay::hotkey::HotkeyListener;
 #[cfg(target_os = "windows")]
@@ -3148,7 +3148,7 @@ impl RuntimeWorker {
                     self.pending_confirmation = None;
                     self.apps_expanded = None;
                     self.pending_show_all = None;
-                    self.overlay.set_completion(None);
+                    // Clearing the query invalidated completion under the state lock.
                     // Reload Quick Launch items to ensure fresh data
                     self.load_quick_launch_items();
                     self.show_idle_or_quick_launch();
@@ -3864,7 +3864,7 @@ fn apply_query_change(
         last_query.clear();
         *last_sent_generation = last_sent_generation.wrapping_add(1);
         *pending_confirmation = None;
-        overlay.set_completion(None);
+        overlay.set_completion_for(source, None);
         set_idle_overlay_state(overlay);
         return;
     }
@@ -3917,7 +3917,7 @@ fn apply_query_change(
             if overlay.set_results(&[row], 0, source) {
                 current_results.clear();
                 *selected_index = 0;
-                overlay.set_completion(None);
+                overlay.set_completion_for(source, None);
             }
         }
         return;
@@ -3942,7 +3942,7 @@ const SEARCH_BUSY_STATUS: &str = "Indexing is busy - showing previous results";
 fn apply_search_results(
     search_worker: &SearchWorker,
     overlay: &NativeOverlayShell,
-    _runtime_config: &Config,
+    runtime_config: &Config,
     background_index_refresh: &BackgroundIndexRefresh,
     suppressed_uninstall_titles: &[String],
     current_results: &mut Vec<crate::model::SearchItem>,
@@ -3973,12 +3973,13 @@ fn apply_search_results(
     let command_mode = result.command_mode;
     let explicit_mode = ParsedQuery::parse(
         query.trim(),
-        _runtime_config.search_dsl_enabled,
+        runtime_config.search_dsl_enabled,
     )
     .mode_override
     .is_some();
 
     if let Some(error) = result.error {
+        overlay.set_completion_for(source, None);
         // Keep the last list instead of blanking the overlay mid-typing; the
         // next keystroke or item-set change re-runs the query.
         if !current_results.is_empty() {
@@ -3996,7 +3997,6 @@ fn apply_search_results(
         current_rows.clear();
         *current_rows_source = source;
         *selected_index = 0;
-        overlay.set_completion(None);
         overlay.set_status_text(&format!("Search error: {error}"));
         *last_applied_generation = result.generation;
         return;
@@ -4038,7 +4038,7 @@ fn apply_search_results(
             // Keep the published expansion rather than collapse to a web row.
             return;
         } else if let Some(web) = crate::action_registry::dynamic_provider_web_search_action(
-            query.trim(), _runtime_config,
+            query.trim(), runtime_config,
         ) {
             results.push(web);
             None
@@ -4069,44 +4069,28 @@ fn apply_search_results(
     *current_results = results;
     *selected_index = 0;
 
-    // Command-mode autofill: the first fixed-command row whose title
-    // extends what the user typed. The page shows the untyped remainder
-    // dimmed and Tab fills it in. `None` outside command mode (and for
-    // dynamic rows like web search / uninstall, which cannot be completed).
-    let completion = if command_mode && !current_results.is_empty() {
-        let typed = query
-            .trim()
-            .trim_start_matches(['@', '>'])
-            .to_ascii_lowercase();
+    // Only fixed command titles may extend a command. Dynamic action rows
+    // (uninstall, web search, etc.) must never suggest generated arguments.
+    let typed = query.trim();
+    let completion = if command_mode {
         current_results
             .iter()
-            .find(|r| {
-                is_fixed_command_action(r)
-                    && r.title.trim().to_ascii_lowercase().starts_with(&typed)
-            })
-            .map(|r| r.title.trim().to_string())
+            .filter(|row| is_fixed_command_action(row))
+            .map(|row| row.title.trim())
+            .find(|title| command_completion_suffix(typed, title).is_some())
     } else {
         None
     };
-
-    // Mode token autocomplete: input hides leading @, so publish only the
-    // mode suffix (e.g. @ap -> apps). Tab handler adds @ back to query.
-    let mode_completion = {
-        let raw = query.trim();
-        if raw.starts_with('@') {
-            let after_at = &raw[1..];
-            let typed = after_at.trim().to_ascii_lowercase();
-            const MODES: &[&str] = &["apps", "files", "folders", "all", "actions", "clipboard"];
-            MODES.iter()
-                .find(|m| typed.is_empty() || (m.starts_with(&typed) && *m != &typed))
-                .map(|m| (*m).to_string())
-        } else {
-            None
-        }
+    const MODES: &[&str] = &["apps", "files", "folders", "all", "actions", "clipboard"];
+    let mode_completion = if runtime_config.search_dsl_enabled && typed.starts_with('@') {
+        MODES
+            .iter()
+            .copied()
+            .find(|mode| command_completion_suffix(typed, mode).is_some())
+    } else {
+        None
     };
-
-    let final_completion = completion.or(mode_completion);
-    overlay.set_completion(final_completion.as_deref());
+    overlay.set_completion_for(source, completion.or(mode_completion));
     *last_applied_generation = result.generation;
 }
 

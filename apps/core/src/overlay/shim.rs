@@ -393,7 +393,7 @@ impl NativeOverlayShell {
             s.bento_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
-            s.completion = None;
+            s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
         self.post(UiCommand::Hide);
@@ -412,7 +412,7 @@ impl NativeOverlayShell {
             s.bento_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
-            s.completion = None;
+            s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
         self.post(UiCommand::Hide);
@@ -427,7 +427,7 @@ impl NativeOverlayShell {
             s.bento_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
-            s.completion = None;
+            s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -597,6 +597,7 @@ impl NativeOverlayShell {
             }
             s.selected = 0;
             s.bento_view = true;
+            s.clear_completion();
             s.placeholder_hint = None;
             s.status_text.clear();
         }
@@ -627,17 +628,12 @@ impl NativeOverlayShell {
     /// Set the command-mode autofill title (`None` clears it). Only
     /// re-renders when the value actually changed so per-keystroke
     /// updates stay cheap.
-    pub fn set_completion(&self, completion: Option<&str>) {
+    pub(crate) fn set_completion_for(&self, source: QueryRevision, title: Option<&str>) {
         let changed = self
             .inner
             .state
             .lock()
-            .map(|mut s| {
-                let next = completion.map(|c| c.to_string());
-                let changed = s.completion != next;
-                s.completion = next;
-                changed
-            })
+            .map(|mut s| s.set_completion_for(source, title))
             .unwrap_or(false);
         if changed {
             self.post(UiCommand::Apply);

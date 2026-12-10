@@ -85,7 +85,6 @@ confirmed miss. The arrow buttons page through overflow without changing the
 input width. Up and Down select pins; Enter launches the highlighted pin.
 Clicking a pin launches that exact target. Explicit views such as clipboard
 history still open the panel body.
-Command completion is separate parity work.
 
 For first-open search checks, start a fresh `NexUIProcess` with
 `NEX_GPUI_SPIKE=1` and `NEX_GPUI_SPIKE_ONLY=1`. Open the launcher once and
@@ -96,6 +95,18 @@ In GPUI-only mode the hidden WebView does not take focus during reveal. An early
 show or hide is queued until the native GPUI window is ready, and a delayed
 focus retry only applies to the show that scheduled it. The GPUI-only flag
 also starts the GPUI renderer when set on its own.
+
+## Command completion (CIQ-372)
+
+Both renderers get completion titles from the search result for the current
+query revision. A late search cannot install or clear a different edit's
+suggestion, even after typing A → B → A. In GPUI the dim suffix is painted
+separately from the editable line, at its end and within the same scroll mask.
+It is not selected, copied, or given to the input method. Plain Tab accepts
+it only at the end of a focused field without a selection or IME composition.
+The accepted suffix preserves the typed prefix and produces one query edit.
+Tab without a native hint keeps its normal behavior; WebView's Chat/Media
+cycle is not part of this migration slice.
 
 ## Search results grid (CIQ-371)
 

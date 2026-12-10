@@ -24,7 +24,7 @@ use gpui::{
 use raw_window_handle::HasWindowHandle;
 
 use super::gpui_artwork::{
-    Artwork, app_list_image, file_image, folder_image, missing_image, remove_icon_assets, web_image,
+    Artwork, ArtworkSlot, file_image, folder_image, missing_image, remove_icon_assets, web_image,
 };
 use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
@@ -1301,8 +1301,7 @@ impl PanelSpike {
             Artwork::for_row(OverlayRowRole::QuickLaunch, &pin.kind, &pin.path, ""),
             &pin.icon_path,
             &pin.kind,
-            24.0,
-            false,
+            ArtworkSlot::CompactPin,
         );
         div()
             .id(("compact-pin", index))
@@ -1586,7 +1585,12 @@ impl PanelSpike {
             .flex_shrink_0()
             .overflow_hidden()
             .rounded(px(8.0))
-            .child(self.result_artwork(row.artwork, &row.icon_path, &row.kind, 36.0, false));
+            .child(self.result_artwork(
+                row.artwork,
+                &row.icon_path,
+                &row.kind,
+                ArtworkSlot::Tile,
+            ));
         let label_width = (width - px(14.0)).max(px(1.0)); // 6px padding and 1px border per side
         let label = row.title.trim();
         let first_break = {
@@ -1798,9 +1802,9 @@ impl PanelSpike {
         artwork: Artwork,
         path: &str,
         kind: &str,
-        size: f32,
-        small_app_list: bool,
+        slot: ArtworkSlot,
     ) -> AnyElement {
+        let size = slot.size();
         let raster = |image: gpui::Img| image.size(px(size)).flex_shrink_0().into_any_element();
         let blank = || div().size(px(size)).flex_shrink_0().into_any_element();
         let missing = || {
@@ -1819,18 +1823,11 @@ impl PanelSpike {
             Artwork::Folder => raster(folder_image()),
             Artwork::Command(path) => glyph(path, size, self.theme.text).into_any_element(),
             Artwork::Web => match icon {
-                Some(icon) => raster(img(icon.image.clone())),
+                Some(icon) => raster(slot.cached_image(icon.image.clone())),
                 None => raster(web_image(self.theme.mode)),
             },
             Artwork::Cached => match icon {
-                Some(icon) => {
-                    let image = if small_app_list {
-                        app_list_image(icon.image.clone())
-                    } else {
-                        img(icon.image.clone())
-                    };
-                    raster(image)
-                }
+                Some(icon) => raster(slot.cached_image(icon.image.clone())),
                 None if path.is_empty() || self.icon_loads.missing.contains_key(path) => missing(),
                 None => blank(),
             },
@@ -1879,8 +1876,11 @@ impl PanelSpike {
                         row.artwork,
                         &row.icon_path,
                         &row.kind,
-                        24.0,
-                        matches!(layout, ResultRowLayout::SearchList) && row.kind == "app",
+                        if matches!(layout, ResultRowLayout::SearchList) && row.kind == "app" {
+                            ArtworkSlot::SearchListApp
+                        } else {
+                            ArtworkSlot::Detail
+                        },
                     )),
                     None => self.icons.get(&row.icon_path).map(|icon| {
                         img(ImageSource::Image(icon.image.clone()))

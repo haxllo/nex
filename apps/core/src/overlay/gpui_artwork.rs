@@ -102,34 +102,63 @@ pub(super) fn web_image(mode: ThemeMode) -> Img {
     }
 }
 
-/// A D3D sprite samples the atlas linearly at a single level. The common
-/// 64 -> 24 px shrink therefore skips thin strokes rather than averaging
-/// all the contributing texels. Prepare the 100% list raster once on the
-/// asset executor; larger icons keep their existing GPUI path.
-pub(super) fn app_list_image(source: Arc<Image>) -> Img {
-    img(ImageSource::from(
-        move |window: &mut Window, cx: &mut App| {
-            if window.scale_factor() == 1.0 {
-                match window.use_asset::<ListRaster>(&source, cx) {
-                    Some(Some(image)) => Some(Ok(image)),
-                    Some(None) => source.clone().use_render_image(window, cx).map(Ok),
-                    None => None,
+const SMALL_ICON_PX: u32 = 24;
+
+#[derive(Clone, Copy)]
+pub(super) enum ArtworkSlot {
+    CompactPin,
+    SearchListApp,
+    Detail,
+    Tile,
+}
+
+impl ArtworkSlot {
+    pub(super) fn size(self) -> f32 {
+        match self {
+            Self::Tile => 36.0,
+            _ => SMALL_ICON_PX as f32,
+        }
+    }
+
+    fn uses_small_raster(self) -> bool {
+        matches!(self, Self::CompactPin | Self::SearchListApp)
+    }
+
+    fn prefilters_at(self, scale: f32) -> bool {
+        self.uses_small_raster() && scale == 1.0
+    }
+
+    /// A D3D sprite samples the atlas linearly at a single level; shrinking
+    /// 64 -> 24 px that way skips thin strokes. Both small launcher surfaces
+    /// share the prefiltered image in GPUI's asset cache.
+    pub(super) fn cached_image(self, source: Arc<Image>) -> Img {
+        if !self.uses_small_raster() {
+            return img(source);
+        }
+        img(ImageSource::from(
+            move |window: &mut Window, cx: &mut App| {
+                if self.prefilters_at(window.scale_factor()) {
+                    match window.use_asset::<SmallIconRaster>(&source, cx) {
+                        Some(Some(image)) => Some(Ok(image)),
+                        Some(None) => source.clone().use_render_image(window, cx).map(Ok),
+                        None => None,
+                    }
+                } else {
+                    source.clone().use_render_image(window, cx).map(Ok)
                 }
-            } else {
-                source.clone().use_render_image(window, cx).map(Ok)
-            }
-        },
-    ))
+            },
+        ))
+    }
 }
 
 pub(super) fn remove_icon_assets(source: Arc<Image>, cx: &mut App) {
-    cx.remove_asset::<ListRaster>(&source);
+    cx.remove_asset::<SmallIconRaster>(&source);
     source.remove_asset(cx);
 }
 
-enum ListRaster {}
+enum SmallIconRaster {}
 
-impl Asset for ListRaster {
+impl Asset for SmallIconRaster {
     type Source = Arc<Image>;
     type Output = Option<Arc<RenderImage>>;
 
@@ -142,7 +171,7 @@ impl Asset for ListRaster {
                 image::load_from_memory_with_format(&source.bytes, image::ImageFormat::Png)
                     .ok()?
                     .into_rgba8();
-            let mut pixels = downsample_app_icon(pixels, 24);
+            let mut pixels = downsample_app_icon(pixels, SMALL_ICON_PX);
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2); // RenderImage takes straight-alpha BGRA.
             }
@@ -191,7 +220,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpui_small_list_icon_preserves_thin_strokes_and_ignores_hidden_rgb() {
+    fn gpui_compact_pins_and_list_apps_share_prefilter_size_only_at_100_percent() {
+        use ArtworkSlot::{CompactPin, Detail, SearchListApp, Tile};
+
+        for slot in [CompactPin, SearchListApp] {
+            assert_eq!(slot.size(), 24.0);
+            assert!(slot.prefilters_at(1.0));
+            assert!(!slot.prefilters_at(1.25));
+            assert!(!slot.prefilters_at(1.5));
+        }
+        assert_eq!(Detail.size(), 24.0);
+        assert_eq!(Tile.size(), 36.0);
+        assert!(!Detail.prefilters_at(1.0));
+        assert!(!Tile.prefilters_at(1.0));
+    }
+
+    #[test]
+    fn gpui_small_icon_preserves_thin_strokes_and_ignores_hidden_rgb() {
         let source = RgbaImage::from_fn(64, 64, |x, _| {
             if x % 2 == 0 {
                 Rgba([255, 80, 40, 255])
@@ -211,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn gpui_small_list_icon_keeps_aspect_ratio_and_does_not_upscale() {
+    fn gpui_small_icon_keeps_aspect_ratio_and_does_not_upscale() {
         let small = RgbaImage::from_pixel(12, 20, Rgba([80, 96, 100, 255]));
         assert_eq!(downsample_app_icon(small.clone(), 24), small);
         let wide = RgbaImage::from_pixel(96, 48, Rgba([80, 96, 100, 255]));

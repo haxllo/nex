@@ -80,10 +80,11 @@ read the same cache.
 
 In compact mode the idle bar shows only pinned Quick Launch items beside the
 search field, not the expanded feed's suggested items. Pins keep a fixed icon
-size, with a letter fallback until a cached icon arrives. The arrow buttons
-page through overflow without changing the input width. Up and Down select
-pins; Enter launches the highlighted pin. Clicking a pin launches that exact
-target. Explicit views such as clipboard history still open the panel body.
+size, with a blank slot while an app icon loads and fallback artwork on a
+confirmed miss. The arrow buttons page through overflow without changing the
+input width. Up and Down select pins; Enter launches the highlighted pin.
+Clicking a pin launches that exact target. Explicit views such as clipboard
+history still open the panel body.
 Command completion is separate parity work.
 
 For first-open search checks, start a fresh `NexUIProcess` with
@@ -128,11 +129,13 @@ expansion remains.
 Launcher results reserve a fixed icon slot while a cold app icon is
 loading. Files, folders, web results, Show All Apps, and command rows have
 dedicated artwork rather than initials or a generic square. At 100%,
-GPUI builds the 24 px list app image lazily on its asset executor, filtering
-premultiplied color and alpha before sampling the GPU atlas. This keeps thin
-strokes from falling between bilinear samples and avoids edge halos. The
-large grid icons, HiDPI path, shell extraction and persistent cache are
-unchanged; filtered assets are evicted with their source.
+GPUI builds the 24 px image for list apps and search-bar pins lazily on its
+asset executor, filtering premultiplied color and alpha before sampling the
+GPU atlas. A pin and result with the same source reuse the filtered raster.
+This keeps thin strokes from falling between bilinear samples and avoids
+edge halos without changing slot size or pin hit targets. Large grid icons,
+HiDPI rendering, shell extraction and the persistent cache are unchanged;
+filtered assets are evicted with their source.
 
 Unmodified arrow keys move between tiles: Left/Right continue onto the
 adjacent row; Up/Down keep the column where possible and skip headings.

@@ -143,8 +143,16 @@ The expanded footer uses the Nex brand mark and the same Settings, GitHub,
 and website actions as WebView. The Settings button opens the existing
 settings window. Compact idle has no footer; clipboard history keeps its
 own layout. GPUI does not advertise Tab to chat until it supports the
-shortcut. This change does not cover the desktop top bar, glass, result
-preview, or in-result pin controls.
+shortcut. The desktop top bar, glass, and result preview are separate.
+
+## Result pin controls (CIQ-376)
+
+The list and app tiles show a filled bookmark for a pinned result. Hover
+an eligible app, website, or Quick Launch item to reveal its pin button.
+Pinning changes Quick Launch without selecting or opening the row. The
+worker checks the query, row revision, and canonical indexed path or URL
+before applying the change, so a replaced row cannot redirect a click.
+Clipboard items, files, and non-web actions do not get this button.
 
 ## Seeing the GPUI window
 

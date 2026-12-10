@@ -38,6 +38,28 @@ pub struct OverlayRow {
     pub last_launched_at: i64,
 }
 
+/// Compare pins by index identity, not display title or resolved launch path.
+pub(crate) fn quick_launch_pin_key(target: &str) -> String {
+    let target = target.trim();
+    if is_web_pin_target(target)
+        && let Ok(url) = crate::config::normalize_bookmark_url(target)
+    {
+        return url.to_ascii_lowercase();
+    }
+    target.replace('/', "\\").to_ascii_lowercase()
+}
+
+pub(crate) fn is_web_pin_target(target: &str) -> bool {
+    target
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || target
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
 /// Tile sizes for the clipboard history bento grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileSize {
@@ -71,6 +93,14 @@ pub enum OverlayEvent {
         rows_revision: u64,
         row_index: usize,
         query: std::sync::Arc<str>,
+    },
+    /// Set the visible result's pin state, only while the snapshot is current.
+    SetGpuiResultPin {
+        rows_revision: u64,
+        row_index: usize,
+        query: std::sync::Arc<str>,
+        target: std::sync::Arc<str>,
+        pinned: bool,
     },
     Escape,
     /// Genuine mouse click outside the overlay rect. Unlike keyboard
@@ -209,6 +239,8 @@ pub struct ShimState {
     pub accent_color: Option<String>,
     pub rows: Vec<OverlayRow>,
     pub rows_revision: u64,
+    /// Quick Launch generation used by the displayed feed rows.
+    pub(crate) rows_quick_launch_revision: u64,
     pub selected: usize,
     pub visible: bool,
     pub has_focus: bool,
@@ -226,6 +258,7 @@ pub struct ShimState {
     pub ui_warm_release_ms: u32,
     /// Quick Launch items for the idle state and compact search bar.
     pub quick_launch_items: Vec<QuickLaunchItem>,
+    pub quick_launch_revision: u64,
     /// Compact search-bar presentation is active.
     pub compact_view: bool,
     /// Whether Quick Launch is visible (query is empty).
@@ -294,12 +327,64 @@ impl ShimState {
 
     pub(crate) fn replace_rows(&mut self, rows: Vec<OverlayRow>) {
         self.rows = rows;
+        self.rows_quick_launch_revision = self.quick_launch_revision;
         self.rows_revision = self.rows_revision.wrapping_add(1);
     }
 
     pub(crate) fn clear_rows(&mut self) {
         self.rows.clear();
         self.rows_revision = self.rows_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn gpui_pin_target(&self, index: usize) -> Option<&str> {
+        if self.bento_view {
+            return None;
+        }
+        let target =
+            if self.rows.is_empty() && self.quick_launch_visible && self.query.is_empty() {
+                self.quick_launch_items.get(index)?.path.as_str()
+            } else {
+                let row = self.rows.get(index)?;
+                match row.role {
+                    OverlayRowRole::QuickLaunch
+                        if self.query.is_empty()
+                            && self.rows_quick_launch_revision == self.quick_launch_revision =>
+                    {
+                        // The feed can be rebuilt after the items are refreshed.
+                        // Don't redirect an old row to its new positional neighbor.
+                        let item = self.quick_launch_items.get(row.result_index?)?;
+                        if item.title != row.title || item.icon_path != row.icon_path {
+                            return None;
+                        }
+                        item.path.as_str()
+                    }
+                    OverlayRowRole::Item | OverlayRowRole::TopHit | OverlayRowRole::ShowAllApps => {
+                        if row.kind.eq_ignore_ascii_case("app") {
+                            &row.icon_path
+                        } else if matches!(row.kind.as_str(), "action" | "bookmark") {
+                            row.url.as_deref().filter(|url| is_web_pin_target(url))?
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            .trim();
+        (!target.is_empty()).then_some(target)
+    }
+
+    pub(crate) fn gpui_result_pin_is_current(
+        &self,
+        revision: u64,
+        index: usize,
+        query: &str,
+        target: &str,
+    ) -> bool {
+        self.visible
+            && self.rows_revision == revision
+            && self.query == query
+            && self.gpui_pin_target(index) == Some(target)
     }
 
     pub(crate) fn select_gpui_row(
@@ -340,6 +425,7 @@ impl Default for ShimState {
             accent_color: None,
             rows: Vec::new(),
             rows_revision: 0,
+            rows_quick_launch_revision: 0,
             selected: 0,
             visible: false,
             has_focus: false,
@@ -351,6 +437,7 @@ impl Default for ShimState {
             active_memory_target_mb: 72,
             ui_warm_release_ms: 5_000,
             quick_launch_items: Vec::new(),
+            quick_launch_revision: 0,
             compact_view: false,
             quick_launch_visible: false,
             bento_view: false,

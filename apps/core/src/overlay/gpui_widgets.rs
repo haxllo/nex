@@ -69,7 +69,7 @@ pub(crate) fn pill(theme: &Theme, label: impl Into<SharedString>) -> impl IntoEl
         .border_1()
         .border_color(theme.border)
         .text_xs()
-        .text_color(theme.text_faint)
+        .text_color(theme.secondary_label())
         .child(label.into())
 }
 
@@ -212,7 +212,7 @@ pub(crate) fn result_row_with_icon(
                     element.child(
                         div()
                             .text_xs()
-                            .text_color(theme.text_faint)
+                            .text_color(theme.secondary_label())
                             .text_ellipsis()
                             .child(subtitle),
                     )
@@ -513,7 +513,7 @@ impl Focusable for SearchInput {
 impl Render for SearchInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = if self.focus_handle.is_focused(window) {
-            self.theme.focus
+            self.theme.search_focus_border()
         } else {
             self.theme.border
         };

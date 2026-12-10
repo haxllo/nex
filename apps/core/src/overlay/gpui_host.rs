@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
-    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, list,
-    prelude::*, px, size, uniform_list,
+    IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset, ListState, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, img, list, prelude::*, px, size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -976,7 +976,13 @@ impl PanelSpike {
         cx.listener(move |this, _, _, _| this.submit_row(index, rows_revision, query.clone()))
     }
 
-    fn render_tile(&self, index: usize, width: gpui::Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tile(
+        &self,
+        index: usize,
+        width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = &self.rows[index];
         let theme = self.theme;
         let icon = self.icons.get(&row.icon_path).map_or_else(
@@ -1002,6 +1008,27 @@ impl PanelSpike {
                     .into_any_element()
             },
         );
+        let label_width = (width - px(14.0)).max(px(1.0)); // 6px padding and 1px border per side
+        let label = row.title.trim();
+        let first_break = {
+            let mut font = window.text_style().font();
+            font.weight = gpui::FontWeight::MEDIUM;
+            let mut wrapper = cx.text_system().line_wrapper(font, px(12.0));
+            let fragments = [LineFragment::text(label)];
+            wrapper
+                .wrap_line(&fragments, label_width)
+                .next()
+                .map(|boundary| boundary.ix)
+        };
+        let (first, second) = gpui_grid::tile_title_lines(label, first_break);
+        let label_line = |line: &str| {
+            div()
+                .w(label_width)
+                .h(px(15.6))
+                .text_center()
+                .truncate()
+                .child(SharedString::from(line.to_owned()))
+        };
         div()
             .id((self.row_element_scope.clone(), index))
             .flex()
@@ -1033,9 +1060,12 @@ impl PanelSpike {
                     .text_center()
                     .text_size(px(12.0))
                     .line_height(px(15.6))
-                    .line_clamp(2)
+                    .flex()
+                    .flex_col()
+                    .items_center()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(row.title.clone()),
+                    .child(label_line(first))
+                    .when_some(second, |label, line| label.child(label_line(line))),
             )
             .into_any_element()
     }
@@ -1081,7 +1111,7 @@ impl PanelSpike {
 
         list(
             self.grid_scroll.clone(),
-            cx.processor(move |this, band: usize, _, cx| {
+            cx.processor(move |this, band: usize, window, cx| {
                 let layout = this
                     .grid_layout
                     .as_ref()
@@ -1095,7 +1125,7 @@ impl PanelSpike {
                         .children(
                             layout.indices[band.slots.clone()]
                                 .iter()
-                                .map(|&index| this.render_tile(index, tile_width, cx)),
+                                .map(|&index| this.render_tile(index, tile_width, window, cx)),
                         )
                         .into_any_element()
                 } else {
@@ -1190,11 +1220,14 @@ impl PanelSpike {
                 } else {
                     row.title.clone()
                 };
+                let subtitle =
+                    (!row.subtitle.is_empty()).then(|| SharedString::from(row.subtitle.clone()));
+                let grid_detail = matches!(layout, ResultRowLayout::GridDetail);
                 let element = result_row_with_icon(
                     self.theme,
                     row.selected,
                     title,
-                    (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
+                    if grid_detail { None } else { subtitle.clone() },
                     None,
                     icon,
                     layout,
@@ -1202,6 +1235,9 @@ impl PanelSpike {
                 div()
                     .id((self.row_element_scope.clone(), index))
                     .on_click(self.activate_element(index, cx))
+                    .when_some(subtitle.filter(|_| grid_detail), |row, path| {
+                        row.tooltip(tooltip(self.theme, path))
+                    })
                     .child(element)
                     .into_any_element()
             }
@@ -1284,9 +1320,17 @@ impl Render for PanelSpike {
             .size_full()
             .p(theme.pad_x)
             .when(self.grid_view, |panel| panel.px(grid_inset))
-            .rounded(theme.r_xl)
+            .rounded(if self.grid_view {
+                theme.radius
+            } else {
+                theme.r_xl
+            })
             .border_1()
-            .bg(theme.bg_raised)
+            .bg(if self.grid_view {
+                theme.panel_surface
+            } else {
+                theme.bg_raised
+            })
             .border_color(theme.border)
             .text_color(theme.text)
             .capture_key_down(cx.listener(Self::handle_grid_key))
@@ -1295,9 +1339,13 @@ impl Render for PanelSpike {
             // Same tabs as the page; filtering follows `tabMatches`.
             .child(
                 div()
-                    .mx(header_inset)
+                    .mx(if self.grid_view {
+                        px(4.0)
+                    } else {
+                        header_inset
+                    })
                     .flex()
-                    .gap_1()
+                    .gap(if self.grid_view { px(2.0) } else { px(4.0) })
                     .items_center()
                     .children(Tab::ALL.map(|tab| {
                         let active = tab == self.active_tab;
@@ -1307,8 +1355,27 @@ impl Render for PanelSpike {
                             .py(px(1.0))
                             .rounded(theme.r_sm)
                             .text_xs()
-                            .text_color(if active { theme.text } else { theme.text_faint })
-                            .bg(if active { theme.sel } else { theme.bg })
+                            .when(self.grid_view, |tab| {
+                                tab.h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                            })
+                            .text_color(if active {
+                                theme.text
+                            } else if self.grid_view {
+                                theme.secondary_label()
+                            } else {
+                                theme.text_faint
+                            })
+                            .bg(if active {
+                                theme.sel
+                            } else if self.grid_view {
+                                gpui::rgba(0)
+                            } else {
+                                theme.bg
+                            })
                             .hover(move |style| style.bg(theme.hover))
                             .child(tab.label())
                             .on_click(cx.listener(

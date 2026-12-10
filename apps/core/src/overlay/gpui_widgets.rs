@@ -201,6 +201,8 @@ pub(crate) fn result_row_with_icon(
     };
     let (background, border) = if selected {
         (theme.sel, theme.sel_border)
+    } else if grid {
+        (gpui::rgba(0), gpui::rgba(0))
     } else {
         (theme.bg, theme.bg)
     };
@@ -212,6 +214,20 @@ pub(crate) fn result_row_with_icon(
             .bg(theme.text_faint)
             .into_any_element()
     });
+    let icon = if grid {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(24.0))
+            .when(!matches!(layout, ResultRowLayout::GridCalculator), |slot| {
+                slot.child(icon)
+            })
+            .into_any_element()
+    } else {
+        icon_slot(&theme, px(28.0), icon).into_any_element()
+    };
     div()
         .flex()
         .items_center()
@@ -223,7 +239,7 @@ pub(crate) fn result_row_with_icon(
         .border_1()
         .border_color(border)
         .hover(move |style| style.bg(hover))
-        .child(icon_slot(&theme, px(if grid { 24.0 } else { 28.0 }), icon))
+        .child(icon)
         .child(
             div()
                 .flex()
@@ -233,9 +249,18 @@ pub(crate) fn result_row_with_icon(
                 .child(
                     div()
                         .text_sm()
-                        .when(grid, |title| title.text_size(px(13.0)))
+                        .when(grid, |title| {
+                            title.text_size(px(
+                                if matches!(layout, ResultRowLayout::GridCalculator) {
+                                    21.0
+                                } else {
+                                    13.0
+                                },
+                            ))
+                        })
                         .text_color(theme.text)
                         .text_ellipsis()
+                        .when(grid, |title| title.truncate())
                         .child(title.into()),
                 )
                 .when_some(subtitle, |element, subtitle| {

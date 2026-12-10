@@ -103,7 +103,9 @@ Quick Launch, and Show All Apps render as tiles; headings, files, and actions
 span the results width. There is one virtual-list item per visual row, so
 drawing a dense grid does not create widgets for every result. The tile
 geometry follows the reference CSS: 104 logical px minimum column width,
-96 px tile height, 36 px icons, and centered titles wrapping to two lines.
+96 px tile height, 36 px icons, and centered titles wrapping to two lines
+with an ellipsis on overflow. Full-width detail rows are flat until selection
+or hover; their paths are available on hover rather than as a second line.
 Switching layouts or DPI keeps the selected host result index.
 
 Unmodified arrow keys move between tiles: Left/Right continue onto the

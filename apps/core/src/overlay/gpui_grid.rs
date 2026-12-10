@@ -2,6 +2,7 @@
 //! either a row of app tiles or one full-width result, heading or status.
 
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 // Match the WebView's repeat(auto-fill, minmax(104px, 1fr)) and scrollbar gutter.
 pub(super) const MIN_TILE_WIDTH: f32 = 104.0;
@@ -89,10 +90,49 @@ pub(super) fn step(bands: &[Band], current: Option<usize>, direction: Direction)
     }
 }
 
+/// Turn GPUI's wrap position into explicit, independently clipped label
+/// lines. If the width lands within a grapheme, move that whole glyph to the
+/// second line rather than cutting an emoji or a combining mark in half.
+pub(super) fn tile_title_lines(title: &str, first_break: Option<usize>) -> (&str, Option<&str>) {
+    let title = title.trim();
+    let Some(first_break) = first_break.filter(|&index| index > 0 && index < title.len()) else {
+        return (title, None);
+    };
+    let split = title
+        .grapheme_indices(true)
+        .take_while(|&(index, _)| index <= first_break)
+        .last()
+        .map_or(0, |(index, _)| index);
+    if split == 0 {
+        return (title, None);
+    }
+    let (first, rest) = title.split_at(split);
+    let rest = rest.trim_start();
+    (first.trim_end(), (!rest.is_empty()).then_some(rest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Direction::*;
+
+    #[test]
+    fn gpui_grid_tile_labels_keep_word_boundaries_and_unmodified_short_names() {
+        assert_eq!(tile_title_lines("Discord", None), ("Discord", None));
+        assert_eq!(
+            tile_title_lines("Debuggable Package Manager", Some("Debuggable ".len())),
+            ("Debuggable", Some("Package Manager"))
+        );
+    }
+
+    #[test]
+    fn gpui_grid_tile_labels_never_split_an_emoji_cluster() {
+        let title = "A 👩‍💻 Tools";
+        assert_eq!(
+            tile_title_lines(title, Some("A 👩".len())),
+            ("A", Some("👩‍💻 Tools"))
+        );
+    }
 
     #[test]
     fn gpui_grid_columns_fit_logical_width_and_reserve_the_gutter() {

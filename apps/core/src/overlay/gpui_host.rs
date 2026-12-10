@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -41,6 +41,62 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 static SPIKE_HWND: AtomicIsize = AtomicIsize::new(0);
 /// The WebView2 panel HWND, used to mirror its position and size.
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Only the GPUI owner thread applies native window commands. The sender is
+/// installed before window creation, so a cold show can be queued safely.
+static PANEL_COMMANDS: OnceLock<async_channel::Sender<PanelCommand>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum PanelCommand {
+    Visibility(bool),
+    Refocus,
+    RetryFocus(u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PanelAction {
+    None,
+    Show(u64),
+    Hide,
+    Focus,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PanelVisibility {
+    visible: bool,
+    generation: u64,
+}
+
+impl PanelVisibility {
+    fn apply(&mut self, commands: impl IntoIterator<Item = PanelCommand>) -> PanelAction {
+        let previous = *self;
+        let mut focus = None;
+        for command in commands {
+            match command {
+                PanelCommand::Visibility(visible) if visible != self.visible => {
+                    self.visible = visible;
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                PanelCommand::Refocus if self.visible => focus = Some(self.generation),
+                PanelCommand::RetryFocus(generation)
+                    if self.visible && generation == self.generation =>
+                {
+                    focus = Some(generation);
+                }
+                _ => {}
+            }
+        }
+        if self.visible && self.generation != previous.generation {
+            PanelAction::Show(self.generation)
+        } else if !self.visible && previous.visible {
+            PanelAction::Hide
+        } else if self.visible && focus == Some(self.generation) {
+            PanelAction::Focus
+        } else {
+            PanelAction::None
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct RowView {
@@ -978,6 +1034,10 @@ pub(crate) fn spawn(
     icon_cache: Arc<IconCache>,
     event_tx: Sender<OverlayEvent>,
 ) {
+    let (commands, incoming) = async_channel::unbounded();
+    if PANEL_COMMANDS.set(commands.clone()).is_err() {
+        return;
+    }
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -1006,6 +1066,7 @@ pub(crate) fn spawn(
                     window_background: WindowBackgroundAppearance::Transparent,
                     // Never steal focus from the real panel.
                     focus: false,
+                    show: false,
                     ..Default::default()
                 },
                 |window, cx| {
@@ -1039,8 +1100,40 @@ pub(crate) fn spawn(
             if hwnd != 0 {
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
-                // Match the panel: start hidden, shown by the show path.
-                unsafe { ShowWindow(hwnd as _, SW_HIDE) };
+                cx.spawn(async move |cx| {
+                    let mut visibility = PanelVisibility::default();
+                    while let Ok(command) = incoming.recv().await {
+                        // Apply only the newest pending intent. In particular, a
+                        // show followed by hide during creation must stay hidden.
+                        let queued = std::iter::once(command)
+                            .chain(std::iter::from_fn(|| incoming.try_recv().ok()));
+                        match visibility.apply(queued) {
+                            PanelAction::None => {}
+                            PanelAction::Hide => unsafe {
+                                ShowWindow(hwnd as _, SW_HIDE);
+                            },
+                            PanelAction::Focus => focus_native_panel(hwnd),
+                            PanelAction::Show(generation) => {
+                                show_native_panel(hwnd);
+                                if only_mode() {
+                                    // Explorer may take foreground back after Win.
+                                    // Do not let a retry outlive its show session.
+                                    let tx = commands.clone();
+                                    let delay =
+                                        cx.background_executor().timer(Duration::from_millis(250));
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            delay.await;
+                                            let _ =
+                                                tx.try_send(PanelCommand::RetryFocus(generation));
+                                        })
+                                        .detach();
+                                }
+                            }
+                        }
+                    }
+                })
+                .detach();
             }
             crate::logging::info(&format!(
                 "[gpui] panel spike window up in {:?} (hwnd={hwnd})",
@@ -1091,66 +1184,49 @@ fn mirror_panel_rect() {
     }
 }
 
-/// Mirrors the panel's visibility: hides with it, and on show moves over the
-/// panel's rect and raises above it.
-pub(crate) fn set_visible(visible: bool) {
-    let spike = SPIKE_HWND.load(Ordering::SeqCst);
-    if spike == 0 {
-        return;
+fn send_panel_command(command: PanelCommand) {
+    if let Some(tx) = PANEL_COMMANDS.get() {
+        let _ = tx.try_send(command);
     }
-    #[cfg(target_os = "windows")]
+}
+
+pub(crate) fn set_visible(visible: bool) {
+    send_panel_command(PanelCommand::Visibility(visible));
+}
+
+pub(crate) fn focus_visible() {
+    send_panel_command(PanelCommand::Refocus);
+}
+
+#[cfg(target_os = "windows")]
+fn show_native_panel(spike: isize) {
+    let panel = PANEL_HWND.load(Ordering::SeqCst);
+    let mut rect = RECT::default();
     unsafe {
-        if !visible {
-            ShowWindow(spike as _, SW_HIDE);
-            crate::logging::info("[gpui] panel spike hidden");
-            return;
-        }
-        let panel = PANEL_HWND.load(Ordering::SeqCst);
-        let mut rect = RECT::default();
         if panel != 0 && GetWindowRect(panel as _, &mut rect) != 0 {
-            let height = rect.bottom - rect.top;
             SetWindowPos(
                 spike as _,
                 HWND_TOPMOST,
                 rect.left,
                 rect.top,
                 rect.right - rect.left,
-                height,
+                rect.bottom - rect.top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            if only_mode() {
-                focus_visible();
-                // Explorer may reassert foreground after the Win key. Never
-                // reactivate a panel the user has already dismissed.
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(250));
-                    focus_visible();
-                });
-            } else if interactive_mode() {
-                SetForegroundWindow(spike as _);
-            }
-            crate::logging::info(&format!(
-                "[gpui] panel spike shown over panel rect {},{},{}x{}",
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                height
-            ));
         } else {
             ShowWindow(spike as _, SW_SHOWNA);
-            crate::logging::info("[gpui] panel spike shown (no panel rect)");
+        }
+        if only_mode() {
+            focus_native_panel(spike);
+        } else if interactive_mode() {
+            SetForegroundWindow(spike as _);
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = visible;
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn focus_visible() {
-    let spike = SPIKE_HWND.load(Ordering::SeqCst);
-    if spike != 0
-        && unsafe { IsWindowVisible(spike as _) != 0 && GetForegroundWindow() != spike as _ }
-    {
+fn focus_native_panel(spike: isize) {
+    if unsafe { IsWindowVisible(spike as _) != 0 && GetForegroundWindow() != spike as _ } {
         force_foreground(spike);
     }
 }
@@ -1215,13 +1291,18 @@ fn interactive_mode() -> bool {
         || only_mode()
 }
 
-/// `NEX_GPUI_SPIKE_ONLY=1`: hide the WebView child so GPUI is what you see,
-/// for comparing and testing against the real panel. The tao window, glass,
-/// hotkey and tray keep running underneath.
+/// Compare mode on its own opts into the GPUI renderer as well.
+pub(crate) fn enabled() -> bool {
+    only_mode() || switch_enabled(std::env::var("NEX_GPUI_SPIKE").ok().as_deref())
+}
+
+/// In GPUI-only compare mode the WebView child does not take focus.
 pub(crate) fn only_mode() -> bool {
-    std::env::var("NEX_GPUI_SPIKE_ONLY")
-        .map(|value| value != "0")
-        .unwrap_or(false)
+    switch_enabled(std::env::var("NEX_GPUI_SPIKE_ONLY").ok().as_deref())
+}
+
+fn switch_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 #[cfg(test)]
@@ -1231,6 +1312,62 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn gpui_cold_show_waits_for_owner_without_getting_lost() {
+        use super::{PanelAction, PanelCommand, PanelVisibility};
+        let (tx, rx) = async_channel::unbounded();
+        tx.try_send(PanelCommand::Visibility(true)).unwrap();
+        let mut owner = PanelVisibility::default();
+        assert_eq!(
+            owner.apply(std::iter::from_fn(|| rx.try_recv().ok())),
+            PanelAction::Show(1)
+        );
+        assert_eq!(owner.apply([PanelCommand::Refocus]), PanelAction::Focus);
+    }
+
+    #[test]
+    fn gpui_hide_before_ready_does_not_flash_a_window() {
+        use super::{PanelAction, PanelCommand, PanelVisibility};
+        let mut owner = PanelVisibility::default();
+        assert_eq!(
+            owner.apply([
+                PanelCommand::Visibility(true),
+                PanelCommand::Visibility(false)
+            ]),
+            PanelAction::None
+        );
+        assert_eq!(
+            owner.apply([PanelCommand::RetryFocus(1)]),
+            PanelAction::None
+        );
+    }
+
+    #[test]
+    fn gpui_focus_retry_cannot_cross_hide_and_reopen() {
+        use super::{PanelAction, PanelCommand, PanelVisibility};
+        let mut owner = PanelVisibility::default();
+        assert_eq!(
+            owner.apply([PanelCommand::Visibility(true)]),
+            PanelAction::Show(1)
+        );
+        assert_eq!(
+            owner.apply([PanelCommand::Visibility(false)]),
+            PanelAction::Hide
+        );
+        assert_eq!(
+            owner.apply([PanelCommand::Visibility(true)]),
+            PanelAction::Show(3)
+        );
+        assert_eq!(
+            owner.apply([PanelCommand::RetryFocus(1)]),
+            PanelAction::None
+        );
+        assert_eq!(
+            owner.apply([PanelCommand::RetryFocus(3)]),
+            PanelAction::Focus
+        );
+    }
 
     fn row(title: &str, path: &str, icon_path: &str) -> OverlayRow {
         OverlayRow {

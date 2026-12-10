@@ -4094,6 +4094,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 name = "nex"
 version = "3.5.2"
 dependencies = [
+ "async-channel 2.5.0",
  "base64",
  "crossbeam-channel",
  "getrandom 0.3.4",

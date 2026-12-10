@@ -91,7 +91,10 @@ For first-open search checks, start a fresh `NexUIProcess` with
 type a known app name without clicking the field or reopening. The GPUI field
 writes the query into the shared snapshot before dispatch; the search worker
 uses that snapshot to distinguish a live query from stale results after hide.
-In GPUI-only mode the hidden WebView does not take focus during reveal.
+In GPUI-only mode the hidden WebView does not take focus during reveal. An early
+show or hide is queued until the native GPUI window is ready, and a delayed
+focus retry only applies to the show that scheduled it. The GPUI-only flag
+also starts the GPUI renderer when set on its own.
 
 ## Seeing the GPUI window
 

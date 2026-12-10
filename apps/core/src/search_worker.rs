@@ -8,13 +8,14 @@ use crossbeam_channel::Sender;
 use crate::config::Config;
 use crate::core_service::{CacheReady, CoreService};
 use crate::model::SearchItem;
-use crate::overlay::model::OverlayEvent;
+use crate::overlay::model::{OverlayEvent, QueryRevision};
 use crate::plugin_sdk::PluginRegistry;
 use crate::query_dsl::ParsedQuery;
 use crate::runtime_search_session::{search_overlay_results_with_session, OverlaySearchSession};
 
 pub(crate) struct SearchRequest {
     pub(crate) generation: u64,
+    pub(crate) query_revision: QueryRevision,
     pub(crate) config_generation: u64,
     pub(crate) parsed_query: ParsedQuery,
     pub(crate) max_results: usize,
@@ -24,6 +25,7 @@ pub(crate) struct SearchRequest {
 
 pub(crate) struct SearchResult {
     pub(crate) generation: u64,
+    pub(crate) query_revision: QueryRevision,
     pub(crate) config_generation: u64,
     pub(crate) results: Vec<SearchItem>,
     pub(crate) error: Option<String>,
@@ -191,6 +193,7 @@ impl SearchWorker {
 
                             let _ = res_tx.send(SearchResult {
                                 generation: latest.generation,
+                                query_revision: latest.query_revision,
                                 config_generation: latest.config_generation,
                                 results,
                                 error,
@@ -217,12 +220,14 @@ impl SearchWorker {
     pub(crate) fn send_request(
         &self,
         config_generation: u64,
+        query_revision: QueryRevision,
         parsed_query: ParsedQuery,
         max_results: usize,
     ) -> u64 {
         let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let _ = self.request_tx.send(SearchRequest {
             generation,
+            query_revision,
             config_generation,
             parsed_query,
             max_results,

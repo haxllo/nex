@@ -160,6 +160,22 @@ GPUI host-sync diagnostics log row and icon counts, not typed or pasted
 queries. Editing the input does not emit a per-query log record. Existing
 entries from older builds are unchanged.
 
+## Activating results while typing (CIQ-382)
+
+Search keeps the previous list visible while the next query is pending or the
+index is busy. In GPUI those old rows are read-only: pressing Enter, clicking
+a row or clicking its pin cannot act on them. The input generation travels
+with the search request and reply; a row refresh keeps the generation that
+produced it. The worker checks that generation and the painted list revision
+before resolving a target. Returning to an earlier query waits for its fresh
+reply, while edits to surrounding whitespace reuse the same search.
+
+For local verification, use two harmless indexed apps. In both list and grid
+mode, switch the query before its results settle and try Enter or a click:
+neither should launch the old app. Once settled, both should open the new
+app. Also check idle Quick Launch and opening/copying a harmless clipboard
+entry from `@clip`; no extra reopen or keypress should be needed.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

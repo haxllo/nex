@@ -323,7 +323,7 @@ fn publish_query_edit(state: &Mutex<ShimState>, events: &Sender<OverlayEvent>, q
         if !state.visible {
             return;
         }
-        state.query = query.to_owned();
+        state.set_query(query);
     }
     let _ = events.send(OverlayEvent::QueryChanged(query.to_owned()));
 }

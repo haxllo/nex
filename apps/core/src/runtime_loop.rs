@@ -41,7 +41,7 @@ use crate::runtime_index::{
 use crate::runtime_overlay_rows::{
     filter_suppressed_uninstall_results, overlay_rows, overlay_rows_ext,
     reconcile_suppressed_uninstall_titles, result_row, set_idle_overlay_state,
-    set_status_row_overlay_state,
+    set_status_row_overlay_state, set_status_row_overlay_state_for_query,
     track_uninstall_title_suppression, uninstall_target_title_from_action_title,
     ConfirmationKind, PendingConfirmation,
     ACTION_POWER_CANCEL_ID, ACTION_POWER_CONFIRM_ID,
@@ -62,6 +62,8 @@ use crate::search_worker::SearchWorker;
 
 #[cfg(target_os = "windows")]
 use crate::overlay::host::Host;
+#[cfg(target_os = "windows")]
+use crate::overlay::model::QueryRevision;
 #[cfg(target_os = "windows")]
 use crate::overlay::hotkey::HotkeyListener;
 #[cfg(target_os = "windows")]
@@ -574,6 +576,7 @@ fn seeded_quick_launch_items(
         config_watcher,
         current_results: Vec::new(),
         current_rows: Vec::new(),
+        current_rows_source: QueryRevision::default(),
         bar_update: None,
         last_tray_visible: None,
         last_taskbar_gate: None,
@@ -589,6 +592,7 @@ fn seeded_quick_launch_items(
         pending_confirmation: None,
         selected_index: 0,
         last_query: String::new(),
+        last_query_revision: QueryRevision::default(),
         last_sent_generation: 0,
         last_applied_generation: 0,
         last_cache_generation: 0,
@@ -614,7 +618,6 @@ fn seeded_quick_launch_items(
         apps_expanded: None,
         settings_open: false,
         pending_show_all: None,
-        bento_query: None,
         bar,
         taskbar,
     };
@@ -839,6 +842,8 @@ struct RuntimeWorker {
     config_watcher: RuntimeConfigWatcher,
     current_results: Vec<crate::model::SearchItem>,
     current_rows: Vec<crate::overlay::OverlayRow>,
+    // Carried through derived views and asynchronous favicon/expansion refreshes.
+    current_rows_source: QueryRevision,
     /// The tray visibility last sent, so a config reload or the bar appearing is
     /// noticed once instead of on every tick.
     last_tray_visible: Option<bool>,
@@ -875,6 +880,7 @@ struct RuntimeWorker {
     pending_confirmation: Option<PendingConfirmation>,
     selected_index: usize,
     last_query: String,
+    last_query_revision: QueryRevision,
     last_sent_generation: u64,
     /// Generation of the last result actually applied to the overlay.
     /// Guards against an older empty result clearing a newer non-empty
@@ -914,11 +920,7 @@ struct RuntimeWorker {
     apps_expanded: Option<String>,
     /// Full expanded app list waiting to be pushed after the first page
     /// has painted (see `expand_all_apps`).
-    pending_show_all: Option<Vec<crate::model::SearchItem>>,
-    /// Query text that opened the clipboard bento grid. While the grid
-    /// is active, async search results for this same query must be
-    /// dropped — they would clobber the grid with stale rows.
-    bento_query: Option<String>,
+    pending_show_all: Option<(QueryRevision, Vec<crate::model::SearchItem>)>,
     /// Set while the settings window is open — hotkey toggles are ignored.
     settings_open: bool,
     /// The bar's channel. A settings save sends here rather than stopping and
@@ -1031,6 +1033,11 @@ fn quick_launch_item(
 }
 
 impl RuntimeWorker {
+    fn push_current_rows(&self) {
+        self.overlay
+            .set_results(&self.current_rows, self.selected_index, self.current_rows_source);
+    }
+
     /// Activate the "Show all apps" entry — synchronous, two-phase, and
     /// order-stable: the currently visible app rows are kept exactly as
     /// rendered (no regroup, no TopHit promotion), index apps are appended
@@ -1103,10 +1110,10 @@ impl RuntimeWorker {
         self.current_results = results;
         self.current_rows = rows;
         self.selected_index = 0;
-        self.overlay.set_results(&self.current_rows, self.selected_index);
+        self.push_current_rows();
 
         if !pending.is_empty() {
-            self.pending_show_all = Some(pending);
+            self.pending_show_all = Some((self.current_rows_source, pending));
             let event_tx = self.event_tx.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(80));
@@ -1346,7 +1353,6 @@ impl RuntimeWorker {
         ));
         if action {
             self.overlay.hide();
-            self.bento_query = None;
             let after_shim = self.overlay.is_visible();
             let after_overlay = self.overlay_state.is_visible();
             log_info(&format!(
@@ -1915,7 +1921,7 @@ impl RuntimeWorker {
                     self.current_results = uninstall_confirmation_results(item);
                     self.selected_index = 0;
                     self.current_rows = overlay_rows(&self.current_results, true);
-                    self.overlay.set_results(&self.current_rows, self.selected_index);
+                    self.push_current_rows();
                     self.overlay.set_status_text("");
                     self.pending_confirmation_shown_at = Some(std::time::Instant::now());
                     log_info(&format!(
@@ -2193,6 +2199,7 @@ impl RuntimeWorker {
                 &mut self.current_results,
                 &mut self.selected_index,
                 &mut self.last_query,
+                &mut self.last_query_revision,
                 &mut self.last_sent_generation,
             );
         }
@@ -2216,6 +2223,9 @@ impl RuntimeWorker {
                         "[nex] requery_on_cache_change generation={cache_generation} query_len={}",
                         active_query.trim().len()
                     ));
+                    // A new cache snapshot is an explicit retry even when the
+                    // same edit previously kept its rows after a busy error.
+                    self.last_query.clear();
                     apply_query_change(
                         active_query,
                         &self.overlay,
@@ -2227,6 +2237,7 @@ impl RuntimeWorker {
                         &mut self.current_results,
                         &mut self.selected_index,
                         &mut self.last_query,
+                        &mut self.last_query_revision,
                         &mut self.last_sent_generation,
                     );
                 }
@@ -2429,7 +2440,6 @@ impl RuntimeWorker {
                     HotkeyAction::Hide => {
                         self.overlay.hide();
                         self.overlay.set_content_pending(false);
-                        self.bento_query = None;
                         reset_overlay_session(
                             &self.overlay,
                             &mut self.current_results,
@@ -3125,6 +3135,10 @@ impl RuntimeWorker {
             OverlayEvent::QueryChanged(query) => {
                 let trimmed = query.trim();
                 if trimmed.is_empty() {
+                    // An already superseded idle event must not reset a live search.
+                    if self.overlay.query_revision_for("").is_none() {
+                        return;
+                    }
                     // Query cleared — show Quick Launch or idle state
                     self.current_results.clear();
                     self.current_rows.clear();
@@ -3155,19 +3169,15 @@ impl RuntimeWorker {
                     &mut self.current_results,
                     &mut self.selected_index,
                     &mut self.last_query,
+                    &mut self.last_query_revision,
                     &mut self.last_sent_generation,
                 );
             }
             OverlayEvent::SearchResultsReady => {
-                // The clipboard bento grid owns the list: drop async search
-                // results still arriving for the query that opened it
-                // (they rendered before the grid was set up). A keystroke
-                // changes query_text, which routes results normally and
-                // exits bento via set_results.
-                if self.overlay.is_bento_view()
-                    && self.overlay.query_text().trim()
-                        == self.bento_query.as_deref().unwrap_or("")
-                {
+                // A search queued for the command which opened clipboard
+                // history must not overwrite it. A later edit owns a new
+                // generation even if its final text is the same command.
+                if self.overlay.clipboard_owns_current_query() {
                     let _ = self.search_worker.try_recv();
                     return;
                 }
@@ -3186,6 +3196,7 @@ impl RuntimeWorker {
                     &self.suppressed_uninstall_titles,
                     &mut self.current_results,
                     &mut self.current_rows,
+                    &mut self.current_rows_source,
                     &mut self.selected_index,
                     self.last_sent_generation,
                     &mut self.last_applied_generation,
@@ -3197,10 +3208,10 @@ impl RuntimeWorker {
             OverlayEvent::ShowAllAppsFillRest => {
                 // Expansion was cancelled (query changed / escaped) before
                 // the remainder timer fired — drop it.
-                let Some(pending) = self.pending_show_all.take() else {
+                let Some((source, pending)) = self.pending_show_all.take() else {
                     return;
                 };
-                if self.apps_expanded.is_none() {
+                if self.apps_expanded.is_none() || source != self.current_rows_source {
                     return;
                 }
                 // Append-only: existing rows keep their exact positions.
@@ -3214,8 +3225,7 @@ impl RuntimeWorker {
                         false,
                     ));
                 }
-                self.overlay
-                    .set_results(&self.current_rows, self.selected_index);
+                self.push_current_rows();
             }
             submit @ (OverlayEvent::Submit | OverlayEvent::SubmitGpui { .. }) => {
                 // Keep the validated index and query local to this dispatch.
@@ -3229,24 +3239,18 @@ impl RuntimeWorker {
                     }
                     _ => (self.overlay.selected_index(), self.overlay.query_text(), None),
                 };
-                // Check if we're in Quick Launch mode (empty query, Quick Launch visible)
-                if submit_query.trim().is_empty()
-                    && !self.quick_launch_items.is_empty()
-                    && gpui_target.as_ref().is_none_or(|row| row.role == OverlayRowRole::QuickLaunch)
-                {
-                    if let Some(list_selection) = list_selection {
-                        if list_selection < self.quick_launch_items.len() {
-                            let path = self.quick_launch_items[list_selection].path.clone();
-                            self.launch_quick_launch_item(&path);
-                            return;
-                        }
-                    }
-                }
-
-                // A disappearing Quick Launch target is not a normal
-                // search result at the same index.
-                if gpui_target.as_ref().is_some_and(|row| row.role == OverlayRowRole::QuickLaunch) {
+                if let Some(path) = gpui_target.as_ref().and_then(|row| row.quick_launch_path.as_deref()) {
+                    self.launch_quick_launch_item(path);
                     return;
+                }
+                // The WebView submits its idle selection by position. GPUI
+                // has already resolved its idle path from the painted snapshot.
+                if gpui_target.is_none() && submit_query.trim().is_empty() {
+                    if let Some(item) = list_selection.and_then(|i| self.quick_launch_items.get(i)) {
+                        let path = item.path.clone();
+                        self.launch_quick_launch_item(&path);
+                        return;
+                    }
                 }
 
                 // "Show all apps" entry — re-run the query apps-only.
@@ -3275,7 +3279,6 @@ impl RuntimeWorker {
                 if let Some(entry_id) = clipboard_entry {
                     self.overlay.hide();
                     self.overlay_state.on_escape();
-                    self.bento_query = None;
                     match clipboard_history::copy_result_to_clipboard(
                         &self.runtime_config,
                         &format!("clipboard:{entry_id}"),
@@ -3454,7 +3457,7 @@ impl RuntimeWorker {
                                                         && SHOW_ALL_APPS_ENTRY,
                                                 );
                                                 self.current_rows = rows;
-                                                self.overlay.set_results(&self.current_rows, self.selected_index);
+                                                self.push_current_rows();
                                             }
                                             self.overlay.set_status_text(
                                                 "Uninstall entry is stale and was hidden",
@@ -3537,7 +3540,7 @@ impl RuntimeWorker {
                                 !pending.previous_command_mode && SHOW_ALL_APPS_ENTRY,
                             );
                             self.current_rows = rows;
-                            self.overlay.set_results(&self.current_rows, self.selected_index);
+                            self.push_current_rows();
                         }
                         self.overlay.set_status_text("");
                         return;
@@ -3566,7 +3569,7 @@ impl RuntimeWorker {
                     self.selected_index = 0;
                     let rows = overlay_rows(&self.current_results, true);
                     self.current_rows = rows;
-                    self.overlay.set_results(&self.current_rows, self.selected_index);
+                    self.push_current_rows();
                     self.overlay.set_status_text("");
                     return;
                 }
@@ -3598,7 +3601,7 @@ impl RuntimeWorker {
                     self.selected_index = 0;
                     let rows = overlay_rows(&self.current_results, true);
                     self.current_rows = rows;
-                    self.overlay.set_results(&self.current_rows, self.selected_index);
+                    self.push_current_rows();
                     self.overlay.set_status_text("");
                     return;
                 }
@@ -3640,7 +3643,6 @@ impl RuntimeWorker {
                     // OverlayState must keep tracking it as visible —
                     // flipping it here desyncs Escape/hotkey handling while
                     // the grid is up.
-                    let opening_query = self.overlay.query_text().trim().to_string();
                     match execute_action_selection(
                         &self.runtime_config,
                         &self.plugin_registry,
@@ -3659,8 +3661,6 @@ impl RuntimeWorker {
                                 self.last_sent_generation = 0;
                                 self.search_session.clear();
                                 self.search_worker.clear_session();
-                            } else {
-                                self.bento_query = Some(opening_query);
                             }
                         }
                         Err(error) => {
@@ -3750,7 +3750,7 @@ impl RuntimeWorker {
                     bookmark_updated = true;
                 }
                 if self.current_rows.iter().any(|row| row.url.as_deref() == Some(&url)) {
-                    self.overlay.set_results(&self.current_rows, self.selected_index);
+                    self.push_current_rows();
                 }
                 if bookmark_updated {
                     self.overlay.set_status_text_and_refresh("Bookmark icon ready");
@@ -3838,12 +3838,22 @@ fn apply_query_change(
     current_results: &mut Vec<crate::model::SearchItem>,
     selected_index: &mut usize,
     last_query: &mut String,
+    last_query_revision: &mut QueryRevision,
     last_sent_generation: &mut u64,
 ) {
+    // The renderer publishes edits before the worker drains QueryChanged.
+    // Accept only a request for the still-live input and carry its identity
+    // all the way back from the search worker, including coalesced requests.
+    let Some(mut source) = overlay.query_revision_for(&query) else {
+        return;
+    };
     *pending_confirmation = None;
     let mut query = query;
     if let Some(expanded) = maybe_expand_uninstall_quick_shortcut(&query, last_query.as_str()) {
-        overlay.set_query_text(&expanded);
+        let Some(expanded_source) = overlay.replace_query_if_current(source, &expanded) else {
+            return;
+        };
+        source = expanded_source;
         query = expanded;
     }
 
@@ -3865,13 +3875,10 @@ fn apply_query_change(
         if !expr.is_empty() {
             *last_query = trimmed.to_string();
             *last_sent_generation = last_sent_generation.wrapping_add(1);
-            current_results.clear();
-            *selected_index = 0;
-            overlay.set_completion(None);
-            match crate::calculator::evaluate(expr) {
+            let row = match crate::calculator::evaluate(expr) {
                 Ok(value) => {
                     let display = format_result(value);
-                    let row = OverlayRow {
+                    OverlayRow {
                         role: OverlayRowRole::Calculator,
                         result_index: Some(0),
                         kind: "calculator".into(),
@@ -3886,11 +3893,10 @@ fn apply_query_change(
                         command_kind: String::new(),
                         launch_count: 0,
                         last_launched_at: 0,
-                    };
-                    overlay.set_results(&[row], 0);
+                    }
                 }
                 Err(error) => {
-                    let row = OverlayRow {
+                    OverlayRow {
                         role: OverlayRowRole::Status,
                         result_index: None,
                         kind: String::new(),
@@ -3905,22 +3911,27 @@ fn apply_query_change(
                         clipboard_full_image: None,
                         clipboard_thumbnail_png: None,
                         tile_size: None,
-                    };
-                    overlay.set_results(&[row], 0);
+                    }
                 }
+            };
+            if overlay.set_results(&[row], 0, source) {
+                current_results.clear();
+                *selected_index = 0;
+                overlay.set_completion(None);
             }
         }
         return;
     }
 
-    if trimmed == last_query {
+    if trimmed == last_query && source == *last_query_revision {
         return;
     }
+    *last_query_revision = source;
     *last_query = trimmed.to_string();
     let parsed_query = ParsedQuery::parse(trimmed, runtime_config.search_dsl_enabled);
     let query_result_limit = result_limit_for_query(max_results, &parsed_query);
 
-    let generation = search_worker.send_request(config_generation, parsed_query, query_result_limit);
+    let generation = search_worker.send_request(config_generation, source, parsed_query, query_result_limit);
     *last_sent_generation = generation;
 }
 
@@ -3936,6 +3947,7 @@ fn apply_search_results(
     suppressed_uninstall_titles: &[String],
     current_results: &mut Vec<crate::model::SearchItem>,
     current_rows: &mut Vec<crate::overlay::OverlayRow>,
+    current_rows_source: &mut QueryRevision,
     selected_index: &mut usize,
     last_sent_generation: u64,
     last_applied_generation: &mut u64,
@@ -3953,9 +3965,14 @@ fn apply_search_results(
         return;
     }
 
+    let (query, live_source) = overlay.query_snapshot();
+    if result.query_revision != live_source {
+        return;
+    }
+    let source = result.query_revision;
     let command_mode = result.command_mode;
     let explicit_mode = ParsedQuery::parse(
-        overlay.query_text().trim(),
+        query.trim(),
         _runtime_config.search_dsl_enabled,
     )
     .mode_override
@@ -3972,10 +3989,13 @@ fn apply_search_results(
             *last_applied_generation = result.generation;
             return;
         }
+        if !overlay.set_results(&[], 0, source) {
+            return;
+        }
         current_results.clear();
         current_rows.clear();
+        *current_rows_source = source;
         *selected_index = 0;
-        overlay.set_results(&[], 0);
         overlay.set_completion(None);
         overlay.set_status_text(&format!("Search error: {error}"));
         *last_applied_generation = result.generation;
@@ -4003,80 +4023,58 @@ fn apply_search_results(
         return;
     }
 
-    // Results keep the ranking the search produced. Pinned ordering is a
-    // property of the idle quick-launch rows (built in runtime_overlay_rows),
-    // not something applied to search results: the sort that used to live here
-    // only ran for an empty query, and the only caller returns early on exactly
-    // that condition, so it could never run in a shipped build.
-    //
-    // Only the parked "Show all apps" gate below reads this.
-    let is_idle = overlay.query_text().trim().is_empty();
+    // Do not change the backing index map until the shim has accepted the
+    // prepared rows. If input changes during preparation, the WebView must
+    // keep dispatching against the same list it was showing, too.
+    let show_all_apps = !results.is_empty()
+        && !command_mode && !explicit_mode && !query.trim().is_empty() && SHOW_ALL_APPS_ENTRY;
+    let status = if results.is_empty() {
+        let indexing = !background_index_refresh.completed.load(std::sync::atomic::Ordering::Acquire);
+        if indexing && background_index_refresh.initial_cache_empty && !command_mode {
+            Some("Indexing, please wait...")
+        } else if command_mode {
+            Some(STATUS_ROW_NO_COMMAND_RESULTS)
+        } else if apps_expanded_query.is_some() {
+            // Keep the published expansion rather than collapse to a web row.
+            return;
+        } else if let Some(web) = crate::action_registry::dynamic_provider_web_search_action(
+            query.trim(), _runtime_config,
+        ) {
+            results.push(web);
+            None
+        } else {
+            Some(STATUS_ROW_NO_RESULTS)
+        }
+    } else if apps_expanded_query == Some(query.trim()) {
+        // The expansion publishes its own pages. An intermediate reply must
+        // neither shrink the window nor replace its backing index map.
+        return;
+    } else {
+        None
+    };
 
+    if let Some(message) = status {
+        if !set_status_row_overlay_state_for_query(overlay, message, source) {
+            return;
+        }
+        current_rows.clear();
+    } else {
+        let rows = overlay_rows_ext(&results, command_mode, show_all_apps);
+        if !overlay.set_results(&rows, 0, source) {
+            return;
+        }
+        *current_rows = rows;
+    }
+    *current_rows_source = source;
     *current_results = results;
     *selected_index = 0;
-
-    if current_results.is_empty() {
-        let indexing_in_progress = !background_index_refresh
-            .completed
-            .load(std::sync::atomic::Ordering::Acquire);
-        // Only show "Indexing, please wait…" on first-time indexing
-        // (empty cache).  Async background refreshes on a populated
-        // index are invisible — the existing cache is queryable.
-        if indexing_in_progress
-            && background_index_refresh.initial_cache_empty
-            && !command_mode
-        {
-            set_status_row_overlay_state(overlay, "Indexing, please wait...");
-        } else if command_mode {
-            set_status_row_overlay_state(overlay, STATUS_ROW_NO_COMMAND_RESULTS);
-        } else if apps_expanded_query.is_some() {
-            // "Show all apps" expansion found zero app matches — leave the
-            // results empty so the caller can restore the pre-expansion
-            // view instead of collapsing to a web-search row.
-            current_results.clear();
-            current_rows.clear();
-        } else {
-            let query = overlay.query_text();
-            // Reuse the existing web search action system — respects
-            // the user's configured search provider (Google, DuckDuckGo,
-            // Bing, or custom template) and proper URL encoding.
-            if let Some(search_item) = crate::action_registry::dynamic_provider_web_search_action(
-                query.trim(),
-                _runtime_config,
-            ) {
-                *current_results = vec![search_item];
-                *selected_index = 0;
-                let rows = overlay_rows(current_results, command_mode);
-                *current_rows = rows;
-                overlay.set_results(current_rows, *selected_index);
-            } else {
-                set_status_row_overlay_state(overlay, STATUS_ROW_NO_RESULTS);
-            }
-        }
-    } else {
-        let expanded = apps_expanded_query == Some(overlay.query_text().trim());
-        let rows = overlay_rows_ext(
-            current_results,
-            command_mode,
-            !command_mode && !explicit_mode && !is_idle && SHOW_ALL_APPS_ENTRY,
-        );
-        *current_rows = rows;
-        // During expansion the intermediate apps-only view is NOT pushed —
-        // it's smaller than the pre-click list, so pushing it would make
-        // the window visibly shorten before the index append grows it
-        // back. The caller pushes once after appending.
-        if !expanded {
-            overlay.set_results(current_rows, *selected_index);
-        }
-    }
 
     // Command-mode autofill: the first fixed-command row whose title
     // extends what the user typed. The page shows the untyped remainder
     // dimmed and Tab fills it in. `None` outside command mode (and for
     // dynamic rows like web search / uninstall, which cannot be completed).
     let completion = if command_mode && !current_results.is_empty() {
-        let typed = overlay
-            .query_text()
+        let typed = query
             .trim()
             .trim_start_matches(['@', '>'])
             .to_ascii_lowercase();
@@ -4094,8 +4092,7 @@ fn apply_search_results(
     // Mode token autocomplete: input hides leading @, so publish only the
     // mode suffix (e.g. @ap -> apps). Tab handler adds @ back to query.
     let mode_completion = {
-        let raw_text = overlay.query_text();
-        let raw = raw_text.trim();
+        let raw = query.trim();
         if raw.starts_with('@') {
             let after_at = &raw[1..];
             let typed = after_at.trim().to_ascii_lowercase();

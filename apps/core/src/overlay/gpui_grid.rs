@@ -1,5 +1,6 @@
 //! Launcher results-grid geometry. One band is a GPUI virtual-list item:
 //! either a row of app tiles or one full-width result, heading or status.
+//! In list mode all results occupy a full-width band.
 
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -27,7 +28,8 @@ pub(super) fn bands(
     columns: usize,
 ) -> Vec<Band> {
     let mut bands: Vec<Band> = Vec::new();
-    for (slot, (tile, selectable)) in tile_candidates.into_iter().enumerate() {
+    for (slot, (tile_candidate, selectable)) in tile_candidates.into_iter().enumerate() {
+        let tile = columns > 0 && tile_candidate;
         if tile
             && let Some(band) = bands.last_mut()
             && band.tiles
@@ -115,6 +117,30 @@ pub(super) fn tile_title_lines(title: &str, first_break: Option<usize>) -> (&str
 mod tests {
     use super::*;
     use Direction::*;
+
+    #[test]
+    fn gpui_list_mode_keeps_separate_rows_and_the_selected_result_after_reflow() {
+        let candidates = [
+            (false, false),
+            (true, true),
+            (true, true),
+            (true, true),
+            (false, true),
+        ];
+        let list = bands(candidates, 0);
+        let grid = bands(candidates, 3);
+        assert_eq!(list.len(), candidates.len());
+        assert!(
+            list.iter()
+                .enumerate()
+                .all(|(slot, band)| !band.tiles && band.slots == (slot..slot + 1))
+        );
+        assert!(grid[1].tiles);
+        assert_eq!(locate(&grid, 3), Some(1));
+        assert_eq!(locate(&list, 3), Some(3));
+        assert_eq!(step(&list, Some(1), Up), None);
+        assert_eq!(step(&list, Some(1), Down), Some(2));
+    }
 
     #[test]
     fn gpui_grid_tile_labels_keep_word_boundaries_and_unmodified_short_names() {

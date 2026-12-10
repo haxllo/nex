@@ -186,6 +186,12 @@ pub(crate) enum ResultRowLayout {
     GridCalculator,
 }
 
+impl ResultRowLayout {
+    pub(super) fn height(self) -> f32 {
+        if matches!(self, Self::GridCalculator) { 64.0 } else { 44.0 }
+    }
+}
+
 fn result_row_palette(
     theme: Theme,
     selected: bool,
@@ -220,11 +226,7 @@ pub(crate) fn result_row_with_icon(
         layout,
         ResultRowLayout::SearchCalculator | ResultRowLayout::GridCalculator
     );
-    let height = if matches!(layout, ResultRowLayout::GridCalculator) {
-        64.0
-    } else {
-        44.0
-    };
+    let height = layout.height();
     let (background, border) = result_row_palette(theme, selected, layout);
     let hover = theme.hover;
     let icon = icon.unwrap_or_else(|| {
@@ -256,7 +258,9 @@ pub(crate) fn result_row_with_icon(
         .bg(background)
         .border_1()
         .border_color(border)
-        .when(!list || !selected, |row| {
+        // Search hover already changes the canonical selected index on a
+        // real pointer move. A second raw hover would survive arrow keys.
+        .when(!search, |row| {
             row.hover(move |style| style.bg(hover))
         })
         .child(icon)
@@ -641,9 +645,12 @@ impl SearchInput {
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A mouse click in the editor should recover logical search focus
+        // even if another control previously owned it.
+        window.focus(&self.focus_handle);
         let (Some(viewport), Some(layout)) = (self.last_viewport, self.last_layout.as_ref()) else {
             return;
         };

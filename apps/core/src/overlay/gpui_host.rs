@@ -4,6 +4,7 @@
 //! beside the WebView2 panel in compare mode, or as the independent launcher
 //! in GPUI-only mode. Tao continues to dispatch raw input and auxiliary windows.
 
+mod owned_focus;
 mod owned_geometry;
 mod owned_window;
 mod visibility;
@@ -35,6 +36,7 @@ use super::gpui_artwork::{
 };
 use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
+use super::gpui_scrollbar::ResultsScrollbar;
 use super::gpui_theme::{LauncherType, Theme, ThemeMode, register_launcher_fonts};
 use super::gpui_widgets::{ResultRowLayout, SearchInput, result_row_with_icon, tooltip};
 use super::icons::IconCache;
@@ -617,6 +619,35 @@ fn launcher_content<'a>(
     }
 }
 
+fn heading_height(first: bool) -> f32 {
+    if first { 22.0 } else { 32.0 }
+}
+
+fn result_band_height(tiles: bool, role: OverlayRowRole, first: bool, grid: bool) -> f32 {
+    if tiles {
+        return gpui_grid::TILE_HEIGHT;
+    }
+    match role {
+        OverlayRowRole::Header | OverlayRowRole::Status => heading_height(first),
+        OverlayRowRole::Calculator if grid => ResultRowLayout::GridCalculator.height(),
+        _ => ResultRowLayout::SearchList.height(),
+    }
+}
+
+// Immediately mirror a validated change. Waiting for the next 16 ms poll
+// paints the wrong row for one frame and rebuilds every row's artwork.
+fn reflect_highlight(key: &mut RowsKey, rows: &mut [RowView], index: usize) -> bool {
+    if key.selected == index || index >= rows.len() {
+        return false;
+    }
+    if let Some(old) = rows.get_mut(key.selected) {
+        old.selected = false;
+    }
+    rows[index].selected = true;
+    key.selected = index;
+    true
+}
+
 struct ResultsLayout {
     columns: usize,
     indices: Vec<usize>,
@@ -630,10 +661,6 @@ fn is_grid_tile(role: OverlayRowRole, kind: &str) -> bool {
                 role,
                 OverlayRowRole::QuickLaunch | OverlayRowRole::ShowAllApps
             ))
-}
-
-fn search_heading_height(first: bool) -> f32 {
-    if first { 22.0 } else { 32.0 }
 }
 
 fn grid_class(row: &RowView) -> (bool, bool) {
@@ -664,6 +691,7 @@ struct PanelSpike {
     events: Sender<OverlayEvent>,
     scroll: UniformListScrollHandle,
     results_scroll: ListState,
+    results_bar: Entity<ResultsScrollbar>,
     results_layout: Option<ResultsLayout>,
     results_repack: bool,
     grid_view: bool,
@@ -708,6 +736,9 @@ impl PanelSpike {
             }
         })
         .detach();
+        let results_scroll = ListState::new(0, ListAlignment::Top, px(144.0));
+        let results_bar = cx.new(|_| ResultsScrollbar::new(results_scroll.clone()));
+        cx.observe(&results_bar, |_, _, cx| cx.notify()).detach();
         Self {
             theme,
             comparison_theme,
@@ -728,7 +759,8 @@ impl PanelSpike {
             synced_once: false,
             events,
             scroll: UniformListScrollHandle::new(),
-            results_scroll: ListState::new(0, ListAlignment::Top, px(144.0)),
+            results_scroll,
+            results_bar,
             results_layout: None,
             results_repack: false,
             grid_view: false,
@@ -812,7 +844,11 @@ impl PanelSpike {
                 || rows
                     .iter()
                     .zip(&self.rows)
-                    .any(|(next, old)| grid_class(next) != grid_class(old));
+                    .any(|(next, old)| {
+                        grid_class(next) != grid_class(old)
+                            || (next.role == OverlayRowRole::Calculator)
+                                != (old.role == OverlayRowRole::Calculator)
+                    });
             self.rows = rows;
         }
         let pins_changed = pins.is_some();
@@ -823,6 +859,9 @@ impl PanelSpike {
             self.pin_selection = None;
         }
         if !visible {
+            if self.results_bar.read(cx).is_active() {
+                self.results_bar.update(cx, |bar, _| bar.reset());
+            }
             self.first_pin = 0;
             self.last_pointer = None;
             self.pointer_active = false;
@@ -1046,6 +1085,9 @@ impl PanelSpike {
                 state.highlight_gpui_row(self.rows_revision, index, &self.query)
             });
         let Some(changed) = changed else { return };
+        let mirrored = self.rows_key.as_mut().is_some_and(|key| {
+            reflect_highlight(key, &mut self.rows, index)
+        });
         if reveal {
             if self.bento_view {
                 if let Some(position) = self.visible_indices().iter().position(|&row| row == index)
@@ -1059,7 +1101,7 @@ impl PanelSpike {
                 self.reveal_result_band(band);
             }
         }
-        if changed || reveal {
+        if changed || mirrored || reveal {
             cx.notify();
         }
     }
@@ -1176,13 +1218,14 @@ impl PanelSpike {
                         if is_grid_tile(row.role, &row.kind) {
                             BandHeight::Tile
                         } else {
-                            BandHeight::Full(match row.role {
-                                OverlayRowRole::Header | OverlayRowRole::Status => {
-                                    f64::from(search_heading_height(slot == 0))
-                                }
-                                OverlayRowRole::Calculator => 64.,
-                                _ => 44.,
-                            })
+                            // The scrollbar and native window must agree on the
+                            // height of the same virtual result band.
+                            BandHeight::Full(f64::from(result_band_height(
+                                false,
+                                row.role,
+                                slot == 0,
+                                true,
+                            )))
                         }
                     }),
                 )
@@ -1209,6 +1252,7 @@ impl PanelSpike {
         // Use the real window show transition, not a polling edge. A fast
         // hide/reopen can occur entirely between two mirror ticks.
         self.active_tab = Tab::All;
+        self.results_bar.update(cx, |bar, _| bar.prepare_show());
         self.results_scroll.scroll_to(ListOffset::default());
         self.pin_selection = None;
         self.first_pin = 0;
@@ -1767,8 +1811,8 @@ impl PanelSpike {
             } else {
                 gpui::rgba(0)
             })
+            // A tile uses the same validated selection as its row and Enter.
             .when(row.selected, |element| element.bg(theme.sel))
-            .hover(move |style| style.bg(theme.hover))
             .cursor_pointer()
             .tooltip(tooltip(theme, row.title.clone()))
             .on_mouse_move(self.highlight_on_pointer_move(index, cx))
@@ -1825,6 +1869,13 @@ impl PanelSpike {
             );
             self.results_repack = false;
             self.results_scroll.reset(bands.len());
+            self.results_bar.update(cx, |bar, _| {
+                let heights = bands.iter().map(|band| {
+                    let row = &self.rows[indices[band.slots.start]];
+                    result_band_height(band.tiles, row.role, band.slots.start == 0, grid)
+                });
+                bar.set_bands(heights, if grid { 6.0 } else { 0.0 });
+            });
             let selected = self.selected_index();
             if let Ok(slot) = indices.binary_search(&selected)
                 && let Some(band) = gpui_grid::locate(&bands, slot)
@@ -1842,7 +1893,9 @@ impl PanelSpike {
             });
         }
 
-        list(
+        let reserve_gutter = self.results_bar.read(cx).reserve_gutter(grid);
+        let (left, right) = gpui_grid::band_insets(reserve_gutter);
+        let results = list(
             self.results_scroll.clone(),
             cx.processor(move |this, band: usize, window, cx| {
                 let layout = this
@@ -1850,7 +1903,7 @@ impl PanelSpike {
                     .as_ref()
                     .expect("results layout built before rendering");
                 let band = &layout.bands[band];
-                if band.tiles {
+                let item = if band.tiles {
                     div()
                         .flex()
                         .w_full()
@@ -1885,14 +1938,43 @@ impl PanelSpike {
                             this.render_result(index, layout, cx)
                         }
                     }
-                }
+                };
+                // List 0.2.2 positions each virtual item at the list origin and
+                // supplies its full width, ignoring horizontal list padding.
+                // Inset the actual band so neither its fill nor its hitbox
+                // extends into the rail. The list still handles wheel events
+                // across the entire viewport, including the rail itself.
+                div()
+                    .w_full()
+                    .pl(px(left))
+                    .pr(px(right))
+                    .child(item)
+                    .into_any_element()
             }),
         )
         .flex_1()
         .min_h(px(0.0))
-        .pr(px(gpui_grid::SCROLLBAR_GUTTER))
-        .when(grid, |list| list.pt(px(4.0)).pb(px(2.0)))
-        .into_any_element()
+        .when(grid, |list| list.pt(px(4.0)).pb(px(2.0)));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button.is_none() && this.last_pointer != Some(event.position) {
+                    this.results_bar.update(cx, |bar, cx| bar.note_viewport_activity(cx));
+                }
+            }))
+            .child(results)
+            .child(ResultsScrollbar::element(
+                self.results_bar.clone(),
+                self.theme.scrollbar_thumb,
+                grid,
+                reserve_gutter,
+            ))
+            .into_any_element()
     }
 
     fn render_notice(&self, message: impl Into<SharedString>, compact: bool) -> AnyElement {
@@ -1915,7 +1997,7 @@ impl PanelSpike {
 
     fn render_result_heading(&self, row: &RowView, first: bool) -> AnyElement {
         div()
-            .h(px(search_heading_height(first)))
+            .h(px(heading_height(first)))
             .pt(px(if first { 2.0 } else { 12.0 }))
             .px(px(12.0))
             .text_size(px(11.0))
@@ -2081,7 +2163,9 @@ impl Render for PanelSpike {
             ));
         }
         if !self.bento_view && matches!(content, LauncherContent::Bare | LauncherContent::Waiting) {
-            self.results_layout = None;
+            if self.results_layout.take().is_some() {
+                self.results_bar.update(cx, |bar, _| bar.reset());
+            }
             self.pointer_probe = None;
             self.probe_on_render = false;
             return div()
@@ -2103,6 +2187,7 @@ impl Render for PanelSpike {
         if (!styled_search || !matches!(content, LauncherContent::Results))
             && self.results_layout.take().is_some()
         {
+            self.results_bar.update(cx, |bar, _| bar.reset());
             let selected = self.selected_index();
             if let Ok(position) = visible.binary_search(&selected)
                 && selectable(self.rows[selected].role)
@@ -2110,7 +2195,6 @@ impl Render for PanelSpike {
                 self.scroll.scroll_to_item(position, ScrollStrategy::Top);
             }
         }
-        let result_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
         let header = if styled_search {
             self.render_search_row(true, window, cx)
         } else {
@@ -2197,7 +2281,6 @@ impl Render for PanelSpike {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
-                    .px(result_inset)
                     .pb(px(6.0))
                     .child(self.render_results(visible, window, cx))
                     .into_any_element(),
@@ -2291,10 +2374,16 @@ pub(crate) fn spawn(
                     window.focus(&focus);
                     cx.new(move |cx: &mut Context<PanelSpike>| {
                         if only_mode() {
-                            cx.observe_window_activation(window, |panel, window, _| {
-                                let active = window.is_window_active();
+                            cx.observe_window_activation(window, |panel, _, _| {
+                                // WM_ACTIVATE may arrive after our foreground request.
+                                // Trust the actual foreground/focus HWNDs, not a stale
+                                // GPUI activation callback, and never steal foreground here.
+                                let visible = panel.state.lock().is_ok_and(|s| s.visible);
+                                let focused = visible && owner_hwnd().is_some_and(|hwnd| {
+                                    owned_focus::focus_if_foreground(&mut OwnerKeyboard(hwnd as _))
+                                });
                                 if let Ok(mut s) = panel.state.lock() {
-                                    s.has_focus = s.visible && active;
+                                    s.has_focus = s.visible && focused;
                                     super::hotkey::set_overlay_focus(s.has_focus);
                                 }
                             })
@@ -2579,8 +2668,43 @@ fn show_native_panel(spike: isize) {
 
 #[cfg(target_os = "windows")]
 fn focus_native_panel(spike: isize) {
+    if only_mode() {
+        let mut target = OwnerKeyboard(spike as _);
+        if !owned_focus::acquire(&mut target) {
+            crate::logging::info("[gpui] native keyboard focus not acquired");
+        }
+        return;
+    }
     if unsafe { IsWindowVisible(spike as _) != 0 && GetForegroundWindow() != spike as _ } {
         force_foreground(spike);
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OwnerKeyboard(windows_sys::Win32::Foundation::HWND);
+
+#[cfg(target_os = "windows")]
+impl owned_focus::Target for OwnerKeyboard {
+    fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.0) != 0 }
+    }
+    fn foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.0 }
+    }
+    fn bring_forward(&mut self) {
+        force_foreground(self.0 as isize);
+    }
+    fn active(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() == self.0 }
+    }
+    fn activate(&mut self) {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(self.0); }
+    }
+    fn focused(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.0 }
+    }
+    fn focus(&mut self) {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.0); }
     }
 }
 
@@ -2590,16 +2714,21 @@ fn focus_native_panel(spike: isize) {
 #[cfg(target_os = "windows")]
 fn force_foreground(hwnd: isize) {
     unsafe {
+        SetForegroundWindow(hwnd as _);
         let foreground = GetForegroundWindow();
+        if foreground == hwnd as _ || foreground.is_null() {
+            return;
+        }
         let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
         let current_thread = GetCurrentThreadId();
-        if foreground_thread != 0 && foreground_thread != current_thread {
-            AttachThreadInput(foreground_thread, current_thread, 1);
+        if foreground_thread != 0 && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, 1) != 0
+        {
             SetForegroundWindow(hwnd as _);
-            AttachThreadInput(foreground_thread, current_thread, 0);
-        } else {
-            SetForegroundWindow(hwnd as _);
+            AttachThreadInput(current_thread, foreground_thread, 0);
         }
+        // SetActiveWindow/SetFocus are applied *after* we are back on the
+        // owner's own queue, not on a temporarily attached external queue.
     }
 }
 
@@ -2620,8 +2749,20 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
             // GPUI actually replaces it.
             ex_style |= WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize;
         }
+        let owner = only_mode();
+        if owner {
+            // GPUI sets its own composition flags. Only override the flags
+            // controlling popup activation/hit-testing.
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
+            ex_style |= GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                & !((WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as isize);
+        }
         let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-        let topmost = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE;
+        if owner {
+            flags |= SWP_NOACTIVATE | windows_sys::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED;
+        }
+        let topmost = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         // Capture exclusion is the shipping behaviour; the spike opt-out is
         // what lets a screenshot of the GPUI window be taken for UI debugging.
         let capture = if std::env::var("NEX_GPUI_SPIKE_CAPTURE").is_ok() {
@@ -2857,6 +2998,47 @@ mod tests {
             results_capture_key("left", plain, true),
             Some(ResultsKey::Grid(Direction::Left))
         ));
+    }
+
+    #[test]
+    fn gpui_paint_follows_only_the_validated_selected_row_before_another_sync() {
+        use super::{RowsKey, reflect_highlight};
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let query = state.set_query("app");
+        let mut a = row("A", "a.exe", "");
+        a.result_index = Some(0);
+        let mut b = row("B", "b.exe", "");
+        b.result_index = Some(1);
+        assert!(state.replace_rows(vec![a, b], query));
+        let mut paint_key = RowsKey::from_state(&state);
+        let mut painted = row_views(&state);
+        let revision = state.rows_revision;
+        // Pointer on A, ArrowDown to B, fresh pointer movement back to A.
+        for (next, expected) in [(1, [false, true]), (0, [true, false])] {
+            assert_eq!(state.highlight_gpui_row(revision, next, "app"), Some(true));
+            assert!(reflect_highlight(&mut paint_key, &mut painted, next));
+            assert!(!reflect_highlight(&mut paint_key, &mut painted, next));
+            assert_eq!([painted[0].selected, painted[1].selected], expected);
+            assert_eq!(paint_key.selected, state.selected);
+            assert_eq!(
+                state.select_gpui_row(revision, state.selected, "app").unwrap().result_index,
+                Some(next)
+            );
+        }
+    }
+
+    #[test]
+    fn gpui_virtual_scrollbar_uses_renderer_heights_for_each_band() {
+        use super::{OverlayRowRole::*, result_band_height};
+        assert_eq!(result_band_height(true, Item, true, true), 96.0);
+        assert_eq!(result_band_height(false, Header, true, true), 22.0);
+        assert_eq!(result_band_height(false, Status, false, true), 32.0);
+        assert_eq!(result_band_height(false, Calculator, false, true), 64.0);
+        assert_eq!(result_band_height(false, Calculator, false, false), 44.0);
+        assert_eq!(result_band_height(false, Item, false, true), 44.0);
     }
 
     #[test]

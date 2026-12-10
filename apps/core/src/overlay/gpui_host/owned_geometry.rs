@@ -11,6 +11,28 @@ pub(super) struct Rect {
     pub width: i32,
     pub height: i32,
 }
+/// The top-level GPUI HWND has its own (DPI- and OS-dependent) non-client
+/// insets. The renderer and work-area budget describe *client* pixels.
+/// Translate and expand by measured extents, including on negative monitors.
+pub(super) fn outer_for_client(target: Rect, outer: Rect, client: Rect) -> Option<Rect> {
+    if client.width <= 0 || client.height <= 0 {
+        return None;
+    }
+    let left = client.left.checked_sub(outer.left)?;
+    let top = client.top.checked_sub(outer.top)?;
+    let extra_width = outer.width.checked_sub(client.width)?;
+    let extra_height = outer.height.checked_sub(client.height)?;
+    if !(0..=extra_width).contains(&left) || !(0..=extra_height).contains(&top) {
+        return None;
+    }
+    Some(Rect {
+        left: target.left.checked_sub(left)?,
+        top: target.top.checked_sub(top)?,
+        width: target.width.checked_add(extra_width)?,
+        height: target.height.checked_add(extra_height)?,
+    })
+}
+
 pub(super) const SEARCH: f64 = INITIAL_HEIGHT;
 const CHROME: f64 = SEARCH + 9. + 32. + 40.; // divider/margin, tabs, footer
 const MAX_GRID_BODY: f64 = 410.;
@@ -89,6 +111,45 @@ pub(super) fn placement(work: Rect, dpi: u32, desired: f64) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_client_keeps_its_anchor_and_full_size_with_an_asymmetric_frame() {
+        let work = Rect {
+            left: -1920,
+            top: -200,
+            width: 1920,
+            height: 1040,
+        };
+        for (dpi, side, top, bottom) in [
+            (96, 8, 1, 8),
+            (120, 10, 1, 10),
+            (144, 12, 2, 12),
+            (96, 0, 0, 0),
+        ] {
+            let target = placement(work, dpi, SEARCH).unwrap();
+            let outer = Rect {
+                left: 560,
+                top: 280,
+                width: 760,
+                height: 60,
+            };
+            let client = Rect {
+                left: 560 + side,
+                top: 280 + top,
+                width: 760 - 2 * side,
+                height: 60 - top - bottom,
+            };
+            let actual = outer_for_client(target, outer, client).unwrap();
+            assert_eq!(
+                (actual.left + side, actual.top + top),
+                (target.left, target.top)
+            );
+            assert_eq!(
+                (actual.width - 2 * side, actual.height - top - bottom),
+                (760 * dpi as i32 / 96, 60 * dpi as i32 / 96)
+            );
+        }
+    }
+
     #[test]
     fn gpui_owned_bounds_use_target_dpi_and_taskbar_work_area() {
         for dpi in [96, 120, 144] {

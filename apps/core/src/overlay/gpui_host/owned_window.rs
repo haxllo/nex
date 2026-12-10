@@ -4,16 +4,18 @@
 use super::owned_geometry::{self as geometry, Rect};
 use std::cell::Cell;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow,
     },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetCursorPos, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-            WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+            GetClientRect, GetCursorPos, GetWindowRect, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
         },
     },
 };
@@ -103,47 +105,137 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 return false;
             }
         }
-        let mut x = 0;
-        let mut y = 0;
-        let dpi =
-            if GetDpiForMonitor(s.monitor as _, MDT_EFFECTIVE_DPI, &mut x, &mut y) >= 0 && x != 0 {
+        let w = info.rcWork;
+        let work = Rect {
+            left: w.left,
+            top: w.top,
+            width: w.right.saturating_sub(w.left),
+            height: w.bottom.saturating_sub(w.top),
+        };
+        let on_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) as isize == s.monitor;
+        // A cold HWND can have no usable client rect. On mixed-DPI reopen
+        // the HWND can also retain the previous monitor's custom frame. Give
+        // it a real hidden size on the new monitor before measuring anything.
+        if reveal
+            && (!on_monitor
+                || !measured_rects(hwnd).is_some_and(|(_, c)| c.width > 0 && c.height > 0))
+        {
+            let (mut x, mut y) = (0, 0);
+            let estimate = if GetDpiForMonitor(s.monitor as _, MDT_EFFECTIVE_DPI, &mut x, &mut y)
+                >= 0
+                && x != 0
+            {
                 x
             } else {
-                GetDpiForWindow(hwnd).max(96)
+                96
             };
-        let w = info.rcWork;
-        let Some(rect) = geometry::placement(
-            Rect {
-                left: w.left,
-                top: w.top,
-                width: w.right.saturating_sub(w.left),
-                height: w.bottom.saturating_sub(w.top),
-            },
-            dpi,
-            s.desired,
-        ) else {
+            let Some(seed) = geometry::placement(work, estimate, s.desired) else {
+                return false;
+            };
+            if !position_without_activation(hwnd, seed) {
+                return false;
+            }
+        }
+        // Use the settled window DPI, not the old HWND's or the estimate used
+        // to reach the new monitor. GPUI handles WM_DPICHANGED synchronously.
+        let dpi = GetDpiForWindow(hwnd);
+        let Some(target) = geometry::placement(work, dpi, s.desired) else {
             return false;
         };
-        if !reveal && s.applied == Some(rect) {
+        if !reveal && s.applied == Some(target) {
             return true;
         }
-        s.applied = Some(rect);
+        s.applied = None;
         ACTIVE.set(Some(s));
-        let ok = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            rect.left,
-            rect.top,
-            rect.width,
-            rect.height,
-            SWP_NOACTIVATE | if reveal { SWP_SHOWWINDOW } else { 0 },
-        ) != 0;
-        if !ok {
-            // A temporary resize failure must not break this open session's
-            // future DPI/content updates. Failed initial placement falls back.
-            s.applied = None;
-            ACTIVE.set((!reveal).then_some(s));
+
+        // Measure after placement. One bounded correction accommodates a
+        // frame recalculation during the first move; never cache a guess.
+        for _ in 0..2 {
+            let Some((frame, client)) = measured_rects(hwnd) else {
+                return false;
+            };
+            if client == target {
+                break;
+            }
+            let Some(outer) = geometry::outer_for_client(target, frame, client) else {
+                return false;
+            };
+            if !position_without_activation(hwnd, outer) {
+                return false;
+            }
         }
-        ok
+        if !measured_rects(hwnd).is_some_and(|(_, client)| client == target) {
+            crate::logging::warn(
+                "[gpui] native client bounds did not settle after frame adjustment",
+            );
+            return false;
+        }
+        if reveal {
+            // The initial/cross-monitor placement and correction above took
+            // place while hidden. Reveal without resizing or targeting input.
+            if SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) == 0
+            {
+                return false;
+            }
+            crate::logging::info(&format!(
+                "[gpui] native client={}x{}px dpi={dpi}",
+                target.width, target.height
+            ));
+        }
+        s.applied = Some(target);
+        ACTIVE.set(Some(s));
+        true
     }
+}
+
+fn position_without_activation(hwnd: HWND, outer: Rect) -> bool {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            outer.left,
+            outer.top,
+            outer.width,
+            outer.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        ) != 0
+    }
+}
+
+/// Unlike AdjustWindowRectExForDpi, this includes GPUI's custom client-area
+/// calculation. Both rects are in the same owner-thread screen coordinates.
+fn measured_rects(hwnd: HWND) -> Option<(Rect, Rect)> {
+    let mut frame = RECT::default();
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut frame) == 0
+            || GetClientRect(hwnd, &mut client) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0
+        {
+            return None;
+        }
+    }
+    Some((
+        Rect {
+            left: frame.left,
+            top: frame.top,
+            width: frame.right - frame.left,
+            height: frame.bottom - frame.top,
+        },
+        Rect {
+            left: origin.x,
+            top: origin.y,
+            width: client.right - client.left,
+            height: client.bottom - client.top,
+        },
+    ))
 }

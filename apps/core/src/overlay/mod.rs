@@ -35,6 +35,8 @@ mod gpui_chrome;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 mod gpui_grid;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+mod gpui_scrollbar;
+#[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 pub(crate) mod gpui_host;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 pub(crate) mod gpui_theme;

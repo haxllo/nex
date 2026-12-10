@@ -620,6 +620,7 @@ impl PanelSpike {
                         rows_key,
                         row_snapshot,
                         query,
+                        completion,
                         placeholder_hint,
                         status_change,
                         content_pending,
@@ -652,6 +653,7 @@ impl PanelSpike {
                             rows_key,
                             row_snapshot,
                             state.query.clone(),
+                            state.completion().map(str::to_owned),
                             state.placeholder_hint.clone(),
                             (state.status_text != this.status_text)
                                 .then(|| state.status_text.clone()),
@@ -724,9 +726,9 @@ impl PanelSpike {
                         placeholder_hint.unwrap_or_else(|| "Type to search".to_string());
                     // Edits are already recorded in the shared snapshot on
                     // the GPUI thread. Read it back directly, including host
-                    // resets or completions that arrive before the next tick.
+                    // resets or suggestions that arrive before the next tick.
                     this.search.update(cx, |input, cx| {
-                        input.sync_host_content(&query, visible, cx);
+                        input.sync_host_content(&query, completion, visible, cx);
                         input.set_boxed(bento_view, cx);
                         input.set_placeholder(placeholder.into(), cx);
                     });
@@ -1407,7 +1409,6 @@ impl PanelSpike {
             .h(px(SEARCH_HEIGHT - 2.0))
             .px(theme.pad_x)
             .gap(px(12.0))
-            .child(glyph("search.svg", 20.0, theme.text_faint))
             .child(
                 div()
                     .flex_1()

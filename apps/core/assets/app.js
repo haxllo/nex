@@ -212,7 +212,9 @@
   let queryEcho = ""; // last query Rust pushed back (avoid input clobber)
   let lastQuerySent = "";
   let inCommandMode = false;
-  let completion = ""; // Rust-pushed command-mode autofill title
+  let completion = ""; // Rust-pushed command title for completionQuery
+  let completionQuery = "";
+  let searchComposing = false;
   let pushedPlaceholder = ""; // last placeholder Rust pushed (null-safe)
   let rowMap = new Map(); // index → HTMLElement for O(1) selection toggle
   let lastRowSig = ""; // content signature — gates entrance stagger re-animation
@@ -1133,55 +1135,51 @@
   }
 
   // ── command autofill (dim remainder + Tab completion) ──────
-  // Rust pushes `completion` = the full title of the best matching
-  // command. Only the untyped remainder is rendered dimmed inside the
-  // input; Tab fills the full title in. Both are gated on the typed
-  // text being a case-insensitive prefix of the completion, so a stale
-  // completion can never clobber what the user actually typed.
-  //
-  // This also owns the input placeholder — one source of truth so the
-  // mode-specific text can't race with Rust state pushes. While a
-  // completion suffix is showing, the placeholder is cleared entirely
-  // (the suffix replaces it); otherwise command mode gets its own hint
-  // and normal mode uses the pushed placeholder or the default.
+  function commandSuffix(typed, title) {
+    return typed.length < title.length &&
+      title.slice(0, typed.length).toLowerCase() === typed.toLowerCase()
+      ? title.slice(typed.length)
+      : "";
+  }
+
+  function currentCommandSuffix() {
+    if (!inCommandMode || searchComposing || document.activeElement !== input ||
+        input.selectionStart !== input.value.length || input.selectionEnd !== input.value.length ||
+        completionQuery !== "@" + input.value) return "";
+    return commandSuffix(input.value, completion);
+  }
+
   function renderCompletion() {
-    const showSuffix =
-      !!completion &&
-      completion.toLowerCase().startsWith(input.value.toLowerCase()) &&
-      input.value.length < completion.length;
-    if (!showSuffix) {
-      completionEl.textContent = "";
+    const suffix = currentCommandSuffix();
+    completionEl.textContent = suffix;
+    if (!suffix) {
       input.placeholder = inCommandMode
         ? "Type a command…"
         : pushedPlaceholder || "Type to search, Tab to chat";
       return;
     }
-    completionEl.textContent = completion.slice(input.value.length);
-    // Position the suffix right after the typed text so it reads as a
-    // continuous hint — measure the typed width and offset the element.
-    // X only: the CSS already centers the suffix vertically (top:50% +
-    // margin-top), and adding translateY(-50%) here floated it half its
-    // own height above the input baseline.
-    const typedWidth = measureTextWidth(input.value);
-    completionEl.style.left = typedWidth + "px";
+    // The suffix follows the input's horizontal scroll on the same baseline.
+    completionEl.style.left = measureTextWidth(input.value) + "px";
     completionEl.style.transform = `translateX(${-input.scrollLeft}px)`;
     input.placeholder = "";
   }
 
-  function tryCompleteCommand() {
-    if (!completion) return false;
-    const typed = input.value;
-    if (
-      !completion.toLowerCase().startsWith(typed.toLowerCase()) ||
-      typed.length >= completion.length
-    ) {
-      return false;
-    }
-    input.value = completion;
-    queryEcho = completion;
-    lastQuerySent = completion.startsWith("@") ? completion : "@" + completion;
-    post("query", lastQuerySent);
+  function postSearchImmediately(query) {
+    clearTimeout(debounce);
+    completion = "";
+    completionQuery = "";
+    queryEcho = input.value;
+    lastQuerySent = query;
+    post("query", query);
     renderCompletion();
+  }
+
+  function tryCompleteCommand() {
+    const suffix = currentCommandSuffix();
+    if (!suffix) return false;
+    const end = input.value.length;
+    input.setRangeText(suffix, end, end, "end");
+    postSearchImmediately("@" + input.value);
     return true;
   }
 
@@ -1362,6 +1360,8 @@
   window.addEventListener(
     "keydown",
     (e) => {
+      if (e.isComposing || e.keyCode === 229 || searchComposing) return;
+      if (e.key === "Tab" && (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey)) return;
       if (chatOpen) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -1432,22 +1432,23 @@
       }
       // ── command mode: `@` to enter (legacy `>` still accepted),
       // backspace-on-empty to exit ──
-      if ((e.key === "@" || e.key === ">") && !inCommandMode && document.activeElement === input) {
+      // Only replace an empty or fully selected query. An @ typed in an
+      // address, or > typed inside another query, is ordinary text.
+      if ((e.key === "@" || e.key === ">") && !inCommandMode &&
+          document.activeElement === input && !e.altKey && !e.ctrlKey && !e.metaKey &&
+          input.selectionStart === 0 && input.selectionEnd === input.value.length) {
         e.preventDefault();
         inCommandMode = true;
         input.value = "";
-        queryEcho = "";
         updateSearchIcon();
-        renderCompletion();
-        post("query", "@");
+        postSearchImmediately("@");
         return;
       }
       if (e.key === "Backspace" && inCommandMode && input.value === "") {
         e.preventDefault();
         inCommandMode = false;
         updateSearchIcon();
-        renderCompletion();
-        post("query", "");
+        postSearchImmediately("");
         return;
       }
 
@@ -1499,11 +1500,6 @@
         e.preventDefault();
         openChatView(false);
         return;
-        // Tab focuses the search input and selects its content so
-        // typing replaces the existing query — no manual erase.
-        e.preventDefault();
-        input.focus();
-        input.select();
       } else if (e.key === "Escape") {
         // Dedicated views open: Escape closes them locally, overlay stays.
         if (mediaOpen) {
@@ -1560,18 +1556,26 @@
   // host can tell a slow WebView paint (key pressed, input event late) from a
   // slow search. Epoch ms, so it compares directly against the host clock.
   let lastKeydownAt = 0;
-  input.addEventListener("input", () => {
+  function handleSearchInput(event) {
+    if (searchComposing || event.isComposing) return;
     if (!contextMenu.classList.contains("hidden")) hideContextMenu();
     let raw = input.value;
     // In command mode the `@` prefix is kept out of the display
     // input — keydown handles enter/exit, `input` just sends
     // the text content (paste / IME also land here).
-    if (raw.startsWith("@") || raw.startsWith(">")) {
+    if (!inCommandMode && (raw.startsWith("@") || raw.startsWith(">"))) {
+      const caret = Math.max(0, input.selectionStart - 1);
       inCommandMode = true;
       raw = raw.slice(1);
       input.value = raw;
+      input.setSelectionRange(caret, caret);
+      updateSearchIcon();
     }
     const query = inCommandMode ? "@" + raw : raw;
+    if (query !== lastQuerySent) {
+      completion = "";
+      completionQuery = "";
+    }
     renderCompletion();
     if (raw === queryEcho && query === lastQuerySent) return;
     lastQuerySent = query;
@@ -1591,6 +1595,17 @@
         window.ipc.postMessage(JSON.stringify({ t: "query", v: query, at, key_at: keyAt }));
       } catch (_) {}
     }, delay);
+  }
+  input.addEventListener("input", handleSearchInput);
+  input.addEventListener("compositionstart", () => {
+    searchComposing = true;
+    completion = "";
+    completionQuery = "";
+    renderCompletion();
+  });
+  input.addEventListener("compositionend", (event) => {
+    searchComposing = false;
+    handleSearchInput(event);
   });
   // Focus-race safety net. The panel can be revealed a frame before the
   // query input owns keyboard focus, which silently dropped the first typed
@@ -1612,6 +1627,9 @@
   // The dim completion suffix must track the input's horizontal scroll
   // (selection drag / arrow keys scroll long queries).
   input.addEventListener("scroll", renderCompletion, { passive: true });
+  input.addEventListener("selectionchange", renderCompletion);
+  input.addEventListener("focus", renderCompletion);
+  input.addEventListener("blur", renderCompletion);
 
   // ── power panel (circle row) ────────────────────────────────
   // Factory wires one power button + in-flow panel with menu row +
@@ -5100,7 +5118,7 @@
 
       // Only overwrite the input if Rust changed it out from under us
       // (e.g. clear on hide, quick-shortcut expansion).
-      if (typeof state.query === "string") {
+      if (typeof state.query === "string" && !searchComposing) {
         let display = state.query;
         let wasCmd = inCommandMode;
         if (display.startsWith("@") || display.startsWith(">")) {
@@ -5116,10 +5134,12 @@
         }
       }
 
-      // Command-mode autofill title pushed by Rust (null outside
-      // command mode). renderCompletion gates it against the typed
-      // text, so stale values can never overwrite the input.
-      completion = typeof state.completion === "string" ? state.completion : "";
+      // Use the title from this query snapshot, never as a prefix cache
+      // for subsequent edits. WebView displays either command marker as @.
+      completion = !searchComposing && typeof state.completion === "string"
+        ? state.completion : "";
+      completionQuery = completion && typeof state.query === "string"
+        ? state.query.replace(/^>/, "@") : "";
 
       // Update availability: show/hide update notice. Update and
       // What's New are independent pills now (see syncUpdateNotice).

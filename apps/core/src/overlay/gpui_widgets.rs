@@ -20,8 +20,9 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
+use super::gpui_chrome::glyph;
 use super::gpui_theme::{LauncherType, Theme};
-use super::model::{OverlayEvent, ShimState};
+use super::model::{OverlayEvent, ShimState, command_completion_suffix};
 
 /// Clamps an index into `text` down to the nearest char boundary.
 fn clamp_boundary(text: &str, index: usize) -> usize {
@@ -335,12 +336,38 @@ fn publish_query_edit(state: &Mutex<ShimState>, events: &Sender<OverlayEvent>, q
     let _ = events.send(OverlayEvent::QueryChanged(query.to_owned()));
 }
 
+fn publish_completion(
+    state: &Mutex<ShimState>,
+    events: &Sender<OverlayEvent>,
+    query: &str,
+    title: &str,
+) -> Option<String> {
+    // Accept and publish under one lineage check. Using the regular edit path
+    // here would write the same query twice and could overwrite a host reset.
+    let next = state.lock().ok()?.accept_completion(query, title)?;
+    let _ = events.send(OverlayEvent::QueryChanged(next.clone()));
+    Some(next)
+}
+
+/// The command marker is painted in the leading icon slot, but remains in
+/// the real query. Never move a character from a live IME range into chrome.
+fn command_display_start(content: &str, boxed: bool, marked: Option<&Range<usize>>) -> usize {
+    usize::from(
+        !boxed && marked.is_none_or(|range| range.start > 0) && content.starts_with(['@', '>']),
+    )
+}
+
+fn display_index(query_index: usize, start: usize) -> usize {
+    query_index.saturating_sub(start)
+}
+
 /// The panel's search field: editable text with selection, clipboard and IME
 /// composition, rendered through a custom element so the platform can hand
 /// text input to it.
 pub(crate) struct SearchInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    completion: Option<String>,
     placeholder: SharedString,
     boxed: bool,
     selected_range: Range<usize>,
@@ -348,6 +375,7 @@ pub(crate) struct SearchInput {
     marked_range: Option<Range<usize>>,
     theme: Theme,
     last_layout: Option<ShapedLine>,
+    last_display_start: usize,
     last_viewport: Option<InputViewport>,
     state: Arc<Mutex<ShimState>>,
     events: Sender<OverlayEvent>,
@@ -364,6 +392,7 @@ impl SearchInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
+            completion: None,
             placeholder: placeholder.to_string().into(),
             boxed: false,
             selected_range: 0..0,
@@ -371,6 +400,7 @@ impl SearchInput {
             marked_range: None,
             theme,
             last_layout: None,
+            last_display_start: 0,
             last_viewport: None,
             state,
             events,
@@ -381,19 +411,54 @@ impl SearchInput {
         publish_query_edit(&self.state, &self.events, &self.content);
     }
 
-    /// Applies a host reset or completion without overwriting live IME text.
-    pub(crate) fn sync_host_content(&mut self, text: &str, visible: bool, cx: &mut Context<Self>) {
-        if (visible && self.marked_range.is_some())
-            || (self.marked_range.is_none() && self.content.as_ref() == text)
-        {
+    /// Applies host text and its matching hint without overwriting live IME text.
+    pub(crate) fn sync_host_content(
+        &mut self,
+        text: &str,
+        completion: Option<String>,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if visible && self.is_composing() {
             return;
         }
-        self.content = text.to_string().into();
-        self.marked_range = None;
-        self.selection_reversed = false;
-        let end = self.content.len();
-        self.selected_range = end..end;
-        cx.notify();
+        if self.marked_range.is_some() || self.content.as_ref() != text {
+            self.content = text.to_string().into();
+            self.marked_range = None;
+            self.selection_reversed = false;
+            let end = self.content.len();
+            self.selected_range = end..end;
+            cx.notify();
+        }
+        if self.completion != completion {
+            self.completion = completion;
+            cx.notify();
+        }
+    }
+
+    fn can_complete(&self, window: &Window) -> bool {
+        !self.boxed
+            && !self.is_composing()
+            && self.focus_handle.is_focused(window)
+            && self.selected_range == (self.content.len()..self.content.len())
+    }
+
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_complete(window) {
+            return;
+        }
+        let Some(title) = self.completion.as_deref() else {
+            return;
+        };
+        let Some(next) = publish_completion(&self.state, &self.events, &self.content, title) else {
+            return;
+        };
+        let end = next.len();
+        self.content = next.into();
+        self.completion = None;
+        self.move_to(end, cx);
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
     pub(crate) fn is_composing(&self) -> bool {
@@ -424,6 +489,7 @@ impl SearchInput {
     /// Clears the field (Escape / a host-side reset).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
         self.content = SharedString::default();
+        self.completion = None;
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -433,6 +499,10 @@ impl SearchInput {
     /// Current query text.
     pub(crate) fn content(&self) -> &SharedString {
         &self.content
+    }
+
+    fn display_start(&self) -> usize {
+        command_display_start(&self.content, self.boxed, self.marked_range.as_ref())
     }
 
     fn cursor_offset(&self) -> usize {
@@ -503,11 +573,12 @@ impl SearchInput {
     }
 
     fn left(&mut self, shift: bool, cx: &mut Context<Self>) {
-        let offset = self.previous_boundary(self.cursor_offset());
+        let start = self.display_start();
+        let offset = self.previous_boundary(self.cursor_offset()).max(start);
         if shift {
             self.select_to(offset, cx);
         } else if !self.selected_range.is_empty() {
-            self.move_to(self.selected_range.start, cx);
+            self.move_to(self.selected_range.start.max(start), cx);
         } else {
             self.move_to(offset, cx);
         }
@@ -579,7 +650,10 @@ impl SearchInput {
         if let Some(x) = viewport.line_x_at(event.position) {
             // A click beyond the visible text should still place the caret
             // at the end, not leave it at an unrelated previous position.
-            let index = clamp_boundary(&self.content, layout.closest_index_for_x(x));
+            let index = clamp_boundary(
+                &self.content,
+                self.last_display_start + layout.closest_index_for_x(x),
+            );
             self.move_to(index, cx);
         }
     }
@@ -589,11 +663,12 @@ impl SearchInput {
         let modifiers = &event.keystroke.modifiers;
         let command = modifiers.control || modifiers.platform;
         match key {
+            "tab" if !modifiers.modified() => self.accept_completion(window, cx),
             "backspace" => self.backspace(window, cx),
             "delete" => self.delete(window, cx),
             "left" => self.left(modifiers.shift, cx),
             "right" => self.right(modifiers.shift, cx),
-            "home" => self.move_to(0, cx),
+            "home" => self.move_to(self.display_start(), cx),
             "end" => self.move_to(self.content.len(), cx),
             "a" if command => self.select_all(cx),
             "v" if command => self.paste(window, cx),
@@ -617,7 +692,7 @@ impl Render for SearchInput {
         } else {
             self.theme.border
         };
-        div()
+        let field = div()
             .flex()
             .items_center()
             .w_full()
@@ -645,7 +720,35 @@ impl Render for SearchInput {
             .text_color(self.theme.text)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(SearchInputElement { input: cx.entity() })
+            .child(SearchInputElement { input: cx.entity() });
+        if self.boxed {
+            return field;
+        }
+
+        let icon = if self.display_start() > 0 {
+            div()
+                .size(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(20.0))
+                .line_height(px(20.0))
+                .text_color(self.theme.text_faint)
+                .child("@")
+                .into_any_element()
+        } else {
+            glyph("search.svg", 20.0, self.theme.text_faint).into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w(px(0.0))
+            .h_full()
+            .gap(px(12.0))
+            .child(icon)
+            .child(div().flex_1().min_w(px(0.0)).h_full().child(field))
     }
 }
 
@@ -699,7 +802,9 @@ impl InputViewport {
 
 struct PrepaintState {
     viewport: InputViewport,
+    display_start: usize,
     line: Option<ShapedLine>,
+    ghost: Option<(Point<Pixels>, ShapedLine)>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -747,18 +852,38 @@ impl Element for SearchInputElement {
         let theme = input.theme;
         let style = window.text_style();
 
-        let is_placeholder = content.is_empty();
+        let display_start = input.display_start();
+        let suffix = input
+            .completion
+            .as_deref()
+            .filter(|_| input.can_complete(window))
+            .and_then(|title| command_completion_suffix(&content, title));
+        let is_placeholder = display_start == content.len() && suffix.is_none();
         let (display_text, text_color) = if is_placeholder {
-            (input.placeholder.clone(), theme.text_faint)
+            let placeholder = if display_start == 0 {
+                input.placeholder.clone()
+            } else {
+                "Type a command…".into()
+            };
+            (placeholder, theme.text_faint)
+        } else if display_start == 0 {
+            (content.clone(), theme.text)
         } else {
-            (content, theme.text)
+            (content[display_start..].to_string().into(), theme.text)
         };
-        // Ranges may be stale relative to the text we are about to shape.
-        let selected_range = clamp_range(&display_text, selected_range);
+        // IME, clipboard, and selection offsets belong to the real query.
+        // Translate into the shaped body only for painting and hit testing.
+        let range_to_display = |range: Range<usize>| {
+            clamp_range(
+                &display_text,
+                display_index(range.start, display_start)..display_index(range.end, display_start),
+            )
+        };
+        let selected_range = range_to_display(selected_range);
         let marked_range = marked_range
-            .map(|range| clamp_range(&display_text, range))
+            .map(range_to_display)
             .filter(|range| !range.is_empty());
-        let cursor = clamp_boundary(&display_text, cursor);
+        let cursor = clamp_boundary(&display_text, display_index(cursor, display_start));
 
         let run = TextRun {
             len: display_text.len(),
@@ -800,6 +925,28 @@ impl Element for SearchInputElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
         let cursor_x = line.x_for_index(cursor);
+        // Shape the ghost separately. It shares the baseline/scroll but
+        // cannot change the editable line's hit tests, IME or caret geometry.
+        let ghost = suffix.map(|suffix| {
+            let run = TextRun {
+                len: suffix.len(),
+                font: style.font(),
+                color: theme.text_faint.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let ghost = window.text_system().shape_line(
+                suffix.to_string().into(),
+                font_size,
+                &[run],
+                None,
+            );
+            // GPUI centers each shaped line by its own font metrics.
+            // Cancel that difference if the suffix uses a fallback font.
+            let dy = (line.ascent - line.descent - ghost.ascent + ghost.descent) / 2.0;
+            (point(line.x_for_index(content.len() - display_start), dy), ghost)
+        });
         let viewport = if is_placeholder {
             // Keep the start of the placeholder visible regardless of its
             // length; placeholder glyphs are not part of the editable text.
@@ -848,7 +995,9 @@ impl Element for SearchInputElement {
 
         PrepaintState {
             viewport,
+            display_start,
             line: Some(line),
+            ghost,
             cursor,
             selection,
         }
@@ -883,6 +1032,16 @@ impl Element for SearchInputElement {
                 cx,
             )
             .expect("paint search input line");
+            if let Some((offset, ghost)) = prepaint.ghost.take() {
+                ghost
+                    .paint(
+                        point(viewport.screen_x(offset.x), bounds.top() + offset.y),
+                        window.line_height(),
+                        window,
+                        cx,
+                    )
+                    .expect("paint search input completion");
+            }
             if focus_handle.is_focused(window)
                 && let Some(cursor) = prepaint.cursor.take()
             {
@@ -891,6 +1050,7 @@ impl Element for SearchInputElement {
         });
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
+            input.last_display_start = prepaint.display_start;
             input.last_viewport = Some(viewport);
         });
     }
@@ -931,10 +1091,12 @@ impl EntityInputHandler for SearchInput {
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.completion = None;
         // Composition finished: now the text is worth searching for.
         self.emit_query();
+        cx.notify();
     }
 
     fn replace_text_in_range(
@@ -958,6 +1120,7 @@ impl EntityInputHandler for SearchInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        self.completion = None;
         self.emit_query();
         cx.notify();
     }
@@ -1012,7 +1175,7 @@ impl EntityInputHandler for SearchInput {
         let range = clamp_range(&self.content, self.range_from_utf16(&range_utf16));
         let screen_x = |index| {
             viewport
-                .screen_x(last_layout.x_for_index(index))
+                .screen_x(last_layout.x_for_index(display_index(index, self.last_display_start)))
                 .clamp(bounds.left(), bounds.right())
         };
         let start = screen_x(range.start);
@@ -1030,11 +1193,11 @@ impl EntityInputHandler for SearchInput {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let x = self.last_viewport?.line_x_at(point)?;
-        if self.content.is_empty() {
-            return Some(0);
+        if self.content.len() == self.last_display_start {
+            return Some(self.offset_to_utf16(self.last_display_start));
         }
         let utf8_index = self.last_layout.as_ref()?.index_for_x(x)?;
-        Some(self.offset_to_utf16(utf8_index))
+        Some(self.offset_to_utf16(self.last_display_start + utf8_index))
     }
 }
 
@@ -1084,6 +1247,49 @@ mod tests {
             OverlayEvent::QueryChanged(String::new())
         );
         assert!(state.lock().unwrap().query.is_empty());
+    }
+
+    #[test]
+    fn gpui_command_marker_is_chrome_only_and_leaves_utf8_input_offsets_intact() {
+        assert_eq!(command_display_start("@Ré", false, None), 1);
+        assert_eq!(command_display_start(">Ré", false, Some(&(1..4))), 1);
+        assert_eq!(command_display_start("@Ré", false, Some(&(0..1))), 0);
+        assert_eq!(command_display_start("@Ré", true, None), 0);
+        assert_eq!(command_display_start("smtp@example", false, None), 0);
+        let query = "@日本語";
+        let start = command_display_start(query, false, None);
+        assert_eq!(&query[start..], "日本語");
+        assert_eq!(display_index(0, start), 0);
+        assert_eq!(display_index(query.len(), start), "日本語".len());
+        let (a, b) = (display_index(1, start), display_index(4, start));
+        assert_eq!(&query[start..][a..b], "日");
+    }
+
+    #[test]
+    fn gpui_tab_completion_publishes_exactly_one_query_edit() {
+        let mut snapshot = ShimState::default();
+        snapshot.visible = true;
+        let revision = snapshot.set_query(">Ré");
+        assert!(snapshot.set_completion_for(revision, Some("Réglages")));
+        let state = Mutex::new(snapshot);
+        let (events, received) = crossbeam_channel::unbounded();
+
+        assert_eq!(publish_completion(&state, &events, ">R", "Réglages"), None);
+        assert!(received.is_empty());
+        assert_eq!(
+            publish_completion(&state, &events, ">Ré", "Réglages").as_deref(),
+            Some(">Réglages")
+        );
+        assert_eq!(state.lock().unwrap().query, ">Réglages");
+        assert_eq!(
+            received.try_recv().unwrap(),
+            OverlayEvent::QueryChanged(">Réglages".into())
+        );
+        assert_eq!(
+            publish_completion(&state, &events, ">Réglages", "Réglages"),
+            None
+        );
+        assert!(received.is_empty());
     }
 
     #[test]

@@ -267,10 +267,9 @@ pub struct ShimState {
     pub quick_launch_visible: bool,
     /// Whether the bento grid view is active (clipboard history).
     pub bento_view: bool,
-    /// Command-mode autofill: full title of the top matching command.
-    /// The page renders the untyped remainder dimmed inside the input
-    /// and Tab fills it in. `None` outside command mode.
-    pub completion: Option<String>,
+    /// Full completion title for the current query revision only. Replaced
+    /// under the query lock and cleared when that revision changes.
+    pub(crate) completion: Option<String>,
     /// Whether a new update is available. When true, show update notification.
     pub update_available: bool,
     /// Native glass layer active below the page: the page drops its own
@@ -325,6 +324,14 @@ pub(crate) struct GpuiRowTarget {
     pub quick_launch_path: Option<String>,
 }
 
+/// Only extend a literal command prefix. Use byte boundaries from the actual
+/// input, not an expanded Unicode case-fold that could split a character.
+pub(crate) fn command_completion_suffix<'a>(query: &str, title: &'a str) -> Option<&'a str> {
+    let typed = query.strip_prefix(['@', '>'])?;
+    let (prefix, suffix) = title.split_at_checked(typed.len())?;
+    (prefix.eq_ignore_ascii_case(typed) && !suffix.is_empty()).then_some(suffix)
+}
+
 impl ShimState {
     /// Clipboard temporarily owns the results surface but must not overwrite
     /// the configured search layout when the user returns to search.
@@ -337,9 +344,55 @@ impl ShimState {
         // surrounding whitespace has no replacement request to wait for.
         if self.query.trim() != query.trim() {
             self.query_revision.0 = self.query_revision.0.wrapping_add(1);
+            self.clear_completion();
         }
         query.clone_into(&mut self.query);
         self.query_revision
+    }
+
+    pub(crate) fn clear_completion(&mut self) {
+        self.completion = None;
+    }
+
+    pub(crate) fn set_completion_for(
+        &mut self,
+        source: QueryRevision,
+        title: Option<&str>,
+    ) -> bool {
+        if source != self.query_revision || !self.visible || self.bento_view {
+            return false;
+        }
+        let next =
+            title.filter(|title| command_completion_suffix(self.query.trim(), title).is_some());
+        if self.completion.as_deref() == next {
+            return false;
+        }
+        self.completion = next.map(str::to_owned);
+        true
+    }
+
+    pub(crate) fn completion(&self) -> Option<&str> {
+        self.completion.as_deref().filter(|title| {
+            self.visible
+                && !self.bento_view
+                && command_completion_suffix(&self.query, title).is_some()
+        })
+    }
+
+    /// Read and consume the hint as one query mutation. The UI's local text
+    /// can lag a reset or host edit, even without an intervening paint.
+    pub(crate) fn accept_completion(
+        &mut self,
+        displayed_query: &str,
+        displayed_title: &str,
+    ) -> Option<String> {
+        if self.query != displayed_query || self.completion()? != displayed_title {
+            return None;
+        }
+        let suffix = command_completion_suffix(displayed_query, displayed_title)?;
+        let next = [displayed_query, suffix].concat();
+        self.set_query(&next);
+        Some(next)
     }
 
     /// A late result/refresh may arrive after its last runtime-side check.
@@ -583,6 +636,67 @@ mod tests {
             launch_count: 0,
             last_launched_at: 0,
         }
+    }
+
+    #[test]
+    fn gpui_command_hints_are_bound_to_the_edit_that_requested_them() {
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let first = state.set_query("@RE");
+        assert!(state.set_completion_for(first, Some("Restart")));
+        assert_eq!(state.completion(), Some("Restart"));
+        state.set_query("notepad");
+        let newer = state.set_query("@RE");
+        assert_ne!(first, newer);
+        assert!(!state.set_completion_for(first, Some("Restart")));
+        assert_eq!(state.accept_completion("@RE", "Restart"), None);
+
+        assert!(state.set_completion_for(newer, Some("Restart")));
+        assert!(!state.set_completion_for(first, None));
+        assert_eq!(state.accept_completion("@R", "Restart"), None);
+        assert_eq!(state.accept_completion("@RE", "Reload"), None);
+        assert_eq!(
+            state.accept_completion("@RE", "Restart").as_deref(),
+            Some("@REstart")
+        );
+        assert_eq!(state.query, "@REstart");
+        assert_ne!(newer, state.query_revision);
+        assert_eq!(state.accept_completion("@REstart", "Restart"), None);
+    }
+
+    #[test]
+    fn gpui_command_hint_is_hidden_on_space_bento_and_reopen() {
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let source = state.set_query("@ap ");
+        assert!(state.set_completion_for(source, Some("apps")));
+        assert_eq!(state.accept_completion("@ap ", "apps"), None);
+        assert_eq!(state.set_query("@ap"), source);
+        assert_eq!(state.completion(), Some("apps"));
+        state.bento_view = true;
+        assert_eq!(state.accept_completion("@ap", "apps"), None);
+
+        state.visible = false;
+        state.bento_view = false;
+        state.set_query("");
+        assert!(!state.set_completion_for(source, Some("apps")));
+        state.visible = true;
+        state.set_query("@ap");
+        assert!(!state.set_completion_for(source, Some("apps")));
+        assert_eq!(state.completion(), None);
+    }
+
+    #[test]
+    fn gpui_command_suffix_uses_character_boundaries_and_literal_prefixes() {
+        assert_eq!(command_completion_suffix(">Ré", "Réglages"), Some("glages"));
+        assert_eq!(command_completion_suffix("@a", "éclair"), None);
+        assert_eq!(command_completion_suffix("@apps", "apps"), None);
+        assert_eq!(command_completion_suffix("smtp@ap", "apps"), None);
+        assert_eq!(command_completion_suffix("@", "apps"), Some("apps"));
     }
 
     #[test]

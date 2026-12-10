@@ -178,8 +178,24 @@ pub(crate) fn result_row(
 #[derive(Clone, Copy)]
 pub(crate) enum ResultRowLayout {
     List,
+    SearchList,
+    SearchCalculator,
     GridDetail,
     GridCalculator,
+}
+
+fn result_row_palette(
+    theme: Theme,
+    selected: bool,
+    layout: ResultRowLayout,
+) -> (gpui::Rgba, gpui::Rgba) {
+    if selected {
+        (theme.sel, theme.sel_border)
+    } else if matches!(layout, ResultRowLayout::List) {
+        (theme.bg, theme.bg)
+    } else {
+        (gpui::rgba(0), gpui::rgba(0))
+    }
 }
 
 /// [`result_row`] with a real icon element; the placeholder square is drawn
@@ -193,19 +209,21 @@ pub(crate) fn result_row_with_icon(
     icon: Option<AnyElement>,
     layout: ResultRowLayout,
 ) -> impl IntoElement {
-    let grid = !matches!(layout, ResultRowLayout::List);
+    let search = !matches!(layout, ResultRowLayout::List);
+    let list = matches!(
+        layout,
+        ResultRowLayout::SearchList | ResultRowLayout::SearchCalculator
+    );
+    let calculator = matches!(
+        layout,
+        ResultRowLayout::SearchCalculator | ResultRowLayout::GridCalculator
+    );
     let height = if matches!(layout, ResultRowLayout::GridCalculator) {
         64.0
     } else {
         44.0
     };
-    let (background, border) = if selected {
-        (theme.sel, theme.sel_border)
-    } else if grid {
-        (gpui::rgba(0), gpui::rgba(0))
-    } else {
-        (theme.bg, theme.bg)
-    };
+    let (background, border) = result_row_palette(theme, selected, layout);
     let hover = theme.hover;
     let icon = icon.unwrap_or_else(|| {
         div()
@@ -214,16 +232,14 @@ pub(crate) fn result_row_with_icon(
             .bg(theme.text_faint)
             .into_any_element()
     });
-    let icon = if grid {
+    let icon = if search {
         div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
             .size(px(24.0))
-            .when(!matches!(layout, ResultRowLayout::GridCalculator), |slot| {
-                slot.child(icon)
-            })
+            .when(!calculator, |slot| slot.child(icon))
             .into_any_element()
     } else {
         icon_slot(&theme, px(28.0), icon).into_any_element()
@@ -233,12 +249,14 @@ pub(crate) fn result_row_with_icon(
         .items_center()
         .gap_3()
         .h(px(height))
-        .px(px(if grid { 12.0 } else { 10.0 }))
+        .px(px(if search { 12.0 } else { 10.0 }))
         .rounded(theme.row_radius)
         .bg(background)
         .border_1()
         .border_color(border)
-        .hover(move |style| style.bg(hover))
+        .when(!list || !selected, |row| {
+            row.hover(move |style| style.bg(hover))
+        })
         .child(icon)
         .child(
             div()
@@ -246,13 +264,16 @@ pub(crate) fn result_row_with_icon(
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
+                .when(list, |text| text.gap(px(1.0)))
                 .child(
                     div()
                         .text_sm()
-                        .when(grid, |title| {
+                        .when(search, |title| {
                             title.text_size(px(
                                 if matches!(layout, ResultRowLayout::GridCalculator) {
                                     21.0
+                                } else if calculator {
+                                    15.0
                                 } else {
                                     13.0
                                 },
@@ -260,14 +281,31 @@ pub(crate) fn result_row_with_icon(
                         })
                         .text_color(theme.text)
                         .text_ellipsis()
-                        .when(grid, |title| title.truncate())
+                        .when(search, |title| title.truncate())
+                        .when(list, |title| title.line_height(px(17.0)))
+                        .when(
+                            matches!(layout, ResultRowLayout::SearchCalculator),
+                            |title| title.font_weight(gpui::FontWeight::MEDIUM),
+                        )
                         .child(title.into()),
                 )
                 .when_some(subtitle, |element, subtitle| {
                     element.child(
                         div()
                             .text_xs()
-                            .when(grid, |subtitle| subtitle.text_size(px(11.0)))
+                            .when(
+                                matches!(
+                                    layout,
+                                    ResultRowLayout::GridDetail | ResultRowLayout::GridCalculator
+                                ),
+                                |subtitle| subtitle.text_size(px(11.0)),
+                            )
+                            .when(list, |subtitle| {
+                                subtitle
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.0))
+                                    .truncate()
+                            })
                             .text_color(theme.secondary_label())
                             .text_ellipsis()
                             .child(subtitle),
@@ -976,6 +1014,27 @@ impl EntityInputHandler for SearchInput {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpui_list_uses_a_flat_surface_in_both_themes_without_changing_legacy_rows() {
+        use super::{ResultRowLayout, Theme, result_row_palette};
+        use crate::overlay::gpui_theme::ThemeMode;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::for_mode(mode);
+            assert_eq!(
+                result_row_palette(theme, false, ResultRowLayout::SearchList),
+                (gpui::rgba(0), gpui::rgba(0))
+            );
+            assert_eq!(
+                result_row_palette(theme, true, ResultRowLayout::SearchList),
+                (theme.sel, theme.sel_border)
+            );
+            assert_eq!(
+                result_row_palette(theme, false, ResultRowLayout::List),
+                (theme.bg, theme.bg)
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

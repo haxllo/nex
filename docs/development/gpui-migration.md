@@ -118,6 +118,18 @@ Compare the same query, theme, and Windows display scale in WebView and
 GPUI, with an opaque panel for captures. This change does not port glass
 appearance, the WebView result preview, or clipboard bento tiles.
 
+## Search results list (CIQ-375)
+
+When Grid view is off, GPUI uses flat 44 px result rows with the WebView
+list's 24 px icons, secondary text, and selection and hover overlays. Web
+results don't repeat their URL as a subtitle. Section labels and status
+lines are separate, shorter virtual rows, and the main search tabs use the
+same visual treatment in list and grid modes. Toggling between the two
+keeps the selected host index; arrow keys still move up and down the list
+and left and right within the search text. Compact idle and the dedicated
+clipboard presentation keep their existing styling. The preview sidebar,
+footer, and launcher header are not part of this pass.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

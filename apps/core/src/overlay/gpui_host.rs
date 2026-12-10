@@ -104,6 +104,7 @@ impl PanelVisibility {
 struct RowView {
     title: String,
     subtitle: String,
+    has_url: bool,
     selected: bool,
     icon_path: String,
     role: OverlayRowRole,
@@ -141,6 +142,7 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
             .map(|(index, item)| RowView {
                 title: item.title.clone(),
                 subtitle: item.subtitle.clone(),
+                has_url: item.kind.eq_ignore_ascii_case("bookmark"),
                 selected: index == state.selected,
                 icon_path: item.icon_path.clone(),
                 role: OverlayRowRole::QuickLaunch,
@@ -157,6 +159,7 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
         .map(|(index, row)| RowView {
             title: row.title.clone(),
             subtitle: row.path.clone(),
+            has_url: row.url.as_ref().is_some_and(|url| !url.is_empty()),
             selected: index == state.selected,
             icon_path: row.icon_path.clone(),
             role: row.role,
@@ -347,7 +350,7 @@ fn step_selection(indices: &[usize], current: Option<usize>, delta: i32) -> Opti
     indices.get(position).copied()
 }
 
-struct GridLayout {
+struct ResultsLayout {
     columns: usize,
     indices: Vec<usize>,
     bands: Vec<Band>,
@@ -385,10 +388,11 @@ struct PanelSpike {
     synced_once: bool,
     events: Sender<OverlayEvent>,
     scroll: UniformListScrollHandle,
-    grid_scroll: ListState,
-    grid_layout: Option<GridLayout>,
-    grid_repack: bool,
+    results_scroll: ListState,
+    results_layout: Option<ResultsLayout>,
+    results_repack: bool,
     grid_view: bool,
+    bento_view: bool,
     active_tab: Tab,
     compact: bool,
     pins: Vec<QuickLaunchItem>,
@@ -426,6 +430,7 @@ impl PanelSpike {
                         pins,
                         visible,
                         grid_view,
+                        bento_view,
                     ) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
                         let compact_view = state.compact_view
@@ -444,6 +449,7 @@ impl PanelSpike {
                             pins,
                             state.visible,
                             state.search_grid_view(),
+                            state.bento_view,
                         )
                     };
                     let (rows, rows_revision) = row_snapshot;
@@ -477,12 +483,13 @@ impl PanelSpike {
                         || rows_revision != this.rows_revision
                         || compact_view != this.compact
                         || grid_view != this.grid_view
+                        || bento_view != this.bento_view
                         || pins_changed
                         || icons_changed
                     {
                         let count_changed = rows.len() != this.rows.len();
                         let query_changed = query != this.query.as_ref();
-                        this.grid_repack |= count_changed
+                        this.results_repack |= count_changed
                             || rows
                                 .iter()
                                 .zip(&this.rows)
@@ -497,6 +504,7 @@ impl PanelSpike {
                         this.query = query.into();
                         this.compact = compact_view;
                         this.grid_view = grid_view;
+                        this.bento_view = bento_view;
                         if count_changed {
                             crate::logging::info(&format!(
                                 "[gpui] rows synced from host: {}",
@@ -504,7 +512,7 @@ impl PanelSpike {
                             ));
                         }
                         if query_changed {
-                            this.grid_scroll.scroll_to(ListOffset::default());
+                            this.results_scroll.scroll_to(ListOffset::default());
                             crate::logging::info(&format!(
                                 "[gpui] query mirrored: {:?}",
                                 this.query
@@ -535,10 +543,11 @@ impl PanelSpike {
             synced_once: false,
             events,
             scroll: UniformListScrollHandle::new(),
-            grid_scroll: ListState::new(0, ListAlignment::Top, px(144.0)),
-            grid_layout: None,
-            grid_repack: false,
+            results_scroll: ListState::new(0, ListAlignment::Top, px(144.0)),
+            results_layout: None,
+            results_repack: false,
             grid_view: false,
+            bento_view: false,
             active_tab: Tab::All,
             compact: false,
             pins: Vec::new(),
@@ -687,14 +696,20 @@ impl PanelSpike {
         if let Some(next) = step_selection(&selectable, Some(self.selected_index()), delta) {
             self.set_selected(next);
             if let Some(position) = visible.iter().position(|&index| index == next) {
-                self.scroll.scroll_to_item(position, ScrollStrategy::Top);
+                if self.bento_view {
+                    self.scroll.scroll_to_item(position, ScrollStrategy::Top);
+                } else {
+                    // Standard list mode has exactly one virtual band per
+                    // visible item, including the nonselectable headings.
+                    self.reveal_result_band(position);
+                }
             }
             cx.notify();
         }
     }
 
     fn move_grid_selection(&mut self, direction: Direction, cx: &mut Context<Self>) {
-        let Some(layout) = &self.grid_layout else {
+        let Some(layout) = &self.results_layout else {
             return;
         };
         let current = layout.indices.binary_search(&self.selected_index()).ok();
@@ -702,18 +717,18 @@ impl PanelSpike {
             let band = gpui_grid::locate(&layout.bands, next).expect("slot belongs to a band");
             let index = layout.indices[next];
             self.set_selected(index);
-            self.reveal_grid_band(band);
+            self.reveal_result_band(band);
             cx.notify();
         }
     }
 
-    fn reveal_grid_band(&self, band: usize) {
-        if self.grid_scroll.bounds_for_item(band).is_some() {
-            self.grid_scroll.scroll_to_reveal_item(band);
+    fn reveal_result_band(&self, band: usize) {
+        if self.results_scroll.bounds_for_item(band).is_some() {
+            self.results_scroll.scroll_to_reveal_item(band);
         } else {
             // GPUI's reveal calculation needs measured heights. Start at the
             // destination if the target is beyond the measured viewport.
-            self.grid_scroll.scroll_to(ListOffset {
+            self.results_scroll.scroll_to(ListOffset {
                 item_ix: band,
                 offset_in_item: px(0.0),
             });
@@ -755,7 +770,7 @@ impl PanelSpike {
         if !visible.contains(&selected) || !selectable(self.rows[selected].role) {
             if let Some(position) = visible.iter().position(|&i| selectable(self.rows[i].role)) {
                 self.set_selected(visible[position]);
-                if !self.grid_view {
+                if self.bento_view {
                     self.scroll.scroll_to_item(position, ScrollStrategy::Top);
                 }
             }
@@ -817,7 +832,7 @@ impl PanelSpike {
         };
         // Outside the result grid (or while the host is catching up with
         // new text), don't steal the search field's horizontal edit keys.
-        let Some(layout) = &self.grid_layout else {
+        let Some(layout) = &self.results_layout else {
             return;
         };
         if !layout.bands.iter().any(|band| band.selectable)
@@ -1070,19 +1085,26 @@ impl PanelSpike {
             .into_any_element()
     }
 
-    fn render_grid(
+    fn render_results(
         &mut self,
         indices: Vec<usize>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let content_width = f32::from(window.viewport_size().width) - 2.0 * gpui_grid::SIDE_INSET;
-        let columns = gpui_grid::columns(content_width);
+        let grid = self.grid_view;
+        // Zero columns identifies list mode. Its bands are all full width,
+        // even for consecutive apps, and retain the same window scroll state.
+        let columns = if grid {
+            gpui_grid::columns(content_width)
+        } else {
+            0
+        };
         let tile_width =
-            px((content_width - gpui_grid::SCROLLBAR_GUTTER).max(1.0) / columns as f32);
-        let reflow = self.grid_repack
+            px((content_width - gpui_grid::SCROLLBAR_GUTTER).max(1.0) / columns.max(1) as f32);
+        let reflow = self.results_repack
             || self
-                .grid_layout
+                .results_layout
                 .as_ref()
                 .is_none_or(|layout| layout.columns != columns || layout.indices != indices);
         if reflow {
@@ -1090,19 +1112,19 @@ impl PanelSpike {
                 indices.iter().map(|&index| grid_class(&self.rows[index])),
                 columns,
             );
-            self.grid_repack = false;
-            self.grid_scroll.reset(bands.len());
+            self.results_repack = false;
+            self.results_scroll.reset(bands.len());
             let selected = self.selected_index();
             if let Ok(slot) = indices.binary_search(&selected)
                 && let Some(band) = gpui_grid::locate(&bands, slot)
                 && bands[..band].iter().any(|band| band.selectable)
             {
-                self.grid_scroll.scroll_to(ListOffset {
+                self.results_scroll.scroll_to(ListOffset {
                     item_ix: band,
                     offset_in_item: px(0.0),
                 });
             }
-            self.grid_layout = Some(GridLayout {
+            self.results_layout = Some(ResultsLayout {
                 columns,
                 indices,
                 bands,
@@ -1110,12 +1132,12 @@ impl PanelSpike {
         }
 
         list(
-            self.grid_scroll.clone(),
+            self.results_scroll.clone(),
             cx.processor(move |this, band: usize, window, cx| {
                 let layout = this
-                    .grid_layout
+                    .results_layout
                     .as_ref()
-                    .expect("grid layout built before rendering");
+                    .expect("results layout built before rendering");
                 let band = &layout.bands[band];
                 if band.tiles {
                     div()
@@ -1133,12 +1155,24 @@ impl PanelSpike {
                     let row = &this.rows[index];
                     match row.role {
                         OverlayRowRole::Header | OverlayRowRole::Status => {
-                            this.render_grid_heading(row, band.slots.start == 0)
+                            this.render_result_heading(row, band.slots.start == 0)
                         }
                         OverlayRowRole::Calculator => {
-                            this.render_result(index, ResultRowLayout::GridCalculator, cx)
+                            let layout = if grid {
+                                ResultRowLayout::GridCalculator
+                            } else {
+                                ResultRowLayout::SearchCalculator
+                            };
+                            this.render_result(index, layout, cx)
                         }
-                        _ => this.render_result(index, ResultRowLayout::GridDetail, cx),
+                        _ => {
+                            let layout = if grid {
+                                ResultRowLayout::GridDetail
+                            } else {
+                                ResultRowLayout::SearchList
+                            };
+                            this.render_result(index, layout, cx)
+                        }
                     }
                 }
             }),
@@ -1146,12 +1180,11 @@ impl PanelSpike {
         .flex_1()
         .min_h(px(0.0))
         .pr(px(gpui_grid::SCROLLBAR_GUTTER))
-        .pt(px(4.0))
-        .pb(px(2.0))
+        .when(grid, |list| list.pt(px(4.0)).pb(px(2.0)))
         .into_any_element()
     }
 
-    fn render_grid_heading(&self, row: &RowView, first: bool) -> AnyElement {
+    fn render_result_heading(&self, row: &RowView, first: bool) -> AnyElement {
         div()
             .h(px(if first { 22.0 } else { 32.0 }))
             .pt(px(if first { 2.0 } else { 12.0 }))
@@ -1223,11 +1256,19 @@ impl PanelSpike {
                 let subtitle =
                     (!row.subtitle.is_empty()).then(|| SharedString::from(row.subtitle.clone()));
                 let grid_detail = matches!(layout, ResultRowLayout::GridDetail);
+                let search_list = matches!(
+                    layout,
+                    ResultRowLayout::SearchList | ResultRowLayout::SearchCalculator
+                );
                 let element = result_row_with_icon(
                     self.theme,
                     row.selected,
                     title,
-                    if grid_detail { None } else { subtitle.clone() },
+                    if grid_detail || (search_list && row.has_url) {
+                        None
+                    } else {
+                        subtitle.clone()
+                    },
                     None,
                     icon,
                     layout,
@@ -1235,6 +1276,7 @@ impl PanelSpike {
                 div()
                     .id((self.row_element_scope.clone(), index))
                     .on_click(self.activate_element(index, cx))
+                    .when(search_list, |row| row.cursor_pointer())
                     .when_some(subtitle.filter(|_| grid_detail), |row, path| {
                         row.tooltip(tooltip(self.theme, path))
                     })
@@ -1249,7 +1291,7 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         if self.compact_idle() {
-            self.grid_layout = None;
+            self.results_layout = None;
             let count = self.pins.len();
             let page_size = pin_page_size(f32::from(window.viewport_size().width), count);
             let page = pin_page(page_size, count, self.pin_selection);
@@ -1297,7 +1339,8 @@ impl Render for PanelSpike {
         }
         let visible = self.visible_indices();
         let row_count = visible.len();
-        if (!self.grid_view || row_count == 0) && self.grid_layout.take().is_some() {
+        let styled_search = !self.bento_view;
+        if (!styled_search || row_count == 0) && self.results_layout.take().is_some() {
             let selected = self.selected_index();
             if let Ok(position) = visible.binary_search(&selected)
                 && selectable(self.rows[selected].role)
@@ -1305,11 +1348,11 @@ impl Render for PanelSpike {
                 self.scroll.scroll_to_item(position, ScrollStrategy::Top);
             }
         }
-        // WebView grid uses 6 px side insets. Keep the search field and tabs
-        // at their normal inset while giving the grid the full results width.
-        let grid_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
-        let header_inset = if self.grid_view {
-            theme.pad_x - grid_inset
+        // Match the 6 px result inset in WebView; the search field keeps
+        // its independent inset. Dedicated views keep their existing chrome.
+        let result_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
+        let header_inset = if styled_search {
+            theme.pad_x - result_inset
         } else {
             px(0.0)
         };
@@ -1319,14 +1362,14 @@ impl Render for PanelSpike {
             .gap_2()
             .size_full()
             .p(theme.pad_x)
-            .when(self.grid_view, |panel| panel.px(grid_inset))
-            .rounded(if self.grid_view {
+            .when(styled_search, |panel| panel.px(result_inset))
+            .rounded(if styled_search {
                 theme.radius
             } else {
                 theme.r_xl
             })
             .border_1()
-            .bg(if self.grid_view {
+            .bg(if styled_search {
                 theme.panel_surface
             } else {
                 theme.bg_raised
@@ -1339,13 +1382,9 @@ impl Render for PanelSpike {
             // Same tabs as the page; filtering follows `tabMatches`.
             .child(
                 div()
-                    .mx(if self.grid_view {
-                        px(4.0)
-                    } else {
-                        header_inset
-                    })
+                    .mx(if styled_search { px(4.0) } else { header_inset })
                     .flex()
-                    .gap(if self.grid_view { px(2.0) } else { px(4.0) })
+                    .gap(if styled_search { px(2.0) } else { px(4.0) })
                     .items_center()
                     .children(Tab::ALL.map(|tab| {
                         let active = tab == self.active_tab;
@@ -1355,7 +1394,7 @@ impl Render for PanelSpike {
                             .py(px(1.0))
                             .rounded(theme.r_sm)
                             .text_xs()
-                            .when(self.grid_view, |tab| {
+                            .when(styled_search, |tab| {
                                 tab.h(px(26.0))
                                     .px(px(10.0))
                                     .flex()
@@ -1364,14 +1403,14 @@ impl Render for PanelSpike {
                             })
                             .text_color(if active {
                                 theme.text
-                            } else if self.grid_view {
+                            } else if styled_search {
                                 theme.secondary_label()
                             } else {
                                 theme.text_faint
                             })
                             .bg(if active {
                                 theme.sel
-                            } else if self.grid_view {
+                            } else if styled_search {
                                 gpui::rgba(0)
                             } else {
                                 theme.bg
@@ -1395,8 +1434,8 @@ impl Render for PanelSpike {
                     .text_color(theme.text_faint)
                     .child("No results")
                     .into_any_element()
-            } else if self.grid_view {
-                self.render_grid(visible, window, cx)
+            } else if styled_search {
+                self.render_results(visible, window, cx)
             } else {
                 uniform_list(
                     "results",

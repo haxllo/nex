@@ -1018,12 +1018,7 @@ impl PanelSpike {
                 && let Ok(slot) = layout.indices.binary_search(&index)
                 && let Some(band) = gpui_grid::locate(&layout.bands, slot)
             {
-                let before = self.results_scroll.logical_scroll_top();
                 self.reveal_result_band(band);
-                let after = self.results_scroll.logical_scroll_top();
-                if before.item_ix != after.item_ix || before.offset_in_item != after.offset_in_item {
-                    self.results_bar.update(cx, |bar, cx| bar.activity(cx));
-                }
             }
         }
         if changed || mirrored || reveal {
@@ -1770,6 +1765,8 @@ impl PanelSpike {
             });
         }
 
+        let reserve_gutter = self.results_bar.read(cx).reserve_gutter(grid);
+        let (left, right) = gpui_grid::band_insets(reserve_gutter);
         let results = list(
             self.results_scroll.clone(),
             cx.processor(move |this, band: usize, window, cx| {
@@ -1778,7 +1775,7 @@ impl PanelSpike {
                     .as_ref()
                     .expect("results layout built before rendering");
                 let band = &layout.bands[band];
-                if band.tiles {
+                let item = if band.tiles {
                     div()
                         .flex()
                         .w_full()
@@ -1813,12 +1810,22 @@ impl PanelSpike {
                             this.render_result(index, layout, cx)
                         }
                     }
-                }
+                };
+                // List 0.2.2 positions each virtual item at the list origin and
+                // supplies its full width, ignoring horizontal list padding.
+                // Inset the actual band so neither its fill nor its hitbox
+                // extends into the rail. The list still handles wheel events
+                // across the entire viewport, including the rail itself.
+                div()
+                    .w_full()
+                    .pl(px(left))
+                    .pr(px(right))
+                    .child(item)
+                    .into_any_element()
             }),
         )
         .flex_1()
         .min_h(px(0.0))
-        .pr(px(gpui_grid::SCROLLBAR_GUTTER))
         .when(grid, |list| list.pt(px(4.0)).pb(px(2.0)));
 
         div()
@@ -1832,11 +1839,13 @@ impl PanelSpike {
                     this.results_bar.update(cx, |bar, cx| bar.note_viewport_activity(cx));
                 }
             }))
-            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                this.results_bar.update(cx, |bar, cx| bar.note_viewport_activity(cx));
-            }))
             .child(results)
-            .child(ResultsScrollbar::element(self.results_bar.clone(), self.theme.scrollbar_thumb))
+            .child(ResultsScrollbar::element(
+                self.results_bar.clone(),
+                self.theme.scrollbar_thumb,
+                grid,
+                reserve_gutter,
+            ))
             .into_any_element()
     }
 
@@ -2062,7 +2071,6 @@ impl Render for PanelSpike {
                 self.scroll.scroll_to_item(position, ScrollStrategy::Top);
             }
         }
-        let result_inset = px(gpui_grid::SIDE_INSET - 1.0); // plus panel border
         let header = if styled_search {
             self.render_search_row(true, window, cx)
         } else {
@@ -2149,7 +2157,6 @@ impl Render for PanelSpike {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
-                    .px(result_inset)
                     .pb(px(6.0))
                     .child(self.render_results(visible, window, cx))
                     .into_any_element(),

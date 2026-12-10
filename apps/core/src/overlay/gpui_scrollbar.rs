@@ -11,14 +11,15 @@ use gpui::{
 };
 
 mod geometry;
-use geometry::{Bands, IDLE, INSET, Track, idle_opacity};
+use super::gpui_grid::{PANEL_FRAME, SCROLLBAR_GUTTER};
+use geometry::{Activity, Bands, IDLE, INSET, Track};
 
-const RAIL_WIDTH: f32 = 8.;
 pub(super) struct ResultsScrollbar {
     list: ListState,
     bands: Bands,
     grab: Option<f32>,
-    last_active: Option<Instant>,
+    active: Option<Activity>,
+    last_scroll: Option<(usize, Pixels)>,
     rail_pointer: Option<Point<Pixels>>,
     timer: Option<Task<()>>,
     animate: bool,
@@ -30,7 +31,8 @@ impl ResultsScrollbar {
             list,
             bands: Bands::default(),
             grab: None,
-            last_active: None,
+            active: None,
+            last_scroll: None,
             rail_pointer: None,
             timer: None,
             animate: super::platform::animations_enabled(),
@@ -40,7 +42,8 @@ impl ResultsScrollbar {
     pub(super) fn reset(&mut self) {
         self.grab = None;
         self.rail_pointer = None;
-        self.last_active = None;
+        self.active = None;
+        self.last_scroll = None;
         self.timer = None;
     }
 
@@ -53,11 +56,12 @@ impl ResultsScrollbar {
         if self.grab.is_some() {
             self.reset();
         }
+        self.last_scroll = None;
         self.bands = Bands::new(heights, padding);
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.last_active.is_some() || self.grab.is_some()
+        self.active.is_some() || self.grab.is_some()
     }
 
     pub(super) fn note_viewport_activity(&mut self, cx: &mut Context<Self>) {
@@ -75,6 +79,11 @@ impl ResultsScrollbar {
         )
     }
 
+    fn release_grab(&mut self) {
+        self.grab = None;
+        self.active = Some(Activity::shown(Instant::now()));
+    }
+
     fn scroll_to(&self, y: f32) {
         let (item_ix, offset) = self.bands.offset(y);
         self.list.scroll_to(ListOffset {
@@ -83,22 +92,20 @@ impl ResultsScrollbar {
         });
     }
 
-    fn opacity(&self, now: Instant) -> f32 {
-        if self.grab.is_some() {
-            return 1.;
-        }
-        let Some(last) = self.last_active else {
-            return 0.;
-        };
-        idle_opacity(now.saturating_duration_since(last), self.animate)
+    /// Grid keeps a stable gutter; list only needs it when overflowing. On
+    /// first layout reserve it until the virtual list has reported its bounds.
+    pub(super) fn reserve_gutter(&self, grid: bool) -> bool {
+        grid || self.list.viewport_bounds().size.height <= px(0.) || self.track().is_some()
     }
 
     /// At most one pending idle task. During sustained scrolling move only
     /// the deadline; don't spawn a timer or request a redraw per mouse pixel.
-    pub(super) fn activity(&mut self, cx: &mut Context<Self>) {
+    fn activity(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let repaint = self.opacity(now) < 1.;
-        self.last_active = Some(now);
+        let repaint = self
+            .active
+            .is_none_or(|old| now.duration_since(old.last) >= IDLE);
+        self.active = Some(Activity::renew(self.active, now, self.animate));
         if repaint {
             cx.notify();
         }
@@ -110,7 +117,9 @@ impl ResultsScrollbar {
             loop {
                 cx.background_executor().timer(delay).await;
                 let Ok(Some(remaining)) = this.update(cx, |bar, cx| {
-                    let remaining = bar.last_active.map(|at| IDLE.saturating_sub(at.elapsed()));
+                    let remaining = bar
+                        .active
+                        .map(|active| IDLE.saturating_sub(active.last.elapsed()));
                     if let Some(remaining) = remaining
                         && !remaining.is_zero()
                     {
@@ -127,18 +136,45 @@ impl ResultsScrollbar {
         }));
     }
 
-    pub(super) fn element(bar: Entity<Self>, color: Rgba) -> impl IntoElement {
+    pub(super) fn element(
+        bar: Entity<Self>,
+        color: Rgba,
+        grid: bool,
+        reserved: bool,
+    ) -> impl IntoElement {
         let measure = bar.clone();
         canvas(
             move |bounds, window, cx| {
-                let Some(track) = measure.read(cx).track() else {
+                let model = measure.read(cx);
+                let track = model.track();
+                if bounds.size.height > px(0.) && reserved != (grid || track.is_some()) {
+                    // A resize can flip overflow after the rows were laid out.
+                    // Never paint/hit-test a rail over rows sized without it.
+                    measure.update(cx, |bar, cx| {
+                        bar.reset();
+                        cx.notify();
+                    });
+                    return None;
+                }
+                let Some(track) = track else {
                     // Resizing can eliminate overflow before the drag's mouse-up.
                     // Its capture handlers are about to disappear with the rail.
-                    if measure.read(cx).is_active() {
+                    if model.is_active() || model.last_scroll.is_some() {
                         measure.update(cx, |bar, _| bar.reset());
                     }
                     return None;
                 };
+                // Compare the post-layout position, not the input. An outward
+                // wheel at an endpoint is not a WebView scroll event.
+                let offset = model.list.logical_scroll_top();
+                let scroll = (offset.item_ix, offset.offset_in_item);
+                if model.last_scroll != Some(scroll) {
+                    measure.update(cx, |bar, cx| {
+                        if bar.last_scroll.replace(scroll).is_some() {
+                            bar.activity(cx);
+                        }
+                    });
+                }
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll);
                 Some((track, hitbox))
             },
@@ -146,7 +182,14 @@ impl ResultsScrollbar {
                 let Some((track, hitbox)) = geometry else {
                     return;
                 };
-                let alpha = bar.read(cx).opacity(Instant::now());
+                let model = bar.read(cx);
+                let (alpha, animating) = if model.grab.is_some() {
+                    (1., false)
+                } else {
+                    model.active.map_or((0., false), |active| {
+                        active.sample(Instant::now(), model.animate)
+                    })
+                };
                 if alpha > 0. {
                     let thumb = Bounds::new(
                         point(
@@ -154,7 +197,7 @@ impl ResultsScrollbar {
                             bounds.top() + px(track.top + INSET),
                         ),
                         size(
-                            px(RAIL_WIDTH - 2. * INSET),
+                            px(SCROLLBAR_GUTTER - 2. * INSET),
                             px((track.thumb - 2. * INSET).max(1.)),
                         ),
                     );
@@ -166,11 +209,11 @@ impl ResultsScrollbar {
                                 ..color
                             },
                         )
-                        .corner_radii(px(2.)),
+                        .corner_radii(px((SCROLLBAR_GUTTER - 2. * INSET) / 2.)),
                     );
-                    if alpha < 1. {
-                        window.request_animation_frame();
-                    }
+                }
+                if animating {
+                    window.request_animation_frame();
                 }
 
                 let over = bar.clone();
@@ -228,7 +271,7 @@ impl ResultsScrollbar {
                     moving.update(cx, |bar, cx| {
                         let grab = bar.grab.unwrap();
                         if event.pressed_button != Some(MouseButton::Left) {
-                            bar.grab = None;
+                            bar.release_grab();
                         } else if let Some(track) = bar.track() {
                             let offset = track
                                 .offset_for_drag(f32::from(event.position.y - bounds.top()), grab);
@@ -245,7 +288,7 @@ impl ResultsScrollbar {
                         && bar.read(cx).grab.is_some()
                     {
                         bar.update(cx, |bar, cx| {
-                            bar.grab = None;
+                            bar.release_grab();
                             bar.activity(cx);
                         });
                         window.prevent_default();
@@ -255,9 +298,11 @@ impl ResultsScrollbar {
             },
         )
         .absolute()
-        .right_0()
+        // The WebView outline is painted over the panel, while GPUI lays out
+        // its children inside a one-DIP border. Align the rail's outer edge.
+        .right(px(-PANEL_FRAME))
         .top_0()
         .bottom_0()
-        .w(px(RAIL_WIDTH))
+        .w(px(SCROLLBAR_GUTTER))
     }
 }

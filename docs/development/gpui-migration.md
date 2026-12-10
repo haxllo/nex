@@ -285,11 +285,13 @@ search-row highlight. A pointer parked over the previous tile does not
 leave a second highlight or override the selection fill. Bento and the
 separate bookmark/pin controls retain their own interaction styling.
 
-The stable result gutter holds an 8 DIP rail with a 4 DIP visible thumb.
-It follows the single virtual list in grid and list modes. Fixed band
-heights determine the full range without rendering unseen results. Wheel,
-pointer or keyboard scrolling reveals the thumb; it hides after 1.4 s idle
-with a 300 ms fade, or immediately at that deadline with Windows animations
-disabled. Dragging the thumb or paging the track scrolls without activating
-a row or moving the text caret. Short lists, status and compact views
-have no thumb.
+The result viewport keeps the WebView's 6 DIP padding **between** a row
+and the scrollbar. The 10 DIP `scrollbar-width: thin` gutter is at the
+outer edge, with a rounded 6 DIP thumb and a transparent track. Grid
+always reserves this gutter; a list without overflow gets the width back.
+The virtual list still receives the wheel everywhere, including over the
+rail, without measuring offscreen items. Only a real pointer move or a
+changed scroll position reveals the thumb. The color eases in over 300 ms
+and fades out over 300 ms after 1.4 s idle; Windows reduced motion skips
+both transitions. Dragging or paging does not activate a result or move
+the text caret. Short lists, status and compact views have no thumb.

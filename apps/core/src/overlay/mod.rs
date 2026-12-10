@@ -54,6 +54,8 @@ pub(crate) mod hotkey;
 pub(crate) mod icons;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod icon_disk_cache;
+#[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+mod state_bridge;
 #[cfg(target_os = "windows")]
 pub(crate) mod model;
 #[cfg(target_os = "windows")]

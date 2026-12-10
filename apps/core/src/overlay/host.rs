@@ -223,8 +223,7 @@ use crate::overlay::icons::IconCache;
 use crate::overlay::model::Theme;
 use crate::overlay::model::{OverlayEvent, OverlayRowRole, ShimState, TileSize};
 
-const WINDOW_WIDTH: f64 = 760.0;
-const INITIAL_HEIGHT: f64 = 60.0;
+use super::launcher_metrics::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, WINDOW_WIDTH};
 /// The dock rests at the launcher's compact height; its width is the page's to
 /// decide, measured from the icons it drew.
 const DOCK_WIDTH: f64 = 320.0;
@@ -234,9 +233,6 @@ const DOCK_HEIGHT: f64 = INITIAL_HEIGHT;
 /// Outside the window, so it is neither glass nor clickable: a dock that
 /// touches the edge reads as a taskbar, and the gap is what makes it float.
 const DOCK_MARGIN_DIP: f64 = 6.0;
-const MAX_HEIGHT: f64 = 680.0;
-/// Leave a visible gutter below tall result grids, independent of monitor DPI.
-const LAUNCHER_BOTTOM_GAP_DIP: f64 = 20.0;
 const FOCUS_GRACE_MS: u64 = 400;
 const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
 
@@ -327,6 +323,7 @@ pub(crate) enum UiCommand {
     ApplyIcons(Vec<String>),
     /// Only the selected index changed — send a lightweight update.
     SelectChanged(usize),
+    ApplyContextCapabilities,
     /// Ready now-playing media JSON from the background media worker.
     /// Posted, never computed, on the event-loop thread.
     ApplyMediaData(String),
@@ -362,6 +359,10 @@ pub(crate) enum UiCommand {
     },
     /// Only the status text changed — send a lightweight update.
     ApplyStatus,
+    #[cfg(feature = "gpui-panel")]
+    NativeShown(u64),
+    #[cfg(feature = "gpui-panel")]
+    NativeFailed,
     /// Show + focus the overlay (builds the WebView if not yet created).
     Show,
     /// Focus the search input without showing/reshowing the overlay.
@@ -458,6 +459,27 @@ pub(crate) struct Host {
     pub(crate) icon_cache: Arc<IconCache>,
     pub(crate) event_tx: Sender<OverlayEvent>,
     pub(crate) is_running: Arc<AtomicBool>,
+}
+
+/// The Tao HWND still receives raw keyboard/instance signals and owns
+/// auxiliary WebViews. It is not the visible launcher in native-only mode.
+fn native_owner() -> bool {
+    #[cfg(feature = "gpui-panel")]
+    {
+        super::gpui_host::only_mode()
+    }
+    #[cfg(not(feature = "gpui-panel"))]
+    {
+        false
+    }
+}
+
+fn launcher_hwnd(coordinator: HWND) -> HWND {
+    #[cfg(feature = "gpui-panel")]
+    if let Some(hwnd) = super::gpui_host::owner_hwnd() {
+        return hwnd as HWND;
+    }
+    coordinator
 }
 
 pub(crate) fn run(host: Host) -> Result<(), String> {
@@ -567,6 +589,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     if crate::overlay::gpui_host::enabled() {
         crate::overlay::gpui_host::spawn(
             hwnd as isize,
+            proxy.clone(),
             state.clone(),
             icon_cache.clone(),
             event_tx.clone(),
@@ -581,11 +604,16 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // Build the WebView eagerly at startup so the page is fully
     // rendered in the background before the first show.  The WebView
     // stays resident; only the icon cache is released on idle.
-    let mut webview = match build_webview(&window, &state, &proxy, &event_tx, acrylic_available) {
-        Ok(wv) => Some(wv),
-        Err(e) => {
-            crate::logging::warn(&format!("[nex] webview build failed: {e}"));
-            None
+    let mut webview = if native_owner() {
+        crate::logging::info("[gpui] native launcher selected: no launcher WebView created");
+        None
+    } else {
+        match build_webview(&window, &state, &proxy, &event_tx, acrylic_available) {
+            Ok(wv) => Some(wv),
+            Err(e) => {
+                crate::logging::warn(&format!("[nex] webview build failed: {e}"));
+                None
+            }
         }
     };
     let mut settings_ui: Option<(tao::window::Window, wry::WebView)> = None;
@@ -751,6 +779,43 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
 
             match event {
                 Event::UserEvent(cmd) => match cmd {
+                #[cfg(feature = "gpui-panel")]
+                UiCommand::NativeShown(id) => {
+                    if native_owner() && show_pending &&
+                        state.lock().is_ok_and(|s| s.visible && s.show_id == id) {
+                        show_pending = false;
+                        OVERLAY_VISIBLE.store(true, Ordering::Release);
+                        crate::overlay_state::OverlayState::notify_show_painted();
+                        if let Some(start) = show_cmd_at.take() {
+                            crate::logging::info(&format!("[gpui] native launcher shown id={id} elapsed={}ms (no WebView paint wait)", start.elapsed().as_millis()));
+                        }
+                    }
+                }
+                #[cfg(feature = "gpui-panel")]
+                UiCommand::NativeFailed => {
+                    crate::logging::warn("[gpui] native launcher unavailable; restoring WebView launcher");
+                    crate::overlay::hotkey::set_overlay_hwnd(hwnd as isize);
+                    let visible = state.lock().is_ok_and(|mut s| {
+                        s.hwnd = hwnd as isize;
+                        s.has_focus = false;
+                        s.visible
+                    });
+                    crate::overlay::hotkey::set_overlay_focus(false);
+                    OVERLAY_VISIBLE.store(false, Ordering::Release);
+                    show_pending = false;
+                    if visible { try_send_ui(&proxy, UiCommand::Show); }
+                }
+                // An optional dock still uses its own page. Its late launcher
+                // measurements or glass acknowledgements cannot resize/reveal
+                // the hidden coordinator while GPUI owns the visible launcher.
+                // Dock dimensions use DockResize exclusively; Resize/ApplyResize
+                // are always launcher page messages, even when a dock exists.
+                UiCommand::Painted(_) | UiCommand::Resize {..} | UiCommand::ApplyResize
+                    if native_owner() => {}
+                UiCommand::Apply | UiCommand::GlassShowTimeout {..} |
+                UiCommand::GlassPresented {..} | UiCommand::GlassPalette(_) | UiCommand::GlassInk(_)
+                    if native_owner() && (!dock_mode || launcher_active) => {}
+
                     UiCommand::WebviewReady => {
                         let _slow = SlowCmd::new("WebviewReady");
                         crate::runtime::log_info(&format!("[nex] host UiCommand::WebviewReady received"));
@@ -768,7 +833,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 }
                             }
                         }
-                        if state.lock().map(|s| s.visible).unwrap_or(false) {
+                        if !native_owner() && state.lock().map(|s| s.visible).unwrap_or(false) {
                             begin_pending_show(&state, &mut show_pending);
                             position_window(&window, hwnd);
                             apply_window_height(
@@ -1339,6 +1404,23 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
+                UiCommand::ApplyContextCapabilities => {
+                    if ready && let Some(wv) = webview.as_ref() {
+                        let payload = state.lock().ok().filter(|s| s.visible).map(|s| {
+                            let updates: Vec<_> = s.rows.iter().enumerate().filter_map(|(index, row)| {
+                                (row.kind == "app").then(|| {
+                                    let context = s.result_context(index);
+                                    serde_json::json!({
+                                        "index": index, "actions": context.as_ref().map(|c| c.actions().collect::<Vec<_>>()),
+                                        "revision": context.and_then(|c| c.uninstall_revision())
+                                    })
+                                })
+                            }).collect();
+                            serde_json::json!({"rowsRevision":s.rows_revision,"contextCapabilities":updates})
+                        });
+                        if let Some(payload) = payload { post_json(wv, &payload.to_string()); }
+                    }
+                }
                 UiCommand::SelectChanged(idx) => {
                     if ready && state.lock().map(|s| s.visible).unwrap_or(false) {
                         push_selected(&webview, idx);
@@ -1347,6 +1429,35 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 UiCommand::Show => {
                     let _slow = SlowCmd::new("Show");
                     crate::runtime::log_info(&format!("[nex] host UiCommand::Show received webview_exists={} ready={} show_pending={}", webview.is_some(), ready, show_pending));
+                    // The runtime marks its request before posting Show. A queued
+                    // cold/fallback replay must not undo a subsequent hide.
+                    #[cfg(feature = "gpui-panel")]
+                    if super::gpui_host::requested_only() && !state.lock().is_ok_and(|s| s.visible) { return; }
+                    #[cfg(feature = "gpui-panel")]
+                    if native_owner() {
+                        if launcher_active && OVERLAY_VISIBLE.load(Ordering::Acquire) {
+                            super::gpui_host::focus_visible();
+                            return;
+                        }
+                        if dock_mode && !launcher_active {
+                            let _ = set_overlay_cloaked(hwnd, true);
+                            window.set_visible(false);
+                            if let Some(layer) = glass_layer.as_ref() { layer.set_visible(false); }
+                        }
+                        if !show_pending { push_fg_stack(&mut fg_stack, launcher_hwnd(hwnd)); }
+                        launcher_active = true;
+                        show_cmd_at = Some(mark_show_start());
+                        let id = begin_pending_show(&state, &mut show_pending);
+                        if let Ok(mut s) = state.lock() {
+                            let (accent, theme) = crate::overlay::platform::detect_look();
+                            s.accent_color = accent;
+                            s.theme = theme;
+                        }
+                        deferred_hide_armed.store(false, Ordering::SeqCst);
+                        deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
+                        super::gpui_host::show_owned(id);
+                        return;
+                    }
                     // The launcher takes the window back from the dock.
                     let from_dock = dock_mode && !launcher_active;
                     launcher_active = true;
@@ -1360,15 +1471,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if let Some(wv) = webview.as_ref() {
                         post_json(wv, serde_json::json!({ "dockMode": false }));
                     }
-                    show_cmd_at = Some(Instant::now());
-                    SHOW_EPOCH_MS.store(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    QUERIES_LOGGED_SINCE_SHOW.store(0, std::sync::atomic::Ordering::Relaxed);
+                    show_cmd_at = Some(mark_show_start());
                     push_fg_stack(&mut fg_stack, hwnd);
                     if webview.is_none() {
                         ready = false;
@@ -1591,12 +1694,14 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     crate::overlay::hotkey::hold_mask_before_hide();
                     register_raw_input_sink(hwnd);
                     reset_raw_win_state();
-                    hide_overlay_window(hwnd, &window, &glass_layer, &state);
+                    if !native_owner() || dock_mode {
+                        hide_overlay_window(hwnd, &window, &glass_layer, &state);
+                    }
                     #[cfg(feature = "gpui-panel")]
                     crate::overlay::gpui_host::set_visible(false);
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    restore_fg_stack(&mut fg_stack, hwnd);
+                    restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
                     // Cloak fallback: if focus is still ours the invisible
                     // window owns the foreground and typing would land in
                     // the void — real-hide instead so the OS moves on.
@@ -1690,12 +1795,14 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     crate::overlay::hotkey::hold_mask_before_hide();
                     register_raw_input_sink(hwnd);
                     reset_raw_win_state();
-                    hide_overlay_window(hwnd, &window, &glass_layer, &state);
+                    if !native_owner() || dock_mode {
+                        hide_overlay_window(hwnd, &window, &glass_layer, &state);
+                    }
                     #[cfg(feature = "gpui-panel")]
-                    crate::overlay::gpui_host::set_visible(false);
+                    if !native_owner() { crate::overlay::gpui_host::set_visible(false); }
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    restore_fg_stack(&mut fg_stack, hwnd);
+                    restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
                     // Same cloak fallback as Hide (see above).
                     if unsafe { GetForegroundWindow() } == hwnd {
                         let _ = window.set_visible(false);
@@ -1746,6 +1853,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             .max(500) as u64;
                         let _ =
                             warm_release_arm.send(Some((generation, Duration::from_millis(delay))));
+                    }
+                    #[cfg(feature = "gpui-panel")]
+                    if native_owner() {
+                        super::gpui_host::hide_ack(ack);
+                        return;
                     }
                     let _ = ack.send(());
                 }
@@ -1892,6 +2004,21 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         "[nex][dock] mode={on} launcher_up={}",
                         OVERLAY_VISIBLE.load(Ordering::SeqCst)
                     ));
+                    // The dock is a separate, optional WebView consumer. Never
+                    // build one merely to measure/reveal the native launcher.
+                    if on && webview.is_none() && native_owner() {
+                        match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {
+                            Ok(wv) => {
+                                subscribe_webview2_diagnostics(&wv);
+                                webview = Some(wv);
+                                icon_cache.clear_sent();
+                            }
+                            Err(error) => {
+                                crate::logging::warn(&format!("[nex] dock WebView build failed: {error}"));
+                                return;
+                            }
+                        }
+                    }
                     dock_mode = on;
                     // Before the page is ready there is no listener; WebviewReady
                     // re-posts the mode instead of losing it.
@@ -1909,7 +2036,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // dock came back: it checks state.visible (false here)
                         // and would destroy the WebView under a visible dock.
                         warm_gen = warm_gen.wrapping_add(1);
-                        if !OVERLAY_VISIBLE.load(Ordering::SeqCst) {
+                        if !OVERLAY_VISIBLE.load(Ordering::SeqCst) && !(native_owner() && launcher_active) {
                             launcher_active = false;
                             let _ = set_overlay_cloaked(hwnd, true);
                             show_dock(
@@ -3094,6 +3221,16 @@ fn handle_ipc(
             };
             let _ = event_tx.send(event);
         }
+        OverlayMessage::ResultAction(p) => {
+            let request = super::result_context::ResultActionRequest {
+                rows_revision: p.v.revision,
+                index: p.v.index as usize,
+                query: p.v.query.into(),
+                action: p.v.action,
+                uninstall_revision: p.v.uninstall_revision,
+            };
+            let _ = event_tx.send(OverlayEvent::ResultAction(request));
+        }
         OverlayMessage::ContextAction(p) => {
             let _ = event_tx.send(OverlayEvent::ContextAction(p.v.action, p.v.title, p.v.path));
         }
@@ -3436,6 +3573,19 @@ fn native_glass_expected(
                     && !s.glass_show_fallback
             })
             .unwrap_or(false)
+}
+
+fn mark_show_start() -> Instant {
+    let start = Instant::now();
+    SHOW_EPOCH_MS.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    QUERIES_LOGGED_SINCE_SHOW.store(0, std::sync::atomic::Ordering::Relaxed);
+    start
 }
 
 /// Start one logical show cycle and invalidate any previous frame/fallback
@@ -3836,7 +3986,8 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
     let rows: Vec<serde_json::Value> = s
         .rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(index, r)| {
             let role = match r.role {
                 OverlayRowRole::Header => "header",
                 OverlayRowRole::Status => "status",
@@ -3876,6 +4027,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
             } else {
                 serde_json::Value::String(resolved.unwrap_or(raw_target))
             };
+            let context = s.result_context(index);
             let tile_size = r.tile_size.as_ref().map(|t| match t {
                 TileSize::Small => "small",
                 TileSize::Medium => "medium",
@@ -3899,6 +4051,8 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
                 "filePath": file_path,
                 "selectable": selectable,
                 "resultIndex": r.result_index,
+                "uninstallRevision": context.as_ref().and_then(|entry| entry.uninstall_revision()),
+                "contextActions": context.map(|entry| entry.actions().collect::<Vec<_>>()),
                 "clipboardThumbnail": r.clipboard_thumbnail,
                 "clipboardFullImage": r.clipboard_full_image,
                 "tileSize": tile_size,
@@ -3932,6 +4086,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
 
     serde_json::json!({
         "query": s.query,
+        "rowsRevision": s.rows_revision,
         "rows": rows,
         "selected": s.selected,
         "status": s.status_text,

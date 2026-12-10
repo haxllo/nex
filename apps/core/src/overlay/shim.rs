@@ -345,6 +345,16 @@ impl NativeOverlayShell {
         self.inner.icon_cache.clone()
     }
 
+    pub(crate) fn observe_context_capabilities(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        crate::uninstall_registry::context::on_changed(move || {
+            if let Some(inner) = weak.upgrade() {
+                let shell = Self { inner };
+                if shell.is_visible() { shell.post(UiCommand::ApplyContextCapabilities); }
+            }
+        });
+    }
+
     pub fn is_visible(&self) -> bool {
         self.inner
             .state
@@ -889,6 +899,10 @@ impl NativeOverlayShell {
             .lock()
             .ok()
             .and_then(|s| if s.rows.is_empty() { None } else { Some(s.selected) })
+    }
+
+    pub(crate) fn resolve_result_action(&self, request: super::result_context::ResultActionRequest) -> Option<OverlayEvent> {
+        self.inner.state.lock().ok()?.resolve_result_action(request)
     }
 
     pub(crate) fn select_gpui_row(

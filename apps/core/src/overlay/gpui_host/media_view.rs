@@ -93,8 +93,8 @@ impl MediaPage {
 }
 
 impl PanelSpike {
-    pub(super) fn media_height_dip(&self) -> Option<f32> {
-        self.media.open.then_some(186.)
+    pub(super) fn media_height_dip(&self) -> Option<f64> {
+        self.media.open.then_some(owned_geometry::MEDIA)
     }
 
     pub(super) fn sync_media(&mut self, visible: bool, query: &str, cx: &mut Context<Self>) {
@@ -219,6 +219,12 @@ impl PanelSpike {
         else {
             return false;
         };
+        // A stationary pointer from the results surface must not run a deferred
+        // hover selection behind the player or reselect a row on Tab back.
+        self.pointer_active = false;
+        self.probe_on_render = false;
+        self.pointer_probe = None;
+        self.result_menu = None;
         self.media.open = true;
         self.media.show_id = id;
         self.media.motion = crate::overlay::platform::animations_enabled();
@@ -307,8 +313,12 @@ impl PanelSpike {
         let m = &snap.state;
         match k.key.as_str() {
             "escape" | "tab" => {
-                self.media.close();
-                cx.notify();
+                if !event.is_held {
+                    self.consumed_surface_key =
+                        Some(if k.key == "escape" { "escape" } else { "tab" });
+                    self.media.close();
+                    cx.notify();
+                }
             }
             "space" => self.transport(&m.session_key, Transport::Toggle),
             "left" => self.transport(&m.session_key, Transport::Previous),

@@ -179,6 +179,7 @@ pub(crate) fn run_windows_runtime(
 
     let overlay_state = OverlayState::default();
     let overlay = NativeOverlayShell::create().map_err(RuntimeError::Overlay)?;
+    overlay.observe_context_capabilities();
     overlay.set_hotkey_hint(&runtime_config.hotkey);
     overlay.set_performance_tuning(
         runtime_config.idle_cache_trim_ms,
@@ -1892,72 +1893,6 @@ impl RuntimeWorker {
                     self.overlay.set_status_text(&format!("Open error: {error}"));
                 }
             }
-            "uninstall" => {
-                let started = std::time::Instant::now();
-                if _title.is_empty() { return; }
-                let items = crate::uninstall_registry::search_uninstall_actions_for_title(_title, 5);
-                if let Some(item) = items.first() {
-                    // The match is fuzzy - it is the first registry entry whose
-                    // display name resembles the row that was right-clicked -
-                    // and uninstalling the wrong program cannot be undone. So
-                    // this takes the same confirmation as the typed path, and
-                    // the confirm row names the program that actually matched,
-                    // which is how a wrong match becomes visible before it runs.
-                    log_info(&format!(
-                        "[nex] context uninstall '{}' matched '{}'; asking to confirm",
-                        _title, item.title
-                    ));
-                    let parsed_query = ParsedQuery::parse(
-                        self.overlay.query_text().trim(),
-                        self.runtime_config.search_dsl_enabled,
-                    );
-                    self.pending_confirmation = Some(PendingConfirmation {
-                        kind: ConfirmationKind::Uninstall,
-                        uninstall_action: Some(item.clone()),
-                        previous_results: self.current_results.clone(),
-                        previous_selected_index: self.selected_index,
-                        previous_command_mode: parsed_query.command_mode,
-                    });
-                    self.current_results = uninstall_confirmation_results(item);
-                    self.selected_index = 0;
-                    self.current_rows = overlay_rows(&self.current_results, true);
-                    self.push_current_rows();
-                    self.overlay.set_status_text("");
-                    self.pending_confirmation_shown_at = Some(std::time::Instant::now());
-                    log_info(&format!(
-                        "[nex] uninstall confirm shown in {}ms",
-                        started.elapsed().as_millis()
-                    ));
-                    return;
-                } else {
-                    // No uninstall command for this row. The user still asked
-                    // to remove it, so take them to the page that can, instead
-                    // of a status line that goes nowhere.
-                    log_info(&format!(
-                        "[nex] no uninstall entry for '{}'; opening installed apps",
-                        _title
-                    ));
-                    self.overlay.hide_sync();
-                    self.overlay_state.on_escape();
-                    match crate::action_executor::launch_open_target("ms-settings:appsfeatures") {
-                        Ok(()) => {
-                            reset_overlay_session(
-                                &self.overlay,
-                                &mut self.current_results,
-                                &mut self.selected_index,
-                            );
-                            self.last_query.clear();
-                            self.search_session.clear();
-                            self.search_worker.clear_session();
-                        }
-                        Err(error) => {
-                            self.report_action_failure(&format!(
-                                "Could not open installed apps: {error}"
-                            ));
-                        }
-                    }
-                }
-            }
             "pin" => {
                 if !path.is_empty() { self.add_to_quick_launch(path); }
                 else { self.pin_app_to_quick_launch(_title); }
@@ -2261,6 +2196,12 @@ impl RuntimeWorker {
     }
 
     fn on_event(&mut self, event: OverlayEvent) {
+        // Resolve a menu intent on the owning worker. Never use the current
+        // hover selection or a path provided by a renderer for this action.
+        let event = if let OverlayEvent::ResultAction(request) = event {
+            let Some(event) = self.overlay.resolve_result_action(request) else { return };
+            event
+        } else { event };
         self.hotkey_check_counter = self.hotkey_check_counter.wrapping_add(1);
 
         // Keep the helper's game-mode verdict current. It has to be pushed
@@ -3366,12 +3307,14 @@ impl RuntimeWorker {
                                 };
                                 self.overlay.hide_now();
                                 self.overlay_state.on_escape();
-                                match execute_action_selection(
-                                    &self.runtime_config,
-                                    &self.plugin_registry,
-                                    uninstall_action,
-                                    &self.overlay,
-                                ) {
+                                let outcome = if let Some(origin) = pending.context_uninstall.as_ref() {
+                                    origin.execute_confirmed()
+                                } else {
+                                    execute_action_selection(
+                                        &self.runtime_config, &self.plugin_registry, uninstall_action, &self.overlay,
+                                    )
+                                };
+                                match outcome {
                                     Ok(reset) => {
                                         track_uninstall_title_suppression(
                                             &mut self.suppressed_uninstall_titles,
@@ -3565,6 +3508,7 @@ impl RuntimeWorker {
                     self.pending_confirmation = Some(PendingConfirmation {
                         kind: ConfirmationKind::Uninstall,
                         uninstall_action: Some(selected.clone()),
+                        context_uninstall: None,
                         previous_results: self.current_results.clone(),
                         previous_selected_index: self.selected_index,
                         previous_command_mode: parsed_query.command_mode,
@@ -3597,6 +3541,7 @@ impl RuntimeWorker {
                     self.pending_confirmation = Some(PendingConfirmation {
                         kind,
                         uninstall_action: None,
+                        context_uninstall: None,
                         previous_results: self.current_results.clone(),
                         previous_selected_index: self.selected_index,
                         previous_command_mode: parsed_query.command_mode,
@@ -3762,6 +3707,56 @@ impl RuntimeWorker {
             }
             OverlayEvent::AddToQuickLaunch(path) => {
                 self.add_to_quick_launch(&path);
+            }
+            OverlayEvent::ManagePackage { request, path, token } => {
+                let tx = self.event_tx.clone();
+                // An OS inventory check can outlive the menu. Revalidate the
+                // still-painted row again on this thread before opening Settings.
+                crate::uninstall_registry::context::store::verify_async(path, token.clone(), move |uri| {
+                    let _ = tx.send(OverlayEvent::PackageSettingsChecked { request, token, uri });
+                });
+            }
+            OverlayEvent::PackageSettingsChecked { request, token, uri } => {
+                if !matches!(self.overlay.resolve_result_action(request), Some(OverlayEvent::ManagePackage { token: current, .. }) if current == token) { return; }
+                if let Some(uri) = uri {
+                    if let Err(e) = crate::action_executor::launch_open_target(&uri) {
+                        self.overlay.set_status_text(&format!("Could not open app settings: {e}"));
+                    } else {
+                        self.overlay.hide_sync();
+                        self.overlay_state.on_escape();
+                    }
+                } else {
+                    self.overlay.set_status_text("This app is no longer available to manage.");
+                }
+            }
+            OverlayEvent::ContextUninstall(origin) => {
+                let started = std::time::Instant::now();
+                if let Some(item) = origin.confirmation_action() {
+                    let parsed_query = ParsedQuery::parse(
+                        self.overlay.query_text().trim(),
+                        self.runtime_config.search_dsl_enabled,
+                    );
+                    self.pending_confirmation = Some(PendingConfirmation {
+                        kind: ConfirmationKind::Uninstall,
+                        uninstall_action: Some(item.clone()),
+                        context_uninstall: Some(origin),
+                        previous_results: self.current_results.clone(),
+                        previous_selected_index: self.selected_index,
+                        previous_command_mode: parsed_query.command_mode,
+                    });
+                    self.current_results = uninstall_confirmation_results(&item);
+                    self.selected_index = 0;
+                    self.current_rows = overlay_rows(&self.current_results, true);
+                    self.push_current_rows();
+                    self.overlay.set_status_text("");
+                    self.pending_confirmation_shown_at = Some(std::time::Instant::now());
+                    log_info(&format!(
+                        "[nex] uninstall confirm shown in {}ms",
+                        started.elapsed().as_millis()
+                    ));
+                } else {
+                    self.overlay.set_status_text("This app no longer has a verified uninstaller.");
+                }
             }
             OverlayEvent::ContextAction(action, title, path) => {
                 self.handle_context_action(&action, &title, &path);

@@ -6,7 +6,7 @@ The 186-DIP player preserves the 148-DIP record and top-right source dots (6 DIP
 
 Media enumeration, thumbnail decoding from data URIs, and transport operations stay off the UI thread. An eight-entry FIFO preserves press order without spawning a worker per action; when a source hangs, excess repeat events are discarded. The worker repicks the live SMTC session and checks its identity (including ID-less sources) before applying a command. A queued seek also revalidates the track title, artist, and album, so an intervening Next cannot seek a new track by mistake. Volume and mute affect Windows' **output device**, not the selected app.
 
-Windows window placement runs after the GPUI entity update returns. Win32 delivers resize messages synchronously; keeping placement outside the update allows GPUI to resize its viewport and redraw search or Now Playing at the new client height.
+In native-only mode the GPUI window owner sets the player’s 186-DIP client height using the same monitor anchor and work-area limit as search. Switching from expanded results shrinks the window; switching from compact search grows it. Tab or Escape returns to the current search layout, without resetting the query, tab, selection or scroll position. Held keys cannot repeatedly switch the surface or hide the launcher on return. Geometry changes are posted, never applied synchronously during render. Only compare mode mirrors the legacy host, outside the GPUI update.
 
 ## Windows checklist
 
@@ -21,6 +21,8 @@ cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-
 ```
 
 - [ ] Start in compact mode and type a known app name without clicking. Expected: the window grows and paints the tabs, result rows and footer, not just the search strip. Clear the query and repeat.
+- [ ] With a playing source, start from expanded results, scroll partway down and select a row using the keyboard. Press Tab: the full player replaces the larger results without moving the top edge or leaving an empty tail. Press Tab or Escape: the panel returns to its previous height, selected result, filter and scroll position (if the results have not changed). Repeat in list and grid, and from empty compact search, which should grow to the player and shrink back.
+- [ ] Hold Tab from expanded results, then release. It should switch once rather than alternating sizes. Hold Escape from the player: search should reappear and stay visible until a new keypress.
 - [ ] With no media and no command completion, press Tab. Expected: no empty player. With a matching command completion present, Tab accepts it instead of entering media.
 - [ ] Play in one app, show the launcher, press Tab. Expected: title/artist, sleeve or initial, play state, timeline and transport are visible; there are no source dots and no see-through strip beneath the text. Press Tab to return to search, then open the player again. Hide and reopen: search regains focus.
 - [ ] Start a second player (for example a browser and Spotify). Open Now Playing; press each dot and quickly switch back. Expected: dots never reorder; active dot, title, artwork and controls end on the last selection. Close that player: a remaining source is selected, or the launcher returns to search if none remain.

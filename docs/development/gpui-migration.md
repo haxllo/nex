@@ -30,6 +30,8 @@ Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:
   `with_glass_ink` for the runtime `color-mix` rules.
 - `overlay/gpui_widgets.rs` - panel primitives (icon slot, pill, result row,
   search field).
+- `overlay/icons.rs` - the shared icon cache; `load_batch_off_thread`,
+  `removal_epoch` and `holds` exist for the GPUI view and are feature-gated.
 
 Run it with `NEX_GPUI_SPIKE=1`; the window is click-through and never
 activating, so the WebView panel keeps input until GPUI replaces it.
@@ -45,6 +47,43 @@ activating, so the WebView panel keeps input until GPUI replaces it.
   a sibling above the panel.
 - The host stays the authority: views ask, the host decides. The JSON state push
   is not replaced yet.
+
+## Icon pipeline (CIQ-360, #531)
+
+The page receives icons as base64 `data:` URIs inside the JSON state push.
+The GPUI window never does: it reads PNG bytes and hands them to GPUI as
+`gpui::Image` (`img(ImageSource::Image(..))`). The shared `IconCache`, its
+fingerprinted disk tier and its invalidation are unchanged; both surfaces
+read the same cache.
+
+- **Warm icons.** On each 16 ms poll, `PanelSpike::sync_icons` takes rows
+  whose icon is already in the memory LRU (`IconCache::png_bytes_cached`).
+- **Cache misses load off-thread.** The rest are queued by `IconLoads` and
+  resolved by `IconCache::load_batch_off_thread` on GPUI's background
+  executor: memory, then disk, then a decode, the same chain as
+  `png_bytes`. One batch of at most 32 paths runs at a time. COM is entered
+  for the batch and left again, because the executor lends pool threads. A
+  path that loads nothing is not asked for again for 5 s. The foreground
+  never touches the disk or the shell. Each batch logs
+  `[gpui] icon preload: N of M loaded off-thread in ...`.
+- **Retention follows the cache.** Any time an entry leaves the LRU
+  (eviction, `trim_unused`, `retain_recent` on warm-release, revalidation,
+  clear), the LRU bumps a counter, `IconCache::removal_epoch`. When it
+  moves, the view drops its images for paths the cache no longer
+  `holds` and calls `Image::remove_asset`, so GPUI's decoded copy goes too.
+  `holds` does not count as a use, so it never keeps an icon alive.
+  The log line is `[gpui] icons released with the cache: N (kept M)`.
+- **Clipboard thumbnails.** `OverlayRow.clipboard_thumbnail_png` carries
+  the thumbnail's PNG bytes beside the `clipboard_thumbnail` data URI. The
+  view builds images from the bytes, keyed by entry id and size, and keeps
+  them only for rows on screen.
+- **Base64 stays on the page path only.** `data_uri_unsent`, the `icon`
+  and `clipboardThumbnail` JSON fields and the `ApplyIcons` push remain for
+  the WebView until cutover (#538). Nothing GPUI-side decodes base64.
+- **Not ported yet.** `clipboard_full_image` (the expanded clip) has no
+  GPUI view to show it, so it still exists only as a data URI. Add raw
+  bytes for it when the clipboard view is ported, rather than duplicating
+  full-resolution images in every row today.
 
 ## Seeing the GPUI window
 

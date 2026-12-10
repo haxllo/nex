@@ -3816,6 +3816,7 @@ fn apply_query_change(
                         icon_path: String::new(),
                         clipboard_thumbnail: None,
                         clipboard_full_image: None,
+                        clipboard_thumbnail_png: None,
                         tile_size: None,
                         command_kind: String::new(),
                         launch_count: 0,
@@ -3837,6 +3838,7 @@ fn apply_query_change(
                         launch_count: 0,
                         last_launched_at: 0,
                         clipboard_full_image: None,
+                        clipboard_thumbnail_png: None,
                         tile_size: None,
                     };
                     overlay.set_results(&[row], 0);

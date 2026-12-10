@@ -40,8 +40,9 @@ fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
     start..end
 }
 
-/// Fixed square slot for an app or file icon. The child is the icon itself;
-/// until the icon pipeline lands (#531) callers pass a placeholder element.
+/// Fixed square slot for an app or file icon. The child is the icon itself:
+/// a `gpui::Image` from the icon pipeline (#531), or a placeholder while the
+/// row's icon is still loading or has none.
 pub(crate) fn icon_slot(theme: &Theme, size: Pixels, child: impl IntoElement) -> impl IntoElement {
     div()
         .flex()

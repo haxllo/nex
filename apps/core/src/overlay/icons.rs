@@ -122,6 +122,11 @@ struct Inner {
     max_entries: NonZeroUsize,
     idle_trim: Duration,
     no_icon_retry: Duration,
+    /// Bumped whenever a decoded entry leaves the LRU (eviction, trim,
+    /// revalidation, clear). The GPUI panel keeps its own `gpui::Image` per
+    /// icon and compares this to know when to drop the ones the cache let go,
+    /// so it follows the same retention as the page (CIQ-360).
+    removals: u64,
 }
 
 impl Inner {
@@ -161,6 +166,7 @@ impl IconCache {
                 max_entries,
                 idle_trim: Duration::from_millis(idle_trim_ms as u64),
                 no_icon_retry: NO_ICON_RETRY,
+                removals: 0,
             }),
             disk: None,
         }
@@ -226,7 +232,7 @@ impl IconCache {
         let bytes = Arc::new(bytes);
         if let Ok(mut inner) = self.inner.lock() {
             inner.failed.remove(&key);
-            inner.png.put(
+            let evicted = inner.png.push(
                 key.clone(),
                 Entry {
                     bytes: bytes.clone(),
@@ -234,6 +240,11 @@ impl IconCache {
                     verified_at: Instant::now(),
                 },
             );
+            // `push` also hands back the old value when the key was already
+            // present; only a different key means something was evicted.
+            if evicted.is_some_and(|(old, _)| old != key) {
+                inner.removals += 1;
+            }
             inner.uri.remove(&key);
             inner.touch(key);
             inner.clean_orphans();
@@ -276,7 +287,9 @@ impl IconCache {
             inner.touch(key);
             return true;
         }
-        inner.png.pop(&key);
+        if inner.png.pop(&key).is_some() {
+            inner.removals += 1;
+        }
         inner.uri.remove(&key);
         inner.last_touch.remove(&key);
         false
@@ -383,16 +396,25 @@ impl IconCache {
                 (expired || evicted).then(|| k.clone())
             })
             .collect();
+        let mut popped = 0;
         for k in &stale {
-            inner.png.pop(k);
+            if inner.png.pop(k).is_some() {
+                popped += 1;
+            }
             inner.uri.remove(k);
             inner.last_touch.remove(k);
+        }
+        if popped > 0 {
+            inner.removals += 1;
         }
         stale.len()
     }
 
     pub(crate) fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
+            if !inner.png.is_empty() {
+                inner.removals += 1;
+            }
             inner.png.clear();
             inner.uri.clear();
             inner.last_touch.clear();
@@ -459,13 +481,58 @@ impl IconCache {
     /// Bounded: at most `keep` PNGs (~4 KiB each) survive idle.
     pub(crate) fn retain_recent(&self, keep: usize) {
         if let Ok(mut inner) = self.inner.lock() {
+            let before = inner.png.len();
             while inner.png.len() > keep {
                 if inner.png.pop_lru().is_none() {
                     break;
                 }
             }
+            if inner.png.len() < before {
+                inner.removals += 1;
+            }
             inner.clean_orphans();
         }
+    }
+
+    /// Changes whenever a decoded entry has left the memory LRU. Cheap to
+    /// poll; the GPUI panel prunes its own images when it moves (CIQ-360).
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn removal_epoch(&self) -> u64 {
+        self.inner.lock().map(|inner| inner.removals).unwrap_or(0)
+    }
+
+    /// Whether the memory LRU still holds `path`. Unlike `png_bytes_cached`
+    /// it does not count as a use, so a retention check never keeps an icon
+    /// alive on its own.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        self.inner
+            .lock()
+            .map(|inner| inner.png.contains(&cache_key(path)))
+            .unwrap_or(false)
+    }
+
+    /// Resolve cache misses for the GPUI panel on one of its background
+    /// executor threads (CIQ-360): memory, then the fingerprinted disk cache,
+    /// then a decode, the same chain as `png_bytes`. Never call it on the
+    /// GPUI foreground.
+    ///
+    /// The executor lends pool threads, so COM is entered for the batch and
+    /// left again before the thread goes back, instead of the prefetch
+    /// worker's once-per-thread initialisation.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn load_batch_off_thread(
+        &self,
+        paths: &[String],
+    ) -> Vec<(String, Option<Arc<Vec<u8>>>)> {
+        let _com = ScopedCom::enter();
+        paths
+            .iter()
+            .map(|path| (path.clone(), self.png_bytes(path)))
+            .collect()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -491,7 +558,11 @@ impl IconCache {
         inner.max_entries = new_max;
         inner.idle_trim = Duration::from_millis(trim_ms as u64);
         if inner.png.cap().get() != new_max.get() {
+            let before = inner.png.len();
             inner.png.resize(new_max);
+            if inner.png.len() < before {
+                inner.removals += 1;
+            }
             inner.clean_orphans();
         }
         drop(inner);
@@ -1804,6 +1875,43 @@ fn ensure_worker_com_initialized() {
     // entire thread, requiring re-initialization on the next call.
 }
 
+/// COM for one batch on a borrowed thread, released on drop. Only a
+/// successful `CoInitializeEx` (S_OK or S_FALSE) is paired with
+/// `CoUninitialize`; a thread already in another apartment is left alone.
+#[cfg(feature = "gpui-panel")]
+struct ScopedCom {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    entered: bool,
+}
+
+#[cfg(feature = "gpui-panel")]
+impl ScopedCom {
+    fn enter() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let hr = unsafe {
+                windows_sys::Win32::System::Com::CoInitializeEx(
+                    std::ptr::null(),
+                    0, // COINIT_MULTITHREADED, same as the prefetch worker
+                )
+            };
+            Self { entered: hr >= 0 }
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self { entered: false }
+    }
+}
+
+#[cfg(feature = "gpui-panel")]
+impl Drop for ScopedCom {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.entered {
+            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 fn unique_cold_icon_paths(paths: &[String], cache: &IconCache) -> Vec<(usize, String)> {
     // Dedup by path: repeated exes (two shortcuts to the same target)
     // decode once. Skip warm entries so a superseding keystroke's
@@ -2118,6 +2226,7 @@ mod tests {
                 icon_path: format!("C:\\app{i}.exe"),
                 clipboard_thumbnail: None,
                 clipboard_full_image: None,
+                clipboard_thumbnail_png: None,
                 tile_size: None,
                 command_kind: String::new(),
                 launch_count: 0,
@@ -2231,6 +2340,104 @@ mod tests {
         assert!(cache.png_bytes_cached(&key).is_none());
         let second = cache.png_bytes(&key).unwrap();
         assert_ne!(first, second, "disk entry for the old source rejected");
+    }
+
+    /// Plain PNG sources at distinct paths, so each one is its own entry.
+    #[cfg(feature = "gpui-panel")]
+    fn gpui_test_icons(dir: &std::path::Path, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                let path = dir.join(format!("icon-{index}.png"));
+                write_test_png(&path, [index as u8, 20, 30]);
+                path.to_string_lossy().to_string()
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_batch_load_decodes_then_reuses_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gpui_test_icons(dir.path(), 2);
+        let missing = dir.path().join("missing.png").to_string_lossy().to_string();
+        let cache = IconCache::new(8, 60_000).with_disk_cache_at(&dir.path().join("cache"));
+        assert!(
+            cache.png_bytes_cached(&paths[0]).is_none(),
+            "cold before the load"
+        );
+
+        let mut wanted = paths.clone();
+        wanted.push(missing.clone());
+        let loaded = cache.load_batch_off_thread(&wanted);
+        assert_eq!(loaded.len(), 3, "one answer per requested path, in order");
+        assert_eq!(loaded[0].0, paths[0]);
+        assert!(loaded[0].1.is_some() && loaded[1].1.is_some());
+        assert!(loaded[2].1.is_none(), "a missing source loads nothing");
+        // The batch fills the memory tier the GPUI view reads from.
+        assert!(cache.png_bytes_cached(&paths[0]).is_some());
+
+        // A new process starts cold in memory and is served from disk.
+        let restarted = IconCache::new(8, 60_000).with_disk_cache_at(&dir.path().join("cache"));
+        let again = restarted.load_batch_off_thread(&paths[..1]);
+        assert_eq!(again[0].1.as_deref(), loaded[0].1.as_deref());
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_removal_epoch_moves_only_when_entries_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gpui_test_icons(dir.path(), 3);
+        let cache = IconCache::new(2, 60_000);
+        let start = cache.removal_epoch();
+
+        cache.png_bytes(&paths[0]).unwrap();
+        cache.png_bytes(&paths[1]).unwrap();
+        assert_eq!(
+            cache.removal_epoch(),
+            start,
+            "filling the LRU removes nothing"
+        );
+        // Re-reading a held entry is not a removal either.
+        cache.png_bytes(&paths[0]).unwrap();
+        assert_eq!(cache.removal_epoch(), start);
+        // `holds` is not a use: paths[1] stays least recently used.
+        assert!(cache.holds(&paths[1]));
+
+        // Capacity 2: a third icon evicts the least recently used one.
+        cache.png_bytes(&paths[2]).unwrap();
+        let evicted = cache.removal_epoch();
+        assert_ne!(evicted, start, "an LRU eviction is a removal");
+        assert!(!cache.holds(&paths[1]));
+        assert!(cache.holds(&paths[0]) && cache.holds(&paths[2]));
+
+        // Warm-release keeps the most recent entry and drops the other.
+        cache.retain_recent(1);
+        let retained = cache.removal_epoch();
+        assert_ne!(retained, evicted);
+        assert!(cache.holds(&paths[2]) && !cache.holds(&paths[0]));
+        // Nothing left to drop: no change.
+        cache.retain_recent(1);
+        assert_eq!(cache.removal_epoch(), retained);
+
+        cache.clear();
+        assert_ne!(cache.removal_epoch(), retained);
+        assert!(!cache.holds(&paths[2]));
+        assert!(!cache.holds(""));
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_idle_trim_moves_the_removal_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gpui_test_icons(dir.path(), 1);
+        // Idle window of 0 ms: everything touched before now is stale.
+        let cache = IconCache::new(4, 0);
+        cache.png_bytes(&paths[0]).unwrap();
+        let before = cache.removal_epoch();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(cache.trim_unused(), 1);
+        assert_ne!(cache.removal_epoch(), before);
+        assert!(!cache.holds(&paths[0]));
     }
 
     #[test]

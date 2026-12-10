@@ -386,9 +386,10 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        // Compact view: one bar - field plus Quick Launch pills, like the
-        // page's short window (power control hidden there).
-        if self.compact {
+        // Compact view: one bar - field plus Quick Launch pills - but only
+        // while idle. Once a query exists the panel grows and the results are
+        // listed below, exactly like the page.
+        if self.compact && self.query.is_empty() {
             return div()
                 .flex()
                 .items_center()
@@ -588,13 +589,7 @@ fn mirror_panel_rect() {
         rect.left,
         rect.top,
         rect.right - rect.left,
-        // Compare mode inspects the GPUI UI, so keep the full panel height
-        // even while the real overlay is compact or hidden.
-        if only_mode() {
-            (rect.bottom - rect.top).max(426)
-        } else {
-            rect.bottom - rect.top
-        },
+        rect.bottom - rect.top,
     );
     let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
     if *last == Some(current) {
@@ -631,22 +626,20 @@ pub(crate) fn set_visible(visible: bool) {
         let panel = PANEL_HWND.load(Ordering::SeqCst);
         let mut rect = RECT::default();
         if panel != 0 && GetWindowRect(panel as _, &mut rect) != 0 {
-            let ok = SetWindowPos(
+            let height = rect.bottom - rect.top;
+            SetWindowPos(
                 spike as _,
                 HWND_TOPMOST,
                 rect.left,
                 rect.top,
                 rect.right - rect.left,
-                rect.bottom - rect.top,
+                height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if interactive_mode() {
                 SetForegroundWindow(spike as _);
             }
             if only_mode() {
-                // The WebView focus work runs after this hook, and the delayed
-                // FocusReassert at +250 ms after that. Take the foreground back
-                // once both have settled.
                 std::thread::spawn(move || {
                     // After the panel's own show-time foreground work and its
                     // +250 ms FocusReassert, so this is the last word.
@@ -655,11 +648,11 @@ pub(crate) fn set_visible(visible: bool) {
                 });
             }
             crate::logging::info(&format!(
-                "[gpui] panel spike shown over panel rect {},{},{}x{} ok={ok}",
+                "[gpui] panel spike shown over panel rect {},{},{}x{}",
                 rect.left,
                 rect.top,
                 rect.right - rect.left,
-                rect.bottom - rect.top
+                height
             ));
         } else {
             ShowWindow(spike as _, SW_SHOWNA);

@@ -3036,6 +3036,10 @@ impl RuntimeWorker {
             OverlayEvent::MediaPrev => {
                 media_control(crate::media::MediaAction::Prev, &self.overlay);
             }
+            #[cfg(feature = "gpui-panel")]
+            OverlayEvent::MediaTransportFor(key, intent) => {
+                self.overlay.queue_media_transport(key, intent);
+            }
             OverlayEvent::MediaRefresh => {
                 self.overlay.refresh_media();
             }

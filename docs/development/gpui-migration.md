@@ -20,6 +20,8 @@ and costs a fraction of the memory:
 These are one-machine numbers from the spike (#526); re-measure before quoting
 them as final.
 
+See [native Now Playing and the Windows comparison checklist](gpui-media-switcher.md) for the media source switcher.
+
 ## Where the code lives
 
 Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:

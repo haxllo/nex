@@ -184,7 +184,12 @@ impl PanelSpike {
         }
         match k.key.as_str() {
             "escape" | "tab" => {
-                self.close_notes(cx);
+                if !e.is_held {
+                    // Don't let autorepeat reach search or the player on return.
+                    self.consumed_surface_key =
+                        Some(if k.key == "escape" { "escape" } else { "tab" });
+                    self.close_notes(cx);
+                }
             }
             "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
                 let scroll = &self.notes.scroll;

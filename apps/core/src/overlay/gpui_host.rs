@@ -13,6 +13,8 @@ use visibility::{PanelAction, PanelCommand, PanelVisibility};
 
 pub(super) mod mirror_input;
 mod release_notes;
+mod media_view;
+pub(super) use media_view::publish_media;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -677,9 +679,10 @@ struct PanelSpike {
     theme: Theme,
     comparison_theme: Option<ThemeMode>,
     notes: release_notes::Page,
+    media: media_view::MediaPage,
     search: Entity<SearchInput>,
     result_menu: Option<result_menu::ResultMenu>,
-    result_menu_consumed_key: Option<&'static str>,
+    consumed_surface_key: Option<&'static str>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
     icons: HashMap<String, CachedIcon>,
@@ -734,16 +737,17 @@ impl PanelSpike {
                 .wait(cx.background_executor().timer(tick.interval()))
                 .await
             {
-                let Ok(notes_height) = this.update(cx, |this, cx| {
+                let Ok(surface_height) = this.update(cx, |this, cx| {
                     this.sync_host(cx);
-                    this.notes_height_dip()
+                    this.surface_height_dip()
                 }) else {
                     break;
                 };
-                // Moving the mirror synchronously enters GPUI's resize callback.
-                // Release the entity/app borrow before calling Win32.
+                // Only compare mode follows the Tao window (with a dedicated-page override).
+                // SetWindowPos dispatches WM_SIZE synchronously: never call it while
+                // GPUI is borrowed by the update above. Native-only uses owned_window.
                 if tick.visible.get() && !only_mode() {
-                    mirror_panel_rect(notes_height);
+                    mirror_panel_rect(surface_height);
                 }
             }
         })
@@ -755,6 +759,7 @@ impl PanelSpike {
             theme,
             notes: Default::default(),
             comparison_theme,
+            media: Default::default(),
             search,
             state,
             icon_epoch: icon_cache.removal_epoch(),
@@ -771,7 +776,7 @@ impl PanelSpike {
             row_element_scope: "gpui-result-0".into(),
             synced_once: false,
             result_menu: None,
-            result_menu_consumed_key: None,
+            consumed_surface_key: None,
             events,
             scroll: UniformListScrollHandle::new(),
             results_scroll,
@@ -849,6 +854,7 @@ impl PanelSpike {
         {
             self.close_notes(cx);
         }
+        self.sync_media(visible && !bento_view, &query, cx);
         self.apply_palette(mode, cx);
         let presentation_changed =
             status_change.is_some() || content_pending != self.content_pending;
@@ -1271,10 +1277,16 @@ impl PanelSpike {
         )
     }
 
+    fn surface_height_dip(&self) -> Option<f64> {
+        self.notes_height_dip().or_else(|| self.media_height_dip())
+    }
+
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
         // Use the real window show transition, not a polling edge. A fast
         // hide/reopen can occur entirely between two mirror ticks.
         self.close_notes(cx);
+        self.media.close();
+        self.consumed_surface_key = None;
         self.active_tab = Tab::All;
         self.results_bar.update(cx, |bar, _| bar.prepare_show());
         self.results_scroll.scroll_to(ListOffset::default());
@@ -1425,6 +1437,16 @@ impl PanelSpike {
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.read(cx).is_composing() {
+            return;
+        }
+        if event.keystroke.key == "tab"
+            && !event.keystroke.modifiers.modified()
+            && !event.is_held
+            && !self.bento_view
+            && self.open_media(cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         match event.keystroke.key.as_str() {
@@ -2191,6 +2213,13 @@ impl Render for PanelSpike {
             }
             return self.render_notes(window, cx);
         }
+        if let Some(height) = self.media_height_dip() {
+            // Resize after render; returning to results recomputes the current grid/list.
+            if only_mode() {
+                owned_window::request_height(height);
+            }
+            return self.render_media(cx);
+        }
         let visible = self.visible_indices();
         let content = self.content_for(&visible);
         if only_mode() {
@@ -2215,6 +2244,7 @@ impl Render for PanelSpike {
                 .border_color(theme.border)
                 .text_color(theme.text)
                 .font_family(LauncherType::FAMILY)
+                .capture_key_down(cx.listener(Self::capture_result_key))
                 .on_key_down(cx.listener(Self::handle_key))
                 .child(self.render_search_row(false, window, cx))
                 .into_any_element();
@@ -2626,9 +2656,8 @@ pub(crate) fn spawn(
 /// The owner positions the window once on show, so no Win32 position work
 /// is needed between shows.
 #[cfg(target_os = "windows")]
-fn mirror_panel_rect(notes_height: Option<f64>) {
-    use std::sync::Mutex;
-    static LAST: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+fn mirror_panel_rect(surface_height: Option<f64>) {
+    thread_local! { static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) }; }
 
     let spike = SPIKE_HWND.load(Ordering::SeqCst);
     let panel = PANEL_HWND.load(Ordering::SeqCst);
@@ -2639,20 +2668,28 @@ fn mirror_panel_rect(notes_height: Option<f64>) {
     if unsafe { GetWindowRect(panel as _, &mut rect) } == 0 {
         return;
     }
+    let height = surface_height.map_or(rect.bottom - rect.top, |height| {
+        use windows_sys::Win32::{
+            Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+            UI::HiDpi::GetDpiForWindow,
+        };
+        let scale = (unsafe { GetDpiForWindow(panel as _) } as f64 / 96.).max(1.);
+        let monitor = unsafe { MonitorFromWindow(panel as _, MONITOR_DEFAULTTONEAREST) };
+        let logical = super::host::monitor_work_area(monitor).map_or(height, |work| {
+            height.min(super::host::launcher_height_budget(work.bottom, rect.top.max(work.top), scale))
+        });
+        (logical * scale).round() as i32
+    });
     let current = (
         rect.left,
         rect.top,
         rect.right - rect.left,
-        notes_height.map_or(rect.bottom - rect.top, |requested| {
-            super::host::bounded_native_surface_height(panel as _, &rect, requested)
-        }),
+        height,
     );
-    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
-    if *last == Some(current) {
+    if LAST.get() == Some(current) {
         return;
     }
-    *last = Some(current);
-    unsafe {
+    if unsafe {
         SetWindowPos(
             spike as _,
             HWND_TOPMOST,
@@ -2661,7 +2698,9 @@ fn mirror_panel_rect(notes_height: Option<f64>) {
             current.2,
             current.3,
             SWP_NOACTIVATE,
-        );
+        )
+    } != 0 {
+        LAST.set(Some(current));
     }
 }
 

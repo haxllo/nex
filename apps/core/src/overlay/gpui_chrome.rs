@@ -48,6 +48,13 @@ const GLYPHS: &[(&str, &str)] = &[
         "release-down.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 9 7 7 7-7"/></svg>"#,
     ),
+    ("media-record.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 136 136"><g fill="none" stroke="white" opacity=".055"><circle cx="68" cy="68" r="3.5"/><circle cx="68" cy="68" r="7.0"/><circle cx="68" cy="68" r="10.5"/><circle cx="68" cy="68" r="14.0"/><circle cx="68" cy="68" r="17.5"/><circle cx="68" cy="68" r="21.0"/><circle cx="68" cy="68" r="24.5"/><circle cx="68" cy="68" r="28.0"/><circle cx="68" cy="68" r="31.5"/><circle cx="68" cy="68" r="35.0"/><circle cx="68" cy="68" r="38.5"/><circle cx="68" cy="68" r="42.0"/><circle cx="68" cy="68" r="45.5"/><circle cx="68" cy="68" r="49.0"/><circle cx="68" cy="68" r="52.5"/><circle cx="68" cy="68" r="56.0"/><circle cx="68" cy="68" r="59.5"/><circle cx="68" cy="68" r="63.0"/><circle cx="68" cy="68" r="66.5"/></g><path fill="white" opacity=".06" d="M68 68L20 20a68 68 0 0 1 25-16zM68 68l48 48a68 68 0 0 1-25 16z"/></svg>"#),
+    ("media-prev.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg>"#),
+    ("media-next.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg>"#),
+    ("media-play.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M8 5v14l11-7z"/></svg>"#),
+    ("media-pause.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>"#),
+    ("media-volume.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M3 9v6h4l5 5V4L7 9H3z"/><path d="M16 8.5a5 5 0 0 1 0 7" stroke="white" stroke-width="2" fill="none" stroke-linecap="round"/></svg>"#),
+    ("media-muted.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M3 9v6h4l5 5V4L7 9H3z"/><path d="M16 9l6 6M22 9l-6 6" stroke="white" stroke-width="2" fill="none" stroke-linecap="round"/></svg>"#),
     // Launcher result glyphs use the same paths as the legacy WebView.
     (
         "command-clipboard.svg",

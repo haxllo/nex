@@ -286,6 +286,12 @@ pub(crate) struct GpuiRowTarget {
 }
 
 impl ShimState {
+    /// Clipboard temporarily owns the results surface but must not overwrite
+    /// the configured search layout when the user returns to search.
+    pub(crate) fn search_grid_view(&self) -> bool {
+        self.grid_view && !self.bento_view
+    }
+
     pub(crate) fn replace_rows(&mut self, rows: Vec<OverlayRow>) {
         self.rows = rows;
         self.rows_revision = self.rows_revision.wrapping_add(1);
@@ -371,5 +377,20 @@ mod tests {
     #[test]
     fn content_pending_defaults_false() {
         assert!(!ShimState::default().content_pending);
+    }
+
+    #[test]
+    fn gpui_grid_preference_survives_clipboard_view() {
+        let mut state = ShimState {
+            grid_view: true,
+            ..Default::default()
+        };
+        assert!(state.search_grid_view());
+        state.bento_view = true;
+        assert!(!state.search_grid_view());
+        state.bento_view = false;
+        assert!(state.search_grid_view());
+        state.grid_view = false;
+        assert!(!state.search_grid_view());
     }
 }

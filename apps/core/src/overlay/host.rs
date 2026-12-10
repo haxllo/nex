@@ -3938,7 +3938,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
         "hotkeyIssue": s.hotkey_issue_active,
         "theme": theme,
         "accent": s.accent_color,
-        "gridView": s.grid_view,
+        "gridView": s.search_grid_view(),
         "bentoView": s.bento_view,
         "completion": s.completion,
         "showPending": show_pending,

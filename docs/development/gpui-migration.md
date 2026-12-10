@@ -84,7 +84,7 @@ size, with a letter fallback until a cached icon arrives. The arrow buttons
 page through overflow without changing the input width. Up and Down select
 pins; Enter launches the highlighted pin. Clicking a pin launches that exact
 target. Explicit views such as clipboard history still open the panel body.
-Grid layout and command completion are separate parity work.
+Command completion is separate parity work.
 
 For first-open search checks, start a fresh `NexUIProcess` with
 `NEX_GPUI_SPIKE=1` and `NEX_GPUI_SPIKE_ONLY=1`. Open the launcher once and
@@ -95,6 +95,26 @@ In GPUI-only mode the hidden WebView does not take focus during reveal. An early
 show or hide is queued until the native GPUI window is ready, and a delayed
 focus retry only applies to the show that scheduled it. The GPUI-only flag
 also starts the GPUI renderer when set on its own.
+
+## Search results grid (CIQ-371)
+
+The native panel uses the same Grid view setting as the WebView. Apps,
+Quick Launch, and Show All Apps render as tiles; headings, files, and actions
+span the results width. There is one virtual-list item per visual row, so
+drawing a dense grid does not create widgets for every result. The tile
+geometry follows the reference CSS: 104 logical px minimum column width,
+96 px tile height, 36 px icons, and centered titles wrapping to two lines.
+Switching layouts or DPI keeps the selected host result index.
+
+Unmodified arrow keys move between tiles: Left/Right continue onto the
+adjacent row; Up/Down keep the column where possible and skip headings.
+Shift+Left/Right still select text, and a live IME composition keeps its
+arrow keys. Grid view is only for launcher results; clipboard history
+temporarily uses its own layout without changing the search preference.
+
+Compare the same query, theme, and Windows display scale in WebView and
+GPUI, with an opaque panel for captures. This change does not port glass
+appearance, the WebView result preview, or clipboard bento tiles.
 
 ## Seeing the GPUI window
 

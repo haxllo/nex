@@ -202,6 +202,20 @@ and status lines never become selected. The shortcuts leave a live IME
 composition alone, and plain Home/End and list Left/Right still act on
 the search text.
 
+## Launcher states (CIQ-378)
+
+Both renderers distinguish a quiet bare launcher (including a pending idle
+feed with no content), results hidden by the selected category, and a
+real status message. A host notice with no results is visible rather than
+hidden behind the bare header. An explicit status row takes precedence
+over the host notice, including when the previous notice is cleared separately. A filtered list says “Nothing in this tab”
+without replacing the underlying results.
+
+The native tabs and scroll position reset on a fresh show, not a refocus.
+During a deferred Quick Launch reveal, the WebView host can finish waiting
+on an empty-but-ready snapshot instead of waiting for the reveal timeout.
+The host still owns show timing and sizing during the migration.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

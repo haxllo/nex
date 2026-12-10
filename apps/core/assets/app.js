@@ -281,6 +281,11 @@
     return document.documentElement.dataset.theme === "light" ? WEB_ICON_DARK : WEB_ICON_LIGHT;
   }
 
+  // A broken fallback must not cause a fresh request on every error event.
+  function setIconFallback(img, fallback) {
+    if (img.src !== fallback) img.src = fallback;
+  }
+
   // ── command-row glyph icons (@ command mode) ─────────────
   // Inline SVGs (stroke follows --text via currentColor) — no icon decode,
   // no cache. Keyed by the Rust-pushed commandKind; anything unknown gets
@@ -435,7 +440,7 @@
   // Stable identity for a row. Includes icon path so same-title rows with
   // different targets (e.g. two setup.exe) never collide.
   function rowKey(r) {
-    return `${r.role || ""}|${r.kind || ""}|${r.title || ""}|${r.subtitle || ""}|${r.icon || ""}`;
+    return `${r.role || ""}|${r.kind || ""}|${r.title || ""}|${r.subtitle || ""}|${r.icon || ""}|${r.url || ""}|${r.commandKind || ""}`;
   }
 
   function rowClassName(r, isGridView) {
@@ -534,7 +539,7 @@
         } else {
           img.src = webIcon();
         }
-        img.onerror = () => { img.src = webIcon(); };
+        img.onerror = () => setIconFallback(img, webIcon());
         li.appendChild(img);
       } else if (r.icon && r.kind !== "action") {
         const img = document.createElement("img");
@@ -551,6 +556,11 @@
         // src and the browser handles loading. Only onerror triggers
         // placeholder.
         img.onerror = () => { if (r.kind === "file") { img.src = filePlaceholderIcon(); } else { img.classList.add("placeholder"); } };
+        li.appendChild(img);
+      } else if (r.kind === "file") {
+        const img = document.createElement("img");
+        img.className = "icon";
+        img.src = filePlaceholderIcon();
         li.appendChild(img);
       } else if (r.kind !== "action") {
         const ph = document.createElement("div");
@@ -846,7 +856,7 @@
       } else {
         img.src = placeholderIcon();
       }
-      img.onerror = () => { img.src = placeholderIcon(); };
+      img.onerror = () => setIconFallback(img, placeholderIcon());
       button.appendChild(img);
       button.addEventListener("click", (e) => {
         e.stopPropagation();

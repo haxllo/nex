@@ -111,10 +111,11 @@ impl PanelSpike {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
-        // A held Enter that chose Uninstall must not also accept the next
-        // confirmation. A held Escape must not dismiss the launcher as well.
+        // Closing a menu or returning from the player must not deliver the
+        // same held key to the newly visible surface (e.g. Enter confirming
+        // Uninstall, Escape hiding the launcher, or Tab reopening the player).
         if event.is_held
-            && self.result_menu_consumed_key == Some(key)
+            && self.consumed_surface_key == Some(key)
             && !event.keystroke.modifiers.modified()
             && !self.search.read(cx).is_composing()
         {
@@ -123,7 +124,7 @@ impl PanelSpike {
             return true;
         }
         if !event.is_held {
-            self.result_menu_consumed_key = None;
+            self.consumed_surface_key = None;
         }
         if self.result_menu.is_none() {
             return false;
@@ -138,7 +139,7 @@ impl PanelSpike {
         };
         match key {
             "escape" | "tab" => {
-                self.result_menu_consumed_key =
+                self.consumed_surface_key =
                     Some(if key == "escape" { "escape" } else { "tab" });
                 self.result_menu = None;
             }
@@ -157,7 +158,7 @@ impl PanelSpike {
                 if !event.is_held
                     && let Some(index) = menu.active
                 {
-                    self.result_menu_consumed_key =
+                    self.consumed_surface_key =
                         Some(if key == "enter" { "enter" } else { "space" });
                     self.perform_menu_action(index, cx);
                 }

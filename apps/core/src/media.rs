@@ -19,6 +19,13 @@ use windows::core::Interface;
 
 /// Largest album-art payload we will embed (bytes). Thumbnails are
 /// normally tens of KB; anything bigger is skipped, not downscaled.
+mod identity;
+use identity::media_fallback_key;
+#[cfg(feature = "gpui-panel")]
+use identity::owner_matches;
+#[cfg(feature = "gpui-panel")]
+pub use identity::TrackIdentity;
+
 const MAX_ART_BYTES: u64 = 512 * 1024;
 
 /// One live entry for the session switcher dots. `key` is the raw
@@ -83,6 +90,54 @@ pub enum MediaAction {
     /// Master output volume 0.0–1.0 (clamped).
     Volume(f32),
     Mute(bool),
+}
+
+/// Native input carries the identity that was actually painted, never just an index.
+#[cfg(feature = "gpui-panel")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Transport {
+    Previous, Toggle, Next,
+    Seek { ms: u64, track: std::sync::Arc<TrackIdentity> },
+    Volume(u8), VolumeStep(i8), ToggleMute,
+}
+
+#[cfg(feature = "gpui-panel")]
+impl Transport {
+    pub(crate) fn run(self, expected: &str) -> Result<bool, String> {
+        // This worker is long lived. A thread-local cached session can still
+        // answer after the user switches players: repick, then verify the
+        // actual SMTC owner before mutating anything.
+        let manager = session_manager().ok_or("no media manager")?;
+        let session = pick_session(&manager).ok_or("no media session")?;
+        let id = session.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
+        if !owner_matches(expected, &id, || session_title(&session)) {
+            return Ok(false);
+        }
+        match self {
+            Self::Volume(level) => set_volume(f32::from(level.min(100)) / 100.).map(|_| true),
+            Self::VolumeStep(delta) => {
+                let (level, _) = volume_state().ok_or("no audio endpoint")?;
+                set_volume(level + f32::from(delta) / 100.).map(|_| true)
+            }
+            Self::ToggleMute => {
+                let (_, muted) = volume_state().ok_or("no audio endpoint")?;
+                set_muted(!muted).map(|_| true)
+            }
+            Self::Previous => control_session(session, MediaAction::Prev),
+            Self::Toggle => control_session(session, MediaAction::Toggle),
+            Self::Next => control_session(session, MediaAction::Next),
+            Self::Seek { ms, track } => {
+                // A previous command in this queue may have just advanced
+                // playback inside the same source. Never seek that new track.
+                let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.get());
+                let Ok(props) = props else { return Ok(false); };
+                if !track.matches(&props.Title().unwrap_or_default().to_string(),
+                    &props.Artist().unwrap_or_default().to_string(),
+                    &props.AlbumTitle().unwrap_or_default().to_string()) { return Ok(false); }
+                control_session(session, MediaAction::Seek(ms as f64 / 1000.))
+            }
+        }
+    }
 }
 
 static ART_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -572,21 +627,6 @@ fn ordered_unique_indices(keys: &[String]) -> Vec<usize> {
     order
 }
 
-/// Identity for a session whose source app id cannot be read.
-///
-/// The title is the only distinguishing signal left, so two id-less players
-/// stay apart as long as they play different tracks. Two of them playing the
-/// same track are genuinely indistinguishable and collapse — which is now
-/// said out loud by [`warn_once_about_idless_session`] rather than silently.
-fn media_fallback_key(title: &str) -> String {
-    let title = title.trim();
-    if title.is_empty() {
-        "media:unknown".to_string()
-    } else {
-        format!("media:{}", title.to_lowercase())
-    }
-}
-
 /// Say it once per identity, not once per snapshot.
 fn warn_once_about_idless_session(key: &str) {
     static REPORTED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -696,7 +736,7 @@ fn ticks_to_secs(ticks: i64) -> f64 {
     ticks.max(0) as f64 / 10_000_000.0
 }
 
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1200,6 +1240,10 @@ pub fn control(action: MediaAction) -> Result<bool, String> {
         _ => {}
     }
     let session = cached_session().ok_or("no media session")?;
+    control_session(session, action)
+}
+
+fn control_session(session: Session, action: MediaAction) -> Result<bool, String> {
     // The session can die between pick and command (quit app, closed tab).
     // Firing into a corpse hangs the WinRT call — revalidate first and
     // drop it so the next pick finds a live one.

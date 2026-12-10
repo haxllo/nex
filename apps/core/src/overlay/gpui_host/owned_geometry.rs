@@ -34,6 +34,8 @@ pub(super) fn outer_for_client(target: Rect, outer: Rect, client: Rect) -> Optio
 }
 
 pub(super) const SEARCH: f64 = INITIAL_HEIGHT;
+/// WebView #media-view: 148-DIP platter plus 20 top and 18 bottom.
+pub(super) const MEDIA: f64 = 148. + 20. + 18.;
 const CHROME: f64 = SEARCH + 9. + 32. + 40.; // divider/margin, tabs, footer
 const MAX_GRID_BODY: f64 = 410.;
 pub(super) const WIDTH: f64 = WINDOW_WIDTH;
@@ -169,6 +171,49 @@ mod tests {
             assert_eq!((bare.left, bare.top), (list.left, list.top));
             assert!(tall.height >= list.height);
             assert!(tall.top + tall.height <= work.top + work.height - 20 * dpi as i32 / 96 - 2);
+        }
+    }
+    #[test]
+    fn gpui_owner_media_round_trip_keeps_anchor_restores_search_and_respects_dpi() {
+        let normal = Rect {
+            left: -1920,
+            top: -120,
+            width: 1920,
+            height: 1040,
+        };
+        let short = Rect {
+            height: 270,
+            ..normal
+        };
+        let grid = grid_height(3, 96., std::iter::repeat_n(BandHeight::Tile, 50));
+        for dpi in [96, 120, 144] {
+            for work in [normal, short] {
+                for search in [SEARCH, list_height(), grid] {
+                    let before = placement(work, dpi, search).unwrap();
+                    let player = placement(work, dpi, MEDIA).unwrap();
+                    let after = placement(work, dpi, search).unwrap();
+                    let cap = work.top + work.height
+                        - before.top
+                        - (LAUNCHER_BOTTOM_GAP_DIP * f64::from(dpi) / 96.).round() as i32
+                        - 2;
+                    assert_eq!(
+                        (player.left, player.top, player.width),
+                        (before.left, before.top, before.width)
+                    );
+                    assert_eq!(
+                        player.height,
+                        ((186. * f64::from(dpi) / 96.).round() as i32).min(cap)
+                    );
+                    if work == normal {
+                        if search == SEARCH {
+                            assert!(player.height > before.height);
+                        } else {
+                            assert!(player.height < before.height);
+                        }
+                    }
+                    assert_eq!(after, before);
+                }
+            }
         }
     }
     #[test]

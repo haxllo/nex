@@ -4607,7 +4607,7 @@ fn keep_webview_viewport_max(window: &Window, webview: &WebView) {
 /// actual screen work area below that anchor, not the full monitor or a
 /// fixed DIP height. Keep a logical gutter and two physical pixels of slack
 /// for rounding; the cap should not grow or shrink content that already fits.
-fn launcher_height_budget(work_bottom: i32, panel_top: i32, scale: f64) -> f64 {
+pub(super) fn launcher_height_budget(work_bottom: i32, panel_top: i32, scale: f64) -> f64 {
     if !scale.is_finite() || scale <= 0.0 {
         return MAX_HEIGHT;
     }
@@ -4827,7 +4827,7 @@ fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     Some((r.left, r.top, r.right, r.bottom))
 }
 
-fn monitor_work_area(
+pub(super) fn monitor_work_area(
     monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
 ) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};

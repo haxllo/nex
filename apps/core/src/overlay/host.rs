@@ -235,6 +235,8 @@ const DOCK_HEIGHT: f64 = INITIAL_HEIGHT;
 /// touches the edge reads as a taskbar, and the gap is what makes it float.
 const DOCK_MARGIN_DIP: f64 = 6.0;
 const MAX_HEIGHT: f64 = 680.0;
+/// Leave a visible gutter below tall result grids, independent of monitor DPI.
+const LAUNCHER_BOTTOM_GAP_DIP: f64 = 20.0;
 const FOCUS_GRACE_MS: u64 = 400;
 const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
 
@@ -4448,13 +4450,14 @@ fn keep_webview_viewport_max(window: &Window, webview: &WebView) {
 
 /// The launcher's top stays anchored as results arrive. Budget against the
 /// actual screen work area below that anchor, not the full monitor or a
-/// fixed DIP height. Round down and leave two physical pixels for rounding.
+/// fixed DIP height. Keep a logical gutter and two physical pixels of slack
+/// for rounding; the cap should not grow or shrink content that already fits.
 fn launcher_height_budget(work_bottom: i32, panel_top: i32, scale: f64) -> f64 {
     if !scale.is_finite() || scale <= 0.0 {
         return MAX_HEIGHT;
     }
     let physical = work_bottom.saturating_sub(panel_top).saturating_sub(2);
-    (f64::from(physical) / scale)
+    (f64::from(physical) / scale - LAUNCHER_BOTTOM_GAP_DIP)
         .floor()
         .clamp(INITIAL_HEIGHT, MAX_HEIGHT)
 }
@@ -5527,22 +5530,23 @@ mod glass_timeout_gate_tests {
 
 #[cfg(test)]
 mod launcher_height_tests {
-    use super::{INITIAL_HEIGHT, MAX_HEIGHT, launcher_height_budget};
+    use super::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, launcher_height_budget};
 
     #[test]
-    fn full_hd_at_150_percent_keeps_the_footer_above_the_taskbar() {
+    fn full_hd_at_150_percent_reserves_a_dpi_scaled_gap_below_the_footer() {
         // 1920x1080 minus a 48 px taskbar; launcher starts a quarter down.
         let bottom = 1032;
         let top = 258;
         let height = launcher_height_budget(bottom, top, 1.5);
-        assert_eq!(height, 514.0);
-        assert!(f64::from(top) + height * 1.5 <= f64::from(bottom - 2));
+        assert_eq!(height, 494.0);
+        let painted_bottom = f64::from(top) + height * 1.5;
+        assert!(f64::from(bottom) - painted_bottom >= LAUNCHER_BOTTOM_GAP_DIP * 1.5);
         assert_eq!(launcher_height_budget(bottom, top, 1.0), MAX_HEIGHT);
     }
 
     #[test]
     fn height_budget_handles_negative_monitor_origins_and_fractional_scale() {
-        assert_eq!(launcher_height_budget(-40, -800, 1.25), 606.0);
+        assert_eq!(launcher_height_budget(-40, -800, 1.25), 586.0);
         assert_eq!(launcher_height_budget(450, 450, 2.0), INITIAL_HEIGHT);
         assert_eq!(launcher_height_budget(450, 250, f64::NAN), MAX_HEIGHT);
     }

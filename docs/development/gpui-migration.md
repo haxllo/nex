@@ -119,9 +119,11 @@ are single-line and ellipsize; only app tiles wrap to two lines.
 
 The compact and expanded headers share the same control center; the
 expanded separator is outside the control row. Both renderers limit
-launcher height to the Windows work area below the search anchor, so
-results scroll instead of pushing the footer behind the taskbar. The native
-GPUI launcher has no user resize handles; programmatic expansion remains.
+launcher height to the Windows work area below the search anchor, reserving
+a 20 DIP bottom gutter for tall result grids. The cap reduces the scroll
+viewport, not the tile size, and does not change shorter panels that already
+fit. The native GPUI launcher has no user resize handles; programmatic
+expansion remains.
 
 Unmodified arrow keys move between tiles: Left/Right continue onto the
 adjacent row; Up/Down keep the column where possible and skip headings.

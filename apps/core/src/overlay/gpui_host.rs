@@ -5,9 +5,9 @@
 //! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
 //! loop and the glass presenter keep working unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -51,6 +51,160 @@ struct RowView {
     role: OverlayRowRole,
     kind: String,
     quick_launch_path: Option<String>,
+    /// A clipboard image's thumbnail as PNG bytes (CIQ-360). Never a data
+    /// URI: nothing on the GPUI side decodes base64.
+    thumbnail: Option<Thumbnail>,
+}
+
+/// Thumbnail bytes and their clipboard entry id. An unchanged snapshot
+/// shares the same allocation, so poll ticks do not scan the PNG bytes.
+#[derive(Clone)]
+struct Thumbnail {
+    key: String,
+    png: Arc<[u8]>,
+}
+
+impl PartialEq for Thumbnail {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && (Arc::ptr_eq(&self.png, &other.png) || self.png == other.png)
+    }
+}
+
+impl Eq for Thumbnail {}
+
+/// The rows the view shows for a host snapshot: the result list, or the
+/// Quick Launch items when the list is empty, as the page does.
+fn row_views(state: &ShimState) -> Vec<RowView> {
+    if state.rows.is_empty() && state.quick_launch_visible {
+        return state
+            .quick_launch_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| RowView {
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                selected: index == state.selected,
+                icon_path: item.icon_path.clone(),
+                role: OverlayRowRole::QuickLaunch,
+                kind: item.kind.clone(),
+                quick_launch_path: Some(item.path.clone()),
+                thumbnail: None,
+            })
+            .collect();
+    }
+    state
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| RowView {
+            title: row.title.clone(),
+            subtitle: row.path.clone(),
+            selected: index == state.selected,
+            icon_path: row.icon_path.clone(),
+            role: row.role,
+            kind: row.kind.clone(),
+            quick_launch_path: None,
+            thumbnail: row.clipboard_thumbnail_png.as_ref().map(|png| Thumbnail {
+                key: row.path.clone(),
+                png: png.clone(),
+            }),
+        })
+        .collect()
+}
+
+/// Most icon paths one background batch resolves. A full result list fits
+/// in one or two batches; a cap keeps one slow shell extraction from holding
+/// a long queue behind it.
+const ICON_LOAD_BATCH: usize = 32;
+/// How long a path whose background load found nothing waits before the
+/// view asks again. The cache has its own failure memory; this only stops
+/// the 16 ms poll from queueing the same dead path every frame.
+const ICON_MISS_RETRY: Duration = Duration::from_secs(5);
+/// Bound on remembered misses, like the cache's own side maps.
+const ICON_MISS_LIMIT: usize = 1024;
+
+/// Bookkeeping for icons the in-memory LRU did not have (CIQ-360). One
+/// batch is in flight at a time and runs on GPUI's background executor;
+/// the foreground only plans and applies.
+#[derive(Default)]
+struct IconLoads {
+    in_flight: bool,
+    missing: HashMap<String, Instant>,
+}
+
+impl IconLoads {
+    /// The next batch to load, in row order and without repeats, or nothing
+    /// while a batch is still running. Starting a batch marks it in flight.
+    fn plan<'a>(&mut self, cold: impl IntoIterator<Item = &'a str>, now: Instant) -> Vec<String> {
+        if self.in_flight {
+            return Vec::new();
+        }
+        self.missing
+            .retain(|_, at| now.saturating_duration_since(*at) < ICON_MISS_RETRY);
+        let mut seen = HashSet::new();
+        let batch: Vec<String> = cold
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .filter(|path| !self.missing.contains_key(*path))
+            .filter(|path| seen.insert(*path))
+            .take(ICON_LOAD_BATCH)
+            .map(str::to_string)
+            .collect();
+        self.in_flight = !batch.is_empty();
+        batch
+    }
+
+    /// Record a finished batch: misses wait out `ICON_MISS_RETRY`.
+    fn finish<'a>(&mut self, misses: impl IntoIterator<Item = &'a str>, now: Instant) {
+        self.in_flight = false;
+        if self.missing.len() >= ICON_MISS_LIMIT {
+            self.missing.clear();
+        }
+        for path in misses {
+            self.missing.insert(path.to_string(), now);
+        }
+    }
+}
+
+struct CachedIcon {
+    bytes: Weak<Vec<u8>>,
+    image: Arc<gpui::Image>,
+}
+
+impl CachedIcon {
+    fn new(bytes: &Arc<Vec<u8>>) -> Self {
+        Self {
+            bytes: Arc::downgrade(bytes),
+            image: Arc::new(gpui::Image::from_bytes(
+                ImageFormat::Png,
+                bytes.as_ref().clone(),
+            )),
+        }
+    }
+
+    fn matches(&self, bytes: &Arc<Vec<u8>>) -> bool {
+        self.bytes.as_ptr() == Arc::as_ptr(bytes)
+    }
+}
+
+struct CachedThumbnail {
+    source: Thumbnail,
+    image: Arc<gpui::Image>,
+}
+
+/// Drop evicted icons and replacements at the same path without touching LRU order.
+fn prune_icons(
+    icons: &mut HashMap<String, CachedIcon>,
+    cached: impl Fn(&str) -> Option<Arc<Vec<u8>>>,
+) -> Vec<Arc<gpui::Image>> {
+    let gone: Vec<String> = icons
+        .iter()
+        .filter(|(path, icon)| !cached(path).is_some_and(|bytes| icon.matches(&bytes)))
+        .map(|(path, _)| path.clone())
+        .collect();
+    gone.into_iter()
+        .filter_map(|path| icons.remove(&path).map(|icon| icon.image))
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,7 +294,13 @@ struct PanelSpike {
     search: Entity<SearchInput>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
-    icons: HashMap<String, Arc<gpui::Image>>,
+    icons: HashMap<String, CachedIcon>,
+    /// Last `IconCache::removal_epoch` seen; a change means the cache let
+    /// icons go and `icons` must follow.
+    icon_epoch: u64,
+    icon_loads: IconLoads,
+    /// Clipboard thumbnails by `Thumbnail::key`, for the rows on screen.
+    thumbnails: HashMap<String, CachedThumbnail>,
     rows: Vec<RowView>,
     query: String,
     synced_once: bool,
@@ -177,37 +337,6 @@ impl PanelSpike {
                 let updated = this.update(cx, |this, cx| {
                     let (rows, query, placeholder_hint, compact_view, pins, visible) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
-                        let rows = if state.rows.is_empty() && state.quick_launch_visible {
-                            state
-                                .quick_launch_items
-                                .iter()
-                                .enumerate()
-                                .map(|(index, item)| RowView {
-                                    title: item.title.clone(),
-                                    subtitle: item.subtitle.clone(),
-                                    selected: index == state.selected,
-                                    icon_path: item.icon_path.clone(),
-                                    role: OverlayRowRole::QuickLaunch,
-                                    kind: item.kind.clone(),
-                                    quick_launch_path: Some(item.path.clone()),
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            state
-                                .rows
-                                .iter()
-                                .enumerate()
-                                .map(|(index, row)| RowView {
-                                    title: row.title.clone(),
-                                    subtitle: row.path.clone(),
-                                    selected: index == state.selected,
-                                    icon_path: row.icon_path.clone(),
-                                    role: row.role,
-                                    kind: row.kind.clone(),
-                                    quick_launch_path: None,
-                                })
-                                .collect::<Vec<_>>()
-                        };
                         let compact_view = state.compact_view
                             && !state.bento_view
                             && !state.rows.iter().any(|row| selectable(row.role));
@@ -217,7 +346,7 @@ impl PanelSpike {
                             Vec::new()
                         };
                         (
-                            rows,
+                            row_views(&state),
                             state.query.clone(),
                             state.placeholder_hint.clone(),
                             compact_view,
@@ -225,25 +354,8 @@ impl PanelSpike {
                             state.visible,
                         )
                     };
-                    // Resolve icons from the in-memory LRU only: the disk load
-                    // belongs on a background task, not the GPUI foreground.
-                    // shortcut: memory-only, preload misses off-thread later.
-                    let mut icons_changed = false;
-                    for path in rows
-                        .iter()
-                        .map(|row| &row.icon_path)
-                        .chain(pins.iter().map(|pin| &pin.icon_path))
-                    {
-                        if path.is_empty() || this.icons.contains_key(path) {
-                            continue;
-                        }
-                        if let Some(bytes) = this.icon_cache.png_bytes_cached(path) {
-                            let image =
-                                gpui::Image::from_bytes(ImageFormat::Png, bytes.as_ref().clone());
-                            this.icons.insert(path.clone(), Arc::new(image));
-                            icons_changed = true;
-                        }
-                    }
+                    let icons_changed = this.sync_icons(&rows, &pins, cx);
+                    this.sync_thumbnails(&rows, cx);
                     let pins_changed = pins != this.pins;
                     if pins_changed || !visible {
                         this.pin_selection = None;
@@ -303,8 +415,11 @@ impl PanelSpike {
             theme,
             search,
             state,
+            icon_epoch: icon_cache.removal_epoch(),
             icon_cache,
             icons: HashMap::new(),
+            icon_loads: IconLoads::default(),
+            thumbnails: HashMap::new(),
             rows: Vec::new(),
             query: String::new(),
             synced_once: false,
@@ -314,6 +429,137 @@ impl PanelSpike {
             compact: false,
             pins: Vec::new(),
             pin_selection: None,
+        }
+    }
+
+    /// Keep `icons` in step with the shared cache: drop what it let go, take
+    /// warm entries from memory, and send the rest to a background load. The
+    /// foreground never touches the disk or the shell (CIQ-360).
+    fn sync_icons(
+        &mut self,
+        rows: &[RowView],
+        pins: &[QuickLaunchItem],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = false;
+        let epoch = self.icon_cache.removal_epoch();
+        if epoch != self.icon_epoch {
+            self.icon_epoch = epoch;
+            let cache = self.icon_cache.clone();
+            let dropped = prune_icons(&mut self.icons, |path| cache.peek_png_bytes(path));
+            changed |= !dropped.is_empty();
+            for image in dropped {
+                image.remove_asset(cx);
+            }
+        }
+        let mut cold = Vec::new();
+        for path in rows
+            .iter()
+            .map(|row| &row.icon_path)
+            .chain(pins.iter().map(|pin| &pin.icon_path))
+        {
+            if path.is_empty() || self.icons.contains_key(path) {
+                continue;
+            }
+            match self.icon_cache.png_bytes_cached(path) {
+                Some(bytes) => {
+                    self.icons.insert(path.clone(), CachedIcon::new(&bytes));
+                    changed = true;
+                }
+                None => cold.push(path.as_str()),
+            }
+        }
+        let batch = self.icon_loads.plan(cold, Instant::now());
+        if batch.is_empty() {
+            return changed;
+        }
+        let cache = self.icon_cache.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { cache.load_batch_off_thread(&batch) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let requested = loaded.len();
+                let mut added = 0;
+                let mut misses = Vec::new();
+                for (path, bytes) in loaded {
+                    let Some(bytes) = bytes else {
+                        misses.push(path);
+                        continue;
+                    };
+                    // A cache clear or replacement can make a completed load stale.
+                    if !this
+                        .icon_cache
+                        .peek_png_bytes(&path)
+                        .is_some_and(|current| Arc::ptr_eq(&bytes, &current))
+                        || this
+                            .icons
+                            .get(&path)
+                            .is_some_and(|icon| icon.matches(&bytes))
+                    {
+                        continue;
+                    }
+                    if let Some(old) = this.icons.insert(path, CachedIcon::new(&bytes)) {
+                        old.image.remove_asset(cx);
+                    }
+                    added += 1;
+                }
+                this.icon_loads
+                    .finish(misses.iter().map(String::as_str), Instant::now());
+                crate::logging::info(&format!(
+                    "[gpui] icon preload: {added} of {requested} applied in {:?}",
+                    started.elapsed()
+                ));
+                if added > 0 {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        changed
+    }
+
+    /// Clipboard thumbnails go to GPUI as images built from the row's PNG
+    /// bytes; only the rows on screen keep one.
+    fn sync_thumbnails(&mut self, rows: &[RowView], cx: &mut Context<Self>) {
+        let wanted: HashSet<&str> = rows
+            .iter()
+            .filter_map(|row| row.thumbnail.as_ref().map(|thumb| thumb.key.as_str()))
+            .collect();
+        let stale: Vec<String> = self
+            .thumbnails
+            .keys()
+            .filter(|key| !wanted.contains(key.as_str()))
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(thumbnail) = self.thumbnails.remove(&key) {
+                thumbnail.image.remove_asset(cx);
+            }
+        }
+        for thumb in rows.iter().filter_map(|row| row.thumbnail.as_ref()) {
+            if self
+                .thumbnails
+                .get(&thumb.key)
+                .is_some_and(|cached| &cached.source == thumb)
+            {
+                continue;
+            }
+            let image = Arc::new(gpui::Image::from_bytes(
+                ImageFormat::Png,
+                thumb.png.to_vec(),
+            ));
+            if let Some(old) = self.thumbnails.insert(
+                thumb.key.clone(),
+                CachedThumbnail {
+                    source: thumb.clone(),
+                    image,
+                },
+            ) {
+                old.image.remove_asset(cx);
+            }
         }
     }
 
@@ -457,8 +703,8 @@ impl PanelSpike {
         let theme = self.theme;
         let pin = &self.pins[index];
         let path = pin.path.clone();
-        let icon = if let Some(image) = self.icons.get(&pin.icon_path) {
-            img(ImageSource::Image(image.clone()))
+        let icon = if let Some(icon) = self.icons.get(&pin.icon_path) {
+            img(ImageSource::Image(icon.image.clone()))
                 .size(px(24.0))
                 .into_any_element()
         } else {
@@ -555,15 +801,36 @@ impl PanelSpike {
                 .child(row.title.clone())
                 .into_any_element(),
             _ => {
-                let icon = self.icons.get(&row.icon_path).map(|image| {
-                    img(ImageSource::Image(image.clone()))
-                        .size(px(16.0))
-                        .into_any_element()
-                });
+                let thumbnail = row
+                    .thumbnail
+                    .as_ref()
+                    .and_then(|thumb| self.thumbnails.get(&thumb.key))
+                    .map(|thumb| &thumb.image);
+                let icon = match thumbnail {
+                    // A thumbnail fills the icon slot; an app icon sits in it.
+                    Some(image) => Some(
+                        img(ImageSource::Image(image.clone()))
+                            .size(px(28.0))
+                            .rounded(self.theme.r_sm)
+                            .into_any_element(),
+                    ),
+                    None => self.icons.get(&row.icon_path).map(|icon| {
+                        img(ImageSource::Image(icon.image.clone()))
+                            .size(px(16.0))
+                            .into_any_element()
+                    }),
+                };
+                // An image clip has no text; name it rather than leave a
+                // blank row.
+                let title = if row.title.is_empty() && row.thumbnail.is_some() {
+                    "Image".to_string()
+                } else {
+                    row.title.clone()
+                };
                 let element = result_row_with_icon(
                     self.theme,
                     row.selected,
-                    row.title.clone(),
+                    title,
                     (!row.subtitle.is_empty()).then_some(SharedString::from(row.subtitle.clone())),
                     None,
                     icon,
@@ -959,6 +1226,138 @@ pub(crate) fn only_mode() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{CachedIcon, ICON_LOAD_BATCH, ICON_MISS_RETRY, IconLoads, prune_icons, row_views};
+    use crate::overlay::model::{OverlayRow, OverlayRowRole, QuickLaunchItem, ShimState};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn row(title: &str, path: &str, icon_path: &str) -> OverlayRow {
+        OverlayRow {
+            role: OverlayRowRole::Item,
+            result_index: None,
+            kind: "app".to_string(),
+            title: title.to_string(),
+            path: path.to_string(),
+            url: None,
+            icon_path: icon_path.to_string(),
+            clipboard_thumbnail: None,
+            clipboard_full_image: None,
+            clipboard_thumbnail_png: None,
+            tile_size: None,
+            command_kind: String::new(),
+            launch_count: 0,
+            last_launched_at: 0,
+        }
+    }
+
+    #[test]
+    fn gpui_rows_take_thumbnail_bytes_not_data_uris() {
+        let mut clip = row("", "clip-1", "");
+        clip.role = OverlayRowRole::ClipboardHistory;
+        clip.clipboard_thumbnail = Some("data:image/png;base64,AAAA".to_string());
+        clip.clipboard_thumbnail_png = Some(Arc::from(&[1u8, 2, 3][..]));
+        let mut state = ShimState::default();
+        state.rows = vec![row("Notepad", "C:\\notepad.exe", "C:\\notepad.exe"), clip];
+        state.selected = 1;
+
+        let views = row_views(&state);
+        assert_eq!(views.len(), 2);
+        assert!(views[0].thumbnail.is_none());
+        assert_eq!(views[0].icon_path, "C:\\notepad.exe");
+        assert!(views[1].selected);
+        let thumb = views[1].thumbnail.as_ref().expect("thumbnail carried");
+        assert_eq!(
+            &thumb.png[..],
+            &[1, 2, 3],
+            "the PNG bytes, not the data URI"
+        );
+        assert_eq!(thumb.key, "clip-1");
+
+        let mut other = views[1].clone();
+        other.thumbnail.as_mut().unwrap().png = Arc::from(&[1u8, 2, 3][..]);
+        assert!(views[1] == other);
+        // A replacement can have the same entry id and byte count.
+        other.thumbnail.as_mut().unwrap().png = Arc::from(&[9u8, 2, 3][..]);
+        assert!(views[1] != other);
+    }
+
+    #[test]
+    fn gpui_rows_fall_back_to_quick_launch() {
+        let mut state = ShimState::default();
+        state.quick_launch_visible = true;
+        state.quick_launch_items = vec![QuickLaunchItem {
+            kind: "app".to_string(),
+            title: "Terminal".to_string(),
+            path: "wt.exe".to_string(),
+            subtitle: "App".to_string(),
+            icon_path: "C:\\wt.exe".to_string(),
+            is_pinned: true,
+        }];
+        let views = row_views(&state);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].role, OverlayRowRole::QuickLaunch);
+        assert_eq!(views[0].icon_path, "C:\\wt.exe");
+        assert!(views[0].selected);
+    }
+
+    #[test]
+    fn gpui_icon_loads_one_batch_at_a_time() {
+        let now = Instant::now();
+        let mut loads = IconLoads::default();
+        let batch = loads.plan(["a", "", "b", "a"], now);
+        assert_eq!(batch, vec!["a", "b"], "row order, no blanks, no repeats");
+        assert!(
+            loads.plan(["c"], now).is_empty(),
+            "nothing while a batch runs"
+        );
+
+        loads.finish(["b"], now);
+        // The miss waits; the rest is planned.
+        assert_eq!(loads.plan(["b", "c"], now), vec!["c"]);
+        loads.finish(std::iter::empty(), now);
+        assert!(
+            loads
+                .plan(["b"], now + Duration::from_millis(10))
+                .is_empty()
+        );
+        // After the retry window the miss is asked for again.
+        assert_eq!(loads.plan(["b"], now + ICON_MISS_RETRY), vec!["b"]);
+    }
+
+    #[test]
+    fn gpui_icon_loads_cap_the_batch() {
+        let paths: Vec<String> = (0..ICON_LOAD_BATCH + 5).map(|i| format!("p{i}")).collect();
+        let mut loads = IconLoads::default();
+        let batch = loads.plan(paths.iter().map(String::as_str), Instant::now());
+        assert_eq!(batch.len(), ICON_LOAD_BATCH);
+        assert_eq!(batch[0], "p0");
+        // An empty plan does not leave a phantom batch in flight.
+        let mut idle = IconLoads::default();
+        assert!(idle.plan(std::iter::empty(), Instant::now()).is_empty());
+        assert!(!idle.in_flight);
+    }
+
+    #[test]
+    fn gpui_prune_follows_the_cache() {
+        let bytes = Arc::new(vec![0]);
+        let replacement = Arc::new(vec![1]);
+        let mut icons = HashMap::from([
+            ("kept".to_string(), CachedIcon::new(&bytes)),
+            ("gone".to_string(), CachedIcon::new(&bytes)),
+            ("replaced".to_string(), CachedIcon::new(&bytes)),
+        ]);
+        let dropped = prune_icons(&mut icons, |path| match path {
+            "kept" => Some(bytes.clone()),
+            "replaced" => Some(replacement.clone()),
+            _ => None,
+        });
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(icons.len(), 1);
+        assert!(icons.contains_key("kept"));
+        assert!(prune_icons(&mut icons, |_| Some(bytes.clone())).is_empty());
+    }
+
     #[test]
     fn gpui_compact_pins_follow_webview_filter_and_allow_more_than_one_page() {
         use super::{QuickLaunchItem, compact_pins, pin_page, pin_page_size};

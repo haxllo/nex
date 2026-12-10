@@ -159,6 +159,7 @@ pub(crate) fn overlay_rows_ext(
             icon_path: String::new(),
             clipboard_thumbnail: None,
             clipboard_full_image: None,
+            clipboard_thumbnail_png: None,
             tile_size: None,
             command_kind: String::new(),
             launch_count: 0,
@@ -261,6 +262,7 @@ pub(crate) fn result_row(
         icon_path,
         clipboard_thumbnail: None,
         clipboard_full_image: None,
+        clipboard_thumbnail_png: None,
         tile_size: None,
         command_kind: command_kind_for(item),
         launch_count: item.launch_count,
@@ -324,6 +326,7 @@ pub(crate) fn header_row(label: &str) -> OverlayRow {
         launch_count: 0,
         last_launched_at: 0,
         clipboard_full_image: None,
+        clipboard_thumbnail_png: None,
         tile_size: None,
     }
 }
@@ -737,6 +740,7 @@ pub(crate) fn build_quick_launch_rows(
             icon_path: item.icon_path.clone(),
             clipboard_thumbnail: None,
             clipboard_full_image: None,
+            clipboard_thumbnail_png: None,
             tile_size: None,
         })
         .collect()
@@ -779,7 +783,7 @@ pub(crate) fn build_clipboard_bento_rows(entries: &[ClipboardEntry]) -> Vec<Over
         .iter()
         .map(|entry| {
             let tile_size = tile_size_for_entry(entry);
-            let (title, thumbnail, full_image) = match entry.content_type {
+            let (title, thumbnail, full_image, thumbnail_png) = match entry.content_type {
                 ClipboardContentType::Image => {
                     let thumb = entry
                         .thumbnail_data
@@ -789,9 +793,15 @@ pub(crate) fn build_clipboard_bento_rows(entries: &[ClipboardEntry]) -> Vec<Over
                         .image_data
                         .as_ref()
                         .map(|d| format!("data:image/png;base64,{}", base64_encode(d)));
-                    (String::new(), thumb, full)
+                    // The GPUI panel takes the PNG itself (CIQ-360); the data
+                    // URIs above stay for the WebView page until cutover.
+                    let thumb_png = entry
+                        .thumbnail_data
+                        .as_deref()
+                        .map(std::sync::Arc::<[u8]>::from);
+                    (String::new(), thumb, full, thumb_png)
                 }
-                ClipboardContentType::Text => (entry.text.clone(), None, None),
+                ClipboardContentType::Text => (entry.text.clone(), None, None, None),
             };
 
             OverlayRow {
@@ -804,6 +814,7 @@ pub(crate) fn build_clipboard_bento_rows(entries: &[ClipboardEntry]) -> Vec<Over
                 icon_path: String::new(),
                 clipboard_thumbnail: thumbnail,
                 clipboard_full_image: full_image,
+                clipboard_thumbnail_png: thumbnail_png,
                 tile_size: Some(tile_size),
                 command_kind: String::new(),
                 launch_count: 0,
@@ -854,6 +865,7 @@ pub(crate) fn set_status_row_overlay_state(overlay: &NativeOverlayShell, message
         icon_path: String::new(),
         clipboard_thumbnail: None,
         clipboard_full_image: None,
+        clipboard_thumbnail_png: None,
         tile_size: None,
     }];
     overlay.set_results(&rows, 0);

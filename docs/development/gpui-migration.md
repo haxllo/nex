@@ -30,6 +30,8 @@ Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:
   `with_glass_ink` for the runtime `color-mix` rules.
 - `overlay/gpui_widgets.rs` - panel primitives (icon slot, pill, result row,
   search field).
+- `overlay/icons.rs` - the shared icon cache; `load_batch_off_thread`,
+  `removal_epoch` and `holds` exist for the GPUI view and are feature-gated.
 
 Run it with `NEX_GPUI_SPIKE=1`; the window is click-through and never
 activating, so the WebView panel keeps input until GPUI replaces it.
@@ -45,6 +47,34 @@ activating, so the WebView panel keeps input until GPUI replaces it.
   a sibling above the panel.
 - The host stays the authority: views ask, the host decides. The JSON state push
   is not replaced yet.
+
+## Icon pipeline (CIQ-360, #531)
+
+The page receives icons as base64 `data:` URIs inside the JSON state push.
+The GPUI window never does: it reads PNG bytes and hands them to GPUI as
+`gpui::Image` (`img(ImageSource::Image(..))`). The shared `IconCache`, its
+fingerprinted disk tier and its invalidation are unchanged; both surfaces
+read the same cache.
+
+- **Warm icons.** On each poll, the view takes warm icons for result rows
+  and compact pins from the shared memory cache.
+- **Cache misses load off-thread.** One batch of at most 32 paths runs at a
+  time on GPUI's background executor. It uses the same memory, disk, and
+  decode chain as the WebView. A miss is retried after 5 seconds. The
+  foreground never touches the disk or the shell.
+- **Retention follows the cache.** GPUI drops icons removed or replaced in
+  the shared cache and discards stale results from in-flight batches. The
+  retention check does not touch LRU order.
+- **Clipboard thumbnails.** The view keeps thumbnail PNGs keyed by clipboard
+  entry id for the current rows. Changed pixels refresh the image even when
+  the PNG byte count is unchanged.
+- **Base64 stays on the page path only.** `data_uri_unsent`, the `icon`
+  and `clipboardThumbnail` JSON fields and the `ApplyIcons` push remain for
+  the WebView until cutover (#538). Nothing GPUI-side decodes base64.
+- **Not ported yet.** `clipboard_full_image` (the expanded clip) has no
+  GPUI view to show it, so it still exists only as a data URI. Add raw
+  bytes for it when the clipboard view is ported, rather than duplicating
+  full-resolution images in every row today.
 
 ## Compact search bar (CIQ-361)
 

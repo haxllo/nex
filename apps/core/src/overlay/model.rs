@@ -22,6 +22,10 @@ pub struct OverlayRow {
     pub clipboard_thumbnail: Option<String>,
     /// Base64 data URI for full clipboard image (sent on expand).
     pub clipboard_full_image: Option<String>,
+    /// The thumbnail's PNG bytes, for the GPUI panel (CIQ-360). Same image as
+    /// `clipboard_thumbnail`, without the base64 round trip; the data URI
+    /// stays for the WebView page until cutover.
+    pub clipboard_thumbnail_png: Option<std::sync::Arc<[u8]>>,
     /// Tile size for bento grid layout.
     pub tile_size: Option<TileSize>,
     /// Stable glyph key for command rows ("" when the row already has an

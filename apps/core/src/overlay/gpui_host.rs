@@ -5,6 +5,9 @@
 //! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
 //! loop and the glass presenter keep working unchanged.
 
+mod media_view;
+pub(super) use media_view::publish_media;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
@@ -661,6 +664,7 @@ fn grid_class(row: &RowView) -> (bool, bool) {
 struct PanelSpike {
     theme: Theme,
     comparison_theme: Option<ThemeMode>,
+    media: media_view::MediaPage,
     search: Entity<SearchInput>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
@@ -715,11 +719,11 @@ impl PanelSpike {
                 .wait(cx.background_executor().timer(tick.interval()))
                 .await
             {
-                #[cfg(target_os = "windows")]
-                if tick.visible.get() {
-                    mirror_panel_rect();
-                }
                 let updated = this.update(cx, |this, cx| {
+                    #[cfg(target_os = "windows")]
+                    if tick.visible.get() {
+                        mirror_panel_rect(this.media_height_dip());
+                    }
                     let (
                         rows_key,
                         row_snapshot,
@@ -774,6 +778,7 @@ impl PanelSpike {
                             ),
                         )
                     };
+                    this.sync_media(visible && !bento_view, &query, cx);
                     this.apply_palette(mode, cx);
                     let presentation_changed =
                         status_change.is_some() || content_pending != this.content_pending;
@@ -879,6 +884,7 @@ impl PanelSpike {
         Self {
             theme,
             comparison_theme,
+            media: Default::default(),
             search,
             state,
             icon_epoch: icon_cache.removal_epoch(),
@@ -1183,6 +1189,7 @@ impl PanelSpike {
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
         // Use the real window show transition, not a polling edge. A fast
         // hide/reopen can occur entirely between two mirror ticks.
+        self.media.close();
         self.active_tab = Tab::All;
         self.results_scroll.scroll_to(ListOffset::default());
         self.pin_selection = None;
@@ -1330,6 +1337,13 @@ impl PanelSpike {
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.read(cx).is_composing() {
+            return;
+        }
+        if event.keystroke.key == "tab" && !event.keystroke.modifiers.modified()
+            && !self.bento_view && self.open_media(cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         match event.keystroke.key.as_str() {
@@ -2046,6 +2060,9 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        if self.media.open {
+            return self.render_media(cx);
+        }
         let visible = self.visible_indices();
         let content = launcher_content(
             self.rows.iter().any(|row| selectable(row.role)),
@@ -2351,7 +2368,7 @@ pub(crate) fn spawn(
 /// The owner positions the window once on show, so no Win32 position work
 /// is needed between shows.
 #[cfg(target_os = "windows")]
-fn mirror_panel_rect() {
+fn mirror_panel_rect(media_height: Option<f32>) {
     use std::sync::Mutex;
     static LAST: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
@@ -2364,11 +2381,19 @@ fn mirror_panel_rect() {
     if unsafe { GetWindowRect(panel as _, &mut rect) } == 0 {
         return;
     }
+    let height = media_height.map_or(rect.bottom - rect.top, |height| {
+        use windows_sys::Win32::{Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST}, UI::HiDpi::GetDpiForWindow};
+        let scale = (unsafe { GetDpiForWindow(panel as _) } as f64 / 96.).max(1.);
+        let monitor = unsafe { MonitorFromWindow(panel as _, MONITOR_DEFAULTTONEAREST) };
+        let logical = super::host::monitor_work_area(monitor).map_or(f64::from(height), |work|
+            f64::from(height).min(super::host::launcher_height_budget(work.bottom, rect.top.max(work.top), scale)));
+        (logical * scale).round() as i32
+    });
     let current = (
         rect.left,
         rect.top,
         rect.right - rect.left,
-        rect.bottom - rect.top,
+        height,
     );
     let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
     if *last == Some(current) {

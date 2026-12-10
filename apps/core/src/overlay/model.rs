@@ -182,6 +182,9 @@ pub enum OverlayEvent {
     OpenExternal(String),
     /// Media transport controls from the media widget.
     MediaToggle,
+    /// Native transport is bound to the session the user saw, not a later fallback.
+    #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+    MediaTransportFor(String, crate::media::Transport),
     MediaNext,
     MediaPrev,
     /// The media view was opened — push a fresh now-playing snapshot.

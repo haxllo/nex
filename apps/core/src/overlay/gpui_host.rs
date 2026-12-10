@@ -20,7 +20,7 @@ use gpui::{
 use raw_window_handle::HasWindowHandle;
 
 use super::gpui_theme::{Theme, ThemeMode};
-use super::gpui_widgets::{SearchInput, result_row_with_icon};
+use super::gpui_widgets::{SearchInput, pill, result_row_with_icon};
 use super::icons::IconCache;
 use super::model::{OverlayEvent, OverlayRowRole, ShimState};
 
@@ -115,6 +115,7 @@ struct PanelSpike {
     events: Sender<OverlayEvent>,
     scroll: UniformListScrollHandle,
     active_tab: Tab,
+    compact: bool,
 }
 
 impl PanelSpike {
@@ -138,7 +139,7 @@ impl PanelSpike {
                 #[cfg(target_os = "windows")]
                 mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
-                    let (rows, query, placeholder_hint) = {
+                    let (rows, query, placeholder_hint, compact_view) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
                         let rows = if state.rows.is_empty() && state.quick_launch_visible {
                             state
@@ -169,7 +170,7 @@ impl PanelSpike {
                                 })
                                 .collect::<Vec<_>>()
                         };
-                        (rows, state.query.clone(), state.placeholder_hint.clone())
+                        (rows, state.query.clone(), state.placeholder_hint.clone(), state.compact_view)
                     };
                     // Resolve icons from the in-memory LRU only: the disk load
                     // belongs on a background task, not the GPUI foreground.
@@ -218,11 +219,12 @@ impl PanelSpike {
                         .unwrap_or_else(|| "Type to search, Tab to chat".to_string());
                     this.search
                         .update(cx, |input, cx| input.set_placeholder(placeholder.into(), cx));
-                    if rows != this.rows || query != this.query {
+                    if rows != this.rows || query != this.query || compact_view != this.compact {
                         let count_changed = rows.len() != this.rows.len();
                         let query_changed = query != this.query;
                         this.rows = rows;
                         this.query = query;
+                        this.compact = compact_view;
                         if count_changed {
                             crate::logging::info(&format!(
                                 "[gpui] rows synced from host: {}",
@@ -256,6 +258,7 @@ impl PanelSpike {
             events,
             scroll: UniformListScrollHandle::new(),
             active_tab: Tab::All,
+            compact: false,
         }
     }
 
@@ -317,6 +320,21 @@ impl PanelSpike {
         cx.notify();
     }
 
+    fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "up" => self.move_selection(-1, cx),
+            "down" => self.move_selection(1, cx),
+            "enter" => {
+                let _ = self.events.send(OverlayEvent::Submit);
+            }
+            "escape" => {
+                self.search.update(cx, |input, cx| input.clear(cx));
+                let _ = self.events.send(OverlayEvent::Escape);
+            }
+            _ => {}
+        }
+    }
+
     fn render_result(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = &self.rows[index];
         match row.role {
@@ -368,6 +386,30 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        // Compact view: one bar - field plus Quick Launch pills, like the
+        // page's short window (power control hidden there).
+        if self.compact {
+            return div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .size_full()
+                .p(px(8.0))
+                .rounded(theme.r_xl)
+                .bg(theme.bg_raised)
+                .border_1()
+                .border_color(theme.border)
+                .text_color(theme.text)
+                .on_key_down(cx.listener(Self::handle_key))
+                .child(div().flex_1().child(self.search.clone()))
+                .children(
+                    self.rows
+                        .iter()
+                        .take(4)
+                        .map(|row| pill(&theme, row.title.clone())),
+                )
+                .into_any_element();
+        }
         let visible = self.visible_indices();
         let row_count = visible.len();
         div()
@@ -381,22 +423,7 @@ impl Render for PanelSpike {
             .bg(theme.bg_raised)
             .border_color(theme.border)
             .text_color(theme.text)
-            .on_key_down(cx.listener(
-                |this, event: &KeyDownEvent, _window, cx| {
-                    match event.keystroke.key.as_str() {
-                        "up" => this.move_selection(-1, cx),
-                        "down" => this.move_selection(1, cx),
-                        "enter" => {
-                            let _ = this.events.send(OverlayEvent::Submit);
-                        }
-                        "escape" => {
-                            this.search.update(cx, |input, cx| input.clear(cx));
-                            let _ = this.events.send(OverlayEvent::Escape);
-                        }
-                        _ => {}
-                    }
-                },
-            ))
+            .on_key_down(cx.listener(Self::handle_key))
             .child(self.search.clone())
             // Same tabs as the page; filtering follows `tabMatches`.
             .child(
@@ -450,6 +477,7 @@ impl Render for PanelSpike {
                 .flex_1()
                 .into_any_element()
             })
+            .into_any_element()
     }
 }
 

@@ -116,10 +116,32 @@ read the same cache.
 - **Base64 stays on the page path only.** `data_uri_unsent`, the `icon`
   and `clipboardThumbnail` JSON fields and the `ApplyIcons` push remain for
   the WebView until cutover (#538). Nothing GPUI-side decodes base64.
-- **Not ported yet.** `clipboard_full_image` (the expanded clip) has no
-  GPUI view to show it, so it still exists only as a data URI. Add raw
-  bytes for it when the clipboard view is ported, rather than duplicating
-  full-resolution images in every row today.
+- **Full clipboard images** are not included in any row snapshot. The
+  WebView only displayed thumbnails and copied on click/Enter; its unused
+  full-image JSON field is gone. See the native reader below.
+
+## Clipboard history and image preview (CIQ-362)
+
+Open the Clipboard history action with harmless text and image entries.
+The native panel uses four columns with 8-DIP gaps, variable-height text
+and image tiles, and a stable scroll gutter independent of search grid mode.
+The editable search field stays focused. Arrow keys select by position;
+Ctrl+Home/End jumps to the first/last tile. Click or Enter copies the chosen
+entry through the runtime. Use **Preview** or Space on an image to fit the
+uncropped full-resolution capture in the panel without copying it; Back,
+Escape or Space returns to the same history selection. From the grid,
+Results, Tab or Escape restores the previous results and query. An outside
+click still dismisses the launcher. Native geometry clamps both surfaces
+to the current monitor's work area.
+
+Full images are never sent as base64. The host mints a cache locator from the
+clipboard hash, not a renderer-provided path. One worker reads and decodes
+only the requested static PNG, with the capture dimension ceiling and a 32 MiB
+file limit; a missing, corrupt or oversized image shows “Full image unavailable”.
+Replies from an old show, row revision or query cannot replace the current
+preview. Returning or hiding drops the full-size image. No preview content is
+logged. The WebView fallback still uses its thumbnail grid and copy behavior;
+expanding an image is a new native affordance, not a hidden WebView feature.
 
 ## Compact search bar (CIQ-361)
 
@@ -204,7 +226,7 @@ temporarily uses its own layout without changing the search preference.
 
 Compare the same query, theme, and Windows display scale in WebView and
 GPUI, with an opaque panel for captures. This change does not port glass
-appearance, the WebView result preview, or clipboard bento tiles.
+appearance or the WebView search-result preview. Clipboard history uses its own tiles.
 
 ## Search results list (CIQ-375)
 
@@ -215,7 +237,7 @@ lines are separate, shorter virtual rows, and the main search tabs use the
 same visual treatment in list and grid modes. Toggling between the two
 keeps the selected host index; arrow keys still move up and down the list
 and left and right within the search text. The dedicated clipboard
-presentation keeps its existing styling. The preview sidebar remains
+presentation uses its own four-column bento grid. The preview sidebar remains
 WebView-only.
 
 ## Launcher search bar and footer (CIQ-374)

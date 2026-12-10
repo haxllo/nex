@@ -3088,6 +3088,9 @@ impl RuntimeWorker {
                 crate::media::select_session(&key);
                 self.overlay.refresh_media();
             }
+            OverlayEvent::ClipboardBack { show, rows_revision, query } => {
+                self.overlay.back_from_clipboard(show, rows_revision, &query);
+            }
             OverlayEvent::Escape => {
                 if self.overlay.is_chat_file_picker_active() {
                     log_info("[nex] ignored overlay dismissal while native chat file picker is active");
@@ -3913,8 +3916,7 @@ fn apply_query_change(
                         url: None,
                         icon_path: String::new(),
                         clipboard_thumbnail: None,
-                        clipboard_full_image: None,
-                        clipboard_thumbnail_png: None,
+                        clipboard_preview: None,
                         tile_size: None,
                         command_kind: String::new(),
                         launch_count: 0,
@@ -3934,8 +3936,7 @@ fn apply_query_change(
                         command_kind: String::new(),
                         launch_count: 0,
                         last_launched_at: 0,
-                        clipboard_full_image: None,
-                        clipboard_thumbnail_png: None,
+                        clipboard_preview: None,
                         tile_size: None,
                     }
                 }

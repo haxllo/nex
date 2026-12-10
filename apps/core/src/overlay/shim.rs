@@ -661,20 +661,15 @@ impl NativeOverlayShell {
     pub fn show_clipboard_history(&self, rows: Vec<OverlayRow>) {
         {
             let Ok(mut s) = self.inner.state.lock() else { return };
-            // The clipboard view is opened from a validated action. Typing
-            // while history loads must not relabel that action's result.
-            let source = s.rows_query_revision;
-            if !s.replace_rows(rows, source) {
-                return;
-            }
-            s.selected = 0;
-            s.power_menu.reset();
-            s.bento_view = true;
-            s.clear_completion();
-            s.placeholder_hint = None;
-            s.status_text.clear();
+            if !s.open_clipboard(rows) { return; }
         }
         self.post(UiCommand::Apply);
+    }
+
+    pub(crate) fn back_from_clipboard(&self, show: u64, revision: u64, query: &str) {
+        let changed = self.inner.state.lock()
+            .is_ok_and(|mut s| s.back_from_clipboard(show, revision, query));
+        if changed { self.post(UiCommand::Apply); }
     }
 
     /// Drop search replies for the edit that opened the clipboard grid, but

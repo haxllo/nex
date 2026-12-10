@@ -820,6 +820,25 @@ fn fullres_path(cfg: &Config, hash: u64) -> PathBuf {
     image_cache_dir(cfg).join(format!("full_{hash:016x}.png"))
 }
 
+/// Issued by the host from the history hash, never a renderer-supplied filename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewSource(Option<std::sync::Arc<std::path::Path>>);
+
+impl PreviewSource {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn for_entry(cfg: &Config, entry: &ClipboardEntry) -> Self {
+        Self(entry.image_hash.map(|hash| fullres_path(cfg, hash).into()))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+    pub(crate) fn read(&self) -> Option<image::RgbaImage> {
+        preview::read_capture_png(self.0.as_deref()?, MAX_CAPTURE_DIM)
+    }
+}
+
+#[cfg(any(all(target_os = "windows", feature = "gpui-panel"), test))]
+mod preview;
+
 /// Thumbnail file path for a given xxh3 hash.
 fn thumbnail_path(cfg: &Config, hash: u64) -> PathBuf {
     image_cache_dir(cfg).join(format!("thumb_{hash:016x}.png"))

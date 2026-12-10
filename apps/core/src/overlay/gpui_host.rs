@@ -16,6 +16,7 @@ mod release_notes;
 mod power;
 
 use super::power_menu::Snapshot as PowerSnapshot;
+mod clipboard_view;
 mod media_view;
 pub(super) use media_view::publish_media;
 
@@ -32,10 +33,10 @@ use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
     IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset, ListState, Modifiers,
-    MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, TitlebarOptions, UniformListScrollHandle, Window,
+    MouseMoveEvent, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, img, list,
-    prelude::*, px, size, uniform_list,
+    prelude::*, px, size,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -219,6 +220,8 @@ struct RowView {
     /// A clipboard image's thumbnail as PNG bytes (CIQ-360). Never a data
     /// URI: nothing on the GPUI side decodes base64.
     thumbnail: Option<Thumbnail>,
+    tile_size: Option<super::model::TileSize>,
+    image_clip: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -297,6 +300,8 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
                 artwork: Artwork::for_row(OverlayRowRole::QuickLaunch, &item.kind, &item.path, ""),
                 pin: pin_for(index),
                 thumbnail: None,
+                tile_size: None,
+                image_clip: false,
             })
             .collect();
     }
@@ -328,9 +333,11 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
                 &row.command_kind,
             ),
             pin: pin_for(index),
-            thumbnail: row.clipboard_thumbnail_png.as_ref().map(|png| Thumbnail {
+            tile_size: row.tile_size,
+            image_clip: row.clipboard_preview.is_some(),
+            thumbnail: row.clipboard_thumbnail.as_ref().map(|thumb| Thumbnail {
                 key: row.path.clone(),
-                png: png.clone(),
+                png: thumb.png.clone(),
             }),
         })
         .collect()
@@ -683,6 +690,7 @@ enum SecondarySurface {
     Power(PowerSnapshot),
     Notes,
     Media,
+    Clipboard,
 }
 
 struct PanelSpike {
@@ -696,6 +704,7 @@ struct PanelSpike {
     power_animate: bool,
     restore_power_focus: bool,
     media: media_view::MediaPage,
+    clipboard: clipboard_view::Page,
     search: Entity<SearchInput>,
     result_menu: Option<result_menu::ResultMenu>,
     consumed_surface_key: Option<&'static str>,
@@ -717,7 +726,6 @@ struct PanelSpike {
     row_element_scope: SharedString,
     synced_once: bool,
     events: Sender<OverlayEvent>,
-    scroll: UniformListScrollHandle,
     results_scroll: ListState,
     results_bar: Entity<ResultsScrollbar>,
     results_layout: Option<ResultsLayout>,
@@ -782,6 +790,7 @@ impl PanelSpike {
             restore_power_focus: false,
             comparison_theme,
             media: Default::default(),
+            clipboard: clipboard_view::Page::new(cx),
             search,
             state,
             icon_epoch: icon_cache.removal_epoch(),
@@ -800,7 +809,6 @@ impl PanelSpike {
             result_menu: None,
             consumed_surface_key: None,
             events,
-            scroll: UniformListScrollHandle::new(),
             results_scroll,
             results_bar,
             results_layout: None,
@@ -833,6 +841,7 @@ impl PanelSpike {
             compact_view,
             pins,
             visible,
+            show_id,
             grid_view,
             bento_view,
             mode,
@@ -867,6 +876,7 @@ impl PanelSpike {
                 compact_view,
                 pins,
                 state.visible,
+                state.show_id,
                 state.search_grid_view(),
                 state.bento_view,
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
@@ -905,6 +915,14 @@ impl PanelSpike {
                     });
             self.rows = rows;
         }
+        // Notes may be layered above history. Preserve its session so closing
+        // that local view can return to history without a new host snapshot.
+        self.sync_clipboard(
+            visible && bento_view,
+            show_id,
+            rows_revision,
+            cx,
+        );
         let pins_changed = pins.is_some();
         if let Some(pins) = pins {
             self.pins = pins;
@@ -927,7 +945,9 @@ impl PanelSpike {
         let rows = std::mem::take(&mut self.rows);
         let icons_changed = self.sync_icons(&rows, &pins, cx);
         self.pins = pins;
-        self.sync_thumbnails(&rows, cx);
+        if rows_revision != self.rows_revision || !self.synced_once {
+            self.sync_thumbnails(&rows, cx);
+        }
         self.rows = rows;
         if !self.synced_once {
             self.synced_once = true;
@@ -945,7 +965,7 @@ impl PanelSpike {
         // resets or suggestions that arrive before the next tick.
         self.search.update(cx, |input, cx| {
             input.sync_host_content(&query, completion, visible, cx);
-            input.set_boxed(bento_view, cx);
+            input.set_boxed(false, cx);
             input.set_placeholder(placeholder.into(), cx);
         });
         if rows_changed
@@ -1144,10 +1164,7 @@ impl PanelSpike {
         });
         if reveal {
             if self.bento_view {
-                if let Some(position) = self.visible_indices().iter().position(|&row| row == index)
-                {
-                    self.scroll.scroll_to_item(position, ScrollStrategy::Top);
-                }
+                self.clipboard.reveal(index);
             } else if let Some(layout) = &self.results_layout
                 && let Ok(slot) = layout.indices.binary_search(&index)
                 && let Some(band) = gpui_grid::locate(&layout.bands, slot)
@@ -1212,7 +1229,7 @@ impl PanelSpike {
     /// Same rule as the page's `tabMatches`: headers only in All, status lines
     /// always, otherwise filter by row kind and the Quick Launch roles.
     fn tab_matches(&self, row: &RowView) -> bool {
-        tab_matches_row(self.active_tab, row.role, &row.kind)
+        self.bento_view || tab_matches_row(self.active_tab, row.role, &row.kind)
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -1235,9 +1252,6 @@ impl PanelSpike {
         if !visible.contains(&selected) || !selectable(self.rows[selected].role) {
             if let Some(position) = visible.iter().position(|&i| selectable(self.rows[i].role)) {
                 self.set_selected(visible[position]);
-                if self.bento_view {
-                    self.scroll.scroll_to_item(position, ScrollStrategy::Top);
-                }
             }
         }
         cx.notify();
@@ -1309,6 +1323,8 @@ impl PanelSpike {
             Some((SecondarySurface::Power(snapshot), height))
         } else if let Some(height) = self.notes_height_dip() {
             Some((SecondarySurface::Notes, height))
+        } else if let Some(height) = self.clipboard.height() {
+            Some((SecondarySurface::Clipboard, height))
         } else {
             self.media_height_dip().map(|height| (SecondarySurface::Media, height))
         }
@@ -1319,6 +1335,7 @@ impl PanelSpike {
         // hide/reopen can occur entirely between two mirror ticks.
         self.close_notes(cx);
         self.media.close();
+        self.reset_clipboard(cx);
         self.power_snapshot = None;
         self.power_keyboard = false;
         self.restore_power_focus = false;
@@ -2257,6 +2274,7 @@ impl Render for PanelSpike {
                 }
                 SecondarySurface::Notes => self.render_notes(window, cx),
                 SecondarySurface::Media => self.render_media(cx),
+                SecondarySurface::Clipboard => self.render_clipboard(window, cx),
             };
         }
         if std::mem::take(&mut self.restore_power_focus) {
@@ -2292,49 +2310,18 @@ impl Render for PanelSpike {
                 .into_any_element();
         }
         self.prepare_pointer_probe(window, cx);
-        let row_count = visible.len();
-        let styled_search = !self.bento_view;
-        if (!styled_search || !matches!(content, LauncherContent::Results))
-            && self.results_layout.take().is_some()
-        {
+        if !matches!(content, LauncherContent::Results) && self.results_layout.take().is_some() {
             self.results_bar.update(cx, |bar, _| bar.reset());
-            let selected = self.selected_index();
-            if let Ok(position) = visible.binary_search(&selected)
-                && selectable(self.rows[selected].role)
-            {
-                self.scroll.scroll_to_item(position, ScrollStrategy::Top);
-            }
         }
-        let header = if styled_search {
-            self.render_search_row(true, window, cx)
-        } else if self.notes_offered() {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(div().flex_1().min_w(px(0.)).child(self.search.clone()))
-                .child(self.render_notes_pill(cx))
-                .into_any_element()
-        } else {
-            self.search.clone().into_any_element()
-        };
+        let header = self.render_search_row(true, window, cx);
         div()
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .when(!styled_search, |panel| panel.gap_2().p(theme.pad_x))
-            .rounded(if styled_search {
-                theme.radius
-            } else {
-                theme.r_xl
-            })
+            .rounded(theme.radius)
             .border_1()
-            .bg(if styled_search {
-                theme.panel_surface
-            } else {
-                theme.bg_raised
-            })
+            .bg(theme.panel_surface)
             .border_color(theme.border)
             .text_color(theme.text)
             .font_family(LauncherType::FAMILY)
@@ -2345,12 +2332,10 @@ impl Render for PanelSpike {
             // Same tabs as the page; filtering follows `tabMatches`.
             .child(
                 div()
-                    .when(styled_search, |tabs| {
-                        tabs.px(px(9.0)).pt(px(9.0)).pb(px(6.0))
-                    })
+                    .px(px(9.0)).pt(px(9.0)).pb(px(6.0))
                     .flex()
                     .flex_shrink_0()
-                    .gap(if styled_search { px(2.0) } else { px(4.0) })
+                    .gap(px(2.0))
                     .items_center()
                     .children(Tab::ALL.map(|tab| {
                         let active = tab == self.active_tab;
@@ -2360,28 +2345,10 @@ impl Render for PanelSpike {
                             .py(px(1.0))
                             .rounded(theme.r_sm)
                             .text_xs()
-                            .when(styled_search, |tab| {
-                                tab.h(px(26.0))
-                                    .px(px(10.0))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                            })
-                            .text_color(if active {
-                                theme.text
-                            } else if styled_search {
-                                theme.secondary_label()
-                            } else {
-                                theme.text_faint
-                            })
-                            .bg(if active {
-                                theme.sel
-                            } else if styled_search {
-                                gpui::rgba(0)
-                            } else {
-                                theme.bg
-                            })
+                            .h(px(26.0)).px(px(10.0)).flex().items_center()
+                            .text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if active { theme.text } else { theme.secondary_label() })
+                            .bg(if active { theme.sel } else { gpui::rgba(0) })
                             .hover(move |style| style.bg(theme.hover))
                             .child(tab.label())
                             .on_click(cx.listener(
@@ -2394,7 +2361,7 @@ impl Render for PanelSpike {
             .child(match content {
                 LauncherContent::Status(message) => self.render_notice(message, true),
                 LauncherContent::Filtered => self.render_notice("Nothing in this tab", false),
-                LauncherContent::Results if styled_search => div()
+                LauncherContent::Results => div()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -2402,29 +2369,11 @@ impl Render for PanelSpike {
                     .pb(px(6.0))
                     .child(self.render_results(visible, window, cx))
                     .into_any_element(),
-                LauncherContent::Results => uniform_list(
-                    "results",
-                    row_count,
-                    cx.processor(
-                        move |this: &mut PanelSpike, range: std::ops::Range<usize>, _window, cx| {
-                            range
-                                .filter_map(|ix| {
-                                    visible.get(ix).map(|&row| {
-                                        this.render_result(row, ResultRowLayout::List, cx)
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        },
-                    ),
-                )
-                .track_scroll(self.scroll.clone())
-                .flex_1()
-                .into_any_element(),
                 LauncherContent::Bare | LauncherContent::Waiting => {
                     div().flex_1().into_any_element()
                 }
             })
-            .when(styled_search, |panel| panel.child(self.render_footer(cx)))
+            .child(self.render_footer(cx))
             .when_some(self.render_result_menu(window, cx), |panel, menu| panel.relative().child(menu))
             .into_any_element()
     }
@@ -3026,8 +2975,7 @@ mod tests {
             url: None,
             icon_path: icon_path.to_string(),
             clipboard_thumbnail: None,
-            clipboard_full_image: None,
-            clipboard_thumbnail_png: None,
+            clipboard_preview: None,
             tile_size: None,
             command_kind: String::new(),
             launch_count: 0,
@@ -3389,8 +3337,7 @@ mod tests {
     fn gpui_rows_take_thumbnail_bytes_not_data_uris() {
         let mut clip = row("", "clip-1", "");
         clip.role = OverlayRowRole::ClipboardHistory;
-        clip.clipboard_thumbnail = Some("data:image/png;base64,AAAA".to_string());
-        clip.clipboard_thumbnail_png = Some(Arc::from(&[1u8, 2, 3][..]));
+        clip.clipboard_thumbnail = Some(Arc::new(super::super::model::ClipboardThumbnail::new(vec![1, 2, 3])));
         let mut state = ShimState::default();
         state.rows = vec![row("Notepad", "C:\\notepad.exe", "C:\\notepad.exe"), clip];
         state.selected = 1;

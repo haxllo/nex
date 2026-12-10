@@ -7,6 +7,8 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -106,6 +108,109 @@ impl PanelVisibility {
         } else {
             PanelAction::None
         }
+    }
+}
+
+const VISIBLE_MIRROR_TICK: Duration = Duration::from_millis(16);
+const HIDDEN_MIRROR_TICK: Duration = Duration::from_secs(1);
+
+/// The native owner and mirror task share visibility on the GPUI thread.
+/// A one-slot notification wakes a parked mirror without replaying stale
+/// transitions, while the timer still runs low-rate cache housekeeping.
+struct MirrorWake {
+    visible: Rc<Cell<bool>>,
+    change: async_channel::Sender<()>,
+}
+
+struct MirrorTick {
+    visible: Rc<Cell<bool>>,
+    change: async_channel::Receiver<()>,
+}
+
+impl MirrorWake {
+    fn channel() -> (Self, MirrorTick) {
+        let visible = Rc::new(Cell::new(false));
+        let (tx, rx) = async_channel::bounded(1);
+        (
+            Self {
+                visible: visible.clone(),
+                change: tx,
+            },
+            MirrorTick {
+                visible,
+                change: rx,
+            },
+        )
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.visible.set(visible);
+        let _ = self.change.try_send(());
+    }
+}
+
+impl MirrorTick {
+    fn interval(&self) -> Duration {
+        if self.visible.get() {
+            VISIBLE_MIRROR_TICK
+        } else {
+            HIDDEN_MIRROR_TICK
+        }
+    }
+
+    async fn wait(&self, timer: impl Future<Output = ()>) -> bool {
+        let mut wake = pin!(self.change.recv());
+        let mut timer = pin!(timer);
+        poll_fn(|cx| {
+            // A transition always wins over an already-expired timer.
+            // Closed means the native window owner is gone.
+            if let std::task::Poll::Ready(result) = wake.as_mut().poll(cx) {
+                return std::task::Poll::Ready(result.is_ok());
+            }
+            timer.as_mut().poll(cx).map(|()| true)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod mirror_tick_tests {
+    #[test]
+    fn gpui_hidden_mirror_wakes_without_waiting_for_housekeeping() {
+        use super::{HIDDEN_MIRROR_TICK, MirrorWake, VISIBLE_MIRROR_TICK};
+        use std::future::{Future, pending, ready};
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let (wake, tick) = MirrorWake::channel();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(tick.interval(), HIDDEN_MIRROR_TICK);
+        let mut parked = pin!(tick.wait(pending()));
+        assert_eq!(parked.as_mut().poll(&mut cx), Poll::Pending);
+
+        wake.set_visible(true);
+        assert_eq!(parked.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(tick.interval(), VISIBLE_MIRROR_TICK);
+        let mut visible = pin!(tick.wait(pending()));
+        assert_eq!(visible.as_mut().poll(&mut cx), Poll::Pending);
+        wake.set_visible(false);
+        wake.set_visible(true);
+        assert_eq!(visible.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(tick.interval(), VISIBLE_MIRROR_TICK);
+        let mut coalesced = pin!(tick.wait(pending()));
+        assert_eq!(coalesced.as_mut().poll(&mut cx), Poll::Pending);
+        // The owner can coalesce hide/reopen into a fresh Show even
+        // while the previous state still says visible.
+        wake.set_visible(true);
+        assert_eq!(coalesced.as_mut().poll(&mut cx), Poll::Ready(true));
+
+        let mut hiding = pin!(tick.wait(pending()));
+        wake.set_visible(false);
+        assert_eq!(hiding.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(tick.interval(), HIDDEN_MIRROR_TICK);
+        assert_eq!(pin!(tick.wait(ready(()))).poll(&mut cx), Poll::Ready(true));
+        drop(wake);
+        assert_eq!(pin!(tick.wait(ready(()))).poll(&mut cx), Poll::Ready(false));
     }
 }
 
@@ -600,21 +705,20 @@ impl PanelSpike {
         state: Arc<Mutex<ShimState>>,
         icon_cache: Arc<IconCache>,
         events: Sender<OverlayEvent>,
+        tick: MirrorTick,
         cx: &mut Context<Self>,
     ) -> Self {
-        // The host owns the snapshot; this view mirrors it. A 16 ms poll is
-        // the cheapest correct bridge while the push channel is still JSON.
-        // shortcut: polling, replace with an event channel when the host
-        // learns to push into GPUI.
+        // Keep the visible bridge frame-paced. Native transitions wake it
+        // immediately; hidden housekeeping need not wake at 60 Hz.
         cx.spawn(async move |this, cx| {
-            loop {
-                // Frame cadence: the mirror is the panel's only renderer in
-                // compare mode, so 16 ms keeps state changes within one frame.
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+            while tick
+                .wait(cx.background_executor().timer(tick.interval()))
+                .await
+            {
                 #[cfg(target_os = "windows")]
-                mirror_panel_rect();
+                if tick.visible.get() {
+                    mirror_panel_rect();
+                }
                 let updated = this.update(cx, |this, cx| {
                     let (
                         rows_key,
@@ -2132,6 +2236,7 @@ pub(crate) fn spawn(
         };
         let app = Application::new().with_assets(LauncherAssets);
         app.run(move |cx: &mut App| {
+            let (mirror_wake, mirror_tick) = MirrorWake::channel();
             register_launcher_fonts(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let window = match cx.open_window(
@@ -2167,6 +2272,7 @@ pub(crate) fn spawn(
                             state,
                             icon_cache,
                             events,
+                            mirror_tick,
                             cx,
                         )
                     })
@@ -2201,15 +2307,17 @@ pub(crate) fn spawn(
                             .chain(std::iter::from_fn(|| incoming.try_recv().ok()));
                         match visibility.apply(queued) {
                             PanelAction::None => {}
-                            PanelAction::Hide => unsafe {
-                                ShowWindow(hwnd as _, SW_HIDE);
-                            },
+                            PanelAction::Hide => {
+                                unsafe { ShowWindow(hwnd as _, SW_HIDE) };
+                                mirror_wake.set_visible(false);
+                            }
                             PanelAction::Focus => focus_native_panel(hwnd),
                             PanelAction::Show(generation) => {
                                 // A reopen can arrive between mirror ticks. Use the
                                 // latest host palette before requesting native reveal.
                                 let _ = window.update(cx, |panel, _, cx| panel.prepare_show(cx));
                                 show_native_panel(hwnd);
+                                mirror_wake.set_visible(true);
                                 if only_mode() {
                                     // Explorer may take foreground back after Win.
                                     // Do not let a retry outlive its show session.
@@ -2238,9 +2346,9 @@ pub(crate) fn spawn(
     });
 }
 
-/// Mirrors the panel's rect on every poll tick: the panel grows and shrinks
-/// as the query changes, and a GPUI window stuck at the show-time height has
-/// no room to render the result list.
+/// Mirrors the visible panel's rect as it grows and shrinks with the query.
+/// The owner positions the window once on show, so no Win32 position work
+/// is needed between shows.
 #[cfg(target_os = "windows")]
 fn mirror_panel_rect() {
     use std::sync::Mutex;

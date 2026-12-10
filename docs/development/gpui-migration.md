@@ -48,6 +48,15 @@ activating, so the WebView panel keeps input until GPUI replaces it.
 - The host stays the authority: views ask, the host decides. The JSON state push
   is not replaced yet.
 
+## Hidden launcher cadence (CIQ-359)
+
+Native show and hide notifications wake the GPUI mirror immediately. It
+still follows host state and window geometry at frame cadence while
+visible. While hidden, it skips Tao window-rectangle queries and checks
+host state at most once a second between visibility notifications, so
+invalidated icon references can still be dropped. This is an idle-cost
+reduction, not the replacement of the host-state bridge.
+
 ## Icon pipeline (CIQ-360, #531)
 
 The page receives icons as base64 `data:` URIs inside the JSON state push.

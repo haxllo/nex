@@ -125,6 +125,22 @@ pub(crate) struct Theme {
 }
 
 impl Theme {
+    /// Readable secondary labels on tinted result rows and keyboard pills.
+    pub(crate) fn secondary_label(&self) -> Rgba {
+        self.text_dim
+    }
+
+    /// The search field has a one-pixel focus border over opaque surfaces.
+    pub(crate) fn search_focus_border(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Dark => self.focus,
+            ThemeMode::Light => Rgba {
+                a: 0.65,
+                ..self.text_dim
+            },
+        }
+    }
+
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
     pub(crate) fn glass_thin(&self) -> Rgba {
         let mut color = self.bg_opaque;
@@ -185,6 +201,103 @@ mod tests {
         assert!((mid.g - 0.5).abs() < 1e-6);
         assert_eq!(mix(black, white, 0.0), black);
         assert_eq!(mix(black, white, 1.0), white);
+    }
+
+    // WCAG 2.2 relative luminance for sRGB. Measure color pairs (not
+    // antialiased glyphs, dynamic glass ink, or a composited desktop).
+    // https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html
+    fn relative_luminance(color: Rgba) -> f64 {
+        assert_eq!(color.a, 1.0, "contrast requires an opaque final color");
+        fn linear(channel: f32) -> f64 {
+            let channel = f64::from(channel);
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    fn over_opaque(top: Rgba, backdrop: Rgba) -> Rgba {
+        assert_eq!(backdrop.a, 1.0, "test backdrop must be opaque");
+        // Source-over in sRGB for the declared token colors; this is a
+        // deterministic token model, not a readback of the live renderer.
+        Rgba {
+            a: 1.0,
+            ..mix(backdrop, top, top.a)
+        }
+    }
+
+    fn assert_contrast(
+        mode: ThemeMode,
+        role: &str,
+        foreground: Rgba,
+        background: Rgba,
+        minimum: f64,
+    ) {
+        let foreground = relative_luminance(foreground);
+        let background = relative_luminance(background);
+        let ratio = (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
+        assert!(
+            ratio >= minimum,
+            "{mode:?} {role}: {ratio:.2}:1 falls below {minimum}:1"
+        );
+    }
+
+    #[test]
+    fn opaque_panel_text_contrast_stays_readable() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::for_mode(mode);
+            let pairs = [
+                ("search query", theme.text, theme.bg),
+                ("search placeholder", theme.text_faint, theme.bg),
+                (
+                    "selected search text",
+                    theme.text,
+                    over_opaque(theme.text_select, theme.bg),
+                ),
+                ("panel status text", theme.text_faint, theme.bg_raised),
+                ("tooltip text", theme.text_dim, theme.bg_raised),
+            ];
+            for (role, foreground, background) in pairs {
+                assert_contrast(mode, role, foreground, background, 4.5);
+            }
+
+            for row in [
+                theme.bg,
+                over_opaque(theme.hover, theme.bg_raised),
+                over_opaque(theme.sel, theme.bg_raised),
+            ] {
+                assert_contrast(mode, "result title", theme.text, row, 4.5);
+                assert_contrast(mode, "result subtitle", theme.secondary_label(), row, 4.5);
+                assert_contrast(
+                    mode,
+                    "result pill label",
+                    theme.secondary_label(),
+                    over_opaque(theme.kbd_bg, row),
+                    4.5,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_focus_border_stands_out_against_opaque_adjacent_surfaces() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::for_mode(mode);
+            for backing in [theme.bg, theme.bg_raised] {
+                let border = over_opaque(theme.search_focus_border(), backing);
+                assert_contrast(mode, "search focus against field", border, theme.bg, 3.0);
+                assert_contrast(
+                    mode,
+                    "search focus against panel",
+                    border,
+                    theme.bg_raised,
+                    3.0,
+                );
+            }
+        }
     }
 
     #[test]

@@ -427,6 +427,7 @@ fn grid_class(row: &RowView) -> (bool, bool) {
 
 struct PanelSpike {
     theme: Theme,
+    comparison_theme: Option<ThemeMode>,
     search: Entity<SearchInput>,
     state: Arc<Mutex<ShimState>>,
     icon_cache: Arc<IconCache>,
@@ -460,6 +461,7 @@ struct PanelSpike {
 impl PanelSpike {
     fn new(
         theme: Theme,
+        comparison_theme: Option<ThemeMode>,
         search: Entity<SearchInput>,
         state: Arc<Mutex<ShimState>>,
         icon_cache: Arc<IconCache>,
@@ -490,6 +492,7 @@ impl PanelSpike {
                         visible,
                         grid_view,
                         bento_view,
+                        mode,
                     ) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
                         let compact_view = state.compact_view
@@ -519,8 +522,14 @@ impl PanelSpike {
                             state.visible,
                             state.search_grid_view(),
                             state.bento_view,
+                            ThemeMode::for_panel(
+                                state.panel_background,
+                                state.theme,
+                                this.comparison_theme,
+                            ),
                         )
                     };
+                    this.apply_palette(mode, cx);
                     let rows_revision = rows_key.revision;
                     this.rows_key = Some(rows_key);
                     let rows_changed = row_snapshot.as_ref().is_some_and(|rows| *rows != this.rows);
@@ -613,6 +622,7 @@ impl PanelSpike {
         .detach();
         Self {
             theme,
+            comparison_theme,
             search,
             state,
             icon_epoch: icon_cache.removal_epoch(),
@@ -639,6 +649,24 @@ impl PanelSpike {
             pin_selection: None,
             first_pin: 0,
         }
+    }
+
+    fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme.mode != mode {
+            self.theme = Theme::for_mode(mode);
+            // Retheme the existing input, preserving selection, caret and IME.
+            self.search
+                .update(cx, |input, cx| input.set_theme(self.theme, cx));
+            cx.notify();
+        }
+    }
+
+    fn refresh_palette_before_show(&mut self, cx: &mut Context<Self>) {
+        let mode = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme)
+        };
+        self.apply_palette(mode, cx);
     }
 
     /// Keep `icons` in step with the shared cache: drop what it let go, take
@@ -1739,17 +1767,19 @@ pub(crate) fn spawn(
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
     std::thread::spawn(move || {
         let started = Instant::now();
-        // Same theme the real panel uses: the system setting, with an env
-        // override for side-by-side comparison.
-        let mode = match std::env::var("NEX_GPUI_SPIKE_THEME").ok().as_deref() {
-            Some("light") => ThemeMode::Light,
-            Some("dark") => ThemeMode::Dark,
-            _ => match crate::overlay::platform::detect_system_theme() {
-                crate::overlay::model::Theme::Light => ThemeMode::Light,
-                crate::overlay::model::Theme::Dark => ThemeMode::Dark,
-            },
+        let comparison_theme = match std::env::var("NEX_GPUI_SPIKE_THEME").ok().as_deref() {
+            Some("light") => Some(ThemeMode::Light),
+            Some("dark") => Some(ThemeMode::Dark),
+            _ => None,
         };
-        let theme = Theme::for_mode(mode);
+        let theme = {
+            let state = state.lock().unwrap_or_else(|error| error.into_inner());
+            Theme::for_mode(ThemeMode::for_panel(
+                state.panel_background,
+                state.theme,
+                comparison_theme,
+            ))
+        };
         let app = Application::new().with_assets(LauncherAssets);
         app.run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
@@ -1776,7 +1806,17 @@ pub(crate) fn spawn(
                     });
                     let focus = search.read(cx).focus_handle(cx);
                     window.focus(&focus);
-                    cx.new(move |cx| PanelSpike::new(theme, search, state, icon_cache, events, cx))
+                    cx.new(move |cx| {
+                        PanelSpike::new(
+                            theme,
+                            comparison_theme,
+                            search,
+                            state,
+                            icon_cache,
+                            events,
+                            cx,
+                        )
+                    })
                 },
             ) {
                 Ok(window) => window,
@@ -1813,6 +1853,11 @@ pub(crate) fn spawn(
                             },
                             PanelAction::Focus => focus_native_panel(hwnd),
                             PanelAction::Show(generation) => {
+                                // A reopen can arrive between mirror ticks. Use the
+                                // latest host palette before requesting native reveal.
+                                let _ = window.update(cx, |panel, _, cx| {
+                                    panel.refresh_palette_before_show(cx)
+                                });
                                 show_native_panel(hwnd);
                                 if only_mode() {
                                     // Explorer may take foreground back after Win.

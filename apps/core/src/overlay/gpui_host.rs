@@ -1383,15 +1383,17 @@ impl PanelSpike {
         let prev = (page.start > 0).then(|| page.start.saturating_sub(step));
         let next =
             (page.end < count).then(|| (page.start + step).min(count.saturating_sub(capacity)));
-        div()
+        // Both states center the same 58 DIP of controls between the
+        // panel's two border pixels. The expanded divider is outside that
+        // row, so a first keystroke cannot move the icon, text or caret.
+        let controls = div()
             .flex()
             .items_center()
             .flex_shrink_0()
             .w_full()
-            .h(px(SEARCH_HEIGHT - 1.0))
+            .h(px(SEARCH_HEIGHT - 2.0))
             .px(theme.pad_x)
             .gap(px(12.0))
-            .when(expanded, |bar| bar.border_b_1().border_color(theme.divider))
             .child(glyph("search.svg", 20.0, theme.text_faint))
             .child(
                 div()
@@ -1420,6 +1422,15 @@ impl PanelSpike {
                             strip.child(self.render_pin_nav(true, next, cx))
                         }),
                 )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .child(controls)
+            .when(expanded, |header| {
+                header.child(div().flex_shrink_0().h(px(1.0)).w_full().bg(theme.divider))
             })
             .into_any_element()
     }
@@ -2083,6 +2094,8 @@ pub(crate) fn spawn(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     kind: WindowKind::PopUp,
+                    // Only the launcher host may resize this window.
+                    is_resizable: false,
                     titlebar: Some(TitlebarOptions {
                         title: Some("Nex GPUI spike".into()),
                         appears_transparent: true,

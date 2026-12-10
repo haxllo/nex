@@ -186,6 +186,22 @@ optional `NEX_GPUI_SPIKE_THEME` comparison override still takes precedence.
 Clear it when comparing the actual setting. Liquid glass and acrylic rendering
 are unchanged.
 
+## Result selection and shortcuts (CIQ-379)
+
+Moving the pointer over an actionable GPUI result highlights it; Enter
+then opens the highlighted result. After a streamed replacement, a
+stationary pointer can reselect the newly painted row directly beneath it.
+Keyboard navigation takes precedence until the pointer moves again.
+This only changes the highlight, and neither hovering nor a replacement
+launches anything. Selection is validated against the same query and
+row revisions that protect activation.
+
+Ctrl+J and Ctrl+K move down and up; Ctrl+Home and Ctrl+End select and
+reveal the first and last actionable result in the active tab. Headings
+and status lines never become selected. The shortcuts leave a live IME
+composition alone, and plain Home/End and list Left/Right still act on
+the search text.
+
 ## Seeing the GPUI window
 
 The panel sets `WDA_EXCLUDEFROMCAPTURE`, so screenshots return whatever is

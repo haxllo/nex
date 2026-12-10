@@ -5,7 +5,9 @@
 //! off by default and only runs when `NEX_GPUI_SPIKE` is set, so the tao event
 //! loop and the glass presenter keep working unchanged.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -13,10 +15,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
-    IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset, ListState, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, img, list, prelude::*, px, size, uniform_list,
+    IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset, ListState, Modifiers,
+    MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, img, list,
+    prelude::*, px, size, uniform_list,
 };
 use raw_window_handle::HasWindowHandle;
 
@@ -406,6 +409,67 @@ fn step_selection(indices: &[usize], current: Option<usize>, delta: i32) -> Opti
     indices.get(position).copied()
 }
 
+#[derive(Clone, Copy)]
+enum ResultsKey {
+    Step(i32),
+    Grid(Direction),
+    First,
+    Last,
+}
+
+fn results_capture_key(key: &str, modifiers: Modifiers, grid: bool) -> Option<ResultsKey> {
+    use ResultsKey::*;
+    if modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
+    {
+        return match key {
+            "j" => Some(if grid { Grid(Direction::Down) } else { Step(1) }),
+            "k" => Some(if grid { Grid(Direction::Up) } else { Step(-1) }),
+            "home" => Some(First),
+            "end" => Some(Last),
+            _ => None,
+        };
+    }
+    if grid && !modifiers.modified() {
+        return Some(Grid(match key {
+            "left" => Direction::Left,
+            "right" => Direction::Right,
+            "up" => Direction::Up,
+            "down" => Direction::Down,
+            _ => return None,
+        }));
+    }
+    None
+}
+
+#[derive(Clone)]
+struct PointerProbe {
+    position: Point<Pixels>,
+    target: Rc<Cell<Option<usize>>>,
+}
+
+fn pointer_probe_element(index: usize, probe: PointerProbe) -> impl IntoElement {
+    // The empty absolute layer does not participate in hit testing. Its
+    // paint bounds are the actual laid-out, virtualized row/tile geometry.
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            if bounds.contains(&probe.position)
+                && window.content_mask().bounds.contains(&probe.position)
+            {
+                probe.target.set(Some(index));
+            }
+        },
+    )
+    .absolute()
+    .top(px(0.0))
+    .left(px(0.0))
+    .size_full()
+}
+
 struct ResultsLayout {
     columns: usize,
     indices: Vec<usize>,
@@ -456,6 +520,10 @@ struct PanelSpike {
     pins: Vec<QuickLaunchItem>,
     pin_selection: Option<usize>,
     first_pin: usize,
+    last_pointer: Option<Point<Pixels>>,
+    pointer_active: bool,
+    probe_on_render: bool,
+    pointer_probe: Option<PointerProbe>,
 }
 
 impl PanelSpike {
@@ -553,6 +621,9 @@ impl PanelSpike {
                     }
                     if !visible {
                         this.first_pin = 0;
+                        this.last_pointer = None;
+                        this.pointer_active = false;
+                        this.probe_on_render = false;
                     }
                     // sync_icons needs mutable access to the view. Move the existing
                     // allocation out briefly instead of copying the pin metadata.
@@ -594,6 +665,7 @@ impl PanelSpike {
                         let query_changed = query != this.query.as_ref();
                         if this.rows_revision != rows_revision {
                             this.rows_revision = rows_revision;
+                            this.probe_on_render = visible && this.pointer_active;
                             // GPUI stores a pending mouse-down by element id.
                             // A replacement row must not inherit that press.
                             this.row_element_scope = format!("gpui-result-{rows_revision}").into();
@@ -648,6 +720,10 @@ impl PanelSpike {
             pins: Vec::new(),
             pin_selection: None,
             first_pin: 0,
+            last_pointer: None,
+            pointer_active: false,
+            probe_on_render: false,
+            pointer_probe: None,
         }
     }
 
@@ -800,39 +876,53 @@ impl PanelSpike {
         }
     }
 
-    fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let visible = self.visible_indices();
-        let selectable: Vec<_> = visible
-            .iter()
-            .copied()
-            .filter(|&i| selectable(self.rows[i].role))
-            .collect();
-        if let Some(next) = step_selection(&selectable, Some(self.selected_index()), delta) {
-            self.set_selected(next);
-            if let Some(position) = visible.iter().position(|&index| index == next) {
-                if self.bento_view {
+    fn choose_result(&mut self, index: usize, reveal: bool, cx: &mut Context<Self>) {
+        let changed =
+            self.state.lock().ok().and_then(|mut state| {
+                state.highlight_gpui_row(self.rows_revision, index, &self.query)
+            });
+        let Some(changed) = changed else { return };
+        if reveal {
+            if self.bento_view {
+                if let Some(position) = self.visible_indices().iter().position(|&row| row == index)
+                {
                     self.scroll.scroll_to_item(position, ScrollStrategy::Top);
-                } else {
-                    // Standard list mode has exactly one virtual band per
-                    // visible item, including the nonselectable headings.
-                    self.reveal_result_band(position);
                 }
+            } else if let Some(layout) = &self.results_layout
+                && let Ok(slot) = layout.indices.binary_search(&index)
+                && let Some(band) = gpui_grid::locate(&layout.bands, slot)
+            {
+                self.reveal_result_band(band);
             }
+        }
+        if changed || reveal {
             cx.notify();
         }
     }
 
-    fn move_grid_selection(&mut self, direction: Direction, cx: &mut Context<Self>) {
-        let Some(layout) = &self.results_layout else {
-            return;
+    fn move_selection(&mut self, command: ResultsKey, cx: &mut Context<Self>) {
+        let next = if let ResultsKey::Grid(direction) = command {
+            self.results_layout.as_ref().and_then(|layout| {
+                let current = layout.indices.binary_search(&self.selected_index()).ok();
+                gpui_grid::step(&layout.bands, current, direction).map(|slot| layout.indices[slot])
+            })
+        } else {
+            let indices: Vec<_> = self
+                .visible_indices()
+                .into_iter()
+                .filter(|&index| selectable(self.rows[index].role))
+                .collect();
+            match command {
+                ResultsKey::Step(delta) => {
+                    step_selection(&indices, Some(self.selected_index()), delta)
+                }
+                ResultsKey::First => indices.first().copied(),
+                ResultsKey::Last => indices.last().copied(),
+                ResultsKey::Grid(_) => None,
+            }
         };
-        let current = layout.indices.binary_search(&self.selected_index()).ok();
-        if let Some(next) = gpui_grid::step(&layout.bands, current, direction) {
-            let band = gpui_grid::locate(&layout.bands, next).expect("slot belongs to a band");
-            let index = layout.indices[next];
-            self.set_selected(index);
-            self.reveal_result_band(band);
-            cx.notify();
+        if let Some(index) = next {
+            self.choose_result(index, true, cx);
         }
     }
 
@@ -879,6 +969,7 @@ impl PanelSpike {
             return;
         }
         self.active_tab = tab;
+        self.pointer_active = false;
         let visible = self.visible_indices();
         let selected = self.selected_index();
         if !visible.contains(&selected) || !selectable(self.rows[selected].role) {
@@ -923,37 +1014,110 @@ impl PanelSpike {
         }
     }
 
-    fn handle_grid_key(
+    fn capture_result_key(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.grid_view || self.search.read(cx).is_composing() {
-            return;
-        }
-        let modifiers = &event.keystroke.modifiers;
-        let direction = match event.keystroke.key.as_str() {
-            "left" if !modifiers.modified() => Direction::Left,
-            "right" if !modifiers.modified() => Direction::Right,
-            "up" if !modifiers.modified() => Direction::Up,
-            "down" if !modifiers.modified() => Direction::Down,
-            "j" if modifiers.control && !modifiers.alt && !modifiers.shift => Direction::Down,
-            "k" if modifiers.control && !modifiers.alt && !modifiers.shift => Direction::Up,
-            _ => return,
-        };
-        // Outside the result grid (or while the host is catching up with
-        // new text), don't steal the search field's horizontal edit keys.
-        let Some(layout) = &self.results_layout else {
-            return;
-        };
-        if !layout.bands.iter().any(|band| band.selectable)
+        if self.search.read(cx).is_composing()
+            || self.compact_idle()
             || self.search.read(cx).content().as_ref() != self.query.as_ref()
         {
             return;
         }
-        self.move_grid_selection(direction, cx);
+        let key = &event.keystroke;
+        let Some(command) = results_capture_key(key.key.as_str(), key.modifiers, self.grid_view)
+        else {
+            return;
+        };
+        // In the absence of an actionable list, let the input handle its
+        // caret keys instead of intercepting them for stale/empty results.
+        if !self
+            .rows
+            .iter()
+            .any(|r| selectable(r.role) && self.tab_matches(r))
+            || !self
+                .state
+                .lock()
+                .is_ok_and(|s| s.gpui_snapshot_is_current(self.rows_revision, &self.query))
+        {
+            return;
+        }
+        self.pointer_active = false;
+        self.move_selection(command, cx);
+        window.prevent_default();
         cx.stop_propagation();
+    }
+
+    fn remember_pointer(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        if event.pressed_button.is_none() && self.last_pointer != Some(event.position) {
+            self.last_pointer = Some(event.position);
+            self.pointer_active = true;
+        }
+    }
+
+    fn highlight_on_pointer_move(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static {
+        let revision = self.rows_revision;
+        let query = self.query.clone();
+        cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button.is_none()
+                && this.last_pointer != Some(event.position)
+                && this.rows_revision == revision
+                && this.query == query
+                && this
+                    .rows
+                    .get(index)
+                    .is_some_and(|row| selectable(row.role) && this.tab_matches(row))
+            {
+                this.choose_result(index, false, cx);
+            }
+        })
+    }
+
+    fn prepare_pointer_probe(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.probe_on_render) || !self.pointer_active {
+            return;
+        }
+        let Some(position) = self.last_pointer else {
+            return;
+        };
+        let probe = PointerProbe {
+            position,
+            target: Rc::new(Cell::new(None)),
+        };
+        self.pointer_probe = Some(probe.clone());
+        let view = cx.entity().downgrade();
+        let revision = self.rows_revision;
+        let tab = self.active_tab;
+        // After the new list has painted, map the stationary pointer to its
+        // new row, never to the old numeric index. Keyboard owns the highlight
+        // until the pointer actually moves again.
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                if !this
+                    .pointer_probe
+                    .as_ref()
+                    .is_some_and(|active| Rc::ptr_eq(&active.target, &probe.target))
+                {
+                    return;
+                }
+                this.pointer_probe = None;
+                if this.pointer_active
+                    && this.last_pointer == Some(position)
+                    && window.mouse_position() == position
+                    && this.rows_revision == revision
+                    && this.active_tab == tab
+                    && let Some(index) = probe.target.get()
+                {
+                    this.choose_result(index, false, cx);
+                }
+            });
+        });
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -962,6 +1126,7 @@ impl PanelSpike {
         }
         match event.keystroke.key.as_str() {
             "up" | "down" => {
+                self.pointer_active = false;
                 let delta = if event.keystroke.key == "up" { -1 } else { 1 };
                 if self.compact_idle() && self.search.read(cx).content().is_empty() {
                     let current = self.pin_selection.filter(|&index| index < self.pins.len());
@@ -980,11 +1145,19 @@ impl PanelSpike {
                     }
                     cx.notify();
                 } else if !self.grid_view {
-                    self.move_selection(delta, cx);
+                    if self.search.read(cx).content().as_ref() == self.query.as_ref() {
+                        self.move_selection(ResultsKey::Step(delta), cx);
+                    }
                 }
                 cx.stop_propagation();
             }
             "enter" => {
+                // Don't open the host's default row during the single frame
+                // in which a stationary pointer is being mapped to new rows.
+                if self.pointer_active && (self.probe_on_render || self.pointer_probe.is_some()) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.compact_idle() {
                     // An edit can reach the input before the host snapshot.
                     // Don't launch an idle pin while the first query is pending.
@@ -1374,6 +1547,7 @@ impl PanelSpike {
             .hover(move |style| style.bg(theme.hover))
             .cursor_pointer()
             .tooltip(tooltip(theme, row.title.clone()))
+            .on_mouse_move(self.highlight_on_pointer_move(index, cx))
             .on_click(self.activate_element(index, cx))
             .child(icon)
             .child(
@@ -1389,6 +1563,9 @@ impl PanelSpike {
                     .child(label_line(first))
                     .when_some(second, |label, line| label.child(label_line(line))),
             )
+            .when_some(self.pointer_probe.clone(), |tile, probe| {
+                tile.relative().child(pointer_probe_element(index, probe))
+            })
             .when_some(row.pin.as_ref(), |tile, pin| {
                 tile.child(self.render_pin_control(index, pin, true, cx))
             })
@@ -1590,12 +1767,16 @@ impl PanelSpike {
                 div()
                     .id((self.row_element_scope.clone(), index))
                     .when(pin.is_some(), |row| row.group("pin-result"))
+                    .on_mouse_move(self.highlight_on_pointer_move(index, cx))
                     .on_click(self.activate_element(index, cx))
                     .when(search_list, |row| row.cursor_pointer())
                     .when_some(subtitle.filter(|_| grid_detail), |row, path| {
                         row.tooltip(tooltip(self.theme, path))
                     })
                     .child(element)
+                    .when_some(self.pointer_probe.clone(), |row, probe| {
+                        row.relative().child(pointer_probe_element(index, probe))
+                    })
                     .into_any_element()
             }
         }
@@ -1607,6 +1788,8 @@ impl Render for PanelSpike {
         let theme = self.theme;
         if self.compact_idle() {
             self.results_layout = None;
+            self.pointer_probe = None;
+            self.probe_on_render = false;
             return div()
                 .size_full()
                 .overflow_hidden()
@@ -1619,6 +1802,7 @@ impl Render for PanelSpike {
                 .child(self.render_search_row(false, window, cx))
                 .into_any_element();
         }
+        self.prepare_pointer_probe(window, cx);
         let visible = self.visible_indices();
         let row_count = visible.len();
         let styled_search = !self.bento_view;
@@ -1655,7 +1839,8 @@ impl Render for PanelSpike {
             })
             .border_color(theme.border)
             .text_color(theme.text)
-            .capture_key_down(cx.listener(Self::handle_grid_key))
+            .capture_key_down(cx.listener(Self::capture_result_key))
+            .on_mouse_move(cx.listener(Self::remember_pointer))
             .on_key_down(cx.listener(Self::handle_key))
             .child(header)
             // Same tabs as the page; filtering follows `tabMatches`.
@@ -2144,6 +2329,110 @@ mod tests {
             launch_count: 0,
             last_launched_at: 0,
         }
+    }
+
+    #[test]
+    fn gpui_result_shortcuts_match_list_and_grid_without_stealing_caret_keys() {
+        use super::{Direction, Modifiers, ResultsKey, results_capture_key};
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let plain = Modifiers::default();
+        assert!(matches!(
+            results_capture_key("j", ctrl, false),
+            Some(ResultsKey::Step(1))
+        ));
+        assert!(matches!(
+            results_capture_key("k", ctrl, false),
+            Some(ResultsKey::Step(-1))
+        ));
+        assert!(matches!(
+            results_capture_key("j", ctrl, true),
+            Some(ResultsKey::Grid(Direction::Down))
+        ));
+        assert!(matches!(
+            results_capture_key("k", ctrl, true),
+            Some(ResultsKey::Grid(Direction::Up))
+        ));
+        for grid in [false, true] {
+            assert!(matches!(
+                results_capture_key("home", ctrl, grid),
+                Some(ResultsKey::First)
+            ));
+            assert!(matches!(
+                results_capture_key("end", ctrl, grid),
+                Some(ResultsKey::Last)
+            ));
+            assert!(results_capture_key("home", plain, grid).is_none());
+            assert!(
+                results_capture_key(
+                    "left",
+                    Modifiers {
+                        shift: true,
+                        ..plain
+                    },
+                    grid
+                )
+                .is_none()
+            );
+            assert!(results_capture_key("j", Modifiers { alt: true, ..ctrl }, grid).is_none());
+        }
+        assert!(results_capture_key("left", plain, false).is_none());
+        assert!(matches!(
+            results_capture_key("left", plain, true),
+            Some(ResultsKey::Grid(Direction::Left))
+        ));
+    }
+
+    #[test]
+    fn gpui_highlight_targets_fresh_selectable_rows_without_activating() {
+        let mut state = ShimState {
+            visible: true,
+            ..Default::default()
+        };
+        let source = state.set_query("a");
+        let mut heading = row("Apps", "", "");
+        heading.role = OverlayRowRole::Header;
+        let mut status = row("Loading", "", "");
+        status.role = OverlayRowRole::Status;
+        let mut first = row("Alpha", "alpha.exe", "");
+        first.result_index = Some(8);
+        let mut second = row("Another", "another.exe", "");
+        second.result_index = Some(12);
+        assert!(state.replace_rows(&[first.clone(), heading, second.clone(), status], source));
+
+        let revision = state.rows_revision;
+        assert_eq!(state.highlight_gpui_row(revision, 1, "a"), None);
+        assert_eq!(state.highlight_gpui_row(revision, 3, "a"), None);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.highlight_gpui_row(revision, 2, "a"), Some(true));
+        assert_eq!(state.highlight_gpui_row(revision, 2, "a"), Some(false));
+        assert_eq!(state.selected, 2);
+        // Submit/Enter resolves the new highlight, not the previous item.
+        assert_eq!(
+            state
+                .select_gpui_row(revision, state.selected, "a")
+                .unwrap()
+                .result_index,
+            Some(12)
+        );
+
+        let source = state.set_query("an");
+        assert_eq!(state.highlight_gpui_row(revision, 0, "an"), None);
+        assert!(state.replace_rows(&[second, first], source));
+        assert_eq!(state.highlight_gpui_row(revision, 1, "an"), None);
+        assert_eq!(
+            state.highlight_gpui_row(state.rows_revision, 1, "an"),
+            Some(true)
+        );
+        assert_eq!(
+            state
+                .select_gpui_row(state.rows_revision, 1, "an")
+                .unwrap()
+                .result_index,
+            Some(8)
+        );
     }
 
     #[test]

@@ -439,11 +439,38 @@ impl ShimState {
             && self.gpui_pin_target(index) == Some(target)
     }
 
-    fn gpui_snapshot_is_current(&self, revision: u64, query: &str) -> bool {
+    pub(crate) fn gpui_snapshot_is_current(&self, revision: u64, query: &str) -> bool {
         self.visible
             && self.rows_revision == revision
             && self.query == query
             && self.rows_query_revision == self.query_revision
+    }
+
+    /// Update the highlight without creating an activation intent.
+    pub(crate) fn highlight_gpui_row(
+        &mut self,
+        revision: u64,
+        index: usize,
+        query: &str,
+    ) -> Option<bool> {
+        if !self.gpui_snapshot_is_current(revision, query) {
+            return None;
+        }
+        match self.rows.get(index) {
+            Some(row) if matches!(row.role, OverlayRowRole::Header | OverlayRowRole::Status) => {
+                return None;
+            }
+            Some(row) if row.role == OverlayRowRole::QuickLaunch => {
+                self.gpui_idle_path(index)?;
+            }
+            None => {
+                self.gpui_idle_path(index)?;
+            }
+            _ => {}
+        }
+        let changed = self.selected != index;
+        self.selected = index;
+        Some(changed)
     }
 
     pub(crate) fn select_gpui_row(

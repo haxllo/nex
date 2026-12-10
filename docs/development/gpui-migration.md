@@ -105,6 +105,9 @@ separately from the editable line, at its end and within the same scroll mask.
 It is not selected, copied, or given to the input method. Plain Tab accepts
 it only at the end of a focused field without a selection or IME composition.
 The accepted suffix preserves the typed prefix and produces one query edit.
+A committed leading `@` or legacy `>` replaces the search glyph with `@`.
+The input paints the command body once, but keeps the original marker in its
+query and selection offsets. Deleting the leading marker restores search chrome.
 Tab without a native hint keeps its normal behavior; WebView's Chat/Media
 cycle is not part of this migration slice.
 

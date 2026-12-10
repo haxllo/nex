@@ -1409,7 +1409,6 @@ impl PanelSpike {
             .h(px(SEARCH_HEIGHT - 2.0))
             .px(theme.pad_x)
             .gap(px(12.0))
-            .child(glyph("search.svg", 20.0, theme.text_faint))
             .child(
                 div()
                     .flex_1()

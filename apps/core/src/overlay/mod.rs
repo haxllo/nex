@@ -27,6 +27,8 @@
 #[cfg(target_os = "windows")]
 pub(crate) mod host;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+mod gpui_artwork;
+#[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 mod gpui_chrome;
 #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
 mod gpui_grid;

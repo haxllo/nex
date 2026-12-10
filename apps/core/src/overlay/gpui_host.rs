@@ -23,10 +23,13 @@ use gpui::{
 };
 use raw_window_handle::HasWindowHandle;
 
+use super::gpui_artwork::{
+    Artwork, app_list_image, file_image, folder_image, missing_image, remove_icon_assets, web_image,
+};
 use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
 use super::gpui_theme::{LauncherType, Theme, ThemeMode, register_launcher_fonts};
-use super::gpui_widgets::{ResultRowLayout, SearchInput, icon_slot, result_row_with_icon, tooltip};
+use super::gpui_widgets::{ResultRowLayout, SearchInput, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{
     OverlayEvent, OverlayRowRole, QuickLaunchItem, ShimState, quick_launch_pin_key,
@@ -115,6 +118,7 @@ struct RowView {
     icon_path: String,
     role: OverlayRowRole,
     kind: String,
+    artwork: Artwork,
     pin: Option<PinControl>,
     /// A clipboard image's thumbnail as PNG bytes (CIQ-360). Never a data
     /// URI: nothing on the GPUI side decodes base64.
@@ -194,6 +198,7 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
                 icon_path: item.icon_path.clone(),
                 role: OverlayRowRole::QuickLaunch,
                 kind: item.kind.clone(),
+                artwork: Artwork::for_row(OverlayRowRole::QuickLaunch, &item.kind, &item.path, ""),
                 pin: pin_for(index),
                 thumbnail: None,
             })
@@ -211,6 +216,21 @@ fn row_views(state: &ShimState) -> Vec<RowView> {
             icon_path: row.icon_path.clone(),
             role: row.role,
             kind: row.kind.clone(),
+            artwork: Artwork::for_row(
+                row.role,
+                &row.kind,
+                row.url
+                    .as_deref()
+                    .filter(|url| !url.is_empty())
+                    .unwrap_or_else(|| {
+                        if row.icon_path.is_empty() {
+                            &row.path
+                        } else {
+                            &row.icon_path
+                        }
+                    }),
+                &row.command_kind,
+            ),
             pin: pin_for(index),
             thumbnail: row.clipboard_thumbnail_png.as_ref().map(|png| Thumbnail {
                 key: row.path.clone(),
@@ -247,13 +267,15 @@ impl IconLoads {
         if self.in_flight {
             return Vec::new();
         }
-        self.missing
-            .retain(|_, at| now.saturating_duration_since(*at) < ICON_MISS_RETRY);
         let mut seen = HashSet::new();
         let batch: Vec<String> = cold
             .into_iter()
             .filter(|path| !path.is_empty())
-            .filter(|path| !self.missing.contains_key(*path))
+            .filter(|path| {
+                self.missing
+                    .get(*path)
+                    .is_none_or(|at| now.saturating_duration_since(*at) >= ICON_MISS_RETRY)
+            })
             .filter(|path| seen.insert(*path))
             .take(ICON_LOAD_BATCH)
             .map(str::to_string)
@@ -820,12 +842,13 @@ impl PanelSpike {
             let dropped = prune_icons(&mut self.icons, |path| cache.peek_png_bytes(path));
             changed |= !dropped.is_empty();
             for image in dropped {
-                image.remove_asset(cx);
+                remove_icon_assets(image, cx);
             }
         }
         let mut cold = Vec::new();
         for path in rows
             .iter()
+            .filter(|row| self.bento_view || row.artwork.reads_path())
             .map(|row| &row.icon_path)
             .chain(pins.iter().map(|pin| &pin.icon_path))
         {
@@ -873,7 +896,7 @@ impl PanelSpike {
                         continue;
                     }
                     if let Some(old) = this.icons.insert(path, CachedIcon::new(&bytes)) {
-                        old.image.remove_asset(cx);
+                        remove_icon_assets(old.image, cx);
                     }
                     added += 1;
                 }
@@ -883,7 +906,7 @@ impl PanelSpike {
                     "[gpui] icon preload: {added} of {requested} applied in {:?}",
                     started.elapsed()
                 ));
-                if added > 0 {
+                if added > 0 || !misses.is_empty() {
                     cx.notify();
                 }
             });
@@ -1274,22 +1297,13 @@ impl PanelSpike {
         let theme = self.theme;
         let pin = &self.pins[index];
         let path = pin.path.clone();
-        let icon = if let Some(icon) = self.icons.get(&pin.icon_path) {
-            img(ImageSource::Image(icon.image.clone()))
-                .size(px(24.0))
-                .into_any_element()
-        } else {
-            div()
-                .text_xs()
-                .child(
-                    pin.title
-                        .chars()
-                        .find(|ch| !ch.is_whitespace())
-                        .map(|ch| ch.to_uppercase().to_string())
-                        .unwrap_or_else(|| "?".to_string()),
-                )
-                .into_any_element()
-        };
+        let icon = self.result_artwork(
+            Artwork::for_row(OverlayRowRole::QuickLaunch, &pin.kind, &pin.path, ""),
+            &pin.icon_path,
+            &pin.kind,
+            24.0,
+            false,
+        );
         div()
             .id(("compact-pin", index))
             .flex()
@@ -1567,29 +1581,12 @@ impl PanelSpike {
     ) -> AnyElement {
         let row = &self.rows[index];
         let theme = self.theme;
-        let icon = self.icons.get(&row.icon_path).map_or_else(
-            || {
-                let letter = div()
-                    .text_size(px(15.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text_dim)
-                    .child(
-                        row.title
-                            .chars()
-                            .find(|ch| !ch.is_whitespace())
-                            .map(|ch| ch.to_uppercase().to_string())
-                            .unwrap_or_else(|| "?".to_string()),
-                    );
-                icon_slot(&theme, px(36.0), letter).into_any_element()
-            },
-            |icon| {
-                img(ImageSource::Image(icon.image.clone()))
-                    .size(px(36.0))
-                    .flex_shrink_0()
-                    .rounded(px(8.0))
-                    .into_any_element()
-            },
-        );
+        let icon = div()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(8.0))
+            .child(self.result_artwork(row.artwork, &row.icon_path, &row.kind, 36.0, false));
         let label_width = (width - px(14.0)).max(px(1.0)); // 6px padding and 1px border per side
         let label = row.title.trim();
         let first_break = {
@@ -1796,6 +1793,50 @@ impl PanelSpike {
             .into_any_element()
     }
 
+    fn result_artwork(
+        &self,
+        artwork: Artwork,
+        path: &str,
+        kind: &str,
+        size: f32,
+        small_app_list: bool,
+    ) -> AnyElement {
+        let raster = |image: gpui::Img| image.size(px(size)).flex_shrink_0().into_any_element();
+        let blank = || div().size(px(size)).flex_shrink_0().into_any_element();
+        let missing = || {
+            raster(if kind == "file" {
+                file_image()
+            } else {
+                missing_image(self.theme.mode)
+            })
+        };
+        let icon = self.icons.get(path);
+        match artwork {
+            Artwork::Blank => blank(),
+            Artwork::ShowApps => {
+                glyph("show-apps.svg", size, gpui::rgb(0x888888).into()).into_any_element()
+            }
+            Artwork::Folder => raster(folder_image()),
+            Artwork::Command(path) => glyph(path, size, self.theme.text).into_any_element(),
+            Artwork::Web => match icon {
+                Some(icon) => raster(img(icon.image.clone())),
+                None => raster(web_image(self.theme.mode)),
+            },
+            Artwork::Cached => match icon {
+                Some(icon) => {
+                    let image = if small_app_list {
+                        app_list_image(icon.image.clone())
+                    } else {
+                        img(icon.image.clone())
+                    };
+                    raster(image)
+                }
+                None if path.is_empty() || self.icon_loads.missing.contains_key(path) => missing(),
+                None => blank(),
+            },
+        }
+    }
+
     fn render_result(
         &self,
         index: usize,
@@ -1834,13 +1875,16 @@ impl PanelSpike {
                             .rounded(self.theme.r_sm)
                             .into_any_element(),
                     ),
+                    None if !matches!(layout, ResultRowLayout::List) => Some(self.result_artwork(
+                        row.artwork,
+                        &row.icon_path,
+                        &row.kind,
+                        24.0,
+                        matches!(layout, ResultRowLayout::SearchList) && row.kind == "app",
+                    )),
                     None => self.icons.get(&row.icon_path).map(|icon| {
                         img(ImageSource::Image(icon.image.clone()))
-                            .size(px(if matches!(layout, ResultRowLayout::List) {
-                                16.0
-                            } else {
-                                24.0
-                            }))
+                            .size(px(16.0))
                             .into_any_element()
                     }),
                 };
@@ -2834,6 +2878,7 @@ mod tests {
         );
         // After the retry window the miss is asked for again.
         assert_eq!(loads.plan(["b"], now + ICON_MISS_RETRY), vec!["b"]);
+        assert!(loads.missing.contains_key("b"), "keep the fallback visible during retry");
     }
 
     #[test]

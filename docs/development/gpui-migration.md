@@ -125,6 +125,15 @@ viewport, not the tile size, and does not change shorter panels that already
 fit. The native GPUI launcher has no user resize handles; programmatic
 expansion remains.
 
+Launcher results reserve a fixed icon slot while a cold app icon is
+loading. Files, folders, web results, Show All Apps, and command rows have
+dedicated artwork rather than initials or a generic square. At 100%,
+GPUI builds the 24 px list app image lazily on its asset executor, filtering
+premultiplied color and alpha before sampling the GPU atlas. This keeps thin
+strokes from falling between bilinear samples and avoids edge halos. The
+large grid icons, HiDPI path, shell extraction and persistent cache are
+unchanged; filtered assets are evicted with their source.
+
 Unmodified arrow keys move between tiles: Left/Right continue onto the
 adjacent row; Up/Down keep the column where possible and skip headings.
 Shift+Left/Right still select text, and a live IME composition keeps its

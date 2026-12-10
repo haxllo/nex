@@ -40,6 +40,55 @@ const GLYPHS: &[(&str, &str)] = &[
         "bookmark-filled.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="white"><path d="M5 3V15L9 11L13 15V3Z"/></svg>"#,
     ),
+    // Launcher result glyphs use the same paths as the legacy WebView.
+    (
+        "command-clipboard.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2.5"/><path d="M9 4.5V3.6a1.6 1.6 0 0 1 1.6 -1.6h2.8a1.6 1.6 0 0 1 1.6 1.6v0.9"/><line x1="8.6" y1="10" x2="15.4" y2="10"/><line x1="8.6" y1="13.5" x2="15.4" y2="13.5"/></svg>"#,
+    ),
+    (
+        "command-logs.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3.5" width="14" height="17" rx="2.5"/><line x1="8.6" y1="9.5" x2="15.4" y2="9.5"/><line x1="8.6" y1="13" x2="15.4" y2="13"/><line x1="8.6" y1="16.5" x2="12.4" y2="16.5"/></svg>"#,
+    ),
+    (
+        "command-update.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><polyline points="20.5 3.5 20 8 15.5 7.4"/></svg>"#,
+    ),
+    (
+        "command-uninstall.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5h15"/><path d="M9.5 6.5V4.9a1.4 1.4 0 0 1 1.4 -1.4h2.2a1.4 1.4 0 0 1 1.4 1.4v1.6"/><path d="M6.2 6.6l0.9 13a1.6 1.6 0 0 0 1.6 1.4h6.6a1.6 1.6 0 0 0 1.6 -1.4l0.9 -13"/></svg>"#,
+    ),
+    (
+        "command-folder.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.2a1.8 1.8 0 0 1 1.8 -1.8h4.2l2.2 2.4h6.9a1.7 1.7 0 0 1 1.7 1.7v9.4a1.9 1.9 0 0 1-1.9 1.9H5.3a1.8 1.8 0 0 1-1.8 -1.8z"/></svg>"#,
+    ),
+    (
+        "command-create_folder.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.2a1.8 1.8 0 0 1 1.8 -1.8h4.2l2.2 2.4h6.9a1.7 1.7 0 0 1 1.7 1.7v9.4a1.9 1.9 0 0 1-1.9 1.9H5.3a1.8 1.8 0 0 1-1.8 -1.8z"/><line x1="12" y1="11.5" x2="12" y2="17.5"/><line x1="9" y1="14.5" x2="15" y2="14.5"/></svg>"#,
+    ),
+    (
+        "command-file.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.8h7.2L18 8v11.2a1.3 1.3 0 0 1-1.3 1.3H7.8a1.3 1.3 0 0 1-1.3 -1.3z"/><polyline points="13.4 3.9 13.4 8.1 17.9 8.1"/></svg>"#,
+    ),
+    (
+        "command-create_file.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.8h7.2L18 8v11.2a1.3 1.3 0 0 1-1.3 1.3H7.8a1.3 1.3 0 0 1-1.3 -1.3z"/><polyline points="13.4 3.9 13.4 8.1 17.9 8.1"/><line x1="10" y1="14.5" x2="14" y2="14.5"/><line x1="12" y1="12.5" x2="12" y2="16.5"/></svg>"#,
+    ),
+    (
+        "command-web.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M4 12h16"/><path d="M12 3.8c2.6 2.3 3.9 5 3.9 8.2s-1.3 5.9-3.9 8.2c-2.6-2.3-3.9-5-3.9-8.2s1.3-5.9 3.9-8.2z"/></svg>"#,
+    ),
+    (
+        "command-settings.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2"/><circle cx="14.5" cy="12" r="2"/><circle cx="8" cy="17" r="2"/></svg>"#,
+    ),
+    (
+        "command-generic.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12.6 3.2L6.4 12.4h4.4L9.8 20.8 17.6 9.6h-4.2z"/></svg>"#,
+    ),
+    (
+        "show-apps.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M17.5 14v7M14 17.5h7"/></svg>"#,
+    ),
 ];
 
 pub(super) struct LauncherAssets;

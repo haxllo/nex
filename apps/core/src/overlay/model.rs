@@ -146,6 +146,8 @@ pub enum OverlayEvent {
     ContextAction(String, String, String),
     /// Uninstaller identity is resolved by the host, never supplied through IPC.
     ContextUninstall(crate::uninstall_registry::context::ContextUninstall),
+    ManagePackage { request: super::result_context::ResultActionRequest, path: String, token: std::sync::Arc<str> },
+    PackageSettingsChecked { request: super::result_context::ResultActionRequest, token: std::sync::Arc<str>, uri: Option<String> },
     /// Periodic 250ms heartbeat to drive config reload and dead-listener
     /// recovery even when no user events are arriving.
     Tick,

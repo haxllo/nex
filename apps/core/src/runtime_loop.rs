@@ -179,6 +179,7 @@ pub(crate) fn run_windows_runtime(
 
     let overlay_state = OverlayState::default();
     let overlay = NativeOverlayShell::create().map_err(RuntimeError::Overlay)?;
+    overlay.observe_context_capabilities();
     overlay.set_hotkey_hint(&runtime_config.hotkey);
     overlay.set_performance_tuning(
         runtime_config.idle_cache_trim_ms,
@@ -3702,6 +3703,27 @@ impl RuntimeWorker {
             }
             OverlayEvent::AddToQuickLaunch(path) => {
                 self.add_to_quick_launch(&path);
+            }
+            OverlayEvent::ManagePackage { request, path, token } => {
+                let tx = self.event_tx.clone();
+                // An OS inventory check can outlive the menu. Revalidate the
+                // still-painted row again on this thread before opening Settings.
+                crate::uninstall_registry::context::store::verify_async(path, token.clone(), move |uri| {
+                    let _ = tx.send(OverlayEvent::PackageSettingsChecked { request, token, uri });
+                });
+            }
+            OverlayEvent::PackageSettingsChecked { request, token, uri } => {
+                if !matches!(self.overlay.resolve_result_action(request), Some(OverlayEvent::ManagePackage { token: current, .. }) if current == token) { return; }
+                if let Some(uri) = uri {
+                    if let Err(e) = crate::action_executor::launch_open_target(&uri) {
+                        self.overlay.set_status_text(&format!("Could not open app settings: {e}"));
+                    } else {
+                        self.overlay.hide_sync();
+                        self.overlay_state.on_escape();
+                    }
+                } else {
+                    self.overlay.set_status_text("This app is no longer available to manage.");
+                }
             }
             OverlayEvent::ContextUninstall(origin) => {
                 let started = std::time::Instant::now();

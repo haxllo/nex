@@ -327,6 +327,7 @@ pub(crate) enum UiCommand {
     ApplyIcons(Vec<String>),
     /// Only the selected index changed — send a lightweight update.
     SelectChanged(usize),
+    ApplyContextCapabilities,
     /// Ready now-playing media JSON from the background media worker.
     /// Posted, never computed, on the event-loop thread.
     ApplyMediaData(String),
@@ -1337,6 +1338,23 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 ),
                             }
                         }
+                    }
+                }
+                UiCommand::ApplyContextCapabilities => {
+                    if ready && let Some(wv) = webview.as_ref() {
+                        let payload = state.lock().ok().filter(|s| s.visible).map(|s| {
+                            let updates: Vec<_> = s.rows.iter().enumerate().filter_map(|(index, row)| {
+                                (row.kind == "app").then(|| {
+                                    let context = s.result_context(index);
+                                    serde_json::json!({
+                                        "index": index, "actions": context.as_ref().map(|c| c.actions().collect::<Vec<_>>()),
+                                        "revision": context.and_then(|c| c.uninstall_revision())
+                                    })
+                                })
+                            }).collect();
+                            serde_json::json!({"rowsRevision":s.rows_revision,"contextCapabilities":updates})
+                        });
+                        if let Some(payload) = payload { post_json(wv, &payload.to_string()); }
                     }
                 }
                 UiCommand::SelectChanged(idx) => {

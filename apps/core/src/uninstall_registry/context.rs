@@ -15,11 +15,13 @@ struct Published {
 }
 
 impl Published {
-    fn replace(&mut self, rows: Capabilities) {
+    fn replace(&mut self, rows: Capabilities) -> bool {
         if self.rows != rows {
             self.revision = self.revision.wrapping_add(1);
             self.rows = rows;
+            return true;
         }
+        false
     }
 
     fn get(&self, title: &str, path: &str) -> Option<(u32, Token)> {
@@ -28,104 +30,34 @@ impl Published {
     }
 }
 
+#[cfg(target_os = "windows")]
+static ON_CHANGE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+pub(crate) fn on_changed(callback: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_CHANGE.set(Box::new(callback));
+}
+
+#[cfg(target_os = "windows")]
+fn notify_changed() {
+    if let Some(callback) = ON_CHANGE.get() {
+        callback();
+    }
+}
+
 static CAPABILITIES: OnceLock<RwLock<Published>> = OnceLock::new();
 
 /// Cheap in both renderers; a cold/missing/contended catalogue is not permission.
 pub(crate) fn cached_token(title: &str, path: &str) -> Option<(u32, Token)> {
+    if let Some(package) = store::cached(path) {
+        return Some(package);
+    }
     let state = CAPABILITIES.get()?.try_read().ok()?;
     state.get(title, path)
 }
 
-fn display_executable(icon: &str) -> Option<String> {
-    let mut path = icon.trim();
-    if let Some((before, index)) = path.rsplit_once(',')
-        && index.trim().parse::<i32>().is_ok()
-    {
-        path = before.trim();
-    }
-    let path = path.trim_matches('"').replace('/', "\\").to_lowercase();
-    let bytes = path.as_bytes();
-    (bytes.len() > 3
-        && bytes[0].is_ascii_alphabetic()
-        && &bytes[1..3] == b":\\"
-        && path.ends_with(".exe")
-        && !path.split('\\').any(|p| p == ".." || p == "."))
-    .then_some(path)
-}
-
-fn matching_entry<'a>(
-    candidates: impl IntoIterator<Item = &'a UninstallEntry>,
-    title: &str,
-    executable: &str,
-    windows_dir: &str,
-) -> Option<&'a UninstallEntry> {
-    let path = display_executable(executable)?;
-    // System executables (Explorer, Control Panel etc.) can be shared display
-    // icons. A third-party registration pointing there does not own them.
-    let system = windows_dir
-        .trim_end_matches(['\\', '/'])
-        .replace('/', "\\")
-        .to_lowercase();
-    if system.is_empty()
-        || path
-            .strip_prefix(&system)
-            .is_some_and(|rest| rest.starts_with('\\'))
-    {
-        return None;
-    }
-    let mut found = candidates.into_iter().filter(|e| {
-        e.source == UninstallSource::Registry
-            && !e.no_remove
-            && !e.uninstall_command.trim().is_empty()
-            && e.display_name.trim().eq_ignore_ascii_case(title.trim())
-            && display_executable(&e.display_icon).as_deref() == Some(&path)
-    });
-    let entry = found.next()?;
-    found.next().is_none().then_some(entry)
-}
-
-#[cfg(target_os = "windows")]
-fn resolve_executable(path: &str, roots: &[(String, std::path::PathBuf)]) -> Option<String> {
-    use std::path::Path;
-    const APPS_FOLDER: &str = "shell:AppsFolder\\";
-    let path = if let Some(id) = path
-        .get(..APPS_FOLDER.len())
-        .filter(|p| p.eq_ignore_ascii_case(APPS_FOLDER))
-        .and_then(|prefix| path.strip_prefix(prefix))
-    {
-        if let Some((guid, tail)) = id.split_once('\\')
-            && guid.starts_with('{')
-        {
-            let (_, root) = roots
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(guid))?;
-            if !Path::new(tail)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return None;
-            }
-            root.join(tail).to_str()?.to_owned()
-        } else {
-            // Opaque AppUserModelIDs cannot be verified from a friendly name.
-            id.to_owned()
-        }
-    } else {
-        path.to_owned()
-    };
-    if !Path::new(&path).is_absolute() {
-        return None;
-    }
-    if path
-        .get(path.len().saturating_sub(4)..)
-        .is_some_and(|e| e.eq_ignore_ascii_case(".lnk"))
-    {
-        let target = crate::discovery::resolve_shortcut_target_for_discovery(Path::new(&path))?;
-        display_executable(&target)
-    } else {
-        display_executable(&path)
-    }
-}
+mod desktop;
+pub(crate) mod store;
 
 /// Owned by the existing index snapshot receiver (not the UI/render thread).
 /// Keep only app identities from the published rows, never scan for apps here.
@@ -194,30 +126,18 @@ impl SnapshotApps {
         {
             return;
         }
+        store::warm_if_needed(self.rows.values().map(|(_, path)| path.as_str()));
         let mut next = Capabilities::new();
         if !self.rows.is_empty()
             && let Ok(entries) = super::load_registry_entries_cached_with(self.dirty)
             && let Some(windows_dir) = std::env::var_os("SystemRoot")
         {
-            let mut by_name: HashMap<String, Vec<&UninstallEntry>> = HashMap::new();
-            for entry in &entries {
-                by_name
-                    .entry(entry.display_name.trim().to_ascii_lowercase())
-                    .or_default()
-                    .push(entry);
-            }
+            let profiles: Vec<_> = entries.iter().map(desktop::Registration::new).collect();
             let roots = crate::app_target::known_folder_roots();
+            let system = windows_dir.to_string_lossy();
             for (title, path) in self.rows.values() {
-                let Some(entries) = by_name.get(&title.trim().to_ascii_lowercase()) else {
-                    continue;
-                };
-                if let Some(exe) = resolve_executable(path, &roots)
-                    && let Some(entry) = matching_entry(
-                        entries.iter().copied(),
-                        title,
-                        &exe,
-                        &windows_dir.to_string_lossy(),
-                    )
+                if let Some(launcher) = desktop::resolve(path, &roots)
+                    && let Some(entry) = desktop::matching(&profiles, title, &launcher, &system)
                 {
                     next.insert(
                         path.clone(),
@@ -226,8 +146,12 @@ impl SnapshotApps {
                 }
             }
         }
-        if let Ok(mut snapshot) = CAPABILITIES.get_or_init(Default::default).write() {
-            snapshot.replace(next);
+        let changed = CAPABILITIES
+            .get_or_init(Default::default)
+            .write()
+            .is_ok_and(|mut published| published.replace(next));
+        if changed {
+            notify_changed();
         }
         self.dirty = false;
         self.refreshed = Some(Instant::now());
@@ -248,9 +172,11 @@ pub(crate) struct ContextUninstall {
 impl ContextUninstall {
     fn fresh_entry(&self) -> Option<UninstallEntry> {
         let entries = super::load_registry_entries_cached_with(true).ok()?;
-        let exe = resolve_executable(&self.path, &crate::app_target::known_folder_roots())?;
+        let launcher = desktop::resolve(&self.path, &crate::app_target::known_folder_roots())?;
+        let profiles: Vec<_> = entries.iter().map(desktop::Registration::new).collect();
         let system = std::env::var_os("SystemRoot")?;
-        let entry = matching_entry(&entries, &self.title, &exe, &system.to_string_lossy())?;
+        let entry =
+            desktop::matching(&profiles, &self.title, &launcher, &system.to_string_lossy())?;
         (entry.token.as_str() == self.token.as_ref()).then(|| entry.clone())
     }
 
@@ -284,7 +210,22 @@ mod tests {
             install_location: String::new(),
             source: UninstallSource::Registry,
             no_remove: false,
+            app_user_model_id: String::new(),
         }
+    }
+
+    fn matching_entry<'a>(
+        entries: impl IntoIterator<Item = &'a UninstallEntry>,
+        title: &str,
+        raw: &str,
+        system: &str,
+    ) -> Option<&'a UninstallEntry> {
+        let profiles: Vec<_> = entries
+            .into_iter()
+            .map(desktop::Registration::new)
+            .collect();
+        let launcher = desktop::test_executable(raw)?;
+        desktop::matching(&profiles, title, &launcher, system)
     }
 
     #[test]

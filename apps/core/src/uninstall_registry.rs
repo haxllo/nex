@@ -35,6 +35,7 @@ struct UninstallEntry {
     install_location: String,
     source: UninstallSource,
     no_remove: bool,
+    app_user_model_id: String,
 }
 
 #[derive(Debug, Default)]
@@ -760,6 +761,7 @@ fn collect_appx_packages(out: &mut Vec<UninstallEntry>) -> Result<(), String> {
             install_location: String::new(),
             source: UninstallSource::Package,
             no_remove: false,
+            app_user_model_id: String::new(),
         });
     }
     Ok(())
@@ -805,6 +807,7 @@ fn read_uninstall_entry(
     let release_type = read_reg_string_value(app_key, "ReleaseType").unwrap_or_default();
     let parent_key = read_reg_string_value(app_key, "ParentKeyName").unwrap_or_default();
     let system_component = read_reg_dword_value(app_key, "SystemComponent").unwrap_or(0);
+    let app_user_model_id = read_reg_string_value(app_key, "AppUserModelID").unwrap_or_default();
     let no_remove = read_reg_dword_value(app_key, "NoRemove").unwrap_or(0);
 
     unsafe {
@@ -845,6 +848,7 @@ fn read_uninstall_entry(
         install_location,
         source: UninstallSource::Registry,
         no_remove: no_remove != 0,
+        app_user_model_id,
     }))
 }
 
@@ -1080,7 +1084,6 @@ fn launch_uninstall_via_cmd(raw_command: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
 fn split_uninstall_command(command: &str) -> Result<(String, String), String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -1260,6 +1263,7 @@ mod tests {
             install_location: String::new(),
             source: UninstallSource::Package,
             no_remove: false,
+            app_user_model_id: String::new(),
         };
 
         let action = uninstall_entry_to_action(&entry);
@@ -1350,6 +1354,7 @@ mod tests {
             install_location: String::new(),
             source: UninstallSource::Registry,
             no_remove: false,
+            app_user_model_id: String::new(),
         }
     }
 
@@ -1437,6 +1442,7 @@ mod tests {
                 install_location: String::new(),
                 source: UninstallSource::Registry,
                 no_remove: false,
+                app_user_model_id: String::new(),
             },
             UninstallEntry {
                 token: "2".to_string(),
@@ -1448,6 +1454,7 @@ mod tests {
                 install_location: String::new(),
                 source: UninstallSource::Registry,
                 no_remove: false,
+                app_user_model_id: String::new(),
             },
             UninstallEntry {
                 token: "3".to_string(),
@@ -1459,6 +1466,7 @@ mod tests {
                 install_location: String::new(),
                 source: UninstallSource::Registry,
                 no_remove: false,
+                app_user_model_id: String::new(),
             },
         ];
 

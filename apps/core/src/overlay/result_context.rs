@@ -15,16 +15,18 @@ pub enum ResultAction {
     Pin,
     Unpin,
     Uninstall,
+    ManagePackage,
 }
 
 impl ResultAction {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Open,
         Self::RunAs,
         Self::OpenFolder,
         Self::CopyPath,
         Self::Pin,
         Self::Uninstall,
+        Self::ManagePackage,
     ];
 
     #[cfg(feature = "gpui-panel")]
@@ -37,6 +39,7 @@ impl ResultAction {
             Self::Pin => "Pin to Quick Launch",
             Self::Unpin => "Unpin from Quick Launch",
             Self::Uninstall => "Uninstall",
+            Self::ManagePackage => "Manage in Windows Settings",
         }
     }
 }
@@ -67,7 +70,14 @@ impl ResultContext<'_> {
             RunAs => self.app && self.filesystem,
             OpenFolder | CopyPath => self.filesystem,
             Pin | Unpin => self.pin_path.is_some(),
-            Uninstall => self.uninstall_token.is_some(),
+            Uninstall => self
+                .uninstall_token
+                .as_ref()
+                .is_some_and(|(_, t)| !t.starts_with("store:")),
+            ManagePackage => self
+                .uninstall_token
+                .as_ref()
+                .is_some_and(|(_, t)| t.starts_with("store:")),
         }
     }
 
@@ -134,8 +144,10 @@ impl ShimState {
         }
         let row = self.result_context(req.index)?;
         if !row.allows(req.action)
-            || (req.action == ResultAction::Uninstall
-                && req.uninstall_revision != row.uninstall_revision())
+            || (matches!(
+                req.action,
+                ResultAction::Uninstall | ResultAction::ManagePackage
+            ) && req.uninstall_revision != row.uninstall_revision())
         {
             return None;
         }
@@ -152,6 +164,11 @@ impl ShimState {
                 query: req.query,
                 target: Arc::from(row.pin_path?),
                 pinned: req.action == Pin,
+            },
+            ManagePackage => OverlayEvent::ManagePackage {
+                request: req,
+                path: row.path.into(),
+                token: row.uninstall_token?.1,
             },
             Uninstall => OverlayEvent::ContextUninstall(
                 crate::uninstall_registry::context::ContextUninstall {

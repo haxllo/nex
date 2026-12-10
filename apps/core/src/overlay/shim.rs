@@ -315,6 +315,16 @@ impl NativeOverlayShell {
         self.inner.icon_cache.clone()
     }
 
+    pub(crate) fn observe_context_capabilities(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        crate::uninstall_registry::context::on_changed(move || {
+            if let Some(inner) = weak.upgrade() {
+                let shell = Self { inner };
+                if shell.is_visible() { shell.post(UiCommand::ApplyContextCapabilities); }
+            }
+        });
+    }
+
     pub fn is_visible(&self) -> bool {
         self.inner
             .state

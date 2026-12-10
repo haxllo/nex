@@ -1815,7 +1815,7 @@
     // Hide dividers whose adjacent sections are empty (e.g. pin/uninstall
     // are app-only, so files/folders must not show trailing gaps).
     const pinVisible = el.querySelector('button[data-action="pin"]')?.classList.contains("hidden") === false;
-    const uninstallVisible = el.querySelector('button[data-action="uninstall"]')?.classList.contains("hidden") === false;
+    const uninstallVisible = ["uninstall", "managepackage"].some(action => row.contextActions.includes(action));
     el.querySelector('hr[data-divider="1"]')?.classList.toggle("hidden", !pinVisible && !uninstallVisible);
     el.querySelector('hr[data-divider="2"]')?.classList.toggle("hidden", !uninstallVisible);
 
@@ -1857,10 +1857,21 @@
     return (inCommandMode ? "@" : "") + input.value === query.replace(/^>/, "@");
   }
 
+  function applyContextCapabilities(updates, revision, painted, rows) {
+    if (revision !== painted) return;
+    for (const update of updates) {
+      const row = rows[update.index];
+      if (row) {
+        row.contextActions = update.actions;
+        row.uninstallRevision = update.revision;
+      }
+    }
+  }
+
   function chosenResultAction(target, action, revision, query) {
     if (!target || target.revision !== revision || target.query !== query ||
         !target.actions.includes(action)) return null;
-    if (action === "uninstall") {
+    if (action === "uninstall" || action === "managepackage") {
       if (!Number.isSafeInteger(target.uninstallRevision)) return null;
       return { index: target.index, revision, query, action, uninstallRevision: target.uninstallRevision };
     }
@@ -5012,6 +5023,13 @@
         // must still render the late arrival instead of refetching.
         whatsNewContent = state.whatsNew;
         if (whatsNewOpen) renderWhatsNew();
+        return;
+      }
+
+      // Catalogues can finish while this list is open. Patch only metadata;
+      // never rearrange an already-open menu beneath the pointer.
+      if (Array.isArray(state.contextCapabilities)) {
+        applyContextCapabilities(state.contextCapabilities, state.rowsRevision, paintedRowsRevision, currentRows);
         return;
       }
 

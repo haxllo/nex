@@ -67,6 +67,30 @@ describe("captured result menu", () => {
     });
   });
 
+  it("patches a visible cold result without rewriting an open menu or applying stale revisions", () => {
+    const apply = runInNewContext("(" + section("  function applyContextCapabilities(", "\n  }") + ")");
+    const row = { contextActions: ["open"], uninstallRevision: null };
+    const openedActions = row.contextActions;
+    const ready = [{ index: 0, actions: ["open", "managepackage"], revision: 7 }];
+    apply(ready, 11, 12, [row]);
+    expect(row.contextActions).toEqual(["open"]);
+    apply(ready, 12, 12, [row]);
+    expect(row.contextActions).toEqual(["open", "managepackage"]);
+    expect(openedActions).toEqual(["open"]);
+    expect(row.uninstallRevision).toBe(7);
+  });
+
+  it("sends a captured Manage request, never an uninstall or a renderer-supplied package URI", () => {
+    const { globals, rightClick, choose } = fixture();
+    Object.assign(globals.currentRows[0], { contextActions: ["managepackage"], uninstallRevision: 77 });
+    rightClick(); choose("uninstall");
+    expect(globals.post).not.toHaveBeenCalled();
+    rightClick(); choose("managepackage");
+    expect(globals.post).toHaveBeenCalledExactlyOnceWith("resultAction", {
+      index: 0, revision: 10, query: "query", action: "managepackage", uninstallRevision: 77,
+    });
+  });
+
   it("sends an explicit unpin without a title, filesystem path or URL", () => {
     const { globals, rightClick, choose } = fixture();
     rightClick();

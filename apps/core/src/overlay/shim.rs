@@ -24,7 +24,7 @@ use tao::event_loop::EventLoopProxy;
 
 use crate::overlay::host::UiCommand;
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{OverlayEvent, OverlayRow, QuickLaunchItem, ShimState};
+use crate::overlay::model::{GpuiRowTarget, OverlayEvent, OverlayRow, QuickLaunchItem, ShimState};
 
 /// A safe-to-clone handle to the WebView overlay. Cheap to clone
 /// (`Arc` inside) so callers like `runtime_loop.rs` can hold one
@@ -388,7 +388,7 @@ impl NativeOverlayShell {
             s.visible = false;
             s.has_focus = false;
             s.query.clear();
-            s.rows.clear();
+            s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
             s.placeholder_hint = None;
@@ -407,7 +407,7 @@ impl NativeOverlayShell {
             // open, lock/sleep) do not reset the session afterwards, so a
             // stale query/rows/bento would still be on screen next show.
             s.query.clear();
-            s.rows.clear();
+            s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
             s.placeholder_hint = None;
@@ -422,7 +422,7 @@ impl NativeOverlayShell {
             s.visible = false;
             s.has_focus = false;
             s.query.clear();
-            s.rows.clear();
+            s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
             s.placeholder_hint = None;
@@ -567,7 +567,7 @@ impl NativeOverlayShell {
     /// Show clipboard history in bento grid view.
     pub fn show_clipboard_history(&self, rows: Vec<OverlayRow>) {
         self.with_state(|s| {
-            s.rows = rows;
+            s.replace_rows(rows);
             s.selected = 0;
             s.bento_view = true;
             s.grid_view = false;
@@ -621,7 +621,7 @@ impl NativeOverlayShell {
     pub fn exit_bento_view(&self) {
         self.with_state(|s| {
             s.bento_view = false;
-            s.rows.clear();
+            s.clear_rows();
         });
         self.post(UiCommand::Apply);
     }
@@ -725,7 +725,7 @@ impl NativeOverlayShell {
             paths
         };
         self.with_state(|s| {
-            s.rows = rows.to_vec();
+            s.replace_rows(rows.to_vec());
             s.selected = selected_index.min(s.rows.len().saturating_sub(1));
             s.placeholder_hint = None;
             // Any regular results push replaces the clipboard bento grid —
@@ -825,6 +825,15 @@ impl NativeOverlayShell {
             .lock()
             .ok()
             .and_then(|s| if s.rows.is_empty() { None } else { Some(s.selected) })
+    }
+
+    pub(crate) fn select_gpui_row(
+        &self,
+        revision: u64,
+        index: usize,
+        query: &str,
+    ) -> Option<GpuiRowTarget> {
+        self.inner.state.lock().ok()?.select_gpui_row(revision, index, query)
     }
 
     /// Drain `event_rx` and call `on_event` for each event. Loops

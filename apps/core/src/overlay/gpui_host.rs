@@ -358,7 +358,9 @@ struct PanelSpike {
     /// Clipboard thumbnails by `Thumbnail::key`, for the rows on screen.
     thumbnails: HashMap<String, CachedThumbnail>,
     rows: Vec<RowView>,
-    query: String,
+    query: Arc<str>,
+    rows_revision: u64,
+    row_element_scope: SharedString,
     synced_once: bool,
     events: Sender<OverlayEvent>,
     scroll: UniformListScrollHandle,
@@ -391,7 +393,7 @@ impl PanelSpike {
                 #[cfg(target_os = "windows")]
                 mirror_panel_rect();
                 let updated = this.update(cx, |this, cx| {
-                    let (rows, query, placeholder_hint, compact_view, pins, visible) = {
+                    let (row_snapshot, query, placeholder_hint, compact_view, pins, visible) = {
                         let state = this.state.lock().unwrap_or_else(|error| error.into_inner());
                         let compact_view = state.compact_view
                             && !state.bento_view
@@ -402,7 +404,7 @@ impl PanelSpike {
                             Vec::new()
                         };
                         (
-                            row_views(&state),
+                            (row_views(&state), state.rows_revision),
                             state.query.clone(),
                             state.placeholder_hint.clone(),
                             compact_view,
@@ -410,6 +412,7 @@ impl PanelSpike {
                             state.visible,
                         )
                     };
+                    let (rows, rows_revision) = row_snapshot;
                     let icons_changed = this.sync_icons(&rows, &pins, cx);
                     this.sync_thumbnails(&rows, cx);
                     let pins_changed = pins != this.pins;
@@ -436,15 +439,22 @@ impl PanelSpike {
                         input.set_placeholder(placeholder.into(), cx);
                     });
                     if rows != this.rows
-                        || query != this.query
+                        || query != this.query.as_ref()
+                        || rows_revision != this.rows_revision
                         || compact_view != this.compact
                         || pins_changed
                         || icons_changed
                     {
                         let count_changed = rows.len() != this.rows.len();
-                        let query_changed = query != this.query;
+                        let query_changed = query != this.query.as_ref();
                         this.rows = rows;
-                        this.query = query;
+                        if this.rows_revision != rows_revision {
+                            this.rows_revision = rows_revision;
+                            // GPUI stores a pending mouse-down by element id.
+                            // A replacement row must not inherit that press.
+                            this.row_element_scope = format!("gpui-result-{rows_revision}").into();
+                        }
+                        this.query = query.into();
                         this.compact = compact_view;
                         if count_changed {
                             crate::logging::info(&format!(
@@ -477,7 +487,9 @@ impl PanelSpike {
             icon_loads: IconLoads::default(),
             thumbnails: HashMap::new(),
             rows: Vec::new(),
-            query: String::new(),
+            query: Arc::from(""),
+            rows_revision: 0,
+            row_element_scope: "gpui-result-0".into(),
             synced_once: false,
             events,
             scroll: UniformListScrollHandle::new(),
@@ -680,18 +692,24 @@ impl PanelSpike {
         self.compact && self.query.is_empty()
     }
 
-    fn submit_row(&self, index: usize) {
-        if let Some(path) = self
-            .rows
-            .get(index)
-            .and_then(|row| row.quick_launch_path.as_ref())
-        {
+    fn submit_row(&self, index: usize, rows_revision: u64, query: Arc<str>) {
+        if rows_revision != self.rows_revision || query != self.query {
+            return;
+        }
+        let Some(row) = self.rows.get(index) else {
+            return;
+        };
+        if let Some(path) = &row.quick_launch_path {
+            // Synthetic Quick Launch rows already identify the exact target.
             let _ = self
                 .events
                 .send(OverlayEvent::LaunchQuickLaunch(path.clone()));
         } else {
-            self.set_selected(index);
-            let _ = self.events.send(OverlayEvent::Submit);
+            let _ = self.events.send(OverlayEvent::SubmitGpui {
+                rows_revision,
+                row_index: index,
+                query,
+            });
         }
     }
 
@@ -731,7 +749,7 @@ impl PanelSpike {
                             self.launch_pin(index);
                         }
                     }
-                } else if self.search.read(cx).content().as_ref() == self.query.as_str() {
+                } else if self.search.read(cx).content().as_ref() == self.query.as_ref() {
                     let visible = self.visible_indices();
                     let current = self.selected_index();
                     if let Some(index) = visible
@@ -739,7 +757,7 @@ impl PanelSpike {
                         .filter(|&i| selectable(self.rows[i].role))
                         .min_by_key(|&i| (i != current, i))
                     {
-                        self.submit_row(index);
+                        self.submit_row(index, self.rows_revision, self.query.clone());
                     }
                 }
                 cx.stop_propagation();
@@ -891,11 +909,13 @@ impl PanelSpike {
                     None,
                     icon,
                 );
+                let rows_revision = self.rows_revision;
+                let query = self.query.clone();
                 div()
-                    .id(index)
+                    .id((self.row_element_scope.clone(), index))
                     .on_click(
                         cx.listener(move |this, _: &gpui::ClickEvent, _window, _cx| {
-                            this.submit_row(index);
+                            this.submit_row(index, rows_revision, query.clone());
                         }),
                     )
                     .child(element)
@@ -1386,6 +1406,66 @@ mod tests {
             launch_count: 0,
             last_launched_at: 0,
         }
+    }
+
+    #[test]
+    fn gpui_activation_rejects_reordered_results_and_preserves_selection() {
+        let mut state = ShimState {
+            visible: true,
+            query: "app".into(),
+            ..ShimState::default()
+        };
+        let first = row("Alpha", "alpha.exe", "");
+        let second = row("Beta", "beta.exe", "");
+        state.replace_rows(vec![first.clone(), second.clone()]);
+        let painted_revision = state.rows_revision;
+        state.replace_rows(vec![second, first]);
+        state.selected = 1;
+
+        assert!(state.select_gpui_row(painted_revision, 0, "app").is_none());
+        assert_eq!(state.selected, 1);
+        assert!(
+            state
+                .select_gpui_row(state.rows_revision, 0, "app")
+                .is_some()
+        );
+        assert_eq!(state.rows[state.selected].path, "beta.exe");
+    }
+
+    #[test]
+    fn gpui_activation_rejects_new_query_hidden_panel_and_non_action_rows() {
+        let mut state = ShimState {
+            visible: true,
+            query: "new".into(),
+            ..ShimState::default()
+        };
+        let mut header = row("Apps", "", "");
+        header.role = OverlayRowRole::Header;
+        state.replace_rows(vec![row("App", "app.exe", ""), header]);
+        let revision = state.rows_revision;
+        assert!(state.select_gpui_row(revision, 0, "old").is_none());
+        assert!(state.select_gpui_row(revision, 1, "new").is_none());
+        assert!(state.select_gpui_row(revision, 2, "new").is_none());
+        state.visible = false;
+        assert!(state.select_gpui_row(revision, 0, "new").is_none());
+        state.clear_rows();
+        state.visible = true;
+        state.replace_rows(vec![row("App", "app.exe", "")]);
+        assert!(state.select_gpui_row(revision, 0, "new").is_none());
+    }
+
+    #[test]
+    fn gpui_activation_keeps_clipboard_identity_with_empty_query() {
+        let mut state = ShimState {
+            visible: true,
+            ..ShimState::default()
+        };
+        let mut clip = row("Clip", "clipboard-id", "");
+        clip.role = OverlayRowRole::ClipboardHistory;
+        state.replace_rows(vec![clip]);
+        let target = state.select_gpui_row(state.rows_revision, 0, "").unwrap();
+        assert_eq!(target.role, OverlayRowRole::ClipboardHistory);
+        assert_eq!(target.clipboard_entry.as_deref(), Some("clipboard-id"));
     }
 
     #[test]

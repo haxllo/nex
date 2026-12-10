@@ -66,6 +66,12 @@ pub enum OverlayEvent {
     QueryChanged(String),
     MoveSelection(i32),
     Submit,
+    /// A GPUI action is tied to the exact list and query it was rendered from.
+    SubmitGpui {
+        rows_revision: u64,
+        row_index: usize,
+        query: std::sync::Arc<str>,
+    },
     Escape,
     /// Genuine mouse click outside the overlay rect. Unlike keyboard
     /// Escape it bypasses the picker-ignore and settle delays: a click
@@ -164,7 +170,6 @@ pub enum OverlayEvent {
         available: bool,
         latest: Option<String>,
     },
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +208,7 @@ pub struct ShimState {
     /// System accent color as `#RRGGBB` (from DWM AccentColor), if readable.
     pub accent_color: Option<String>,
     pub rows: Vec<OverlayRow>,
+    pub rows_revision: u64,
     pub selected: usize,
     pub visible: bool,
     pub has_focus: bool,
@@ -271,6 +277,49 @@ pub struct ShimState {
     pub content_pending: bool,
 }
 
+/// Data needed to dispatch the acknowledged GPUI row without consulting a
+/// selection that another renderer can change while the request is queued.
+pub(crate) struct GpuiRowTarget {
+    pub role: OverlayRowRole,
+    pub result_index: Option<usize>,
+    pub clipboard_entry: Option<String>,
+}
+
+impl ShimState {
+    pub(crate) fn replace_rows(&mut self, rows: Vec<OverlayRow>) {
+        self.rows = rows;
+        self.rows_revision = self.rows_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_rows(&mut self) {
+        self.rows.clear();
+        self.rows_revision = self.rows_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn select_gpui_row(
+        &mut self,
+        revision: u64,
+        index: usize,
+        query: &str,
+    ) -> Option<GpuiRowTarget> {
+        if !self.visible || revision != self.rows_revision || query != self.query {
+            return None;
+        }
+        let row = self.rows.get(index)?;
+        if matches!(row.role, OverlayRowRole::Header | OverlayRowRole::Status) {
+            return None;
+        }
+        let target = GpuiRowTarget {
+            role: row.role,
+            result_index: row.result_index,
+            clipboard_entry: (row.role == OverlayRowRole::ClipboardHistory)
+                .then(|| row.path.clone()),
+        };
+        self.selected = index;
+        Some(target)
+    }
+}
+
 impl Default for ShimState {
     fn default() -> Self {
         Self {
@@ -284,6 +333,7 @@ impl Default for ShimState {
             theme: Theme::Dark,
             accent_color: None,
             rows: Vec::new(),
+            rows_revision: 0,
             selected: 0,
             visible: false,
             has_focus: false,

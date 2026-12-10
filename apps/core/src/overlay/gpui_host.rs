@@ -470,6 +470,48 @@ fn pointer_probe_element(index: usize, probe: PointerProbe) -> impl IntoElement 
     .size_full()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LauncherContent {
+    Bare,
+    Waiting,
+    Filtered,
+    Status(String),
+    Results,
+}
+
+fn launcher_content<'a>(
+    has_results: bool,
+    visible_results: bool,
+    notices: impl IntoIterator<Item = &'a str>,
+    host_status: &str,
+    content_pending: bool,
+) -> LauncherContent {
+    if has_results {
+        return if visible_results {
+            LauncherContent::Results
+        } else {
+            LauncherContent::Filtered
+        };
+    }
+    // A status row belongs to the installed snapshot. Prefer it over the
+    // previous host notice, which can clear in a separate state update.
+    let mut lines = Vec::new();
+    for line in notices.into_iter().map(str::trim) {
+        if !line.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    if !lines.is_empty() {
+        LauncherContent::Status(lines.join("\n"))
+    } else if !host_status.trim().is_empty() {
+        LauncherContent::Status(host_status.trim().to_owned())
+    } else if content_pending {
+        LauncherContent::Waiting
+    } else {
+        LauncherContent::Bare
+    }
+}
+
 struct ResultsLayout {
     columns: usize,
     indices: Vec<usize>,
@@ -505,6 +547,8 @@ struct PanelSpike {
     rows: Vec<RowView>,
     rows_key: Option<RowsKey>,
     query: Arc<str>,
+    status_text: String,
+    content_pending: bool,
     rows_revision: u64,
     row_element_scope: SharedString,
     synced_once: bool,
@@ -555,6 +599,8 @@ impl PanelSpike {
                         row_snapshot,
                         query,
                         placeholder_hint,
+                        status_change,
+                        content_pending,
                         compact_view,
                         pins,
                         visible,
@@ -585,6 +631,9 @@ impl PanelSpike {
                             row_snapshot,
                             state.query.clone(),
                             state.placeholder_hint.clone(),
+                            (state.status_text != this.status_text)
+                                .then(|| state.status_text.clone()),
+                            state.content_pending,
                             compact_view,
                             pins,
                             state.visible,
@@ -598,6 +647,12 @@ impl PanelSpike {
                         )
                     };
                     this.apply_palette(mode, cx);
+                    let presentation_changed =
+                        status_change.is_some() || content_pending != this.content_pending;
+                    if let Some(status) = status_change {
+                        this.status_text = status;
+                    }
+                    this.content_pending = content_pending;
                     let rows_revision = rows_key.revision;
                     this.rows_key = Some(rows_key);
                     let rows_changed = row_snapshot.as_ref().is_some_and(|rows| *rows != this.rows);
@@ -654,6 +709,7 @@ impl PanelSpike {
                         input.set_placeholder(placeholder.into(), cx);
                     });
                     if rows_changed
+                        || presentation_changed
                         || query != this.query.as_ref()
                         || rows_revision != this.rows_revision
                         || compact_view != this.compact
@@ -705,6 +761,8 @@ impl PanelSpike {
             rows: Vec::new(),
             rows_key: None,
             query: Arc::from(""),
+            status_text: String::new(),
+            content_pending: false,
             rows_revision: 0,
             row_element_scope: "gpui-result-0".into(),
             synced_once: false,
@@ -984,7 +1042,28 @@ impl PanelSpike {
     }
 
     fn compact_idle(&self) -> bool {
-        self.compact && self.query.is_empty()
+        self.compact
+            && self.query.is_empty()
+            && self.status_text.trim().is_empty()
+            && !self
+                .rows
+                .iter()
+                .any(|row| row.role == OverlayRowRole::Status && !row.title.trim().is_empty())
+    }
+
+    fn prepare_show(&mut self, cx: &mut Context<Self>) {
+        // Use the real window show transition, not a polling edge. A fast
+        // hide/reopen can occur entirely between two mirror ticks.
+        self.active_tab = Tab::All;
+        self.results_scroll.scroll_to(ListOffset::default());
+        self.pin_selection = None;
+        self.first_pin = 0;
+        self.last_pointer = None;
+        self.pointer_active = false;
+        self.probe_on_render = false;
+        self.pointer_probe = None;
+        self.refresh_palette_before_show(cx);
+        cx.notify();
     }
 
     fn submit_row(&self, index: usize, rows_revision: u64, query: Arc<str>) {
@@ -1671,6 +1750,24 @@ impl PanelSpike {
         .into_any_element()
     }
 
+    fn render_notice(&self, message: impl Into<SharedString>, compact: bool) -> AnyElement {
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .items_center()
+            .justify_center()
+            .px(self.theme.pad_x)
+            .when(compact, |notice| notice.py(px(8.0)))
+            .text_center()
+            .text_size(px(12.5))
+            .line_height(px(16.0))
+            .text_color(self.theme.text_faint)
+            .child(message.into())
+            .into_any_element()
+    }
+
     fn render_result_heading(&self, row: &RowView, first: bool) -> AnyElement {
         div()
             .h(px(if first { 22.0 } else { 32.0 }))
@@ -1786,7 +1883,20 @@ impl PanelSpike {
 impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        if self.compact_idle() {
+        let visible = self.visible_indices();
+        let content = launcher_content(
+            self.rows.iter().any(|row| selectable(row.role)),
+            visible
+                .iter()
+                .any(|&index| selectable(self.rows[index].role)),
+            self.rows
+                .iter()
+                .filter(|row| row.role == OverlayRowRole::Status)
+                .map(|row| row.title.as_str()),
+            &self.status_text,
+            self.content_pending,
+        );
+        if !self.bento_view && matches!(content, LauncherContent::Bare | LauncherContent::Waiting) {
             self.results_layout = None;
             self.pointer_probe = None;
             self.probe_on_render = false;
@@ -1803,10 +1913,11 @@ impl Render for PanelSpike {
                 .into_any_element();
         }
         self.prepare_pointer_probe(window, cx);
-        let visible = self.visible_indices();
         let row_count = visible.len();
         let styled_search = !self.bento_view;
-        if (!styled_search || row_count == 0) && self.results_layout.take().is_some() {
+        if (!styled_search || !matches!(content, LauncherContent::Results))
+            && self.results_layout.take().is_some()
+        {
             let selected = self.selected_index();
             if let Ok(position) = visible.binary_search(&selected)
                 && selectable(self.rows[selected].role)
@@ -1892,18 +2003,10 @@ impl Render for PanelSpike {
                             ))
                     })),
             )
-            .child(if row_count == 0 {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme.text_faint)
-                    .child("No results")
-                    .into_any_element()
-            } else if styled_search {
-                div()
+            .child(match content {
+                LauncherContent::Status(message) => self.render_notice(message, true),
+                LauncherContent::Filtered => self.render_notice("Nothing in this tab", false),
+                LauncherContent::Results if styled_search => div()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1911,9 +2014,8 @@ impl Render for PanelSpike {
                     .px(result_inset)
                     .pb(px(6.0))
                     .child(self.render_results(visible, window, cx))
-                    .into_any_element()
-            } else {
-                uniform_list(
+                    .into_any_element(),
+                LauncherContent::Results => uniform_list(
                     "results",
                     row_count,
                     cx.processor(
@@ -1930,7 +2032,10 @@ impl Render for PanelSpike {
                 )
                 .track_scroll(self.scroll.clone())
                 .flex_1()
-                .into_any_element()
+                .into_any_element(),
+                LauncherContent::Bare | LauncherContent::Waiting => {
+                    div().flex_1().into_any_element()
+                }
             })
             .when(styled_search, |panel| panel.child(self.render_footer(cx)))
             .into_any_element()
@@ -2040,9 +2145,7 @@ pub(crate) fn spawn(
                             PanelAction::Show(generation) => {
                                 // A reopen can arrive between mirror ticks. Use the
                                 // latest host palette before requesting native reveal.
-                                let _ = window.update(cx, |panel, _, cx| {
-                                    panel.refresh_palette_before_show(cx)
-                                });
+                                let _ = window.update(cx, |panel, _, cx| panel.prepare_show(cx));
                                 show_native_panel(hwnd);
                                 if only_mode() {
                                     // Explorer may take foreground back after Win.
@@ -2329,6 +2432,50 @@ mod tests {
             launch_count: 0,
             last_launched_at: 0,
         }
+    }
+
+    #[test]
+    fn gpui_launcher_distinguishes_bare_waiting_and_filtered_states() {
+        use super::{LauncherContent, launcher_content};
+        assert_eq!(
+            launcher_content(false, false, [], "", false),
+            LauncherContent::Bare
+        );
+        assert_eq!(
+            launcher_content(false, false, [], "", true),
+            LauncherContent::Waiting
+        );
+        assert_eq!(
+            launcher_content(true, false, [], "", false),
+            LauncherContent::Filtered
+        );
+        assert_eq!(
+            launcher_content(true, true, [], "", false),
+            LauncherContent::Results
+        );
+    }
+
+    #[test]
+    fn gpui_host_status_is_visible_without_rows_and_not_duplicated() {
+        use super::{LauncherContent, launcher_content};
+        assert_eq!(
+            launcher_content(false, false, [], " Search failed ", false),
+            LauncherContent::Status("Search failed".into())
+        );
+        assert_eq!(
+            launcher_content(false, false, ["Indexing…"], "Indexing…", true),
+            LauncherContent::Status("Indexing…".into())
+        );
+        assert_eq!(
+            launcher_content(
+                false,
+                false,
+                ["Indexer unavailable"],
+                "Previous notice",
+                false
+            ),
+            LauncherContent::Status("Indexer unavailable".into())
+        );
     }
 
     #[test]

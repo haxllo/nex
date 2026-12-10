@@ -611,6 +611,34 @@
     return li;
   }
 
+  function isResultRow(row) {
+    return row.role !== "header" && row.role !== "status";
+  }
+
+  function launcherStatus(visibleRows) {
+    const hasResults = rows.some(isResultRow);
+    const filtered = hasResults && visibleRows === 0;
+    const messages = hasResults ? [] : [...new Set([
+      ...rows.filter(row => row.role === "status").map(row => row.title),
+    ].map(text => (text || "").trim()).filter(Boolean))];
+    const notice = messages.join("\n") || (!hasResults ? (statusEl.dataset.text || "").trim() : "");
+    const bare = !hasResults && !notice;
+    const text = filtered ? "Nothing in this tab" : notice;
+    if (statusEl.textContent !== text) statusEl.textContent = text;
+    statusEl.classList.toggle("hidden", !text);
+    bodyEl.classList.toggle("empty-tab", filtered);
+    bodyEl.classList.toggle("status-only", !!notice);
+    bodyEl.classList.toggle("idle", bare);
+    document.documentElement.classList.toggle("bare", bare);
+    return hasResults;
+  }
+
+  function showContentReady(state) {
+    return rows.some(row => isResultRow(row) || (row.role === "status" && row.title?.trim()))
+      || !!statusEl.dataset.text?.trim()
+      || (!state.contentPending && !(state.query || "").trim());
+  }
+
   function render() {
     clampSelected();
     currentRows = rows;
@@ -761,29 +789,7 @@
       if (target !== null && target !== selected) setSelected(target, false);
     }
 
-    // Status / empty state.
-    const hasRows = rows.some((r) => r.role !== "status");
-    const hasStatusRows = rows.some((r) => r.role === "status");
-    if (visibleRows === 0 && hasRows) {
-      statusEl.textContent = "Nothing in this tab";
-      statusEl.classList.remove("hidden");
-    } else if (!hasRows && statusEl.dataset.text) {
-      statusEl.textContent = statusEl.dataset.text;
-      statusEl.classList.remove("hidden");
-    } else {
-      statusEl.classList.add("hidden");
-    }
-
-    // Idle state: the expanded shell stays visible (tabs + list), so the
-    // class only marks "nothing to list" for spacing.
-    bodyEl.classList.toggle("idle", !hasRows && !hasStatusRows);
-    // Every row filtered out by the tab: the status line is the only
-    // content, so let it own the column instead of sitting under an
-    // empty stretched list.
-    bodyEl.classList.toggle("empty-tab", visibleRows === 0 && hasRows);
-    // Nothing to list at all: drop the expanded shell and leave the bare
-    // search bar. In compact view the idle panel is always just the bar.
-    document.documentElement.classList.toggle("bare", !hasRows && !hasStatusRows);
+    const hasRows = launcherStatus(visibleRows);
     // Grid and bento views need the whole width; the preview column is
     // list-results only.
     bodyEl.classList.toggle(
@@ -1217,6 +1223,9 @@
   // so the window never flashes its idle mid-state before results land.
   let showRevealTimer = 0;
   function fireShowReveal() {
+    if (!pendingShow) return;
+    pendingShow = false;
+    window.clearTimeout(showRevealTimer);
     showRevealTimer = 0;
     needsPainted = true;
     measure();
@@ -5037,6 +5046,12 @@
           updateBtn.disabled = false;
           updateBtnLabel.textContent = "Retry";
         }
+        // Don't rebuild the result nodes for a message-only push. New or
+        // cleared status text can still change the bare/expanded geometry.
+        const previousText = statusEl.textContent;
+        launcherStatus(rows.filter(row => isResultRow(row) && tabMatches(row)).length);
+        if (pendingShow && state.status.trim()) fireShowReveal();
+        else if (previousText !== statusEl.textContent) measure();
         return;
       }
 
@@ -5110,8 +5125,11 @@
 
       // A hide push means a fresh show comes next: never resume into
       // the What's New view, always back to search.
-      if (state.overlayVisible === false && whatsNewOpen) {
-        closeWhatsNew();
+      if (state.overlayVisible === false) {
+        if (whatsNewOpen) closeWhatsNew();
+        pendingShow = false;
+        window.clearTimeout(showRevealTimer);
+        showRevealTimer = 0;
       }
 
       // The show push arrives before the panel is revealed: the palette
@@ -5248,12 +5266,10 @@
         // mid-state. needsPainted is consumed by measure's paint path.
         needsPainted = false;
         window.clearTimeout(showRevealTimer);
-        // Idle show (empty rows, empty query): nothing more is coming
-        // until keystrokes, so reveal on the next paint instead of the
-        // 500ms cap. Deferred Quick Launch (native contentPending) still
-        // has rows incoming — take the cap so input and rows reveal as
-        // one instead of input-first with a split-delayed pop-in.
-        if (rows.length === 0 && !(state.query || "").trim() && !state.contentPending) {
+        // Ready content or settled idle can reveal on the next paint.
+        // Deferred Quick Launch keeps the cap until its feed settles.
+        if (showContentReady(state)) {
+          pendingShow = false;
           needsPainted = true;
           showRevealTimer = 0;
         } else {
@@ -5295,20 +5311,11 @@
         }
       }
 
-      // On fresh show, the Show push has empty rows (hide cleared them).
-      // Real results arrive on a later Apply push with showPending=false.
-      // The pendingShow flag bridges this gap — consumed here when the
-      // first non-empty rows arrive after a show cycle.
-      if (pendingShow && rows.length > 0) {
-        pendingShow = false;
-        window.clearTimeout(showRevealTimer);
-        showRevealTimer = 0;
-        // First content painted: arm the reveal. The double-rAF queued
-        // by render()'s measure() above reads this flag at fire time.
-        needsPainted = true;
-        scrollToInstant(0);
-        requestAnimationFrame(() => { scrollToInstant(0); });
-        // Scroll to top — selected item starts at index 0, already in view.
+      // Reveal on rows, a real notice, or a settled empty idle snapshot.
+      // A deferred feed can finish with zero rows; don't wait out the
+      // timeout when the host has already cleared contentPending.
+      if (pendingShow && showContentReady(state)) {
+        fireShowReveal();
       }
 
       renderCompletion();

@@ -11,6 +11,8 @@ mod visibility;
 
 use visibility::{PanelAction, PanelCommand, PanelVisibility};
 
+pub(super) mod mirror_input;
+mod release_notes;
 mod media_view;
 pub(super) use media_view::publish_media;
 
@@ -676,6 +678,7 @@ fn grid_class(row: &RowView) -> (bool, bool) {
 struct PanelSpike {
     theme: Theme,
     comparison_theme: Option<ThemeMode>,
+    notes: release_notes::Page,
     media: media_view::MediaPage,
     search: Entity<SearchInput>,
     result_menu: Option<result_menu::ResultMenu>,
@@ -734,17 +737,17 @@ impl PanelSpike {
                 .wait(cx.background_executor().timer(tick.interval()))
                 .await
             {
-                let Ok(media_height) = this.update(cx, |this, cx| {
+                let Ok(surface_height) = this.update(cx, |this, cx| {
                     this.sync_host(cx);
-                    this.media_height_dip()
+                    this.surface_height_dip()
                 }) else {
                     break;
                 };
-                // Only compare mode follows the Tao window (with a media override).
+                // Only compare mode follows the Tao window (with a dedicated-page override).
                 // SetWindowPos dispatches WM_SIZE synchronously: never call it while
                 // GPUI is borrowed by the update above. Native-only uses owned_window.
                 if tick.visible.get() && !only_mode() {
-                    mirror_panel_rect(media_height);
+                    mirror_panel_rect(surface_height);
                 }
             }
         })
@@ -754,6 +757,7 @@ impl PanelSpike {
         cx.observe(&results_bar, |_, _, cx| cx.notify()).detach();
         Self {
             theme,
+            notes: Default::default(),
             comparison_theme,
             media: Default::default(),
             search,
@@ -795,6 +799,7 @@ impl PanelSpike {
 
     fn sync_host(&mut self, cx: &mut Context<Self>) {
         let (
+            notes_change,
             rows_key,
             row_snapshot,
             query,
@@ -827,6 +832,7 @@ impl PanelSpike {
             // Idle ticks reuse the row views, including normalized pin keys.
             let row_snapshot = (Some(rows_key) != self.rows_key).then(|| row_views(&state));
             (
+                self.notes_change(&state),
                 rows_key,
                 row_snapshot,
                 state.query.clone(),
@@ -842,6 +848,12 @@ impl PanelSpike {
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
             )
         };
+        self.sync_notes(visible, notes_change, cx);
+        if self.notes_open()
+            && (query != self.query.as_ref() || self.search.read(cx).is_composing())
+        {
+            self.close_notes(cx);
+        }
         self.sync_media(visible && !bento_view, &query, cx);
         self.apply_palette(mode, cx);
         let presentation_changed =
@@ -1265,9 +1277,14 @@ impl PanelSpike {
         )
     }
 
+    fn surface_height_dip(&self) -> Option<f64> {
+        self.notes_height_dip().or_else(|| self.media_height_dip())
+    }
+
     fn prepare_show(&mut self, cx: &mut Context<Self>) {
         // Use the real window show transition, not a polling edge. A fast
         // hide/reopen can occur entirely between two mirror ticks.
+        self.close_notes(cx);
         self.media.close();
         self.consumed_surface_key = None;
         self.active_tab = Tab::All;
@@ -1620,6 +1637,7 @@ impl PanelSpike {
                     .h_full()
                     .child(self.search.clone()),
             )
+            .when(self.notes_offered(), |bar| bar.child(self.render_notes_pill(cx)))
             .when(count > 0, |bar| {
                 let overflow = count > capacity;
                 bar.child(
@@ -2189,11 +2207,14 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         self.prune_result_menu();
+        if let Some(height) = self.notes_height_dip() {
+            if only_mode() {
+                owned_window::request_height(height);
+            }
+            return self.render_notes(window, cx);
+        }
         if let Some(height) = self.media_height_dip() {
-            // Request the player, not the hidden results' height. The owner posts
-            // a coalesced resize; render never calls Win32 synchronously. On return
-            // the normal path below measures the current list/grid, not a stale
-            // saved pixel height. Don't rebuild the result layout on animation ticks.
+            // Resize after render; returning to results recomputes the current grid/list.
             if only_mode() {
                 owned_window::request_height(height);
             }
@@ -2244,6 +2265,14 @@ impl Render for PanelSpike {
         }
         let header = if styled_search {
             self.render_search_row(true, window, cx)
+        } else if self.notes_offered() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().flex_1().min_w(px(0.)).child(self.search.clone()))
+                .child(self.render_notes_pill(cx))
+                .into_any_element()
         } else {
             self.search.clone().into_any_element()
         };
@@ -2487,8 +2516,11 @@ pub(crate) fn spawn(
                 }
                 // Once installed the receiver owns fallback for its whole lifetime.
                 let owner_guard = OwnerGuard(guard.0.take());
+                let mirror_input = (!only_mode() && interactive_mode())
+                    .then(|| mirror_input::Registration::new(hwnd));
                 cx.spawn(async move |cx| {
                     let _owner_guard = owner_guard;
+                    let _mirror_input = mirror_input;
                     let mut visibility = PanelVisibility::default();
                     while let Ok(command) = incoming.recv().await {
                         // Apply only the newest pending intent. In particular, a
@@ -2624,7 +2656,7 @@ pub(crate) fn spawn(
 /// The owner positions the window once on show, so no Win32 position work
 /// is needed between shows.
 #[cfg(target_os = "windows")]
-fn mirror_panel_rect(media_height: Option<f64>) {
+fn mirror_panel_rect(surface_height: Option<f64>) {
     thread_local! { static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) }; }
 
     let spike = SPIKE_HWND.load(Ordering::SeqCst);
@@ -2636,7 +2668,7 @@ fn mirror_panel_rect(media_height: Option<f64>) {
     if unsafe { GetWindowRect(panel as _, &mut rect) } == 0 {
         return;
     }
-    let height = media_height.map_or(rect.bottom - rect.top, |height| {
+    let height = surface_height.map_or(rect.bottom - rect.top, |height| {
         use windows_sys::Win32::{
             Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
             UI::HiDpi::GetDpiForWindow,

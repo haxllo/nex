@@ -2681,6 +2681,12 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     ));
                     return;
                 }
+                // Moving focus from WebView to its interactive comparison
+                // window is not leaving the launcher. Passive mirrors never qualify.
+                #[cfg(feature = "gpui-panel")]
+                let focused = focused || super::gpui_host::mirror_input::owns(|| unsafe {
+                    GetForegroundWindow()
+                });
                 crate::overlay::hotkey::set_overlay_focus(focused);
                 if let Ok(mut s) = state.lock() {
                     s.has_focus = focused;
@@ -2778,9 +2784,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                     // has_focus false while the overlay still
                                     // owns the foreground. Escaping then kills
                                     // a live overlay (flash-then-hide).
-                                    let foreground_owned = unsafe {
-                                        GetForegroundWindow() as isize == hwnd_raw
-                                    };
+                                    let foreground = unsafe { GetForegroundWindow() };
+                                    let foreground_owned = foreground as isize == hwnd_raw;
+                                    #[cfg(feature = "gpui-panel")]
+                                    let foreground_owned = foreground_owned
+                                        || super::gpui_host::mirror_input::owns(|| foreground);
                                     if s.visible
                                         && !s.has_focus
                                         && !foreground_owned

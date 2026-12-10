@@ -168,6 +168,8 @@ pub enum OverlayEvent {
     WhatsNewReady(String),
     /// The notes page was on screen; the running version is now read.
     WhatsNewSeen,
+    /// Native acknowledgements identify the version whose page actually painted.
+    GpuiWhatsNewSeen(String),
     /// The page asked for the release it is describing. Opened in the
     /// default browser; the URL is built here, not in the page, so the page
     /// does not need to know where the source lives.

@@ -40,6 +40,14 @@ const GLYPHS: &[(&str, &str)] = &[
         "bookmark-filled.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" fill="white"><path d="M5 3V15L9 11L13 15V3Z"/></svg>"#,
     ),
+    (
+        "release-notes.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>"#,
+    ),
+    (
+        "release-down.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 9 7 7 7-7"/></svg>"#,
+    ),
     ("media-record.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 136 136"><g fill="none" stroke="white" opacity=".055"><circle cx="68" cy="68" r="3.5"/><circle cx="68" cy="68" r="7.0"/><circle cx="68" cy="68" r="10.5"/><circle cx="68" cy="68" r="14.0"/><circle cx="68" cy="68" r="17.5"/><circle cx="68" cy="68" r="21.0"/><circle cx="68" cy="68" r="24.5"/><circle cx="68" cy="68" r="28.0"/><circle cx="68" cy="68" r="31.5"/><circle cx="68" cy="68" r="35.0"/><circle cx="68" cy="68" r="38.5"/><circle cx="68" cy="68" r="42.0"/><circle cx="68" cy="68" r="45.5"/><circle cx="68" cy="68" r="49.0"/><circle cx="68" cy="68" r="52.5"/><circle cx="68" cy="68" r="56.0"/><circle cx="68" cy="68" r="59.5"/><circle cx="68" cy="68" r="63.0"/><circle cx="68" cy="68" r="66.5"/></g><path fill="white" opacity=".06" d="M68 68L20 20a68 68 0 0 1 25-16zM68 68l48 48a68 68 0 0 1-25 16z"/></svg>"#),
     ("media-prev.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg>"#),
     ("media-next.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg>"#),

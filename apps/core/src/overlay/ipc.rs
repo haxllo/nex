@@ -309,7 +309,8 @@ pub(crate) struct ResizePayload {
 /// The dock's measured box.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DockSize {
+pub(crate) struct DockFrame {
+    pub epoch: u32,
     pub w: f64,
     pub h: f64,
 }
@@ -320,14 +321,21 @@ pub(crate) struct DockSize {
 /// same window in another mode, and the launcher's width is fixed.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DockResizePayload {
-    pub v: DockSize,
+pub(crate) struct DockFramePayload {
+    pub v: DockFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockInput {
+    pub epoch: u32,
+    pub target: crate::dock_snapshot::DockTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DockTargetPayload {
-    pub v: crate::dock_snapshot::DockTarget,
+    pub v: DockInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -405,16 +413,14 @@ pub(crate) enum OverlayMessage {
     Escape(NoPayload),
     #[serde(rename = "resize")]
     Resize(ResizePayload),
-    #[serde(rename = "dockresize")]
-    DockResize(DockResizePayload),
+    #[serde(rename = "dockFrame")]
+    DockFrame(DockFramePayload),
     #[serde(rename = "dockActivate")]
     DockActivate(DockTargetPayload),
     #[serde(rename = "dockMinimize")]
     DockMinimize(DockTargetPayload),
     #[serde(rename = "dockClose")]
     DockClose(DockTargetPayload),
-    #[serde(rename = "dockPainted")]
-    DockPainted(NoPayload),
     #[serde(rename = "painted")]
     Painted(PaintedPayload),
     #[serde(rename = "heartbeat")]
@@ -546,11 +552,10 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         "select",
         "escape",
         "resize",
-        "dockresize",
+        "dockFrame",
         "dockActivate",
         "dockMinimize",
         "dockClose",
-        "dockPainted",
         "painted",
         "heartbeat",
         "pin",
@@ -622,8 +627,9 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
                 return Err(IpcReject::BadPayload("resize height is not finite".into()));
             }
         }
-        OverlayMessage::DockResize(p) => {
-            if !p.v.w.is_finite()
+        OverlayMessage::DockFrame(p) => {
+            if p.v.epoch == 0
+                || !p.v.w.is_finite()
                 || !p.v.h.is_finite()
                 || p.v.w <= 0.0
                 || p.v.h <= 0.0
@@ -635,8 +641,7 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         }
         OverlayMessage::DockActivate(_)
         | OverlayMessage::DockMinimize(_)
-        | OverlayMessage::DockClose(_)
-        | OverlayMessage::DockPainted(_) => {}
+        | OverlayMessage::DockClose(_) => {}
         OverlayMessage::ChatListFolder(p) => {
             check_len(&p.path, 4096, "folder path").map_err(IpcReject::BadPayload)?
         }
@@ -1105,17 +1110,23 @@ mod tests {
 
     #[test]
     fn accepts_the_docks_own_size_and_refuses_nonsense() {
-        match parse_overlay(r#"{"t":"dockresize","v":{"w":320,"h":60}}"#) {
-            Ok(OverlayMessage::DockResize(p)) if p.v.w == 320.0 && p.v.h == 60.0 => {}
-            other => panic!("dockresize did not parse: {other:?}"),
+        match parse_overlay(r#"{"t":"dockFrame","v":{"epoch":3,"w":320,"h":60}}"#) {
+            Ok(OverlayMessage::DockFrame(p)) if p.v.epoch == 3 && p.v.w == 320.0 && p.v.h == 60.0 => {}
+            other => panic!("dock frame did not parse: {other:?}"),
         }
         assert!(matches!(
-            parse_overlay(r#"{"t":"dockresize","v":{"w":0,"h":60}}"#),
+            parse_overlay(r#"{"t":"dockFrame","v":{"epoch":3,"w":0,"h":60}}"#),
             Err(IpcReject::BadPayload(_))
         ));
+        for outdated in [r#"{"t":"dockresize","v":{"w":320,"h":60}}"#,
+            r#"{"t":"dockPainted"}"#, r#"{"t":"dockFrame","v":{"w":320,"h":60}}"#,
+            r#"{"t":"dockFrame","v":{"epoch":0,"w":320,"h":60}}"#] {
+            assert!(parse_overlay(outdated).is_err());
+        }
         for verb in ["dockActivate", "dockMinimize", "dockClose"] {
             assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":42}}"#)).is_err());
-            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":{{"hwnd":42,"pid":15,"thread":9,"generation":1}}}}"#)).is_ok());
+            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":{{"hwnd":42,"pid":15,"thread":9,"generation":1}}}}"#)).is_err());
+            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":{{"epoch":3,"target":{{"hwnd":42,"pid":15,"thread":9,"generation":1}}}}}}"#)).is_ok());
         }
     }
 

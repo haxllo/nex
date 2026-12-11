@@ -95,6 +95,63 @@ impl DockBuildRetry {
     }
 }
 
+/// A presentation is one continuous turn owning the resting window. A renderer
+/// reply describes *that turn*, not merely the dock being enabled. The current
+/// target snapshot can legitimately stay the same across multiple such turns.
+#[derive(Default)]
+pub(crate) struct DockPresentation {
+    generation: u32,
+    active: bool,
+    painted: bool,
+    needs_sync_measure: bool,
+}
+
+impl DockPresentation {
+    pub(crate) fn begin(&mut self) -> u32 {
+        // Keep the wire epoch exactly representable by JS. A queued IPC or
+        // 400ms timer cannot survive 2^32 distinct native handoffs.
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.active = true;
+        self.painted = false;
+        self.needs_sync_measure = false;
+        self.generation
+    }
+
+    pub(crate) fn end(&mut self) {
+        self.active = false;
+    }
+
+    pub(crate) fn current(&self) -> Option<u32> {
+        self.active.then_some(self.generation)
+    }
+
+    pub(crate) fn accept_frame(&mut self, epoch: u32) -> bool {
+        if self.current() != Some(epoch) {
+            return false;
+        }
+        self.painted = true;
+        true
+    }
+
+    pub(crate) fn accepts_input(&self, epoch: u32) -> bool {
+        self.painted && self.current() == Some(epoch)
+    }
+
+    /// A throttled WebView may not run its animation frame while cloaked.
+    /// Request a synchronous measurement; never reveal an unconfirmed page.
+    pub(crate) fn timeout(&mut self, epoch: u32) -> bool {
+        if self.current() != Some(epoch) || self.painted {
+            return false;
+        }
+        self.needs_sync_measure = true;
+        true
+    }
+
+    pub(crate) fn needs_sync_measure(&self) -> bool {
+        self.needs_sync_measure && !self.painted
+    }
+}
+
 /// Pointer-driven dock reveal independent of any renderer. While the launcher
 /// owns the foreground, keep the previous return decision and discard old dwell.
 #[derive(Default)]
@@ -137,6 +194,44 @@ impl DockPeek {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_frames_timers_and_input_cannot_cross_a_dock_launcher_dock_roundtrip() {
+        let mut d = DockPresentation::default();
+        let a = d.begin();
+        assert!(!d.accepts_input(a));
+        assert!(d.accept_frame(a));
+        assert!(d.accepts_input(a));
+        d.end();
+        assert!(!d.accept_frame(a));
+        assert!(!d.accepts_input(a));
+        let b = d.begin();
+        assert_ne!(a, b);
+        assert!(!d.timeout(a));
+        assert!(!d.accept_frame(a));
+        assert!(!d.accepts_input(a));
+        assert!(!d.accepts_input(b));
+        assert!(d.accept_frame(b));
+        assert!(d.accepts_input(b));
+        assert!(!d.timeout(b));
+    }
+
+    #[test]
+    fn a_slow_page_rechecks_the_current_layout_but_never_grants_input_on_timeout() {
+        let mut d = DockPresentation::default();
+        let a = d.begin();
+        assert!(d.timeout(a));
+        assert!(d.needs_sync_measure());
+        assert!(!d.accepts_input(a));
+        assert!(d.accept_frame(a));
+        assert!(!d.needs_sync_measure());
+        let b = d.begin(); // a fresh show, even before the old page could hide
+        assert!(!d.needs_sync_measure());
+        assert!(!d.accepts_input(b));
+        d.end(); // fullscreen, disable or launcher takes over
+        assert!(!d.timeout(b));
+        assert_eq!(d.current(), None);
+    }
 
     #[test]
     fn native_and_preview_modes_never_replace_the_taskbar() {

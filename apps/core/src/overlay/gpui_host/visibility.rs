@@ -1,5 +1,16 @@
 //! Coalesce owner-thread commands without letting a stale reveal or focus retry
 //! cross an authoritative host show generation. Independent of UI/Win32.
+/// GPUI's close callback is application-wide and fires *after* removing
+/// the closed window. Notify once for the registered owner, never a sibling.
+pub(super) fn take_closed_owner<T: PartialEq>(owner: &mut Option<T>, remaining: &[T]) -> bool {
+    if owner.as_ref().is_some_and(|id| !remaining.contains(id)) {
+        owner.take();
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PanelCommand {
     Visibility(bool),
@@ -71,6 +82,17 @@ impl PanelVisibility {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn losing_launcher_releases_focus_commands_while_surviving_tools_stay_open() {
+        let mut launcher = Some(10);
+        // A dock or bar closing while the launcher exists leaves focus alone.
+        assert!(!take_closed_owner(&mut launcher, &[10, 12]));
+        // The launcher closes, but the dock stays up: its HWND is not a
+        // substitute. Shut off the launcher's command/focus receiver now.
+        assert!(take_closed_owner(&mut launcher, &[12]));
+        assert!(!take_closed_owner(&mut launcher, &[]));
+    }
+
     #[test]
     fn gpui_owned_show_is_cancelled_by_hide_or_a_new_host_generation() {
         let mut owner = PanelVisibility::default();

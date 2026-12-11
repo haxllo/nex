@@ -420,10 +420,11 @@
       </footer>
     </main>
     <!-- The dock is the launcher window at rest: same surface, same 8 px
-         corners, compact height, width from its icons. Shown while the Windows
-         taskbar is gated and the launcher is not summoned. -->
+         corners, compact height, width from its icons. Shown at rest in
+         shell preview or when legacy taskbar replacement is active. -->
     <div id="dock" hidden>
       <div id="dock-items" role="group" aria-label="Running applications"></div>
+      <span id="dock-empty">No running apps</span>
       <div id="dock-windows" role="menu" aria-label="Windows" hidden></div>
     </div>
     <div id="context-menu" class="hidden">

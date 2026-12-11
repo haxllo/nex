@@ -4856,6 +4856,18 @@ html.glass-native .chat-history {
   scrollbar-width: none;
 }
 
+#dock-empty {
+  display: none;
+  padding-inline: 6px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+#dock-items:empty + #dock-empty {
+  display: block;
+}
+
 #dock-items::-webkit-scrollbar {
   display: none;
 }

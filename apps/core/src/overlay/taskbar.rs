@@ -25,17 +25,6 @@ pub struct TaskbarGateConfig {
     pub enabled: bool,
 }
 
-/// Whether the gate may hide Explorer right now.
-///
-/// The setting alone is not enough: once the taskbar is gone the bar is the only
-/// surface that carries the menu, so the gate follows the bar's availability. A
-/// bar hidden for a fullscreen app is still available - it hands its edge over,
-/// not its job - while a bar that is off, failed to reserve, or stopped
-/// answering leaves the taskbar alone.
-pub fn gate_should_run(configured: bool, bar_available: bool) -> bool {
-    configured && bar_available
-}
-
 /// Start the worker and return its configuration channel.
 ///
 /// Dropping every sender is an orderly shutdown signal: the worker restores
@@ -88,10 +77,9 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
         let primary = current_primary_taskbar();
         let windows = taskbar_windows();
         if primary.is_null() {
-            // Explorer may be starting or restarting. Hide any taskbar windows
-            // already present and enforce the state again when its primary bar
-            // becomes available.
-            set_taskbar_visibility(&windows, false);
+            // Explorer may be restarting. Leave any replacement taskbars
+            // visible until we can confirm the primary shell is ready.
+            set_taskbar_visibility(&windows, true);
             continue;
         }
 
@@ -115,9 +103,9 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>) {
                 if let Some(previous) = prior_auto_hide {
                     let _ = set_auto_hide(previous, primary);
                 }
-                // Hiding remains the user's requested behavior even if
-                // Explorer refuses the auto-hide setting.
-                set_taskbar_visibility(&windows, false);
+                // If Explorer refuses the prerequisite, fail open and leave
+                // its UI reachable while we retry.
+                set_taskbar_visibility(&windows, true);
                 continue;
             }
             shell_identity = Some(identity);
@@ -286,24 +274,4 @@ fn taskbar_windows() -> Vec<HWND> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TaskbarGateConfig;
-
-    #[test]
-    fn gate_is_opt_in() {
-        assert!(!TaskbarGateConfig { enabled: false }.enabled);
-    }
-
-    #[test]
-    fn the_gate_needs_the_bar() {
-        use super::gate_should_run;
-        assert!(!gate_should_run(false, false));
-        assert!(!gate_should_run(false, true));
-        // The lockout case: the setting is on but nothing is carrying the menu.
-        assert!(!gate_should_run(true, false));
-        assert!(gate_should_run(true, true));
-    }
 }

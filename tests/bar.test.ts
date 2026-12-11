@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import "../apps/core/assets/bar.js";
 
-const { state, apply, receive, heightPx, parkAction, parkPopup, statusValue, calendarGrid } = (globalThis as typeof globalThis & {
+const { state, apply, receive, heightPx, send, parkAction, parkPopup, statusValue, calendarGrid } = (globalThis as typeof globalThis & {
   NexBar: {
     state: (message: unknown) => {
       theme: string | null;
@@ -16,6 +16,7 @@ const { state, apply, receive, heightPx, parkAction, parkPopup, statusValue, cal
     apply: (root: FakeRoot, next: unknown) => boolean;
     receive: (root: FakeRoot, message: unknown) => boolean;
     heightPx: (value: unknown) => number;
+    send: (root: FakeRoot, action: string) => boolean;
     parkAction: (action: string) => boolean;
     parkPopup: (value: string) => boolean;
     statusValue: (raw: unknown) => {
@@ -245,6 +246,20 @@ describe("calendar grid", () => {
 });
 
 describe("bar command slots", () => {
+  it("keeps command payloads out of the document title", () => {
+    const fakeWindow: Record<string, unknown> = { chrome: { webview: {} } };
+    const fakeDocument = { title: "Nex" };
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("document", fakeDocument);
+    try {
+      expect(send(fakeRoot(), "launch|fixture-private-path")).toBe(true);
+      expect(fakeWindow.__NEX_BAR_CMD__).toBe("launch|fixture-private-path");
+      expect(fakeDocument.title).toBe("Nex");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the popup rectangle and the action apart", () => {
     // One click can produce both: a menu row closes its popup and then runs.
     // With one slot the second write erased the first - either the row was lost,

@@ -1475,13 +1475,7 @@
     // does cross - the palette read-back proves it - so the command is a value the
     // host collects and the page does not clear (the host clears it as it takes
     // it, so one click cannot fire twice).
-    if (!parkAction(action)) return false;
-    // Beacon: the window title is readable from outside the process, so a click
-    // that never reached the page can be told apart from one the host never read.
-    try {
-      document.title = `NexBar cmd=${window.__NEX_BAR_CMD__}`;
-    } catch (_) {}
-    return true;
+    return parkAction(action);
   }
 
   /** Leave an action in its slot; false when there is no window to leave it in. */
@@ -1545,19 +1539,6 @@
     startActions(document);
     startPopups(document);
     startCalendar(document);
-    // Diagnostic: one unknown action at init, so the host's handler either logs it
-    // (the bridge works) or stays silent (it does not) without needing a click.
-    // Diagnostic: the window title is the one channel the host reads without IPC,
-    // so it says whether the page runs and whether the bridge exists at all.
-    try {
-      const bridge = window.chrome && window.chrome.webview ? "ipc" : "noipc";
-      document.title = "NexBar " + bridge + " acts=" + document.querySelectorAll("[data-bar-action]").length +
-        " bat=" + (document.querySelector("#bar-battery").hidden ? "none"
-          : document.querySelector("#bar-battery").textContent) +
-        " menu=" + document.querySelectorAll("#bar-menu-popup .bar-menu-item").length +
-        " upd=" + (document.querySelector("#bar-update").hidden ? "none"
-          : document.querySelector("#bar-update-label").textContent);
-    } catch (_) {}
   }
 
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {

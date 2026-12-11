@@ -60,7 +60,8 @@ works independently of the top bar; enable `bar_enabled` to test the bar as
 well. Both shell surfaces **still use WebView2**. With auto-hide off the dock
 sits above its monitor's work-area edge and displays an empty state if no apps
 are running. With auto-hide on, move the pointer to the work-area edge on the
-dock's monitor. The Windows taskbar and Nex tray icon stay available, and the
+dock's monitor. A failed dock WebView start gets two delayed retries; hiding
+or entering fullscreen cancels them. The Windows taskbar and Nex tray icon stay available, and the
 preview also works without GPUI for fallback comparison. A GPUI-only launch
 without the preview will not replace the taskbar or show the legacy dock,
 even with a saved taskbar replacement setting. The legacy opt-in taskbar

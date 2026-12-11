@@ -298,11 +298,13 @@ impl NativeOverlayShell {
 
     /// Post a command to the WebView host, if the event loop is up.
     fn post(&self, cmd: UiCommand) {
-        if let Ok(slot) = self.inner.proxy.lock() {
-            if let Some(proxy) = slot.as_ref() {
-                let _ = proxy.send_event(cmd);
-            }
-        }
+        let _ = self.post_if_ready(cmd);
+    }
+
+    fn post_if_ready(&self, cmd: UiCommand) -> bool {
+        self.inner.proxy.lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|proxy| proxy.send_event(cmd).is_ok())
+        })
     }
 
     /// Mutate the shared state under the lock.
@@ -565,8 +567,8 @@ impl NativeOverlayShell {
     }
 
     /// Enter or leave the dock resting mode.
-    pub fn set_dock_mode(&self, on: bool) {
-        self.post(UiCommand::DockMode(on));
+    pub fn set_dock_mode(&self, on: bool) -> bool {
+        self.post_if_ready(UiCommand::DockMode { on, retry_generation: None })
     }
 
     /// The dock's running windows, as a `dockState` JSON message.

@@ -2983,12 +2983,15 @@ impl RuntimeWorker {
                     self.overlay.is_visible(),
                     |revealed| pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed),
                 );
-                if self.last_dock_mode != Some(dock_wanted) {
-                    self.last_dock_mode = Some(dock_wanted);
-                    self.overlay.set_dock_mode(dock_wanted);
+                if crate::overlay::shell_surface::send_dock_mode(
+                    &mut self.last_dock_mode,
+                    dock_wanted,
+                    |on| self.overlay.set_dock_mode(on),
+                ) {
                     self.last_dock_scan = None;
                 }
                 if dock_wanted
+                    && self.last_dock_mode == Some(true)
                     && self.last_dock_scan.map_or(true, |at| {
                         // Twice a second: the active-window dot is the only
                         // thing this refresh changes most of the time, and one

@@ -98,7 +98,8 @@ Everything SDK backend no longer exists.
 | `clipboard_retention_minutes` | `480` | How long entries are kept, 5 to 43200 |
 | `clipboard_exclude_sensitive_patterns` | `password`, `passcode`, `otp`, `token`, `secret`, `apikey`, `api_key` | Substrings that stop an entry being recorded |
 
-History is local. Nothing is sent anywhere.
+History is local. Nothing is sent anywhere. Copying an item from Nex’s
+clipboard history restores it for pasting without adding it to history again.
 
 ## Appearance and performance
 

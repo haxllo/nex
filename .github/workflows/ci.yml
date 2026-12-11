@@ -179,6 +179,11 @@ jobs:
         timeout-minutes: 60
         run: cargo test --locked -p nex --lib --features gpui-panel gpui
 
+      # This test writes synthetic data to the disposable runner clipboard.
+      - name: Test clipboard history restore on Windows
+        timeout-minutes: 10
+        run: cargo test --locked -p nex --lib --features gpui-panel clipboard_history::tests::restored_text_and_images_do_not_reenter_history -- --ignored --exact
+
       - name: Verify release binaries
         run: |
           test -f target/release/NexUIProcess.exe

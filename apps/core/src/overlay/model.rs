@@ -25,14 +25,10 @@ pub struct OverlayRow {
     /// Canonical website URL, retained when `path` is used as display text.
     pub url: Option<String>,
     pub icon_path: String,
-    /// Base64 data URI for clipboard image thumbnails.
-    pub clipboard_thumbnail: Option<String>,
-    /// Base64 data URI for full clipboard image (sent on expand).
-    pub clipboard_full_image: Option<String>,
-    /// The thumbnail's PNG bytes, for the GPUI panel (CIQ-360). Same image as
-    /// `clipboard_thumbnail`, without the base64 round trip; the data URI
-    /// stays for the WebView page until cutover.
-    pub clipboard_thumbnail_png: Option<std::sync::Arc<[u8]>>,
+    /// PNG bytes for GPUI, lazily encoded and cached only if WebView asks.
+    pub clipboard_thumbnail: Option<std::sync::Arc<ClipboardThumbnail>>,
+    /// An opaque host-issued image locator. Never serialized to the WebView.
+    pub clipboard_preview: Option<crate::clipboard_history::PreviewSource>,
     /// Tile size for bento grid layout.
     pub tile_size: Option<TileSize>,
     /// Stable glyph key for command rows ("" when the row already has an
@@ -44,6 +40,29 @@ pub struct OverlayRow {
     pub launch_count: u32,
     pub last_launched_at: i64,
 }
+
+#[derive(Debug)]
+pub struct ClipboardThumbnail {
+    pub(crate) png: std::sync::Arc<[u8]>,
+    web_uri: std::sync::OnceLock<String>,
+}
+
+impl ClipboardThumbnail {
+    pub(crate) fn new(png: Vec<u8>) -> Self {
+        Self { png: png.into(), web_uri: Default::default() }
+    }
+
+    pub(super) fn web_uri(&self) -> &str {
+        self.web_uri.get_or_init(|| super::icons::data_uri(&self.png))
+    }
+}
+
+impl PartialEq for ClipboardThumbnail {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.png, &other.png) || self.png == other.png
+    }
+}
+impl Eq for ClipboardThumbnail {}
 
 /// Compare pins by index identity, not display title or resolved launch path.
 pub(crate) fn quick_launch_pin_key(target: &str) -> String {
@@ -94,6 +113,8 @@ pub enum OverlayEvent {
     Hotkey(i32),
     QueryChanged(String),
     MoveSelection(i32),
+    /// Return from this particular clipboard grid, never from a later show/query.
+    ClipboardBack { show: u64, rows_revision: u64, query: std::sync::Arc<str> },
     Submit,
     /// A GPUI action is tied to the exact list and query it was rendered from.
     SubmitGpui {
@@ -287,6 +308,7 @@ pub struct ShimState {
     pub quick_launch_visible: bool,
     /// Whether the bento grid view is active (clipboard history).
     pub bento_view: bool,
+    pub(crate) clipboard_return: Option<std::sync::Arc<ClipboardReturn>>,
     /// Full completion title for the current query revision only. Replaced
     /// under the query lock and cleared when that revision changes.
     pub(crate) completion: Option<String>,
@@ -330,6 +352,16 @@ pub struct ShimState {
     /// indexer). The page holds its instant idle reveal and waits for the
     /// rows instead of flashing input-first then popping rows in.
     pub content_pending: bool,
+}
+
+/// The exact surface which opened history (including Quick Launch). Keeping
+/// the immutable rows shared makes host snapshot clones cheap.
+#[derive(Debug, Clone)]
+pub(crate) struct ClipboardReturn {
+    rows: Vec<OverlayRow>,
+    selected: usize,
+    quick_launch_revision: u64,
+    completion: Option<String>,
 }
 
 /// A search input generation, distinct from both worker and rendered-list revisions.
@@ -436,6 +468,7 @@ impl ShimState {
         if source != self.query_revision {
             return false;
         }
+        self.clipboard_return = None;
         self.rows_query_revision = source;
         self.rows = rows.into();
         self.rows_quick_launch_revision = self.quick_launch_revision;
@@ -444,6 +477,7 @@ impl ShimState {
     }
 
     pub(crate) fn clear_rows(&mut self) {
+        self.clipboard_return = None;
         self.rows.clear();
         self.rows_query_revision = self.query_revision;
         self.rows_revision = self.rows_revision.wrapping_add(1);
@@ -458,6 +492,45 @@ impl ShimState {
             self.quick_launch_items = items;
             self.quick_launch_revision = self.quick_launch_revision.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn open_clipboard(&mut self, rows: Vec<OverlayRow>) -> bool {
+        if !self.visible || self.bento_view || self.rows_query_revision != self.query_revision {
+            return false;
+        }
+        let previous = ClipboardReturn {
+            rows: std::mem::take(&mut self.rows),
+            selected: self.selected,
+            quick_launch_revision: self.rows_quick_launch_revision,
+            completion: self.completion.take(),
+        };
+        self.replace_rows(rows, self.query_revision);
+        self.clipboard_return = Some(previous.into());
+        self.selected = 0;
+        self.power_menu.reset();
+        self.bento_view = true;
+        self.placeholder_hint = None;
+        self.status_text.clear();
+        true
+    }
+
+    pub(crate) fn clipboard_is_current(&self, show: u64, revision: u64, query: &str) -> bool {
+        self.show_id == show && self.bento_view && self.gpui_snapshot_is_current(revision, query)
+    }
+
+    pub(crate) fn back_from_clipboard(&mut self, show: u64, revision: u64, query: &str) -> bool {
+        if !self.clipboard_is_current(show, revision, query) {
+            return false;
+        }
+        let Some(previous) = self.clipboard_return.take() else { return false };
+        let previous = std::sync::Arc::unwrap_or_clone(previous);
+        self.replace_rows(previous.rows, self.query_revision);
+        self.selected = previous.selected;
+        // An old Quick Launch list must not be reauthorized as the new generation.
+        self.rows_quick_launch_revision = previous.quick_launch_revision;
+        self.completion = previous.completion;
+        self.bento_view = false;
+        true
     }
 
     pub(crate) fn clipboard_owns_current_query(&self) -> bool {
@@ -631,6 +704,7 @@ impl Default for ShimState {
             compact_view: false,
             quick_launch_visible: false,
             bento_view: false,
+            clipboard_return: None,
             completion: None,
             update_available: false,
             whats_new_pending: None,
@@ -662,8 +736,7 @@ mod tests {
             icon_path: format!("{title}.lnk"),
             url: None,
             clipboard_thumbnail: None,
-            clipboard_full_image: None,
-            clipboard_thumbnail_png: None,
+            clipboard_preview: None,
             tile_size: None,
             command_kind: String::new(),
             launch_count: 0,
@@ -846,6 +919,35 @@ mod tests {
         assert!(!state.clipboard_owns_current_query());
         assert!(state.select_gpui_row(bento, 0, "@clip").is_none());
         assert!(!state.replace_rows(vec![clip], open));
+    }
+
+    #[test]
+    fn clipboard_back_restores_only_the_exact_opening_results_and_selection() {
+        let mut s = ShimState { visible: true, ..Default::default() };
+        s.set_query("@clip");
+        let original = vec![app("Test command A", 0), app("Test command B", 1)];
+        s.replace_rows(original.clone(), s.query_revision);
+        s.selected = 1;
+        s.completion = Some("@clipboard".into());
+        let mut tile = app("Synthetic tile", 0);
+        tile.role = OverlayRowRole::ClipboardHistory;
+        let clips = vec![tile];
+        assert!(s.open_clipboard(clips.clone()));
+        let rev = s.rows_revision;
+        assert!(!s.back_from_clipboard(s.show_id, rev.wrapping_sub(1), "@clip"));
+        assert!(!s.back_from_clipboard(s.show_id + 1, rev, "@clip"));
+        assert!(s.back_from_clipboard(s.show_id, rev, "@clip"));
+        assert_eq!(s.rows, original);
+        assert_eq!(s.selected, 1);
+        assert_eq!(s.completion.as_deref(), Some("@clipboard"));
+        assert!(!s.back_from_clipboard(s.show_id, rev, "@clip"));
+        assert!(s.open_clipboard(clips));
+        let rev = s.rows_revision;
+        s.set_query("other");
+        s.set_query("@clip");
+        assert!(!s.back_from_clipboard(s.show_id, rev, "@clip"));
+        s.clear_rows();
+        assert!(s.clipboard_return.is_none());
     }
 
     #[test]

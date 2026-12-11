@@ -228,7 +228,7 @@ pub(crate) fn send_hotkey_event(sender: &Sender<OverlayEvent>, hotkey_id: i32) -
         logging::info("[nex::debug] Hotkey: duplicate detection path ignored");
         return false;
     }
-    sender.send(OverlayEvent::Hotkey(hotkey_id)).is_ok()
+    sender.send(OverlayEvent::hotkey(hotkey_id)).is_ok()
 }
 
 /// Is `now_ms` the same physical press as the previous one at `prev_ms`?

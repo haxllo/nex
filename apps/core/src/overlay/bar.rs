@@ -1463,7 +1463,7 @@ fn dispatch_bar_action(
             // The same event a hotkey press sends: one toggle path, so the bar
             // cannot open the panel in a state the keyboard would not.
             crate::logging::info("[nex][bar] action search");
-            let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
+            let _ = actions.send(crate::overlay::model::OverlayEvent::hotkey(0));
         }
         BarAction::DockAutoHide(on) => {
             crate::logging::info(&format!("[nex][bar] dock auto-hide -> {on}"));

@@ -57,3 +57,32 @@ For the exact Windows CI run, inspect the GPUI test step for
 `gpui_native_bar_tests` and `gpui_bar_layout_tests` cases. The HWND fixture is
 never shown and never registers a shell AppBar; it cannot substitute for the
 live foreground, taskbar and popup-offset checks above.
+
+## Same-edge reservation reflow (CIQ-387)
+
+Explorer notifies the original NexBar owner when another AppBar takes, resizes
+or releases the same edge. Nex re-queries the strip on its owner loop. Settled
+geometry does not cause another shell broadcast. Only Nex's own bar moves;
+this does not reposition restored application windows or change taskbar settings.
+
+**Reversible two-AppBar test (Windows 11, primary monitor):** keep taskbar
+replacement off. Build the binary above first, then quit Nex normally. In a
+second PowerShell from the repo root run `./scripts/windows/test-appbar-peer.ps1`.
+This creates a temporary highlight-colored top strip (24 DIP). Left-click it
+to alternate between 24 and 48 DIP; right-click it to release and exit. It also
+exits after five minutes. Neither admin rights nor a change to Explorer settings
+is needed.
+
+- [ ] Start Nex with its bar enabled while the temporary strip is already present.
+      Both strips are visible without overlapping. Maximize a normal window:
+      its title bar fits below both, with no additional empty strip.
+- [ ] Left-click the temporary strip several times, pausing between clicks.
+      Nex tracks the new edge without reopening the launcher or changing DPI.
+      Open the clock popup; its controls still line up with its visible position.
+- [ ] Right-click the temporary strip. Nex returns to its original edge; there
+      is no gap or jitter after it settles. Quit Nex normally: the full original
+      work area returns. A genuine fullscreen app still follows its existing
+      policy; do this check **after** releasing the temporary test bar.
+- [ ] Repeat with the opaque GPUI preview off (WebView). At 100/125/150% Nex's
+      own strip remains 30/38/45 physical pixels. Taskbar settings stay unchanged.
+      If a failure occurs, record the renderer, scale and which transition failed.

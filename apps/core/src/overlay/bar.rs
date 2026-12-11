@@ -568,7 +568,15 @@ fn run(
             // arrive between the initial probe and the first reservation.
             let wanted = wanted && (shown || !crate::window_list::foreground_is_fullscreen());
             let geometry_dirty = DISPLAY_DIRTY.swap(false, Ordering::AcqRel);
-            if wanted && shown && (restyle || geometry_dirty) && w.apply_position().is_err() {
+            let shell_dirty = reservation::take_callback();
+            let position = if wanted && shown && (restyle || geometry_dirty) {
+                w.apply_position()
+            } else if wanted && shown && shell_dirty {
+                w.reflow_edge()
+            } else {
+                Ok(())
+            };
+            if position.is_err() {
                 w.release();
                 shown = false;
                 BAR_SHOWN.store(false, Ordering::Relaxed);
@@ -716,6 +724,7 @@ fn wait_pumping(total: std::time::Duration) {
         pump_messages();
         #[cfg(feature = "gpui-panel")]
         if native::take_wake() { break; }
+        if reservation::callback_pending() { break; }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
@@ -1334,6 +1343,13 @@ impl BarWindow {
         Ok(())
     }
 
+    fn reflow_edge(&mut self) -> Result<(), String> {
+        if self.edge.reflow(BAR_MENU_AREA_DIP)? {
+            self.apply_region();
+        }
+        Ok(())
+    }
+
     /// Make only the strip - and the popup, while it is open - clickable.
     ///
     /// A window region is a hit-test, not a paint: the page still lays out its full
@@ -1534,6 +1550,10 @@ unsafe extern "system" fn bar_proc(
     };
     unsafe {
         match msg {
+            reservation::CALLBACK_MESSAGE => {
+                reservation::notify(hwnd, wparam.0);
+                LRESULT(0)
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE
             | windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
                 // Reposition the existing reservation on its owning loop, not

@@ -269,9 +269,15 @@ GPUI builds the 24 px image for list apps and search-bar pins lazily on its
 asset executor, filtering premultiplied color and alpha before sampling the
 GPU atlas. A pin and result with the same source reuse the filtered raster.
 This keeps thin strokes from falling between bilinear samples and avoids
-edge halos without changing slot size or pin hit targets. Large grid icons,
-HiDPI rendering, shell extraction and the persistent cache are unchanged;
-filtered assets are evicted with their source.
+edge halos without changing slot size or pin hit targets.
+
+For app grid tiles (CIQ-384), GPUI filters cached PNGs for the 36 DIP slot
+at its current monitor scale: 36, 45 or 54 physical pixels at 100%, 125% or
+150%. It preserves native detail when the source is already smaller. Artwork
+is contained in a square, and the image itself receives the WebView's 8 DIP
+corner radius. Changing DPI replaces the tile variant; evicting the source
+releases it. List rows, compact pins, shell extraction, the persistent cache
+and the WebView fallback keep their existing behavior.
 
 Unmodified arrow keys move between tiles: Left/Right continue onto the
 adjacent row; Up/Down keep the column where possible and skip headings.

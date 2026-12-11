@@ -56,6 +56,8 @@ These are the keys people change first.
 | `taskbar_gate_enabled` | `false` | Keep the Windows taskbar hidden, including during bottom-edge hover and Windows shell interactions, while Nex runs. It is enforced only while the top bar is actually on screen: if the bar is switched off, fails to start, or stops responding, the taskbar is restored and the tray icon stays available. Nex restores your previous auto-hide setting when you turn this off or quit normally. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
+Top bar diagnostics describe page and action events without logging the bar's status payload, network names, or launch paths.
+
 ## What is indexed
 
 | Key | Default | Meaning |

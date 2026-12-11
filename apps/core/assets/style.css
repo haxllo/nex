@@ -4941,7 +4941,7 @@ html.glass-native .chat-history {
   height: 12px;
   border-radius: 6px;
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
   font-size: 8px;
   line-height: 12px;
   text-align: center;

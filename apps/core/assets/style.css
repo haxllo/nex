@@ -4847,6 +4847,10 @@ html.glass-native .chat-history {
   box-shadow: none;
 }
 
+#dock-restore[hidden] { display: none; }
+#dock-restore:not([hidden]) { margin-inline-end: 4px; }
+#dock-restore:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+
 #dock-items {
   display: flex;
   align-items: center;

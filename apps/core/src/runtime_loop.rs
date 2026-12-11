@@ -556,7 +556,7 @@ fn seeded_quick_launch_items(
                 runtime_config.bar_enabled,
                 crate::overlay::bar::is_available(),
             ),
-        }) {
+        }, shell_mode.dock_replacement()) {
             Ok((sender, join)) => (Some(sender), Some(join)),
             Err(error) => {
                 crate::logging::warn(&format!(
@@ -583,6 +583,8 @@ fn seeded_quick_launch_items(
         bar_update: None,
         last_tray_visible: None,
         last_taskbar_gate: None,
+        last_taskbar_pulse: None,
+        last_dock_recovery: None,
         last_dock_mode: None,
         last_dock_scan: None,
         shell_mode,
@@ -855,6 +857,8 @@ struct RuntimeWorker {
     /// The taskbar-gate state last sent. Same reason: the gate follows the bar's
     /// real presence, not only the setting.
     last_taskbar_gate: Option<bool>,
+    last_taskbar_pulse: Option<Instant>,
+    last_dock_recovery: Option<bool>,
     /// The dock state last sent to the overlay, and the last window scan.
     last_dock_mode: Option<bool>,
     last_dock_scan: Option<std::time::Instant>,
@@ -2533,6 +2537,21 @@ impl RuntimeWorker {
                 // working toggle look like a dead one.
                 self.push_bar_config();
             }
+            release @ (OverlayEvent::YieldDockTaskbar | OverlayEvent::RestoreWindowsTaskbar) => {
+                if self.shell_mode.dock_replacement() {
+                    if let Some(taskbar) = &self.taskbar {
+                        let _ = taskbar.send(crate::overlay::taskbar::TaskbarGateConfig { enabled: false });
+                    }
+                    self.last_taskbar_gate = Some(false);
+                    if matches!(release, OverlayEvent::RestoreWindowsTaskbar) {
+                        self.runtime_config.taskbar_gate_enabled = false;
+                        // Even a read-only config must not trap this session.
+                        if let Err(error) = self.save_config_and_prevent_reload() {
+                            log_warn(&format!("[nex] restored taskbar for this session; {error}"));
+                        }
+                    }
+                }
+            }
             OverlayEvent::SetDockAutoHide(on) => {
                 let previous = self.runtime_config.dock_auto_hide;
                 if previous != on {
@@ -2960,13 +2979,11 @@ impl RuntimeWorker {
                     self.runtime_config.bar_enabled,
                     bar_available,
                 );
-                if let Some(taskbar) = &self.taskbar {
-                    if self.last_taskbar_gate != Some(gate) {
-                        self.last_taskbar_gate = Some(gate);
-                        let _ = taskbar.send(
-                            crate::overlay::taskbar::TaskbarGateConfig { enabled: gate },
-                        );
-                    }
+                let replacement = self.shell_mode.dock_replacement();
+                let recovery = replacement && self.runtime_config.taskbar_gate_enabled;
+                if self.last_dock_recovery != Some(recovery)
+                    && replacement && self.overlay.configure_dock_recovery(recovery) {
+                    self.last_dock_recovery = Some(recovery);
                 }
                 // The explicit preview is independent of the optional top
                 // bar. Fullscreen still suppresses both surfaces.
@@ -2979,6 +2996,18 @@ impl RuntimeWorker {
                     self.overlay.is_visible(),
                     |revealed| pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed),
                 );
+                let allow = gate || (recovery && dock_wanted && !self.overlay.is_visible()
+                    && crate::overlay::host::dock_recovery_fresh());
+                // The child also requires a heartbeat from this runtime: a
+                // blocked worker, as well as a dead page, must release Explorer.
+                let renew = replacement && allow && self.last_taskbar_pulse.is_none_or(
+                    |last| last.elapsed() >= Duration::from_secs(1));
+                if let Some(taskbar) = &self.taskbar
+                    && (self.last_taskbar_gate != Some(allow) || renew)
+                    && taskbar.send(crate::overlay::taskbar::TaskbarGateConfig { enabled: allow }).is_ok() {
+                    self.last_taskbar_gate = Some(allow);
+                    self.last_taskbar_pulse = Some(Instant::now());
+                }
                 if crate::overlay::shell_surface::send_dock_mode(
                     &mut self.last_dock_mode,
                     dock_wanted,

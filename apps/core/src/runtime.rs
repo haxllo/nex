@@ -204,6 +204,12 @@ pub fn run() -> Result<(), RuntimeError> {
     run_with_options(RuntimeOptions::default())
 }
 
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn run_dock_taskbar_lease() {
+    crate::overlay::taskbar::serve_lease();
+}
+
 pub fn run_with_options(options: RuntimeOptions) -> Result<(), RuntimeError> {
     configure_stdio_logging(options);
 

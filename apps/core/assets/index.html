@@ -423,6 +423,9 @@
          corners, compact height, width from its icons. Shown at rest in
          shell preview or when legacy taskbar replacement is active. -->
     <div id="dock" hidden>
+      <button id="dock-restore" class="dock-item" type="button" aria-label="Restore Windows taskbar" title="Restore Windows taskbar" hidden>
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3.5" width="16" height="13" rx="2"/><path d="M2 12.5h16M5 14.5h2m1.5 0h2"/></svg>
+      </button>
       <div id="dock-items" role="group" aria-label="Running applications"></div>
       <span id="dock-empty">No running apps</span>
       <div id="dock-windows" role="menu" aria-label="Windows" hidden></div>

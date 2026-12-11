@@ -51,6 +51,8 @@ pub(crate) mod ipc;
 #[cfg(target_os = "windows")]
 pub(crate) mod hotkey;
 #[cfg(target_os = "windows")]
+mod icon_raster;
+#[cfg(target_os = "windows")]
 pub(crate) mod icons;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod icon_disk_cache;

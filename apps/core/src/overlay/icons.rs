@@ -37,9 +37,9 @@ const TARGET_ICON_SIZE: u32 = 64;
 /// native smaller sources are kept native-sized to avoid blur.
 const EXTRACT_ICON_SIZE: i32 = 256;
 
-/// Bumped whenever `TARGET_ICON_SIZE` changes so the disk cache does not
-/// serve 128 px PNGs to a build that renders 64 px slots.
-const ICON_NORMALIZATION_VERSION: u8 = 4;
+/// Bump when normalized pixels or target dimensions change. Version 5
+/// invalidates PNGs whose transparent RGB was mixed into translucent edges.
+const ICON_NORMALIZATION_VERSION: u8 = 5;
 /// How long a memory entry is trusted before the prefetch thread re-stats
 /// its source. Keeps per-keystroke prefetch from re-reading every `.lnk`.
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(2);
@@ -1122,13 +1122,16 @@ fn normalize_to_square_png(img: image::RgbaImage) -> Option<Vec<u8>> {
     }
 
     let mut content_px = 0u64;
+    let mut opaque = true;
     let mut min_x = w;
     let mut min_y = h;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     for y in 0..h {
         for x in 0..w {
-            if img.get_pixel(x, y)[3] > 8 {
+            let alpha = img.get_pixel(x, y)[3];
+            opaque &= alpha == 255;
+            if alpha > 8 {
                 content_px += 1;
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
@@ -1173,7 +1176,14 @@ fn normalize_to_square_png(img: image::RgbaImage) -> Option<Vec<u8>> {
 
     let dst_w = ((source.width() as f32 * scale).round() as u32).max(1);
     let dst_h = ((source.height() as f32 * scale).round() as u32).max(1);
-    let resized = imageops::resize(&source, dst_w, dst_h, FilterType::Lanczos3);
+    let resized = if source.dimensions() == (dst_w, dst_h) {
+        source
+    } else if opaque {
+        // No transparency to correct: preserve the fast original u8 path.
+        imageops::resize(&source, dst_w, dst_h, FilterType::Lanczos3)
+    } else {
+        super::icon_raster::resize_with_coverage(&source, dst_w, dst_h, FilterType::Lanczos3)
+    };
     let mut canvas = image::RgbaImage::from_pixel(
         target,
         target,
@@ -1201,10 +1211,41 @@ fn rgba_to_png(rgba: image::RgbaImage) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-#[cfg(target_os = "windows")]
+// Convert the GDI compositing representation to the straight RGBA expected
+// by PNG and the shared normalizer. Never apply this to decoded PNG pixels.
+#[cfg(any(target_os = "windows", test))]
+fn unassociate_gdi_rgba(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        let a = u32::from(pixel[3]);
+        match a {
+            255 => {}
+            0 => pixel[..3].fill(0),
+            _ => {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u32::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn straighten_shell_bitmap(rgba: &mut [u8]) {
+    // ICONONLY normally supplies compositable colors. A visible channel
+    // above its own alpha proves a provider already supplied straight data.
+    // RGB under zero coverage is unrelated payload, not a format signal.
+    if !rgba.chunks_exact(4).any(|p| p[3] != 0 && p[..3].iter().any(|c| *c > p[3])) {
+        unassociate_gdi_rgba(rgba);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn recover_gdi_alpha(rgba: &mut [u8]) {
     let alpha_present = rgba.chunks_exact(4).any(|pixel| pixel[3] != 0);
     if alpha_present {
+        // DrawIconEx(DI_NORMAL) uses AC_SRC_OVER on a clear DIB for 32-bit
+        // alpha icons. Its output color already contains the coverage once.
+        unassociate_gdi_rgba(rgba);
         return;
     }
     let rgb_present = rgba.chunks_exact(4).any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
@@ -1674,6 +1715,8 @@ fn hbitmap_to_rgba_png(hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP, target_
         DeleteObject(dst_bmp as _);
         DeleteDC(dst_dc);
 
+        // SRCCOPY preserves the original icon-only shell bitmap's channels.
+        straighten_shell_bitmap(&mut rgba);
         let img = image::RgbaImage::from_raw(canvas as u32, canvas as u32, rgba)?;
         // Sparse large bitmaps (a 24px frame on 128px transparency from
         // shell items without hi-res art) serve tiny and never recover
@@ -2486,6 +2529,132 @@ mod tests {
             }
         }
         found.then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    }
+
+    #[test]
+    fn normalizing_transparent_icons_preserves_color_on_light_and_dark() {
+        let ink = [202, 77, 41];
+        let fixture = |side, hidden: [u8; 3]| {
+            let source = image::RgbaImage::from_fn(side, side, |x, y| {
+                if x <= y {
+                    image::Rgba([ink[0], ink[1], ink[2], 255])
+                } else {
+                    image::Rgba([hidden[0], hidden[1], hidden[2], 0])
+                }
+            });
+            image::load_from_memory(&normalize_to_square_png(source).unwrap())
+                .unwrap().into_rgba8()
+        };
+        // Include both high-resolution reduction and legacy native enlargement.
+        for side in [256, 32] {
+            let result = fixture(side, [0, 255, 0]);
+            assert_eq!(result, fixture(side, [0, 0, 0]));
+            assert_eq!(result.dimensions(), (TARGET_ICON_SIZE, TARGET_ICON_SIZE));
+            assert!(result.pixels().any(|p| (32..=223).contains(&p[3])));
+            for p in result.pixels().filter(|p| p[3] > 0) {
+                for bg in [18_u32, 250] {
+                    let a = u32::from(p[3]);
+                    let over = |c: u8| (u32::from(c) * a + bg * (255 - a) + 127) / 255;
+                    for (color, expected) in p.0[..3].iter().zip(ink) {
+                        assert!(over(*color).abs_diff(over(expected)) <= 1,
+                            "{side}px {p:?} over {bg}: constant edge color shifted");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gdi_converts_real_alpha_once_and_keeps_legacy_mask_recovery() {
+        let mut native = [100, 37, 10, 128, 9, 8, 7, 255, 0, 0, 0, 0];
+        recover_gdi_alpha(&mut native);
+        assert_eq!(native, [199, 74, 20, 128, 9, 8, 7, 255, 0, 0, 0, 0]);
+        let mut legacy = [100, 37, 10, 0, 0, 0, 0, 0];
+        recover_gdi_alpha(&mut legacy);
+        assert_eq!(legacy, [100, 37, 10, 100, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn shell_bitmap_ignores_invisible_payload_when_identifying_straight_color() {
+        let mut premul = [100, 37, 10, 128, 0, 255, 0, 0];
+        straighten_shell_bitmap(&mut premul);
+        assert_eq!(premul, [199, 74, 20, 128, 0, 0, 0, 0]);
+        let mut straight = [200, 74, 20, 128, 0, 0, 0, 0];
+        straighten_shell_bitmap(&mut straight);
+        assert_eq!(straight, [200, 74, 20, 128, 0, 0, 0, 0]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_icon_resource_and_shell_bitmap_preserve_partial_alpha_color() {
+        // A real ICO with one 256px PNG image. Both Windows extractors should
+        // preserve the same color in the translucent interior as the opaque
+        // border. Only this temporary icon is opened, never an installed app.
+        let source = image::RgbaImage::from_fn(256, 256, |x, y| {
+            let a = if (64..192).contains(&x) && (64..192).contains(&y) { 128 } else { 255 };
+            image::Rgba([201, 77, 39, a])
+        });
+        let png = rgba_to_png(source).unwrap();
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coverage.ico");
+        std::fs::write(&path, ico).unwrap();
+        let path = path.to_str().unwrap();
+        ensure_worker_com_initialized();
+        for (label, result) in [
+            ("HICON/DrawIconEx", private_extract_icons_png(path)),
+            ("shell HBITMAP", shell_item_image_factory_png(path)),
+        ] {
+            let result = result.unwrap_or_else(|| panic!("failed to extract {label} test icon"));
+            let image = image::load_from_memory(&result).unwrap().into_rgba8();
+            // Shell images can include padding. Find the fixture's flat interior
+            // rather than requiring identical shell geometry across Windows versions.
+            let matches = image.pixels().filter(|p| {
+                p[3].abs_diff(128) <= 2
+                    && p[0].abs_diff(201) <= 3 && p[1].abs_diff(77) <= 3 && p[2].abs_diff(39) <= 3
+            }).count();
+            assert!(matches >= 16, "{label}: partial alpha darkened or over-brightened");
+        }
+    }
+
+    #[test]
+    fn normalized_cache_does_not_reuse_v4_and_restarts_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("icon.png");
+        let root = dir.path().join("cache");
+        write_test_png(&source, [81, 95, 140]);
+        let key = source.to_string_lossy().into_owned();
+        let fp = source_fingerprint(&key).unwrap();
+        // Give the v4 entry even the *current* fingerprint; the directory
+        // version alone must still keep the stale pixels out.
+        let stale = rgba_to_png(image::RgbaImage::from_pixel(1, 1, image::Rgba([9; 4]))).unwrap();
+        let old = IconDiskCache::new(&root, "v4", 0);
+        old.store(&key, fp, &stale);
+        assert_eq!(old.load(&key, fp).as_ref(), Some(&stale));
+        take_decode_attempts();
+        let cache = IconCache::new(4, 60_000).with_disk_cache_at(&root);
+        let fresh = cache.png_bytes(&key).unwrap();
+        assert_ne!(&*fresh, &stale);
+        assert_eq!(take_decode_attempts(), 1);
+        assert!(!root.join("v4").exists());
+        assert!(Arc::ptr_eq(&cache.png_bytes(&key).unwrap(), &fresh));
+        let restarted = IconCache::new(4, 60_000).with_disk_cache_at(&root);
+        assert_eq!(restarted.png_bytes(&key).as_deref(), Some(&*fresh));
+        assert_eq!(take_decode_attempts(), 0, "no repeated extraction on warm hits");
+    }
+
+    #[test]
+    fn opaque_icon_resize_matches_original_lanczos_bytes() {
+        let src = image::RgbaImage::from_fn(256, 256, |x,y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        });
+        let expected = image::imageops::resize(&src, 64, 64, image::imageops::FilterType::Lanczos3);
+        let result = image::load_from_memory(&normalize_to_square_png(src).unwrap())
+            .unwrap().into_rgba8();
+        assert_eq!(result, expected);
     }
 
     #[test]

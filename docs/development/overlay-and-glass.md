@@ -320,13 +320,21 @@ sub-resource loads, so an `nexasset://` URL in an `<img>` tag is silently ignore
 Inlining the bytes is the way an icon reaches the page at all.
 
 Extraction uses a 256-pixel native icon request normalised to a square, which is why
-icons stay crisp in tiles and rows alike.
+icons stay crisp in tiles and rows alike. When shrinking or enlarging a
+transparent icon, normalization filters color multiplied by alpha, then writes
+straight-alpha PNG pixels. Alpha-blended Windows icon bitmaps are converted
+back from premultiplied color before normalization. Invisible RGB in a source cannot tint its soft
+edges on light or dark backgrounds. Opaque sources keep the original fast
+Lanczos path; native sizes that do not need resampling are not filtered.
 
 Two caches back it: an LRU in memory and a bounded disk cache under
 `%APPDATA%\Nex\icon-cache`, validated by source size and modification time. The
-disk cache is versioned, and directories from an older version are removed on
-first write. Hiding the panel trims the memory tier only; the disk tier survives,
-which is why the second show is cheap.
+disk cache is versioned. Version 5 (CIQ-385) rebuilds icon entries on
+demand, not by scanning or reindexing installed apps. The first miss per icon
+may pay extraction and filtering once; subsequent loads reuse memory or disk.
+No manual clear is needed. Older cache directories are removed on first write.
+Hiding the panel trims the memory tier only; the disk tier survives, which is why
+the second show is cheap.
 
 Shortcut files are resolved to their targets so the icon comes from the real
 executable rather than from a low-resolution embedded copy.

@@ -25,33 +25,16 @@ pub struct RawWindow {
     pub active: bool,
 }
 
-/// One application in the dock.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct DockGroup {
-    /// The executable path: the grouping key and the icon's identity.
-    pub path: String,
-    /// The executable's stem, the name a person recognises.
-    pub app: String,
-    /// `data:image/png;base64,...`, when the icon cache has decoded it.
-    pub icon: Option<String>,
-    pub windows: Vec<DockWindow>,
-}
-
-/// One window inside a group.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct DockWindow {
-    pub hwnd: isize,
-    pub title: String,
-    pub active: bool,
-}
+pub use crate::dock_snapshot::{DockGroup, DockWindow};
+use std::sync::Arc;
 
 /// The running windows, grouped by executable, in z-order.
-pub fn running(icon: &dyn Fn(&str) -> Option<String>) -> Vec<DockGroup> {
+pub fn running(icon: &dyn Fn(&str) -> Option<Arc<str>>) -> Vec<DockGroup> {
     group(enumerate(), icon)
 }
 
 /// Group the raw windows. Pure, so the grouping rules are testable off Windows.
-pub fn group(raw: Vec<RawWindow>, icon: &dyn Fn(&str) -> Option<String>) -> Vec<DockGroup> {
+pub fn group(raw: Vec<RawWindow>, icon: &dyn Fn(&str) -> Option<Arc<str>>) -> Vec<DockGroup> {
     let mut groups: Vec<DockGroup> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for window in raw {
@@ -381,7 +364,7 @@ mod tests {
             raw(2, r"C:\Apps\Notepad\notepad.exe", "B", false),
             raw(3, r"C:\Apps\Chrome\chrome.exe", "C", false),
         ];
-        let groups = group(rows, &|_| Some("data:image/png;base64,x".to_string()));
+        let groups = group(rows, &|_| Some("data:image/png;base64,x".into()));
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].app, "chrome");
         assert_eq!(groups[0].windows.len(), 2);

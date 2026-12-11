@@ -55,6 +55,12 @@ static APPLIED_OPAQUE_PANEL: std::sync::atomic::AtomicI8 =
 /// live hotkey updates) can re-register the raw-input sink.
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// The resting dock's HWND. In native mode shared launcher state instead
+/// points at the separate GPUI HWND, which can be on another monitor.
+pub(crate) fn dock_hwnd() -> isize {
+    OVERLAY_HWND.load(Ordering::Acquire)
+}
+
 /// Re-arm the raw-input sink after a live hotkey update. The registration
 /// itself no longer depends on the hotkey (see `register_raw_input_sink`);
 /// re-registering stays cheap and keeps the sink armed across updates.

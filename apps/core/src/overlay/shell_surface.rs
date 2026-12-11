@@ -47,7 +47,10 @@ impl ShellMode {
     }
 
     pub(crate) fn dock_enabled(self, replacement: bool, bar_shown: bool) -> bool {
-        bar_shown && (replacement || matches!(self, Self::KeepTaskbar { dock_preview: true }))
+        match self {
+            Self::KeepTaskbar { dock_preview } => dock_preview,
+            Self::Legacy => replacement && bar_shown,
+        }
     }
 }
 
@@ -104,8 +107,9 @@ mod tests {
             for available in [false, true] {
                 assert!(!mode.replace_taskbar(true, true, available));
             }
-            assert_eq!(mode.dock_enabled(false, true), preview);
-            assert!(!mode.dock_enabled(false, false));
+            for shown in [false, true] {
+                assert_eq!(mode.dock_enabled(false, shown), preview);
+            }
         }
     }
 
@@ -119,7 +123,20 @@ mod tests {
         let active = mode.replace_taskbar(true, true, true);
         assert!(active);
         assert!(mode.dock_enabled(active, true));
-        assert!(!mode.dock_enabled(active, false)); // fullscreen, bar still available
+        assert!(!mode.dock_enabled(active, false)); // legacy bar must be shown
+        assert!(!mode.dock_enabled(false, true)); // merely showing a bar doesn't enable the dock
+    }
+
+    #[test]
+    fn dock_preview_alone_reveals_without_bar_and_yields_to_fullscreen() {
+        let mode = ShellMode::from_flags(true, true);
+        let mut peek = DockPeek::default();
+        // A disabled, starting or failed AppBar must not strand the dock.
+        let enabled = mode.dock_enabled(false, false);
+        let t = Instant::now();
+        assert!(peek.update(t, enabled, false, false, |_| unreachable!()));
+        let fullscreen = true;
+        assert!(!peek.update(t, enabled && !fullscreen, false, false, |_| unreachable!()));
     }
 
     #[test]

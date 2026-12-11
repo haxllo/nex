@@ -54,11 +54,13 @@ before replacing the renderers:
    are not replaced by this integration. Tray overflow and multiple native bars
    have separate acceptance criteria.
 
-Set `bar_enabled = true` and choose an opaque appearance in Nex Settings.
-Start a new process with `NEX_APPBAR_DOCK_PREVIEW=1` alongside
-`NEX_GPUI_SPIKE_ONLY=1` to compare both current shell surfaces. The bar and
-dock in this preview **still use WebView2**. The dock sits above the current
-work-area edge; the Windows taskbar and Nex tray icon remain available. The
+Choose an opaque appearance and start a new process with
+`NEX_APPBAR_DOCK_PREVIEW=1` alongside `NEX_GPUI_SPIKE_ONLY=1`. The dock preview
+works independently of the top bar; enable `bar_enabled` to test the bar as
+well. Both shell surfaces **still use WebView2**. With auto-hide off the dock
+sits above its monitor's work-area edge and displays an empty state if no apps
+are running. With auto-hide on, move the pointer to the work-area edge on the
+dock's monitor. The Windows taskbar and Nex tray icon stay available, and the
 preview also works without GPUI for fallback comparison. A GPUI-only launch
 without the preview will not replace the taskbar or show the legacy dock,
 even with a saved taskbar replacement setting. The legacy opt-in taskbar

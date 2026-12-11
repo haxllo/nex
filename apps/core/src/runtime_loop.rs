@@ -2972,15 +2972,16 @@ impl RuntimeWorker {
                         );
                     }
                 }
+                // The explicit preview is independent of the optional top
+                // bar. Fullscreen still suppresses both surfaces.
                 let dock_enabled = self.shell_mode.dock_enabled(gate, bar_shown)
-                    && self.runtime_config.bar_enabled
                     && !crate::window_list::foreground_is_fullscreen();
                 let dock_wanted = self.dock_peek.update(
                     std::time::Instant::now(),
                     dock_enabled,
                     self.runtime_config.dock_auto_hide,
                     self.overlay.is_visible(),
-                    |revealed| pointer_near_dock(self.overlay.hwnd(), revealed),
+                    |revealed| pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed),
                 );
                 if self.last_dock_mode != Some(dock_wanted) {
                     self.last_dock_mode = Some(dock_wanted);

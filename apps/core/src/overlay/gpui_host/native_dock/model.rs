@@ -8,6 +8,14 @@ pub(super) const ART: f32 = 26.;
 pub(super) const ROW: f32 = 23.;
 pub(super) const HEADER: f32 = 21.;
 
+/// A cheap foreground observation, independent of a running-window scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WindowOwner(pub isize, pub u32, pub u32);
+
+pub(super) fn is_foreground(foreground: Option<WindowOwner>, target: WindowOwner) -> bool {
+    foreground == Some(target)
+}
+
 pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32, f32) {
     let strip = if groups == 0 {
         120.
@@ -50,6 +58,18 @@ impl<T: PartialEq> Press<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_marker_follows_current_focus_without_reusing_window_identity() {
+        let old = WindowOwner(10, 20, 30);
+        let current = WindowOwner(11, 20, 30);
+        assert!(is_foreground(Some(old), old));
+        assert!(!is_foreground(None, old)); // launcher or no foreground
+        assert!(!is_foreground(Some(current), old));
+        assert!(is_foreground(Some(current), current));
+        assert!(!is_foreground(Some(WindowOwner(11, 21, 30)), current));
+        assert!(!is_foreground(Some(WindowOwner(11, 20, 31)), current));
+    }
+
     #[test]
     fn native_dock_strip_width_and_bottom_margin_are_dpi_independent() {
         assert_eq!(size(1, 0, 1280., 720.), (62., 60.));

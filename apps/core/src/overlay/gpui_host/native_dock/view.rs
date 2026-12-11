@@ -47,6 +47,9 @@ impl Dock {
         if !groups.iter().any(|g| Some(&g.path) == self.menu.as_ref()) {
             self.menu = None;
         }
+        if self.frame.foreground_revision != f.foreground_revision {
+            self.announced = None;
+        }
         let same_images = match (&self.frame.snapshot, &f.snapshot) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -131,17 +134,23 @@ impl Dock {
             }),
         )
     }
+    fn is_active(&self, target: DockTarget) -> bool {
+        model::is_foreground(
+            self.frame.foreground,
+            model::WindowOwner(target.hwnd, target.pid, target.thread),
+        )
+    }
     fn slot(&self, g: &DockGroup, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(first) = g
             .windows
             .iter()
-            .find(|win| win.active)
+            .find(|win| self.is_active(win.target))
             .or_else(|| g.windows.first())
         else {
             return div().into_any_element();
         };
         let target = first.target;
-        let active = g.windows.iter().any(|w| w.active);
+        let active = self.is_active(target);
         let count = g.windows.len();
         let hover_path = g.path.clone();
         let right_path = g.path.clone();
@@ -255,7 +264,7 @@ impl Dock {
                 .rounded(px(4.))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover))
-                .when(w.active, |s| s.font_weight(gpui::FontWeight::SEMIBOLD))
+                .when(self.is_active(target), |s| s.font_weight(gpui::FontWeight::SEMIBOLD))
                 .child(w.title.clone());
             let close = div()
                 .id(SharedString::from(format!(
@@ -344,6 +353,7 @@ impl Render for Dock {
         {
             self.announced = Some(key);
             let proxy = self.proxy.clone();
+            let foreground_revision = self.frame.foreground_revision;
             window.on_next_frame(move |_, _| {
                 if super::owns(epoch) {
                     send(
@@ -352,6 +362,7 @@ impl Render for Dock {
                             epoch,
                             viewport: (width, height),
                             snapshot,
+                            foreground_revision,
                         }),
                     );
                 }

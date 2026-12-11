@@ -62,6 +62,17 @@ unsafe extern "system" fn proc(
         _ => unsafe { DefSubclassProc(hwnd, msg, w, l) },
     }
 }
+pub(super) fn foreground() -> Option<super::model::WindowOwner> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+    (thread != 0 && process != 0 && process != std::process::id())
+        .then_some(super::model::WindowOwner(hwnd as isize, process, thread))
+}
+
 pub(super) fn cloak(raw: isize, on: bool) -> bool {
     let flag = i32::from(on);
     raw != 0

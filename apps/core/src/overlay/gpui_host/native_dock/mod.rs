@@ -30,10 +30,17 @@ pub(crate) struct FrameReceipt {
     pub(super) viewport: (i32, i32),
     pub(crate) epoch: u32,
     pub(super) snapshot: Arc<DockSnapshot>,
+    foreground_revision: u64,
 }
 impl FrameReceipt {
     pub(crate) fn matches(&self, current: &Arc<DockSnapshot>) -> bool {
-        Arc::ptr_eq(&self.snapshot, current)
+        let foreground_revision = bridge()
+            .value
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .foreground_revision;
+        self.foreground_revision == foreground_revision
+            && Arc::ptr_eq(&self.snapshot, current)
             && hwnd::matches_view(
                 HWND_NATIVE.load(Ordering::Acquire),
                 self.viewport.0,
@@ -52,6 +59,10 @@ struct Frame {
     anchor: isize,
     mode: Option<ThemeMode>,
     snapshot: Option<Arc<DockSnapshot>>,
+    foreground: Option<model::WindowOwner>,
+    // A→B→A can coalesce into one wake; do not let an old receipt
+    // suppress the new acknowledgment when the identity comes back.
+    foreground_revision: u64,
     deadline: Option<std::time::Instant>,
 }
 struct Bridge {
@@ -98,6 +109,7 @@ pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
     cancel();
     let mut f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
     f.anchor = anchor;
+    f.foreground = hwnd::foreground();
     f.epoch = epoch;
     f.deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(1500));
     f.mode = Some(ThemeMode::for_panel(s.panel_background, s.theme, None));
@@ -131,6 +143,24 @@ pub(crate) fn groups(snapshot: &Arc<DockSnapshot>) {
         .snapshot = Some(snapshot.clone());
     wake_if_open()
 }
+/// Reuse the existing owner tick. No work while the native dock is parked,
+/// and no repaint for an unchanged observation.
+pub(crate) fn refresh_foreground() {
+    let epoch = DESIRED.load(Ordering::Acquire);
+    if epoch == 0 {
+        return;
+    }
+    let foreground = hwnd::foreground();
+    let mut frame = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
+    if frame.epoch != epoch || frame.foreground == foreground {
+        return;
+    }
+    frame.foreground = foreground;
+    frame.foreground_revision = frame.foreground_revision.wrapping_add(1);
+    drop(frame);
+    wake_if_open();
+}
+
 pub(crate) fn active() -> bool {
     DESIRED.load(Ordering::Acquire) != 0
 }

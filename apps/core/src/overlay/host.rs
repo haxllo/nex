@@ -1065,6 +1065,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 UiCommand::ProbeTick(sent_us) => {
                     super::probe::tick_handled(sent_us);
                     #[cfg(feature = "gpui-panel")]
+                    native_dock::refresh_foreground();
+                    #[cfg(feature = "gpui-panel")]
                     if let Some(epoch) = native_dock::expired() {
                         native_dock::disable();
                         crate::logging::warn("[gpui] no current dock frame before deadline; restoring WebView dock");
@@ -2111,8 +2113,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                     launcher_active, state.lock().is_ok_and(|s| !s.visible)) {
                                 return;
                             }
-                            // A fresh scan or DPI move can supersede the
-                            // scene even without changing the presentation.
+                            // A fresh scan, focus change, or DPI move can
+                            // supersede the scene during the same presentation.
+                            native_dock::refresh_foreground();
                             if !last_dock.as_ref().is_some_and(|u| proof.matches(&u.snapshot)) {
                                 native_dock::wake_if_open();
                                 return;

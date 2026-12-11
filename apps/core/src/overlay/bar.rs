@@ -36,7 +36,10 @@
 //! the calls below are written from the Win32 API and this crate's own shape.
 
 pub(crate) mod presentation;
+#[cfg(feature = "gpui-panel")]
+pub(super) mod native;
 mod refresh;
+mod region;
 pub(crate) mod reservation;
 use presentation::BarPresentation;
 
@@ -54,9 +57,6 @@ use windows::Win32::UI::Shell::{
     QUNS_ACCEPTS_NOTIFICATIONS,
     QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
     QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
-};
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, DispatchMessageW, LoadCursorW, PeekMessageW,
@@ -466,6 +466,7 @@ fn run(
     let mut window: Option<BarWindow> = None;
     let mut pointer_on_strip = false;
     let mut menu_open = false;
+    let mut popup_escape_down = false;
     // Edge detection for a click outside the popup: the window never activates,
     // so there is no focus loss to close it on.
     let mut mouse_down = false;
@@ -553,11 +554,21 @@ fn run(
             }
         }
 
+        // Never advertise an empty or unbounded shell surface as a working bar.
+        if window.as_ref().is_some_and(|w| w.region_failed.get()) {
+            BAR_SHOWN.store(false, Ordering::Relaxed);
+            BAR_AVAILABLE.store(false, Ordering::Relaxed);
+            drop(window.take());
+            shown = false;
+            retry_create_at = Some(Instant::now() + Duration::from_secs(2));
+            crate::logging::warn("[nex][bar] clipped input surface failed; rebuilding the fallback");
+        }
         if let Some(w) = window.as_mut() {
             // Page creation can take long enough for a fullscreen app to
             // arrive between the initial probe and the first reservation.
             let wanted = wanted && (shown || !crate::window_list::foreground_is_fullscreen());
-            if wanted && shown && restyle && w.apply_position().is_err() {
+            let geometry_dirty = DISPLAY_DIRTY.swap(false, Ordering::AcqRel);
+            if wanted && shown && (restyle || geometry_dirty) && w.apply_position().is_err() {
                 w.release();
                 shown = false;
                 BAR_SHOWN.store(false, Ordering::Relaxed);
@@ -599,7 +610,9 @@ fn run(
             // strip, which is the only place a click can start from - an
             // `evaluate_script` per second for a bar nobody is touching is a cost
             // with no answer at the other end.
-            pointer_on_strip = shown && w.pointer_on_strip();
+            #[cfg(feature = "gpui-panel")]
+            w.drive_strip(shown, &config);
+            pointer_on_strip = shown && !w.popup_only && w.pointer_on_strip();
             // Read while the pointer is on the strip - the only place a click can
             // start from - and while a popup is open, because the menu hangs below
             // the strip and choosing a row happens outside it.
@@ -617,6 +630,12 @@ fn run(
             if menu_open && pointer_down && !mouse_down && w.cursor_outside_popup() {
                 w.dismiss_popup();
             }
+            let escape_down = menu_open && w.popup_only && unsafe {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+                GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000 != 0
+            };
+            if escape_down && !popup_escape_down { w.dismiss_popup(); }
+            popup_escape_down = escape_down;
             mouse_down = pointer_down;
             if pointer_on_strip || menu_open {
                 w.take_page_command();
@@ -659,7 +678,9 @@ fn run(
         }
 
         // A failed or hidden strip cannot have a visible backing pane.
-        crate::overlay::refraction::set_bar_glass_shown(shown);
+        crate::overlay::refraction::set_bar_glass_shown(
+            shown && !window.as_ref().is_some_and(|w| w.popup_only),
+        );
 
         // Wait for the next poll, but keep pumping the thread's message queue
         // while we do. WebView2 delivers its async work - the result of an
@@ -693,6 +714,8 @@ fn wait_pumping(total: std::time::Duration) {
     let deadline = std::time::Instant::now() + total;
     loop {
         pump_messages();
+        #[cfg(feature = "gpui-panel")]
+        if native::take_wake() { break; }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
@@ -777,6 +800,10 @@ fn read_bar_status() -> crate::status::Status {
 /// Worker-owned bar window.
 struct BarWindow {
     hwnd: HWND,
+    #[cfg(feature = "gpui-panel")]
+    strip: native::Controller,
+    popup_only: bool,
+    region_failed: std::cell::Cell<bool>,
     machine: crate::status::Status,
     refresh: refresh::Refresh,
     /// Owns this HWND's shell reservation independently of the page.
@@ -897,6 +924,10 @@ impl BarWindow {
         let mut window = Self {
             hwnd,
             edge: reservation::AppBarReservation::new(hwnd),
+            #[cfg(feature = "gpui-panel")]
+            strip: Default::default(),
+            popup_only: false,
+            region_failed: Default::default(),
             machine: read_bar_status(),
             refresh: refresh::Refresh::seeded(Instant::now()),
             page: None,
@@ -1310,37 +1341,30 @@ impl BarWindow {
     /// complement. That is what keeps a menu from eating the title bar of the app
     /// beneath it, and it is the same mechanism that trimmed the glass pane's shadow
     /// band.
-    fn apply_region(&self) {
+    fn apply_region(&self) -> bool {
+        let applied = self.install_region();
+        self.region_failed.set(!applied);
+        applied
+    }
+
+    fn install_region(&self) -> bool {
         use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
         let mut client = RECT::default();
         if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
-            return;
+            return false;
         }
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
         let strip_h = bar_height_px(dpi as u32);
         let scale = |value: i32| (value * dpi + 48) / 96;
 
-        // SAFETY: both regions are created here and either combined into `strip`
-        // or deleted; `strip` is handed to the window on success, which owns it.
-        unsafe {
-            let strip = CreateRectRgn(0, 0, client.right, strip_h);
-            if strip.0.is_null() {
-                return;
-            }
-            if let Some(popup) = self.menu_rect {
-                let x = scale(popup.x);
-                let y = scale(popup.y);
-                let pane = CreateRectRgn(x, y, x + scale(popup.width), y + scale(popup.height));
-                if !pane.0.is_null() {
-                    let _ = CombineRgn(Some(strip), Some(strip), Some(pane), RGN_OR);
-                    let _ = DeleteObject(pane.into());
-                }
-            }
-            if SetWindowRgn(self.hwnd, Some(strip), true) == 0 {
-                let _ = DeleteObject(strip.into());
-            }
-        }
+        let popup = self.menu_rect.map(|p| {
+            let x = scale(p.x);
+            let y = scale(p.y);
+            region::BoxPx(x, y, x.saturating_add(scale(p.width)), y.saturating_add(scale(p.height)))
+        });
+        region::geometry(client.right, client.bottom, strip_h, self.popup_only, popup)
+            .is_some_and(|shape| region::install(self.hwnd, shape))
     }
 
     /// Show the strip, and say whether it really is on screen.
@@ -1352,7 +1376,7 @@ impl BarWindow {
             self.release();
             return false;
         }
-        self.apply_region();
+        if !self.apply_region() { self.release(); return false; }
         let visible = unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
@@ -1368,12 +1392,16 @@ impl BarWindow {
     /// Unregistering is the part that matters: a hidden bar that keeps its strip
     /// leaves a fullscreen app with a top edge it cannot draw on.
     fn release(&mut self) {
+        #[cfg(feature = "gpui-panel")]
+        self.stop_strip();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.edge.release();
     }
 }
+
+static DISPLAY_DIRTY: AtomicBool = AtomicBool::new(false);
 
 static PROBE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 impl Drop for BarWindow {
@@ -1435,7 +1463,7 @@ fn dispatch_bar_action(
             // The same event a hotkey press sends: one toggle path, so the bar
             // cannot open the panel in a state the keyboard would not.
             crate::logging::info("[nex][bar] action search");
-            let _ = actions.send(crate::overlay::model::OverlayEvent::Hotkey(0));
+            let _ = actions.send(crate::overlay::model::OverlayEvent::hotkey(0));
         }
         BarAction::DockAutoHide(on) => {
             crate::logging::info(&format!("[nex][bar] dock auto-hide -> {on}"));
@@ -1506,6 +1534,14 @@ unsafe extern "system" fn bar_proc(
     };
     unsafe {
         match msg {
+            windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE
+            | windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+                // Reposition the existing reservation on its owning loop, not
+                // recursively inside SetWindowPos. An old GPUI generation can
+                // never be presented against a newly measured edge.
+                DISPLAY_DIRTY.store(true, Ordering::Release);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)

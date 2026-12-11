@@ -2595,6 +2595,7 @@ pub(crate) fn spawn(
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
                 native_dock::start(cx, proxy.clone(), dock_icons);
                 if only_mode() {
+                    super::bar::native::install(cx);
                     let tx = commands.clone();
                     let mut launcher = Some(window.into());
                     cx.on_window_closed(move |cx| {

@@ -410,8 +410,8 @@ pub(crate) enum UiCommand {
     DockResize { w: f64, h: f64 },
     /// Enter or leave the dock resting mode.
     DockMode(bool),
-    /// Running windows for the dock, as a `dockState` JSON message.
-    DockGroups(String),
+    DockGroups { snapshot: Arc<crate::dock_snapshot::DockSnapshot>, json: String },
+    DockAction(crate::dock_snapshot::DockTarget, crate::dock_snapshot::DockAction),
     /// The dock page has laid out and sized itself; it can be revealed.
     DockPainted,
     /// Fallback reveal for a dock page that never acknowledged.
@@ -643,7 +643,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     let mut dock_size = (DOCK_WIDTH, DOCK_HEIGHT);
     // The last dock payload, re-posted when the page becomes ready. Kept so a
     // startup message cannot be lost without repeating it every second.
-    let mut last_dock_json: Option<String> = None;
+    let mut last_dock: Option<(Arc<crate::dock_snapshot::DockSnapshot>, String)> = None;
     let mut warm_gen: u64 = 0;
     let mut was_focused = false;
     // One-shot: a single focus re-assert after hotkey-show (fights focus
@@ -828,7 +828,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                     "dockMode": true,
                                     "dockGlass": glass_active(&state),
                                 }));
-                                if let Some(json) = last_dock_json.as_ref() {
+                                if let Some((_, json)) = &last_dock {
                                     post_json(wv, json);
                                 }
                             }
@@ -2063,15 +2063,19 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
-                UiCommand::DockGroups(json) => {
-                    // Kept even before the page is ready: WebviewReady re-posts
-                    // it, so a startup message heals without repeating the whole
-                    // icon payload every second.
-                    last_dock_json = Some(json.clone());
-                    if ready {
-                        if let Some(wv) = webview.as_ref() {
-                            post_json(wv, json);
-                        }
+                UiCommand::DockGroups { snapshot, json } => {
+                    if ready && let Some(wv) = webview.as_ref() {
+                        post_json(wv, &json);
+                    }
+                    last_dock = Some((snapshot, json));
+                }
+                UiCommand::DockAction(target, action) => {
+                    // The same UI thread that received the click owns foreground.
+                    // Never act from a hidden dock or an old launcher transition.
+                    if dock_mode && !launcher_active && dock_accepts_pointer(hwnd)
+                        && state.lock().is_ok_and(|s| !s.visible)
+                        && let Some((snapshot, _)) = &last_dock {
+                        crate::window_list::apply_dock_action(snapshot, target, action);
                     }
                 }
                 UiCommand::DockPainted | UiCommand::DockReveal => {
@@ -3180,11 +3184,9 @@ fn handle_ipc(
         OverlayMessage::DockResize(p) => {
             try_send_ui(proxy, UiCommand::DockResize { w: p.v.w, h: p.v.h });
         }
-        // Both run on this thread, which is the UI thread and has the input
-        // the click just gave it - the right place for a foreground change.
-        OverlayMessage::DockActivate(p) => crate::window_list::activate(p.v as isize),
-        OverlayMessage::DockMinimize(p) => crate::window_list::minimize(p.v as isize),
-        OverlayMessage::DockClose(p) => crate::window_list::close(p.v as isize),
+        OverlayMessage::DockActivate(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Activate)),
+        OverlayMessage::DockMinimize(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Minimize)),
+        OverlayMessage::DockClose(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Close)),
         OverlayMessage::DockPainted(_) => try_send_ui(proxy, UiCommand::DockPainted),
         OverlayMessage::Heartbeat(payload) => {
             // CIQ-236: a gap here means the page stopped running while hidden.
@@ -5041,6 +5043,18 @@ fn set_webview_child_visible(window: &Window, visible: bool) {
         // SW_SHOWNA: reveal without activating — activation belongs to
         // the foreground flow, not the visibility toggle.
         ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
+    }
+}
+
+/// A page can retain a queued action while its HWND is hidden or DWM-cloaked.
+/// set_overlay_cloaked pairs that cloak with the transparent hit-test style.
+fn dock_accepts_pointer(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+    };
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT as isize == 0
     }
 }
 

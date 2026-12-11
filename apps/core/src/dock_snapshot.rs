@@ -1,10 +1,33 @@
 //! Renderer-independent running-window snapshot. Only the host operates on HWNDs.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockTarget {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub thread: u32,
+    /// First host publication in this continuous observation of the window.
+    pub generation: u64,
+}
+
+impl DockTarget {
+    fn owner(self) -> (isize, u32, u32) {
+        (self.hwnd, self.pid, self.thread)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DockAction {
+    Activate,
+    Minimize,
+    Close,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DockWindow {
-    pub hwnd: isize,
+    pub target: DockTarget,
     pub title: String,
     pub active: bool,
 }
@@ -29,6 +52,8 @@ fn serialize_icon<S: serde::Serializer>(
 pub(crate) struct DockSnapshot {
     #[serde(rename = "dockGroups")]
     pub(crate) groups: Vec<DockGroup>,
+    #[serde(skip)]
+    generation: u64,
 }
 
 impl DockSnapshot {
@@ -36,6 +61,33 @@ impl DockSnapshot {
     /// append in their enumeration order; windows inside each group keep MRU order.
     /// The first snapshot, even if empty, is a real publication.
     pub(crate) fn changed(previous: Option<&Self>, mut groups: Vec<DockGroup>) -> Option<Self> {
+        // Never reuse a rendered target after its window disappeared from the
+        // scan, even if Windows later hands the same HWND to the same thread.
+        // JS transports the generation as an integer without precision loss.
+        let generation = previous.map_or(1, |p| p.generation + 1);
+        if generation > (1u64 << 53) - 1 {
+            return previous.filter(|p| !p.groups.is_empty()).map(|p| Self {
+                groups: Vec::new(),
+                generation: p.generation,
+            });
+        }
+        let known: HashMap<_, _> = previous
+            .into_iter()
+            .flat_map(|p| p.groups.iter())
+            .flat_map(|g| {
+                g.windows
+                    .iter()
+                    .map(move |w| ((g.path.as_str(), w.target.owner()), w.target.generation))
+            })
+            .collect();
+        for group in &mut groups {
+            for window in &mut group.windows {
+                window.target.generation = known
+                    .get(&(group.path.as_str(), window.target.owner()))
+                    .copied()
+                    .unwrap_or(generation);
+            }
+        }
         if let Some(previous) = previous {
             if previous.groups == groups {
                 return None;
@@ -56,7 +108,23 @@ impl DockSnapshot {
                 return None;
             }
         }
-        Some(Self { groups })
+        Some(Self { groups, generation })
+    }
+
+    pub(crate) fn matches_live(
+        &self,
+        target: DockTarget,
+        live: impl FnOnce() -> Option<(DockTarget, String)>,
+    ) -> bool {
+        let Some(group) = self
+            .groups
+            .iter()
+            .find(|group| group.windows.iter().any(|window| window.target == target))
+        else {
+            return false;
+        };
+        live()
+            .is_some_and(|(current, path)| current.owner() == target.owner() && group.path == path)
     }
 }
 
@@ -64,6 +132,14 @@ impl DockSnapshot {
 mod tests {
     use super::*;
 
+    fn target(hwnd: isize) -> DockTarget {
+        DockTarget {
+            hwnd,
+            pid: 20,
+            thread: 21,
+            generation: 0,
+        }
+    }
     fn group(name: &str, handles: &[isize], active: Option<isize>) -> DockGroup {
         DockGroup {
             path: format!("{name}.exe"),
@@ -72,7 +148,7 @@ mod tests {
             windows: handles
                 .iter()
                 .map(|h| DockWindow {
-                    hwnd: *h,
+                    target: target(*h),
                     title: format!("Title {h}"),
                     active: Some(*h) == active,
                 })
@@ -105,7 +181,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.groups[0].path, "A.exe");
-        assert_eq!(next.groups[0].windows[0].hwnd, 2);
+        assert_eq!(
+            next.groups[0].windows[0].target,
+            snapshot.groups[0].windows[1].target
+        );
         assert!(next.groups[1].windows[0].active);
     }
 
@@ -156,16 +235,72 @@ mod tests {
     }
 
     #[test]
-    fn webview_projection_preserves_existing_shape_including_warmed_icons() {
+    fn webview_projection_carries_the_same_display_target_and_warmed_icon() {
         let mut app = group("A", &[11], Some(11));
         app.icon = Some(Arc::from("data:image/png;base64,fixture"));
         let snapshot = DockSnapshot::changed(None, vec![app]).unwrap();
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let row = &json["dockGroups"][0];
+        assert_eq!(row["path"], "A.exe");
+        assert_eq!(row["icon"], "data:image/png;base64,fixture");
+        assert_eq!(row["windows"][0]["active"], true);
         assert_eq!(
-            serde_json::to_value(snapshot).unwrap(),
-            serde_json::json!({
-                "dockGroups": [{"path":"A.exe","app":"A","icon":"data:image/png;base64,fixture",
-                    "windows": [{"hwnd":11,"title":"Title 11","active":true}]}]
-            })
+            serde_json::from_value::<DockTarget>(row["windows"][0]["target"].clone()).unwrap(),
+            snapshot.groups[0].windows[0].target
         );
+        assert!(serde_json::from_str::<DockTarget>("11").is_err());
+    }
+
+    #[test]
+    fn never_probes_a_target_missing_from_the_published_list() {
+        let snapshot = DockSnapshot::changed(None, vec![group("A", &[1], None)]).unwrap();
+        for stale in [
+            target(2),
+            DockTarget {
+                pid: 77,
+                ..target(1)
+            },
+            DockTarget {
+                thread: 53,
+                ..target(1)
+            },
+        ] {
+            assert!(!snapshot.matches_live(stale, || panic!("not displayed")));
+        }
+    }
+
+    #[test]
+    fn same_owner_and_handle_after_disappearance_does_not_inherit_a_press() {
+        let shown = DockSnapshot::changed(None, vec![group("A", &[1], None)]).unwrap();
+        let prior = shown.groups[0].windows[0].target;
+        let absent = DockSnapshot::changed(Some(&shown), vec![]).unwrap();
+        let next = DockSnapshot::changed(Some(&absent), vec![group("A", &[1], None)]).unwrap();
+        let replacement = next.groups[0].windows[0].target;
+        assert_eq!(prior.owner(), replacement.owner());
+        assert_ne!(prior.generation, replacement.generation);
+        assert!(!next.matches_live(prior, || panic!("stale incarnation")));
+        assert!(next.matches_live(replacement, || Some((target(1), "A.exe".into()))));
+    }
+
+    #[test]
+    fn gone_reused_or_different_executable_targets_are_no_ops() {
+        let snapshot = DockSnapshot::changed(None, vec![group("A", &[1], None)]).unwrap();
+        let wanted = snapshot.groups[0].windows[0].target;
+        for live in [
+            None,
+            Some((target(9), "A.exe".into())),
+            Some((DockTarget { pid: 77, ..wanted }, "A.exe".into())),
+            Some((
+                DockTarget {
+                    thread: 53,
+                    ..wanted
+                },
+                "A.exe".into(),
+            )),
+            Some((wanted, "Different.exe".into())),
+        ] {
+            assert!(!snapshot.matches_live(wanted, || live));
+        }
+        assert!(snapshot.matches_live(wanted, || Some((wanted, "A.exe".into()))));
     }
 }

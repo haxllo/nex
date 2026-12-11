@@ -335,9 +335,17 @@ executable rather than from a low-resolution embedded copy.
 
 The runtime publishes a typed list of applications and windows. A foreground
 change does not reorder app icons; window rows within an app still follow
-z-order. Unchanged scans do not encode or send the icon payload. Icons share
-the cache's existing decoded data URIs. The WebView adapter still receives its
-existing message shape; no window action or rendering behavior changes.
+z-order. Unchanged scans do not encode or send the icon payload. WebView2 is
+an adapter to this model, not the source of window identity.
+
+Click, middle-click and the per-window menu send the rendered window identity
+(HWND, process/thread IDs and a host observation generation) back to the input-owning host. The dock must
+still be the visible surface, the latest snapshot must contain that target, and
+a fresh task-window lookup must still match its owner and executable. A stale
+row is a no-op if its target vanished from the host snapshot. Windows has no
+general creation ID for a top-level window: identical handle/owner reuse wholly
+between scans is not detectable. Nothing here changes
+taskbar settings, and this model is not itself a native dock renderer.
 
 ## Glass on the bar: one capture, two presenters
 

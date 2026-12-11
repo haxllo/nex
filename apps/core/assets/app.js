@@ -4884,7 +4884,7 @@
       open.title = win.title;
       open.textContent = win.title;
       open.addEventListener("click", () => {
-        post("dockActivate", win.hwnd);
+        post("dockActivate", win.target);
         hideDockWindows();
       });
       const close = document.createElement("button");
@@ -4895,7 +4895,7 @@
       close.textContent = "\u00d7";
       close.addEventListener("click", () => {
         row.remove();
-        post("dockClose", win.hwnd);
+        post("dockClose", win.target);
         if (!dockWindows.querySelector(".dock-window-row")) hideDockWindows();
         else sizeDock();
       });
@@ -4911,6 +4911,35 @@
   // One button per executable, kept across renders: adding or removing one app
   // must not blink every other icon in the row.
   const dockNodes = new Map();
+
+  // A reused app button may acquire a different MRU window between press
+  // and release. Keep the press bound to the window that was actually seen.
+  function bindDockItemActions(node) {
+    let press = null;
+    const button = node.button;
+    button.onpointerdown = (e) => {
+      press = (e.button === 0 || e.button === 1) ? { button: e.button, target: node.target } : null;
+    };
+    button.onpointercancel = () => { press = null; };
+    function takeTarget(e) {
+      const target = e.detail > 0 && press?.button === e.button ? press.target : node.target;
+      press = null;
+      return target;
+    }
+    button.onclick = (e) => {
+      const target = takeTarget(e);
+      if (!target) return;
+      for (const other of dockItems.children) other.dataset.active = "false";
+      button.dataset.active = "true";
+      post("dockActivate", target);
+    };
+    button.onauxclick = (e) => {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      const target = takeTarget(e);
+      if (target) post("dockMinimize", target);
+    };
+  }
 
   function renderDockGroups(groups) {
     if (!dockItems) return;
@@ -4940,6 +4969,7 @@
         node = { button: document.createElement("button"), img: null, letter: null };
         node.button.type = "button";
         node.button.className = "dock-item";
+        bindDockItemActions(node);
         dockNodes.set(group.path, node);
       }
       const button = node.button;
@@ -4978,20 +5008,7 @@
       button.title =
         windows.length === 1 ? windows[0].title : `${group.app} (${windows.length} windows)`;
 
-      // Assigned rather than added: a reused node gets this render's group,
-      // and listeners do not pile up.
-      button.onclick = () => {
-        // The scan that confirms this runs twice a second; the dot should not
-        // wait for it. A failed activation is corrected by the next scan.
-        for (const other of dockItems.children) other.dataset.active = "false";
-        button.dataset.active = "true";
-        post("dockActivate", target.hwnd);
-      };
-      button.onauxclick = (event) => {
-        if (event.button !== 1) return;
-        event.preventDefault();
-        post("dockMinimize", target.hwnd);
-      };
+      node.target = target.target;
       // Hover for a group that has something to choose; right-click for any
       // group, because close should not need a second window to exist.
       button.onmouseenter =

@@ -326,6 +326,12 @@ pub(crate) struct DockResizePayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DockTargetPayload {
+    pub v: crate::dock_snapshot::DockTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BookmarkInner {
     #[serde(default)]
     pub title: String,
@@ -402,11 +408,11 @@ pub(crate) enum OverlayMessage {
     #[serde(rename = "dockresize")]
     DockResize(DockResizePayload),
     #[serde(rename = "dockActivate")]
-    DockActivate(IndexPayload),
+    DockActivate(DockTargetPayload),
     #[serde(rename = "dockMinimize")]
-    DockMinimize(IndexPayload),
+    DockMinimize(DockTargetPayload),
     #[serde(rename = "dockClose")]
-    DockClose(IndexPayload),
+    DockClose(DockTargetPayload),
     #[serde(rename = "dockPainted")]
     DockPainted(NoPayload),
     #[serde(rename = "painted")]
@@ -1107,14 +1113,10 @@ mod tests {
             parse_overlay(r#"{"t":"dockresize","v":{"w":0,"h":60}}"#),
             Err(IpcReject::BadPayload(_))
         ));
-        assert!(matches!(
-            parse_overlay(r#"{"t":"dockActivate","v":42}"#),
-            Ok(OverlayMessage::DockActivate(p)) if p.v == 42
-        ));
-        assert!(matches!(
-            parse_overlay(r#"{"t":"dockClose","v":42}"#),
-            Ok(OverlayMessage::DockClose(p)) if p.v == 42
-        ));
+        for verb in ["dockActivate", "dockMinimize", "dockClose"] {
+            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":42}}"#)).is_err());
+            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":{{"hwnd":42,"pid":15,"thread":9,"generation":1}}}}"#)).is_ok());
+        }
     }
 
     #[test]

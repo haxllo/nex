@@ -569,9 +569,13 @@ impl NativeOverlayShell {
         self.post(UiCommand::DockMode(on));
     }
 
-    /// The dock's running windows, as a `dockState` JSON message.
-    pub fn set_dock_groups(&self, json: String) {
-        self.post(UiCommand::DockGroups(json));
+    /// Publish the new snapshot to the current dock renderer.
+    pub(crate) fn set_dock_groups(&self, snapshot: Arc<crate::dock_snapshot::DockSnapshot>) {
+        // The WebView adapter encodes on the calling runtime worker, not on
+        // the UI thread that owns pointer and foreground input.
+        if let Ok(json) = serde_json::to_string(&*snapshot) {
+            self.post(UiCommand::DockGroups { snapshot, json });
+        }
     }
 
     /// Decode these icons in the background. The dock has no search rows to

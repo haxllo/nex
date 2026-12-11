@@ -137,3 +137,94 @@ pub(super) fn finish_paint(hwnd: isize) {
         PostMessageW(hwnd as _, WM_PAINT, 0, 0);
     }
 }
+
+/// The transparent GPUI framebuffer is meaningful only on its DirectComposition
+/// swap chain (the alternative ignores alpha). Its Win32 backend adds
+/// WS_EX_NOREDIRECTIONBITMAP exactly when that path is available.
+fn acrylic_allowed(hwnd: HWND) -> bool {
+    use windows_sys::Win32::{
+        Graphics::Dwm::DwmIsCompositionEnabled,
+        UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+    };
+    let mut enabled = 0;
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as _,
+        ..Default::default()
+    };
+    unsafe {
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP as isize != 0
+            && DwmIsCompositionEnabled(&mut enabled) >= 0
+            && enabled != 0
+            && SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                &mut contrast as *mut _ as _,
+                0,
+            ) != 0
+            && contrast.dwFlags & HCF_HIGHCONTRASTON == 0
+            && crate::overlay::platform::transparency_enabled()
+    }
+}
+fn attribute(hwnd: HWND, id: i32) -> Option<i32> {
+    use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
+    let mut value: i32 = 0;
+    (unsafe { DwmGetWindowAttribute(hwnd, id as _, &mut value as *mut _ as _, 4) } >= 0)
+        .then_some(value)
+}
+pub(super) fn acrylic_active(hwnd: isize, dark: bool) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let h = hwnd as HWND;
+    acrylic_allowed(h)
+        && attribute(h, DWMWA_SYSTEMBACKDROP_TYPE) == Some(DWMSBT_TRANSIENTWINDOW)
+        && attribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE).is_some_and(|v| (v != 0) == dark)
+}
+pub(super) fn prepare_acrylic(hwnd: isize, dark: bool) -> bool {
+    use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
+    let h = hwnd as HWND;
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let set = |id: i32, value: i32| unsafe {
+        DwmSetWindowAttribute(h, id as _, &value as *const _ as _, 4) >= 0
+    };
+    acrylic_allowed(h)
+        && unsafe { DwmExtendFrameIntoClientArea(h, &margins) >= 0 }
+        && set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark))
+        && set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
+        && acrylic_active(hwnd, dark)
+}
+
+#[cfg(test)]
+mod gpui_acrylic_hwnd_tests {
+    use super::*;
+    #[test]
+    fn missing_or_non_composited_window_never_advertises_desktop_acrylic() {
+        assert!(!acrylic_active(0, true));
+        // Disposable, hidden plain HWND: it has no premultiplied GPUI content.
+        // Never register an AppBar or change a desktop/user preference in CI.
+        use windows::{Win32::UI::WindowsAndMessaging as wm, core::w};
+        unsafe {
+            let h = wm::CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                wm::WS_POPUP,
+                0,
+                0,
+                760,
+                30,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!prepare_acrylic(h.0 as _, false));
+            assert!(!acrylic_active(h.0 as _, false));
+            wm::DestroyWindow(h).unwrap();
+        }
+    }
+}

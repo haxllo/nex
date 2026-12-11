@@ -3,7 +3,7 @@
 With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
 `NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
 enable Windows taskbar replacement, hide Explorer, or migrate the popup
-panels. Without the preview switch, without GPUI, on acrylic/glass, or on an
+panels. Without the preview switch, without GPUI, on acrylic/glass without a separate material preview, or on an
 unusually narrow monitor (<680 logical pixels), the original bar remains. A status cluster that cannot
 fit its lane also stays on WebView rather than hiding a control.
 
@@ -25,6 +25,9 @@ popup actions remain host-authoritative. Look for the diagnostic
 `[nex][bar] native opaque strip presented; WebView serves popups only`:
 a working fallback in the same place is **not** evidence that GPUI rendered.
 
+The independent [system acrylic preview](gpui-acrylic-bar-preview.md) needs
+its own opt-in flag and a compatible compositor.
+
 ## Local verification (Windows PowerShell)
 
 On the PR branch with Nex stopped, enable the normal desktop bar in settings
@@ -44,7 +47,7 @@ Tick passes; for a failure, give the scale/material and what happened.
 - [ ] Type a few letters in a blank Notepad document. Without focusing Nex intentionally, click each of Nex menu, network, Bluetooth, sound, display and clock/calendar. Exactly one correct popup appears. At 125% and 150%, its first and last rows are clickable at the painted position below the strip, not one strip-height above or below.
 - [ ] Re-click a toggle or press Escape to dismiss; type again without clicking Notepad: the letters still go into the same document. Open a popup again and click an uncovered part of Notepad below or beside it: that **first click** lands in Notepad. No tall invisible window intercepts the click. (Search is intentionally different: it focuses the launcher.)
 - [ ] Search opens the launcher intentionally; type on first open. If an update indicator is already present, it opens the normal update view. Do not change devices, execute power actions, or clear notifications for this test.
-- [ ] Switch Black ↔ White and compare text/icon contrast; test with/without a monitor scale change. Reopen the menu: still one popup, no stale pixels or displaced clicks. Acrylic/glass continue using the previous bar.
+- [ ] Switch Black ↔ White and compare text/icon contrast; test with/without a monitor scale change. Reopen the menu: still one popup, no stale pixels or displaced clicks. Without separate material preview flags, Acrylic/Glass continue using the previous bar.
 - [ ] Fullscreen, return, disable/re-enable the bar, and quit normally. The work area returns when released and is reserved only once when restored. Windows taskbar preferences are unchanged.
 - [ ] Stop Nex, remove the preview switch (`Remove-Item Env:NEX_GPUI_OPAQUE_BAR`), restart: the WebView strip and popup controls still work. Removing the GPUI-only flag also restores the normal launcher.
 

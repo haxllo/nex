@@ -1,10 +1,12 @@
-//! Opt-in opaque renderer. BarWindow remains the only AppBar owner throughout.
+//! Opt-in native strip renderer. BarWindow remains the only AppBar owner throughout.
 //! The fallback keeps painting until *both* the GPUI strip and popup presenter answer.
+mod material;
 mod policy;
 mod render;
 mod window;
 use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::{BarAction, BarCommand};
+use material::StripMaterial;
 use std::{
     sync::{
         Arc, OnceLock,
@@ -85,6 +87,8 @@ impl Model {
 }
 enum Reply {
     UnsupportedLayout,
+    BackdropUnavailable,
+    BackdropFrame(isize),
     Frame(isize),
     Hit(Hit),
     Pong,
@@ -94,6 +98,7 @@ enum Reply {
 enum Control {
     Model(Model),
     Ping,
+    ShowBackdrop,
 }
 // A fast click can leave the strip before the host ever samples the cursor.
 // Wake its message pump instead of keeping a 60-Hz timer over native controls.
@@ -122,6 +127,7 @@ impl Events {
     }
 }
 struct Prepare {
+    material: StripMaterial,
     token: usize,
     band: Band,
     model: Model,
@@ -131,11 +137,11 @@ struct Prepare {
 }
 static START: OnceLock<async_channel::Sender<Prepare>> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
-fn opted_in() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("NEX_GPUI_OPAQUE_BAR").as_deref() == Ok("1"))
-}
 struct Session {
+    material: StripMaterial,
+    park: Option<crate::overlay::refraction::bar_plane::Park>,
+    park_started: Option<Instant>,
+    backdrop_sent: bool,
     token: usize,
     band: Band,
     alive: Arc<AtomicBool>,
@@ -186,24 +192,26 @@ impl BarWindow {
         }
     }
     pub(super) fn drive_strip(&mut self, shown: bool, config: &BarConfig) {
-        if !opted_in() {
+        if !material::enabled() {
             return;
         }
         let Some(start) = START.get() else { return };
-        let band = (shown
-            && config.background.is_opaque()
-            && crate::overlay::gpui_host::owner_hwnd().is_some())
-        .then(|| window::from_host(self.hwnd.0 as _))
-        .flatten();
+        let material = material::mode(config);
+        let band =
+            (shown && material.is_some() && crate::overlay::gpui_host::owner_hwnd().is_some())
+                .then(|| window::from_host(self.hwnd.0 as _))
+                .flatten();
         if self
             .strip
             .session
             .as_ref()
-            .is_some_and(|s| Some(s.band) != band)
+            .is_some_and(|s| Some(s.band) != band || Some(s.material) != material)
         {
             self.stop_strip();
         }
-        let Some(band) = band else { return };
+        let (Some(band), Some(material)) = (band, material) else {
+            return;
+        };
         let now = Instant::now();
         if self.strip.session.is_none() {
             if self.menu_rect.is_some() || self.strip.retry.is_some_and(|t| now < t) {
@@ -220,6 +228,7 @@ impl BarWindow {
             };
             let token = NEXT.fetch_add(1, Ordering::Relaxed);
             let prep = Prepare {
+                material,
                 token,
                 band,
                 model: model.clone(),
@@ -232,6 +241,10 @@ impl BarWindow {
                 return;
             }
             self.strip.session = Some(Session {
+                material,
+                park: None,
+                park_started: None,
+                backdrop_sent: false,
                 token,
                 band,
                 alive,
@@ -256,6 +269,7 @@ impl BarWindow {
         }
     }
     fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> bool {
+        let can_handoff = !self.popup_only && !self.pointer_on_strip();
         let Some(s) = self.strip.session.as_mut() else {
             return false;
         };
@@ -264,6 +278,22 @@ impl BarWindow {
         while let Ok(reply) = s.events.try_recv() {
             match reply {
                 Reply::UnsupportedLayout => return false,
+                Reply::BackdropUnavailable => {
+                    crate::logging::info(
+                        "[nex][bar] native acrylic unavailable; retaining WebView",
+                    );
+                    return false;
+                }
+                Reply::BackdropFrame(h) => {
+                    if !s.backdrop_sent || h != s.hwnd || !window::owned(h, s.token) {
+                        return false;
+                    }
+                    s.park_started = None;
+                    s.last_ui = now;
+                    crate::logging::info(
+                        "[nex][bar] native system acrylic frame; WebView serves popups only",
+                    );
+                }
                 Reply::Frame(h) => {
                     s.hwnd = h;
                     s.last_ui = now
@@ -294,11 +324,19 @@ impl BarWindow {
             || now.duration_since(s.last_ui) > Duration::from_secs(9)
             || now.duration_since(s.last_page) > Duration::from_secs(30)
             || s.popup_due.is_some_and(|at| now >= at)
+            || s.park_started
+                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(4))
             || (!self.popup_only && now.duration_since(s.started) > Duration::from_secs(12))
         {
             return false;
         }
         if now >= s.next_ping {
+            if let StripMaterial::SystemAcrylic { dark } = s.material
+                && s.hwnd != 0
+                && (!window::owned(s.hwnd, s.token) || !window::acrylic_active(s.hwnd, dark))
+            {
+                return false;
+            }
             s.next_ping = now + Duration::from_secs(2);
             if s.control.try_send(Control::Ping).is_err() {
                 return false;
@@ -349,22 +387,50 @@ impl BarWindow {
         if s.hwnd != 0 && (!window::owned(s.hwnd, s.token) || !window::placed(s.hwnd, s.band)) {
             return false;
         }
-        if !self.popup_only
+        if can_handoff
             && policy::handoff(
                 s.hwnd != 0,
                 !s.clock.time.is_empty(),
                 self.menu_rect.is_some(),
             )
-            && !self.pointer_on_strip()
         {
-            let hwnd = self.strip.session.as_ref().unwrap().hwnd;
+            if let StripMaterial::SystemAcrylic { dark } = s.material {
+                if !window::acrylic_active(s.hwnd, dark) {
+                    return false;
+                }
+                // Handoff starts on a fully painted opaque GPUI frame. The
+                // retained browser and legacy worker never leave an empty bar
+                // underneath the transition.
+                let Some(park) = crate::overlay::refraction::bar_plane::Park::request(s.token)
+                else {
+                    return false;
+                };
+                s.park = Some(park);
+                s.park_started = Some(now);
+            }
+            let hwnd = s.hwnd;
+            let opaque = s.material == StripMaterial::Opaque;
             self.popup_only = true;
             if !self.apply_region() || !window::cloak(hwnd, false) {
                 return false;
             }
-            crate::logging::info(
-                "[nex][bar] native opaque strip presented; WebView serves popups only",
-            );
+            if opaque {
+                crate::logging::info(
+                    "[nex][bar] native opaque strip presented; WebView serves popups only",
+                );
+            }
+        }
+        if let Some(s) = self.strip.session.as_mut()
+            && self.popup_only
+            && !s.backdrop_sent
+            && let Some(park) = s.park.as_ref()
+        {
+            if park.ready() {
+                if s.control.try_send(Control::ShowBackdrop).is_err() {
+                    return false;
+                }
+                s.backdrop_sent = true;
+            }
         }
         if !popups.is_empty()
             && let Ok(mut queue) = self.pending.lock()
@@ -407,7 +473,7 @@ impl BarWindow {
     }
 }
 pub(in crate::overlay) fn install(cx: &mut gpui::App) {
-    if !opted_in() {
+    if !material::enabled() {
         return;
     }
     let (tx, rx) = async_channel::bounded::<Prepare>(1);

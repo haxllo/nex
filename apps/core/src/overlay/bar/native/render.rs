@@ -13,6 +13,7 @@ use std::{
 };
 
 struct Strip {
+    backdrop: bool,
     model: Model,
     band: win::Band,
     hwnd: isize,
@@ -35,6 +36,9 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: WindowKind::PopUp,
+            // GPUI's Blurred appearance installs a best-effort, unchecked
+            // legacy accent policy. Use our checked system backdrop instead.
+            window_background: WindowBackgroundAppearance::Opaque,
             focus: false,
             show: false,
             is_resizable: false,
@@ -43,6 +47,7 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         },
         |_, cx| {
             cx.new(|_| Strip {
+                backdrop: false,
                 band: p.band,
                 token: p.token,
                 hwnd: 0,
@@ -67,6 +72,12 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             if !p.alive.load(Ordering::Acquire) || !win::prepare(hwnd, p.token, p.band) {
                 return false;
             }
+            if let super::StripMaterial::SystemAcrylic { dark } = p.material
+                && !win::prepare_acrylic(hwnd, dark)
+            {
+                let _ = p.events.send(Reply::BackdropUnavailable);
+                return false;
+            }
             v.hwnd = hwnd;
             cx.notify();
             true
@@ -87,6 +98,12 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                         v.model = m;
                         cx.notify();
                     }
+                    Control::ShowBackdrop if p.material.transparent() => {
+                        v.backdrop = true;
+                        v.first.set(false);
+                        cx.notify();
+                    }
+                    Control::ShowBackdrop => {}
                     Control::Ping => {
                         let _ = p.events.send(Reply::Pong);
                     }
@@ -265,6 +282,7 @@ impl Render for Strip {
                     .inset_0(),
                 ),
             );
+        let backdrop = self.backdrop;
         let first = self.first.clone();
         let events = self.events.clone();
         let alive = self.alive.clone();
@@ -285,7 +303,7 @@ impl Render for Strip {
             .font_family("Segoe UI")
             .text_size(px(12.))
             .text_color(fg)
-            .bg(rgb(m.surface))
+            .when(!self.backdrop, |s| s.bg(rgb(m.surface)))
             .child(div().flex_1().min_w_0().flex().child(menu))
             .child(search)
             .child(right)
@@ -312,7 +330,11 @@ impl Render for Strip {
                                 && win::owned(hwnd, token)
                                 && win::placed(hwnd, band)
                             {
-                                let _ = events.send(Reply::Frame(hwnd));
+                                let _ = events.send(if backdrop {
+                                    Reply::BackdropFrame(hwnd)
+                                } else {
+                                    Reply::Frame(hwnd)
+                                });
                             }
                         });
                     },

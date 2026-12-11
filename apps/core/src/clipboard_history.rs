@@ -801,7 +801,7 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Max dimension accepted from the clipboard (reject before any alloc).
 const MAX_CAPTURE_DIM: u32 = 2560;
 /// Thumbnail size for bento grid display.
-const MAX_THUMBNAIL_DIM: u32 = 512;
+pub(crate) const MAX_THUMBNAIL_DIM: u32 = 512;
 /// Max number of full-res image files in the cache.
 const IMAGE_CACHE_MAX_ITEMS: usize = 50;
 /// Max total disk usage for full-res images (bytes).

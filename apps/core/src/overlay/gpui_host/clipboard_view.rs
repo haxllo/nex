@@ -4,7 +4,13 @@ use super::*;
 use crate::{clipboard_history::PreviewSource, overlay::model::TileSize};
 use gpui::{ClickEvent, MouseButton, ObjectFit, RenderImage};
 mod layout;
+mod thumbnail;
 use layout::{COLS, GAP, Layout};
+
+const TOOLBAR_HEIGHT: f32 = 44.;
+const CONTENT_INSET: f32 = 12.;
+const GRID_TOP_INSET: f32 = 8.;
+const GRID_BOTTOM_INSET: f32 = 8.;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Lease {
@@ -39,6 +45,7 @@ pub(super) struct Page {
     bar: Entity<ResultsScrollbar>,
     preview: Option<(Lease, ImageState)>,
     loading: bool,
+    crops: thumbnail::Crops,
 }
 impl Page {
     pub fn new(cx: &mut Context<PanelSpike>) -> Self {
@@ -53,6 +60,7 @@ impl Page {
             scroll,
             preview: None,
             loading: false,
+            crops: thumbnail::Crops::default(),
         }
     }
 
@@ -62,7 +70,8 @@ impl Page {
         Some(if self.preview.is_some() {
             520.
         } else {
-            60. + 36. + 8. + self.layout.height.clamp(48., 410.) as f64
+            let chrome = SEARCH_HEIGHT + TOOLBAR_HEIGHT + GRID_TOP_INSET + GRID_BOTTOM_INSET + 2.;
+            f64::from(chrome + self.layout.height.clamp(48., 520. - chrome))
         })
     }
 
@@ -83,6 +92,7 @@ impl Page {
 impl PanelSpike {
     pub(super) fn reset_clipboard(&mut self, cx: &mut Context<Self>) {
         self.close_clip_preview(cx);
+        self.clipboard.crops.clear(cx);
         self.clipboard.revision = None;
         self.clipboard.layout = Layout::default();
         self.clipboard.bar.update(cx, |bar, _| bar.reset());
@@ -125,6 +135,7 @@ impl PanelSpike {
             bar.reset();
             bar.set_bands(layout.bands.iter().map(|(_, h)| *h), 0.);
         });
+        self.clipboard.crops.clear(cx);
         self.clipboard.layout = layout;
         self.clipboard.revision = Some(revision);
         self.clipboard.show = show;
@@ -294,30 +305,57 @@ impl PanelSpike {
             query: query.clone(),
             index: selected,
         };
+        let keycap = |label: &'static str| {
+            div()
+                .px(px(5.))
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .rounded(t.r_xs)
+                .border_1()
+                .border_color(t.sel_border)
+                .bg(t.kbd_bg)
+                .text_color(t.secondary_label())
+                .text_size(px(10.))
+                .child(label)
+        };
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .h(px(28.))
                 .px(px(8.))
-                .py(px(3.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.))
                 .rounded(t.r_sm)
+                .border_1()
+                .border_color(t.sel_border)
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
+                .active(move |s| s.bg(t.pressed))
                 .child(label)
                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         };
         let toolbar = div()
-            .h(px(36.))
+            .h(px(TOOLBAR_HEIGHT))
             .w_full()
-            .px(px(8.))
+            .px(px(CONTENT_INSET))
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(8.))
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(t.divider)
             .text_size(px(12.))
-            .text_color(t.secondary_label())
+            .text_color(t.text)
             .child(
                 button(
-                    "clipboard-back",
+                    if preview {
+                        "clipboard-back-preview"
+                    } else {
+                        "clipboard-back-results"
+                    },
                     if preview {
                         "‹ History"
                     } else {
@@ -338,30 +376,49 @@ impl PanelSpike {
                     }
                 })),
             )
-            .child(div().flex_1().text_color(t.text).child(if preview {
-                "Image preview"
-            } else {
-                "Clipboard history"
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_ellipsis()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(if preview {
+                        "Image preview"
+                    } else {
+                        "Clipboard history"
+                    }),
+            )
             .when(
                 !preview && self.rows.get(selected).is_some_and(|r| r.image_clip),
                 |bar| {
                     bar.child(
-                        button("clipboard-preview", "Preview · Space").on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
+                        button("clipboard-preview", "Preview")
+                            .child(keycap("Space"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.preview_clip(preview_lease.clone(), cx)
-                            },
-                        )),
+                            })),
                     )
                 },
             )
-            .when(!preview, |bar| bar.child("Enter to copy"))
+            .when(!preview && !self.rows.is_empty(), |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_color(t.secondary_label())
+                        .child("Copy")
+                        .child(keycap("Enter")),
+                )
+            })
             .when_some(
                 self.clipboard.preview.as_ref().map(|(l, _)| l.clone()),
                 |bar, l| {
                     bar.child(
-                        button("clipboard-copy", "Copy · Enter").on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, _| {
+                        button("clipboard-copy", "Copy")
+                            .child(keycap("Enter"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                                 if this
                                     .clipboard
                                     .preview
@@ -371,43 +428,47 @@ impl PanelSpike {
                                 {
                                     this.submit_row(l.index, l.revision, l.query.clone());
                                 }
-                            },
-                        )),
+                            })),
                     )
                 },
             );
         let body = if let Some((_, state)) = &self.clipboard.preview {
-            match state {
-                ImageState::Ready(image) => div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .p(px(8.))
-                    .child(
-                        img(ImageSource::Render(image.clone()))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .into_any_element(),
-                ImageState::Waiting => self.render_notice("Loading image…", false),
-                ImageState::Unavailable => self.render_notice("Full image unavailable", false),
-            }
+            // One padding box for every preview state; no extra bottom gap.
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .p(px(CONTENT_INSET))
+                .overflow_hidden()
+                .child(match state {
+                    ImageState::Ready(image) => img(ImageSource::Render(image.clone()))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    ImageState::Waiting => self.render_notice("Loading image…", false),
+                    ImageState::Unavailable => self.render_notice("Full image unavailable", false),
+                })
+                .into_any_element()
         } else {
-            let width =
-                (f32::from(w.viewport_size().width) - 2. - 16. - gpui_grid::SCROLLBAR_GUTTER)
-                    .max(1.);
+            let width = (f32::from(w.viewport_size().width)
+                - 2.
+                - 2. * CONTENT_INSET
+                - gpui_grid::SCROLLBAR_GUTTER)
+                .max(1.);
             let column = ((width - GAP * (COLS - 1) as f32) / COLS as f32).max(1.);
+            self.clipboard.crops.resize(column, cx);
             let tiles = list(
                 self.clipboard.scroll.clone(),
                 cx.processor(move |this, i: usize, _, cx| {
-                    let Some((range, h)) = this.clipboard.layout.bands.get(i) else {
+                    let Some((range, h)) = this.clipboard.layout.bands.get(i).cloned() else {
                         return div().into_any_element();
                     };
                     div()
                         .relative()
                         .w_full()
-                        .h(px(*h))
-                        .children(range.clone().map(|i| this.clip_tile(i, column, cx)))
+                        .h(px(h))
+                        .children(range.map(|i| this.clip_tile(i, column, cx)))
                         .into_any_element()
                 }),
             )
@@ -426,13 +487,23 @@ impl PanelSpike {
                             .update(cx, |bar, cx| bar.note_viewport_activity(cx));
                     }
                 }))
-                .child(tiles)
-                .child(ResultsScrollbar::element(
-                    self.clipboard.bar.clone(),
-                    t.scrollbar_thumb,
-                    true,
-                    true,
-                ))
+                .pt(px(GRID_TOP_INSET))
+                .pb(px(GRID_BOTTOM_INSET))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(tiles)
+                        .child(ResultsScrollbar::element(
+                            self.clipboard.bar.clone(),
+                            t.scrollbar_thumb,
+                            true,
+                            true,
+                        )),
+                )
                 .into_any_element()
         };
         div()
@@ -451,23 +522,25 @@ impl PanelSpike {
             .child(self.render_search_row(true, w, cx))
             .child(toolbar)
             .child(body)
-            .pb(px(8.))
             .into_any_element()
     }
 
-    fn clip_tile(&self, i: usize, column: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn clip_tile(&mut self, i: usize, column: f32, cx: &mut Context<Self>) -> AnyElement {
         let tile = &self.clipboard.layout.tiles[i];
         let row = &self.rows[i];
         let t = self.theme;
+        let width = tile.columns as f32 * (column + GAP) - GAP;
         let image = row
             .thumbnail
             .as_ref()
             .and_then(|thumb| self.thumbnails.get(&thumb.key));
         let content = if let Some(image) = image {
-            img(image.image.clone())
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
+            self.clipboard.crops.tile(
+                image.image.clone(),
+                width - 2.,
+                tile.height - 2.,
+                t.r_xl - px(1.),
+            )
         } else {
             let large = row.tile_size == Some(TileSize::Large);
             let clamp = if large {
@@ -497,8 +570,8 @@ impl PanelSpike {
             .id((self.row_element_scope.clone(), i))
             .absolute()
             .top(px(tile.y))
-            .left(px(8. + tile.col as f32 * (column + GAP)))
-            .w(px(tile.columns as f32 * (column + GAP) - GAP))
+            .left(px(CONTENT_INSET + tile.col as f32 * (column + GAP)))
+            .w(px(width))
             .h(px(tile.height))
             .rounded(t.r_xl)
             .overflow_hidden()

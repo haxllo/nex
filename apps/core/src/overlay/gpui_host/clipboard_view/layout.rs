@@ -124,10 +124,34 @@ impl Layout {
     }
 }
 
+/// Largest centered crop with the destination aspect. Dimensions are nonzero.
+pub(super) fn cover_crop(w: u32, h: u32, target_w: u32, target_h: u32) -> (u32, u32, u32, u32) {
+    let wide = u64::from(w) * u64::from(target_h);
+    let tall = u64::from(h) * u64::from(target_w);
+    if wide > tall {
+        let inner = ((tall + u64::from(target_h / 2)) / u64::from(target_h)) as u32;
+        let inner = inner.clamp(1, w);
+        ((w - inner) / 2, 0, inner, h)
+    } else {
+        let inner = ((wide + u64::from(target_w / 2)) / u64::from(target_w)) as u32;
+        let inner = inner.clamp(1, h);
+        (0, (h - inner) / 2, w, inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use TileSize::*;
+    #[test]
+    fn cover_crop_centers_portrait_landscape_and_square_sources() {
+        assert_eq!(cover_crop(512, 256, 100, 100), (128, 0, 256, 256));
+        assert_eq!(cover_crop(256, 512, 350, 175), (0, 192, 256, 128));
+        assert_eq!(cover_crop(256, 256, 100, 50), (0, 64, 256, 128));
+        assert_eq!(cover_crop(512, 256, 180, 90), (0, 0, 512, 256));
+        assert_eq!(cover_crop(1, 512, 350, 90), (0, 255, 1, 1));
+        assert_eq!(cover_crop(512, 1, 1, 90), (255, 0, 1, 1));
+    }
     #[test]
     fn bento_mixed_spans_and_keyboard() {
         let l =

@@ -56,6 +56,10 @@ These are the keys people change first.
 | `taskbar_gate_enabled` | `false` | Off by default. In the explicit single-monitor dock replacement preview (`NEX_APPBAR_DOCK_PREVIEW=replace`), enable **Hide Windows taskbar** to replace Explorer only while the dock and its **Restore Windows taskbar** button are ready. The top bar is optional. The launcher, fullscreen, a hidden/unresponsive dock, or an extra monitor returns the taskbar with your prior Windows auto-hide preference. The dock button turns this setting off. The comparison preview (`=1`) and GPUI without a dock keep Explorer available regardless of the setting. The legacy WebView-only gate still requires a healthy top bar. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
+A dock badge shows the number of windows in that app's group. The badge uses
+matching foreground and background colors so its count remains readable in
+both light and dark appearances.
+
 Top bar diagnostics describe page and action events without logging the bar's status payload, network names, or launch paths.
 
 ## What is indexed

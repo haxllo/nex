@@ -120,6 +120,14 @@ read the same cache.
   WebView only displayed thumbnails and copied on click/Enter; its unused
   full-image JSON field is gone. See the native reader below.
 
+## Top bar presenter (CIQ-365)
+
+The bar host builds a typed `BarPresentation` with the read-only machine
+status, palette and tray-defined menu rows. The WebView consumes its JSON
+projection; it remains the only bar renderer at this step. While shown,
+setting changes publish on the next owner pass instead of waiting for the
+10-second status poll or rereading devices. Hidden bars refresh on reveal.
+
 ## Clipboard history and image preview (CIQ-362)
 
 Open the Clipboard history action with harmless text and image entries.

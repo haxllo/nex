@@ -952,8 +952,8 @@ impl BarWindow {
             ";\n",
             // A page that never ran leaves a flat strip and says nothing. Report
             // the failure on the only channel the host can read.
-            "window.addEventListener('error', function (e) { try { window.chrome.webview.postMessage({ t: 'barError', m: String(e.message), s: String(e.filename) + ':' + e.lineno }); } catch (_) {} });\n",
-            "try { window.chrome.webview.postMessage({ t: 'barInit', state: window.__NEX_BAR_STATE__ }); } catch (_) {}\n",
+            "window.addEventListener('error', function () { try { window.chrome.webview.postMessage({ t: 'barError' }); } catch (_) {} });\n",
+            "try { window.chrome.webview.postMessage({ t: 'barInit' }); } catch (_) {}\n",
         ]
         .concat();
         // Serialised across the process: the panel and the settings window create
@@ -965,22 +965,16 @@ impl BarWindow {
             .with_initialization_script(init)
             .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
             .with_ipc_handler(move |req| {
-                // Two kinds of traffic on one channel: what the page applied, and
-                // what the user asked the bar to do. The page owns neither decision
-                // - it reports the first and requests the second - so the strip
-                // cannot disagree with the panel about what "settings" means, and
-                // an action the runtime does not know is logged rather than dropped
-                // silently.
+                // Actions still use the same dispatcher. Diagnostics never
+                // record content from an untrusted page message.
                 let body = req.body();
-                crate::logging::info(&format!("[nex][bar] ipc received {body}"));
                 match crate::overlay::ipc::parse_bar_action(body) {
                     Some(action) => dispatch_bar_action(&actions, action),
-                    None => {
-                        // The page reports back what it applied, so a strip that is
-                        // still painting its token can be told apart from one the
-                        // host never told to drop it.
-                        crate::logging::info(&format!("[nex][bar] page applied {body}"));
-                    }
+                    None => match bar_page_diagnostic(body) {
+                        Some(message @ "[nex][bar] page error") => crate::logging::warn(message),
+                        Some(message) => crate::logging::info(message),
+                        None => {}
+                    },
                 }
             })
             .with_background_color((0, 0, 0, 0))
@@ -1255,54 +1249,15 @@ impl BarWindow {
 
     /// Push the strip's palette to the page.
     ///
-    /// Two carriers, because one of them is not reliable on this thread: the
-    /// message reaches `bar.js` only if its listener registered, and the bar's
-    /// page reports nothing back - no `barInit`, no `barError`, no `barApplied` -
-    /// so the surface stayed painted while the pane was live. `evaluate_script`
-    /// runs even when messaging does not, so it writes the same attribute the
-    /// page would, and the strip drops its surface either way.
+    /// The script corrects the surface attribute even if the page listener has
+    /// not registered yet; the status payload is only for the renderer.
     fn push_state(&self, config: &BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
-            // One reading: this is a pile of system calls, and it used to be run
-            // three times per push (once for the page, twice for this log line).
             let mut machine = crate::status::read();
             if BRIGHTNESS_REFUSED.load(Ordering::Relaxed) {
                 machine.brightness = None;
             }
             let json = bar_state_json(config, native, &machine);
-            // The adapters and their networks, on the one line a support report
-            // already carries: "the network panel is empty" is answered here without
-            // asking anyone to open it.
-            let networks = machine
-                .networks
-                .iter()
-                .map(|adapter| match &adapter.ssid {
-                    Some(ssid) => format!("{}:{ssid}", adapter.name),
-                    None => adapter.name.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            // The machine state, on the line a support report already carries: an empty
-            // Control Center is answered here without asking anyone to open it.
-            let radios = machine
-                .radios
-                .iter()
-                .map(|radio| format!("{}:{}", radio.kind, if radio.on { "on" } else { "off" }))
-                .collect::<Vec<_>>()
-                .join(",");
-            crate::logging::info(&format!(
-                "[nex][bar] push native={native} bytes={} net=\"{networks}\" radios=[{radios}] bright={:?} dnd={} priv=mic:{} cam:{} audio={:?} mic={:?} apps={} devs={}/{}",
-                json.len(),
-                machine.brightness,
-                machine.dnd,
-                machine.privacy.microphone,
-                machine.privacy.camera,
-                machine.audio.map(|audio| audio.percent),
-                machine.microphone.map(|mic| mic.percent),
-                machine.app_volumes.len(),
-                machine.output_devices.len(),
-                machine.input_devices.len(),
-            ));
             post_json(page, json);
             let js = format!(
                 "document.documentElement.dataset.barNative = \"{}\";",
@@ -1548,6 +1503,23 @@ fn probe_once(tag: &str) {
     }
 }
 
+/// Accept a small fixed category, never arbitrary diagnostic text or status.
+fn bar_page_diagnostic(body: &str) -> Option<&'static str> {
+    #[derive(serde::Deserialize)]
+    struct PageEvent<'a> {
+        t: &'a str,
+    }
+    if body.len() > 512 {
+        return None;
+    }
+    match serde_json::from_str::<PageEvent<'_>>(body).ok()?.t {
+        "barInit" => Some("[nex][bar] page initialized"),
+        "barApplied" => Some("[nex][bar] page applied state"),
+        "barError" => Some("[nex][bar] page error"),
+        _ => None,
+    }
+}
+
 /// Do what the user asked the strip to do.
 ///
 /// One place, so the protocol path and anything later cannot disagree: a bar
@@ -1577,7 +1549,7 @@ fn dispatch_bar_action(
         BarAction::Launch(path) => {
             // The same event the panel's Quick Launch sends, so a pin runs the same
             // code whether it was clicked on the strip or in the overlay.
-            crate::logging::info(&format!("[nex][bar] action launch {path}"));
+            crate::logging::info("[nex][bar] action launch");
             let _ = actions.send(crate::overlay::model::OverlayEvent::LaunchQuickLaunch(path));
         }
         BarAction::Menu(id) => {
@@ -1588,7 +1560,7 @@ fn dispatch_bar_action(
                 }
                 // A row the table does not carry is refused here rather than
                 // guessed at: the page can only name a row, never invent one.
-                None => crate::logging::warn(&format!("[nex][bar] unknown menu row '{id}'")),
+                None => crate::logging::warn("[nex][bar] unknown menu row"),
             }
         }
         // Applied by `drain_page_command`, which owns the config a repaint needs;
@@ -1606,8 +1578,8 @@ fn dispatch_bar_action(
         | BarAction::Dnd(_) => {
             crate::logging::warn("[nex][bar] volume action reached the event path");
         }
-        BarAction::Unknown(what) => {
-            crate::logging::warn(&format!("[nex][bar] unknown action '{what}'"));
+        BarAction::Unknown(_) => {
+            crate::logging::warn("[nex][bar] unknown action");
         }
     }
 }
@@ -1679,7 +1651,8 @@ unsafe extern "system" fn bar_proc(
 #[cfg(test)]
 mod tests {
     use super::{
-        bar_colour, bar_height_px, bar_rect, bar_should_show, classify, BarConfig, ScreenOwner,
+        bar_colour, bar_height_px, bar_page_diagnostic, bar_rect, bar_should_show, classify,
+        dispatch_bar_action, BarConfig, ScreenOwner,
         BAR_HEIGHT_DIP,
     };
     use windows::Win32::Foundation::RECT;
@@ -1697,6 +1670,39 @@ mod tests {
             background: crate::config::PanelBackground::Glass,
             theme: crate::overlay::model::Theme::Dark,
         }
+    }
+
+    #[test]
+    fn appbar_diagnostics_return_only_fixed_labels() {
+        assert_eq!(
+            bar_page_diagnostic(r#"{"t":"barInit","state":{"ssid":"fixture wifi","notifications":[{"body":"fixture note"}]}}"#),
+            Some("[nex][bar] page initialized")
+        );
+        assert_eq!(
+            bar_page_diagnostic(r#"{"t":"barApplied","native":"true","material":"fixture"}"#),
+            Some("[nex][bar] page applied state")
+        );
+        assert_eq!(
+            bar_page_diagnostic(r#"{"t":"barError","m":"fixture path or message"}"#),
+            Some("[nex][bar] page error")
+        );
+        assert_eq!(bar_page_diagnostic(r#"{"t":"fixture event"}"#), None);
+        assert_eq!(bar_page_diagnostic("not json"), None);
+        let oversized = format!(r#"{{"t":"barError","m":"{}"}}"#, "x".repeat(512));
+        assert_eq!(bar_page_diagnostic(&oversized), None);
+    }
+
+    #[test]
+    fn appbar_diagnostics_do_not_consume_actions() {
+        let body = r#"{"t":"barAction","action":"settings"}"#;
+        assert_eq!(bar_page_diagnostic(body), None);
+        let action = crate::overlay::ipc::parse_bar_action(body).expect("settings action");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        dispatch_bar_action(&tx, action);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::overlay::model::OverlayEvent::OpenSettings)
+        ));
     }
 
     #[test]

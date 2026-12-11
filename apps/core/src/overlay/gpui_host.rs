@@ -2592,6 +2592,7 @@ pub(crate) fn spawn(
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
                 if only_mode() {
+                    super::bar::native::install(cx);
                     let tx = commands.clone();
                     let mut launcher = Some(window.into());
                     cx.on_window_closed(move |cx| {

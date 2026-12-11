@@ -277,3 +277,27 @@ describe("bar command slots", () => {
     }
   });
 });
+
+describe("GPUI's popup-only companion", () => {
+  const ids = ["bar-menu", "bar-network", "bar-bluetooth", "bar-sound", "bar-cc", "bar-clock-button"];
+  type Entry = {toggle: {id: string}; panel: {hidden: boolean}};
+  const {nativePopupRouter} = (globalThis as unknown as {NexBar: {
+    nativePopupRouter(entries: Entry[], open: (entry: Entry) => void, close: (focus: boolean) => void): ((id: string) => boolean) | undefined;
+  }}).NexBar;
+  it("requires every feature and routes only to its own real popup", () => {
+    const entries = [...ids, "bar-update"].map(id => ({toggle: {id},panel: {hidden:true}}));
+    const open = vi.fn((e: Entry) => { e.panel.hidden=false; });
+    const close = vi.fn(() => { for (const e of entries) e.panel.hidden=true; });
+    expect(nativePopupRouter(entries.slice(1),open,close)).toBeUndefined();
+    const toggle=nativePopupRouter(entries,open,close)!;
+    for (const [index,id] of ids.entries()) {
+      expect(toggle(id)).toBe(true);
+      expect(open).toHaveBeenLastCalledWith(entries[index]);
+      expect(toggle(id)).toBe(true);
+      expect(close).toHaveBeenLastCalledWith(false);
+    }
+    for (const bad of ["bar-update", "search", "#bar-cc", "menu|quit", "toString"]) expect(toggle(bad)).toBe(false);
+    expect(open).toHaveBeenCalledTimes(ids.length);
+    expect(close).toHaveBeenCalledTimes(ids.length);
+  });
+});

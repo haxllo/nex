@@ -490,6 +490,21 @@
    * open is a strip you have to dismiss twice to get out of, and two rectangles for
    * the host to union is a window region nobody can reason about.
    */
+  function nativePopupRouter(toggles, openEntry, close) {
+    const ids = ["bar-menu", "bar-network", "bar-bluetooth", "bar-sound", "bar-cc", "bar-clock-button"];
+    const routes = new Map(toggles.filter(({ toggle }) => ids.includes(toggle.id))
+      .map((entry) => [entry.toggle.id, entry]));
+    // Partial markup is not a working popup presenter. Leave the old strip up.
+    if (routes.size !== ids.length) return undefined;
+    return (id) => {
+      const entry = routes.get(id);
+      if (!entry) return false;
+      if (entry.panel.hidden) openEntry(entry);
+      else close(false);
+      return true;
+    };
+  }
+
   function startPopups(root) {
     // One Control Center, opened by any of the status buttons and by its own icon.
     // A panel per status was three popups that each answered a quarter of the
@@ -541,7 +556,7 @@
       }
     }
 
-    function openEntry(entry) {
+    function openEntry(entry, focus = true) {
       for (const panel of panels) {
         if (panel !== entry.panel) panel.hidden = true;
       }
@@ -554,7 +569,7 @@
       // the same panel the user asked for.
       entry.panel.scrollTop = 0;
       const first = entry.panel.querySelector("button, input");
-      if (first) first.focus({ preventScroll: true });
+      if (first && focus) first.focus({ preventScroll: true });
       announce();
     }
 
@@ -816,6 +831,11 @@
       // watches for that click and calls this, which is the same close path
       // Escape takes.
       window.__NEX_BAR_CLOSE_POPUP__ = () => close(false);
+      // Only these six strip buttons may invoke the retained popup presenter.
+      // No arbitrary selector, page click or system action crosses this boundary.
+      // A native mouse click must not move desktop focus into a WebView child.
+      window.__NEX_BAR_TOGGLE_POPUP__ = nativePopupRouter(toggles, entry => openEntry(entry, false), close);
+
     }
 
     return { announce, close };
@@ -1430,6 +1450,13 @@
       dateStyle: "full",
       timeStyle: "short",
     });
+    // Format on demand too: a popup-only WebView may throttle its DOM timer.
+    if (typeof window !== "undefined") {
+      window.__NEX_BAR_CLOCK__ = () => {
+        const at = new Date();
+        return [formatDate.format(at), format.format(at)];
+      };
+    }
     let timer = null;
 
     function tick() {
@@ -1516,6 +1543,7 @@
     applyMenu,
     applyUpdate,
     startPopups,
+    nativePopupRouter,
     startCalendar,
     calendarGrid,
     renderControlCenter,

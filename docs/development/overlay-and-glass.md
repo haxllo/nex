@@ -331,6 +331,14 @@ which is why the second show is cheap.
 Shortcut files are resolved to their targets so the icon comes from the real
 executable rather than from a low-resolution embedded copy.
 
+## Running-window dock (CIQ-365)
+
+The runtime publishes a typed list of applications and windows. A foreground
+change does not reorder app icons; window rows within an app still follow
+z-order. Unchanged scans do not encode or send the icon payload. Icons share
+the cache's existing decoded data URIs. The WebView adapter still receives its
+existing message shape; no window action or rendering behavior changes.
+
 ## Glass on the bar: one capture, two presenters
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.

@@ -22,6 +22,7 @@ pub(crate) mod console_signal;
 pub mod control_panel;
 pub mod core_service;
 pub mod discovery;
+mod dock_snapshot;
 #[cfg(target_os = "windows")]
 pub(crate) mod file_watcher;
 #[cfg(target_os = "windows")]

@@ -41,7 +41,8 @@ use gpui::{
 use raw_window_handle::HasWindowHandle;
 
 use super::gpui_artwork::{
-    Artwork, ArtworkSlot, file_image, folder_image, missing_image, remove_icon_assets, web_image,
+    Artwork, ArtworkSlot, TILE_RADIUS_DIP, TileRasterSlot, file_image, folder_image, missing_image,
+    remove_icon_assets, web_image,
 };
 use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
@@ -451,17 +452,24 @@ impl IconLoads {
 struct CachedIcon {
     bytes: Weak<Vec<u8>>,
     image: Arc<gpui::Image>,
+    tile: TileRasterSlot,
 }
 
 impl CachedIcon {
     fn new(bytes: &Arc<Vec<u8>>) -> Self {
         Self {
             bytes: Arc::downgrade(bytes),
+            tile: TileRasterSlot::default(),
             image: Arc::new(gpui::Image::from_bytes(
                 ImageFormat::Png,
                 bytes.as_ref().clone(),
             )),
         }
+    }
+
+    fn release(self, cx: &mut App) {
+        self.tile.release(&self.image, cx);
+        remove_icon_assets(self.image, cx);
     }
 
     fn matches(&self, bytes: &Arc<Vec<u8>>) -> bool {
@@ -478,14 +486,14 @@ struct CachedThumbnail {
 fn prune_icons(
     icons: &mut HashMap<String, CachedIcon>,
     cached: impl Fn(&str) -> Option<Arc<Vec<u8>>>,
-) -> Vec<Arc<gpui::Image>> {
+) -> Vec<CachedIcon> {
     let gone: Vec<String> = icons
         .iter()
         .filter(|(path, icon)| !cached(path).is_some_and(|bytes| icon.matches(&bytes)))
         .map(|(path, _)| path.clone())
         .collect();
     gone.into_iter()
-        .filter_map(|path| icons.remove(&path).map(|icon| icon.image))
+        .filter_map(|path| icons.remove(&path))
         .collect()
 }
 
@@ -806,6 +814,12 @@ impl PanelSpike {
         tick: MirrorTick,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|panel, cx| {
+            for (_, icon) in panel.icons.drain() {
+                icon.release(cx);
+            }
+        })
+        .detach();
         // Keep the visible bridge frame-paced. Native transitions wake it
         // immediately; hidden housekeeping need not wake at 60 Hz.
         let changes = state.lock().unwrap_or_else(|e| e.into_inner()).observe();
@@ -1110,8 +1124,8 @@ impl PanelSpike {
             let cache = self.icon_cache.clone();
             let dropped = prune_icons(&mut self.icons, |path| cache.peek_png_bytes(path));
             changed |= !dropped.is_empty();
-            for image in dropped {
-                remove_icon_assets(image, cx);
+            for icon in dropped {
+                icon.release(cx);
             }
         }
         let mut cold = Vec::new();
@@ -1166,7 +1180,7 @@ impl PanelSpike {
                         continue;
                     }
                     if let Some(old) = this.icons.insert(path, CachedIcon::new(&bytes)) {
-                        remove_icon_assets(old.image, cx);
+                        old.release(cx);
                     }
                     added += 1;
                 }
@@ -1932,10 +1946,9 @@ impl PanelSpike {
         let row = &self.rows[index];
         let theme = self.theme;
         let icon = div()
-            .size(px(36.0))
+            .size(px(ArtworkSlot::Tile.size()))
             .flex_shrink_0()
             .overflow_hidden()
-            .rounded(px(8.0))
             .child(self.result_artwork(
                 row.artwork,
                 &row.icon_path,
@@ -2195,7 +2208,15 @@ impl PanelSpike {
         slot: ArtworkSlot,
     ) -> AnyElement {
         let size = slot.size();
-        let raster = |image: gpui::Img| image.size(px(size)).flex_shrink_0().into_any_element();
+        let raster = |image: gpui::Img| {
+            image
+                .size(px(size))
+                .flex_shrink_0()
+                .when(matches!(slot, ArtworkSlot::Tile), |image| {
+                    image.rounded(px(TILE_RADIUS_DIP))
+                })
+                .into_any_element()
+        };
         let blank = || div().size(px(size)).flex_shrink_0().into_any_element();
         let missing = || {
             raster(if kind == "file" {
@@ -2213,11 +2234,11 @@ impl PanelSpike {
             Artwork::Folder => raster(folder_image()),
             Artwork::Command(path) => glyph(path, size, self.theme.text).into_any_element(),
             Artwork::Web => match icon {
-                Some(icon) => raster(slot.cached_image(icon.image.clone())),
+                Some(icon) => raster(slot.cached_image(icon.image.clone(), &icon.tile)),
                 None => raster(web_image(self.theme.mode)),
             },
             Artwork::Cached => match icon {
-                Some(icon) => raster(slot.cached_image(icon.image.clone())),
+                Some(icon) => raster(slot.cached_image(icon.image.clone(), &icon.tile)),
                 None if path.is_empty() || self.icon_loads.missing.contains_key(path) => missing(),
                 None => blank(),
             },

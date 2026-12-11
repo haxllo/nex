@@ -531,7 +531,8 @@ fn seeded_quick_launch_items(
     // first search: the worker's list is empty until then, and the idle view would
     // open empty on a machine that has pins.
     let seeded_quick_launch = seeded_quick_launch_items(&service, &runtime_config);
-    let bar = crate::overlay::bar::spawn(
+    let shell_mode = crate::overlay::shell_surface::ShellMode::detect();
+    let (bar, bar_join) = crate::overlay::bar::spawn(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
             game_mode: runtime_config.game_mode_enabled,
@@ -550,8 +551,9 @@ fn seeded_quick_launch_items(
             // The setting alone is not enough: hiding the taskbar while the bar
             // is absent leaves no menu surface. The tick re-evaluates this as
             // the bar comes and goes.
-            enabled: crate::overlay::taskbar::gate_should_run(
+            enabled: shell_mode.replace_taskbar(
                 runtime_config.taskbar_gate_enabled,
+                runtime_config.bar_enabled,
                 crate::overlay::bar::is_available(),
             ),
         }) {
@@ -583,7 +585,8 @@ fn seeded_quick_launch_items(
         last_taskbar_gate: None,
         last_dock_mode: None,
         last_dock_scan: None,
-        dock_peek: false,
+        shell_mode,
+        dock_peek: Default::default(),
         dock_snapshot: None,
         icon_cache: icon_cache.clone(),
         tray_visible: tray_visible_tx,
@@ -656,6 +659,7 @@ fn seeded_quick_launch_items(
             if let Some(taskbar_join) = taskbar_join {
                 let _ = taskbar_join.join();
             }
+            crate::overlay::bar::finish_shutdown(bar_join);
             return Err(RuntimeError::Overlay(format!(
                 "failed to spawn runtime thread: {error}"
             )));
@@ -731,6 +735,7 @@ fn seeded_quick_launch_items(
         let _ = taskbar_join.join();
         mark("taskbar gate restored", &mut step_at);
     }
+    crate::overlay::bar::finish_shutdown(bar_join);
     // Commit watcher writes and wait for merges so the next launch does
     // not find a half-merged index.
     if let Ok(guard) = service.read() {
@@ -854,7 +859,8 @@ struct RuntimeWorker {
     last_dock_mode: Option<bool>,
     last_dock_scan: Option<std::time::Instant>,
     /// Whether auto-hide currently has the dock revealed.
-    dock_peek: bool,
+    shell_mode: crate::overlay::shell_surface::ShellMode,
+    dock_peek: crate::overlay::shell_surface::DockPeek,
     /// Last typed publication. Unchanged scans never encode a WebView message.
     dock_snapshot: Option<crate::dock_snapshot::DockSnapshot>,
     /// The same icon cache the overlay uses, so a dock icon is one decode.
@@ -935,31 +941,48 @@ struct RuntimeWorker {
 /// report neither success nor failure. Reported once per path per process, so
 /// the log says which entries are dead without repeating itself on every show.
 /// Reveal the dock when the pointer is this close to the bottom edge.
-const DOCK_REVEAL_PX: i32 = 8;
+const DOCK_REVEAL_DIP: i32 = 8;
 /// Once revealed, keep it while the pointer is in the dock or the window list
 /// above it. The dock is 60 tall and a short list is another 60; 120 covers
 /// both without keeping the dock for most of the screen.
-const DOCK_KEEP_PX: i32 = 120;
+const DOCK_KEEP_DIP: i32 = 120;
 
 /// Is the pointer in the dock's reveal or keep zone?
 ///
 /// Two zones, not one: a hidden dock needs a deliberate trip to the edge, while
 /// a shown one should not vanish because the pointer moved from an icon to the
 /// window list above it.
-fn pointer_near_dock(revealed: bool) -> bool {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, SM_CYSCREEN,
+fn pointer_near_dock(hwnd: isize, revealed: bool) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetCursorPos};
 
-    let mut point = POINT { x: 0, y: 0 };
-    // A failed read must not hide the dock.
-    if unsafe { GetCursorPos(&mut point) } == 0 {
-        return true;
+    if hwnd == 0 {
+        return revealed;
     }
-    let bottom = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let zone = if revealed { DOCK_KEEP_PX } else { DOCK_REVEAL_PX };
-    point.y >= bottom - zone
+    let hwnd = HWND(hwnd as _);
+    let mut point = POINT::default();
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetCursorPos(&mut point).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+        {
+            return revealed;
+        }
+        let dip = if revealed { DOCK_KEEP_DIP } else { DOCK_REVEAL_DIP };
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let zone = (dip * dpi + 48) / 96;
+        // Match the dock's actual monitor and work-area edge, not the primary
+        // screen edge behind a normal Windows taskbar.
+        let work = monitor.rcWork;
+        work.left <= point.x && point.x < work.right
+            && work.bottom - zone <= point.y && point.y < monitor.rcMonitor.bottom
+    }
 }
 
 fn pins_that_still_resolve(pins: &[String]) -> Vec<String> {
@@ -2525,7 +2548,7 @@ impl RuntimeWorker {
                     } else {
                         // Start from the pointer again: turning it on should not
                         // keep a stale "revealed" from the last session.
-                        self.dock_peek = false;
+                        self.dock_peek = Default::default();
                     }
                     // The bar's Display switch is content; show what was saved.
                     self.push_bar_config();
@@ -2921,30 +2944,23 @@ impl RuntimeWorker {
                 self.overlay.focus_search_input();
             }
             OverlayEvent::Tick => {
-                // The strip and the tray are one menu with two presenters, and the
-                // config can change under us from a file edit as easily as from a
-                // settings save. The strip counts only while it is really shown:
-                // a bar that failed to reserve its edge, or hung, must not retire
-                // the tray and must not let the taskbar gate hide Explorer. Both
-                // decisions are compared here rather than pushed at each write
-                // site, so neither can be left behind by an external edit.
                 let bar_shown = crate::overlay::bar::is_shown();
-                // Available, not shown: a bar hidden for a fullscreen app still
-                // carries the menu, and the taskbar must stay gated under it.
                 let bar_available = crate::overlay::bar::is_available();
-                let tray_visible = crate::overlay::tray::tray_should_show(
-                    self.runtime_config.bar_enabled,
-                    bar_available,
-                );
+                let tray_visible = self.shell_mode.keep_tray()
+                    || crate::overlay::tray::tray_should_show(
+                        self.runtime_config.bar_enabled,
+                        bar_available,
+                    );
                 if self.last_tray_visible != Some(tray_visible) {
                     self.last_tray_visible = Some(tray_visible);
                     let _ = self.tray_visible.send(tray_visible);
                 }
+                let gate = self.shell_mode.replace_taskbar(
+                    self.runtime_config.taskbar_gate_enabled,
+                    self.runtime_config.bar_enabled,
+                    bar_available,
+                );
                 if let Some(taskbar) = &self.taskbar {
-                    let gate = crate::overlay::taskbar::gate_should_run(
-                        self.runtime_config.taskbar_gate_enabled,
-                        bar_available,
-                    );
                     if self.last_taskbar_gate != Some(gate) {
                         self.last_taskbar_gate = Some(gate);
                         let _ = taskbar.send(
@@ -2952,35 +2968,26 @@ impl RuntimeWorker {
                         );
                     }
                 }
-                // The dock is the second half of the shell surface: it exists
-                // while the taskbar is gated and the bar is really carrying the
-                // menu. The launcher window is reused for it, so the hotkey
-                // still morphs it into search.
-                // Game mode is about the hotkey, not the dock: it already
-                // suppresses the shortcut, and an actual fullscreen game is
-                // handled by the check below. Hiding the dock for the whole of
-                // game mode took it off the desktop too.
-                let mut dock_wanted = self.runtime_config.taskbar_gate_enabled
-                    && bar_shown
-                    // A fullscreen app owns the whole screen; the dock is not
-                    // the reserved top edge and has no business floating over it.
+                // The explicit preview is independent of the optional top
+                // bar. Fullscreen still suppresses both surfaces.
+                let dock_enabled = self.shell_mode.dock_enabled(gate, bar_shown)
                     && !crate::window_list::foreground_is_fullscreen();
-                // Auto-hide is pointer-driven: a hidden dock needs a trip to
-                // the bottom edge, a shown one stays while the pointer is near
-                // it (the window list hangs above).
-                if self.runtime_config.dock_auto_hide {
-                    let near = pointer_near_dock(self.dock_peek);
-                    self.dock_peek = near;
-                    dock_wanted &= near;
-                } else {
-                    self.dock_peek = true;
-                }
-                if self.last_dock_mode != Some(dock_wanted) {
-                    self.last_dock_mode = Some(dock_wanted);
-                    self.overlay.set_dock_mode(dock_wanted);
+                let dock_wanted = self.dock_peek.update(
+                    std::time::Instant::now(),
+                    dock_enabled,
+                    self.runtime_config.dock_auto_hide,
+                    self.overlay.is_visible(),
+                    |revealed| pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed),
+                );
+                if crate::overlay::shell_surface::send_dock_mode(
+                    &mut self.last_dock_mode,
+                    dock_wanted,
+                    |on| self.overlay.set_dock_mode(on),
+                ) {
                     self.last_dock_scan = None;
                 }
                 if dock_wanted
+                    && self.last_dock_mode == Some(true)
                     && self.last_dock_scan.map_or(true, |at| {
                         // Twice a second: the active-window dot is the only
                         // thing this refresh changes most of the time, and one

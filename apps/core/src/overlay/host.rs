@@ -55,6 +55,12 @@ static APPLIED_OPAQUE_PANEL: std::sync::atomic::AtomicI8 =
 /// live hotkey updates) can re-register the raw-input sink.
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// The resting dock's HWND. In native mode shared launcher state instead
+/// points at the separate GPUI HWND, which can be on another monitor.
+pub(crate) fn dock_hwnd() -> isize {
+    OVERLAY_HWND.load(Ordering::Acquire)
+}
+
 /// Re-arm the raw-input sink after a live hotkey update. The registration
 /// itself no longer depends on the hotkey (see `register_raw_input_sink`);
 /// re-registering stays cheap and keeps the sink armed across updates.
@@ -409,7 +415,7 @@ pub(crate) enum UiCommand {
     /// compact bar. Only applied while the window is in dock mode.
     DockResize { w: f64, h: f64 },
     /// Enter or leave the dock resting mode.
-    DockMode(bool),
+    DockMode { on: bool, retry_generation: Option<u64> },
     /// Running windows for the dock, as a `dockState` JSON message.
     DockGroups(String),
     /// The dock page has laid out and sized itself; it can be revealed.
@@ -636,6 +642,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // The dock is the launcher window at rest: same window, same glass, same
     // radius, compact height, width measured by the page.
     let mut dock_mode = false;
+    let mut dock_build_retry = super::shell_surface::DockBuildRetry::default();
     // The dock capability stays on while the launcher is open; this says which
     // surface currently owns the window. OVERLAY_VISIBLE is only set after the
     // first paint, which is too late for the launcher's first measurement.
@@ -2000,14 +2007,18 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         );
                     }
                 }
-                UiCommand::DockMode(on) => {
+                UiCommand::DockMode { on, retry_generation } => {
+                    if !dock_build_retry.accept(retry_generation) {
+                        return;
+                    }
                     crate::logging::info(&format!(
                         "[nex][dock] mode={on} launcher_up={}",
                         OVERLAY_VISIBLE.load(Ordering::SeqCst)
                     ));
                     // The dock is a separate, optional WebView consumer. Never
                     // build one merely to measure/reveal the native launcher.
-                    if on && webview.is_none() && native_owner() {
+                    if on && webview.is_none() {
+                        ready = false;
                         match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {
                             Ok(wv) => {
                                 subscribe_webview2_diagnostics(&wv);
@@ -2016,6 +2027,16 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             }
                             Err(error) => {
                                 crate::logging::warn(&format!("[nex] dock WebView build failed: {error}"));
+                                if let Some((generation, delay)) = dock_build_retry.retry() {
+                                    let retry_proxy = proxy.clone();
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(delay);
+                                        try_send_ui(&retry_proxy, UiCommand::DockMode {
+                                            on: true,
+                                            retry_generation: Some(generation),
+                                        });
+                                    });
+                                }
                                 return;
                             }
                         }

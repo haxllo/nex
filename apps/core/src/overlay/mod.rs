@@ -71,6 +71,8 @@ pub(crate) mod probe;
 pub(crate) mod shim;
 #[cfg(target_os = "windows")]
 pub(crate) mod tray;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod shell_surface;
 #[cfg(target_os = "windows")]
 pub(crate) mod bar;
 #[cfg(target_os = "windows")]

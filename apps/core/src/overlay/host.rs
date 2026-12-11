@@ -61,6 +61,17 @@ pub(crate) fn dock_hwnd() -> isize {
     OVERLAY_HWND.load(Ordering::Acquire)
 }
 
+// Only the window thread grants or renews this after verifying the recovery
+// affordance on the actual uncloaked resting window. The gate reads it.
+static LAST_DOCK_RECOVERY: Mutex<Option<Instant>> = Mutex::new(None);
+fn set_dock_recovery(at: Option<Instant>) {
+    if let Ok(mut last) = LAST_DOCK_RECOVERY.lock() { *last = at; }
+}
+pub(crate) fn dock_recovery_fresh() -> bool {
+    LOOP_ALIVE.load(Ordering::Acquire) && LAST_DOCK_RECOVERY.lock().is_ok_and(|last|
+        super::shell_surface::recent_recovery(*last, Instant::now()))
+}
+
 /// Re-arm the raw-input sink after a live hotkey update. The registration
 /// itself no longer depends on the hotkey (see `register_raw_input_sink`);
 /// re-registering stays cheap and keeps the sink armed across updates.
@@ -413,6 +424,10 @@ pub(crate) enum UiCommand {
     },
     /// Measured box and readiness belong to the same renderer turn.
     DockFrame(super::ipc::DockFrame),
+    ConfigureDockRecovery(bool),
+    DockWorkAreaChanged,
+    DockRecoveryAlive(u32),
+    DockRestoreTaskbar(u32),
     /// Enter or leave the dock resting mode.
     DockMode { on: bool, retry_generation: Option<u64> },
     DockGroups { snapshot: Arc<crate::dock_snapshot::DockSnapshot>, json: String },
@@ -565,7 +580,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
         layer.set_theme(dark);
     }
     unsafe {
-        install_instance_signal_subclass(hwnd, &event_tx);
+        install_instance_signal_subclass(hwnd, &event_tx, &proxy);
     }
 
     // Register raw input sink permanently at startup so the overlay
@@ -1437,6 +1452,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     #[cfg(feature = "gpui-panel")]
                     if super::gpui_host::requested_only() && !state.lock().is_ok_and(|s| s.visible) { return; }
                     if dock_presentation.current().is_some() {
+                        if dock_presentation.recovery_button {
+                            set_dock_recovery(None);
+                            let _ = event_tx.send(OverlayEvent::YieldDockTaskbar);
+                        }
                         dock_presentation.end();
                         if let Some(wv) = webview.as_ref() {
                             post_dock_mode(wv, &dock_presentation, &state);
@@ -1947,6 +1966,36 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
+                UiCommand::DockWorkAreaChanged => {
+                    if dock_presentation.current().is_some() && dock_accepts_pointer(hwnd) {
+                        position_dock_window(&window, hwnd, dock_size.0, dock_size.1);
+                    }
+                }
+                UiCommand::ConfigureDockRecovery(enabled) => {
+                    if dock_presentation.recovery_button == enabled { return; }
+                    set_dock_recovery(None);
+                    dock_presentation.recovery_button = enabled;
+                    if dock_presentation.current().is_some() {
+                        begin_dock_presentation(&mut dock_presentation, &proxy, &window,
+                            webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                    }
+                }
+                UiCommand::DockRecoveryAlive(epoch) | UiCommand::DockRestoreTaskbar(epoch) => {
+                    if !dock_presentation.accepts_recovery(epoch, dock_accepts_pointer(hwnd) && super::probe::cloaked(hwnd) == 0)
+                        || !state.lock().is_ok_and(|s| !s.visible) { return; }
+                    if matches!(cmd, UiCommand::DockRestoreTaskbar(_)) {
+                        set_dock_recovery(None);
+                        dock_presentation.recovery_button = false;
+                        let _ = event_tx.send(OverlayEvent::RestoreWindowsTaskbar);
+                        if let Some(wv) = webview.as_ref() {
+                            post_dock_mode(wv, &dock_presentation, &state);
+                        }
+                    } else {
+                        set_dock_recovery(Some(Instant::now()));
+                        // Explorer may have changed the work area since the first frame.
+                        position_dock_window(&window, hwnd, dock_size.0, dock_size.1);
+                    }
+                }
                 UiCommand::DockFrame(frame) => {
                     // Geometry and readiness are one message. The last size is
                     // not even cached for a superseded renderer turn.
@@ -2011,6 +2060,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             webview.as_ref(), &mut glass_layer, &state, dock_size.0);
                         }
                     } else {
+                        if dock_presentation.recovery_button {
+                            set_dock_recovery(None);
+                            let _ = event_tx.send(OverlayEvent::YieldDockTaskbar);
+                        }
                         dock_presentation.end();
                         if ready && let Some(wv) = webview.as_ref() {
                             post_dock_mode(wv, &dock_presentation, &state);
@@ -3134,6 +3187,8 @@ fn handle_ipc(
             try_send_ui(proxy, UiCommand::Resize { h, immediate, src });
         }
         OverlayMessage::DockFrame(p) => try_send_ui(proxy, UiCommand::DockFrame(p.v)),
+        OverlayMessage::DockRecoveryAlive(p) => try_send_ui(proxy, UiCommand::DockRecoveryAlive(p.v.get())),
+        OverlayMessage::DockRestoreTaskbar(p) => try_send_ui(proxy, UiCommand::DockRestoreTaskbar(p.v.get())),
         OverlayMessage::DockActivate(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Activate)),
         OverlayMessage::DockMinimize(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Minimize)),
         OverlayMessage::DockClose(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Close)),
@@ -4654,6 +4709,7 @@ fn begin_dock_presentation(
     previous_width: f64,
 ) {
     let hwnd = window.hwnd() as HWND;
+    set_dock_recovery(None);
     let epoch = dock.begin();
     // Never expose the old launcher or group menu when DWM cannot cloak.
     let cloaked = set_overlay_cloaked(hwnd, true);
@@ -4680,6 +4736,7 @@ fn post_dock_mode(
     post_json(wv, serde_json::json!({
         "dockMode": epoch.is_some(),
         "dockEpoch": epoch,
+        "dockRecovery": dock.recovery_button && epoch.is_some(),
         "dockMeasureNow": dock.needs_sync_measure(),
         "dockGlass": epoch.is_some() && glass_active(state),
     }));
@@ -4769,7 +4826,10 @@ fn position_dock_window(window: &Window, hwnd: HWND, w: f64, h: f64) {
     let x = work.left + (work.right - work.left - width) / 2;
     let margin = (DOCK_MARGIN_DIP * scale).round() as i32;
     let y = work.bottom - height - margin;
-    window.set_outer_position(PhysicalPosition::new(x.max(work.left), y.max(work.top)));
+    let target = PhysicalPosition::new(x.max(work.left), y.max(work.top));
+    if window.outer_position().ok() != Some(target) {
+        window.set_outer_position(target);
+    }
 }
 
 /// Center the window horizontally on the monitor under the cursor and
@@ -5178,6 +5238,7 @@ fn request_foreground(hwnd: HWND) {
 // ─────────────────────────────────────────────────────────────────
 
 struct InstanceSignalCtx {
+    proxy: EventLoopProxy<UiCommand>,
     msg_show: u32,
     msg_quit: u32,
     event_tx: Sender<OverlayEvent>,
@@ -5209,6 +5270,9 @@ unsafe extern "system" fn instance_signal_subclass(
         if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
             // Theme or accent changed: the next show re-reads the registry.
             crate::overlay::platform::invalidate_look_cache();
+            if wparam == windows_sys::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA as usize {
+                try_send_ui(&ctx.proxy, UiCommand::DockWorkAreaChanged);
+            }
         }
         if msg == WM_INPUT {
             // Detect Win key via raw input. Raw input catches the toggle
@@ -5324,7 +5388,9 @@ unsafe extern "system" fn instance_signal_subclass(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-unsafe fn install_instance_signal_subclass(hwnd: HWND, event_tx: &Sender<OverlayEvent>) {
+unsafe fn install_instance_signal_subclass(
+    hwnd: HWND, event_tx: &Sender<OverlayEvent>, proxy: &EventLoopProxy<UiCommand>,
+) {
     let show_name: Vec<u16> = "Nex.ExternalShow.v1"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -5340,6 +5406,7 @@ unsafe fn install_instance_signal_subclass(hwnd: HWND, event_tx: &Sender<Overlay
         return;
     }
     let ctx = Box::new(InstanceSignalCtx {
+        proxy: proxy.clone(),
         msg_show,
         msg_quit,
         event_tx: event_tx.clone(),

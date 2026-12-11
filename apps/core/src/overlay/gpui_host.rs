@@ -4,6 +4,7 @@
 //! beside the WebView2 panel in compare mode, or as the independent launcher
 //! in GPUI-only mode. Tao continues to dispatch raw input and auxiliary windows.
 
+pub(super) mod native_dock;
 mod owned_focus;
 mod owned_geometry;
 mod owned_window;
@@ -2510,6 +2511,7 @@ pub(crate) fn spawn(
             register_launcher_fonts(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let host_state = state.clone();
+            let dock_icons = icon_cache.clone();
             let window = match cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2591,6 +2593,7 @@ pub(crate) fn spawn(
                 }
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
+                native_dock::start(cx, proxy.clone(), dock_icons);
                 if only_mode() {
                     let tx = commands.clone();
                     let mut launcher = Some(window.into());

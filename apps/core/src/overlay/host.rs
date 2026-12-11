@@ -58,7 +58,39 @@ static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicI
 /// The resting dock's HWND. In native mode shared launcher state instead
 /// points at the separate GPUI HWND, which can be on another monitor.
 pub(crate) fn dock_hwnd() -> isize {
+    #[cfg(feature = "gpui-panel")]
+    if let Some(hwnd) = native_dock::visible_hwnd() {
+        return hwnd;
+    }
     OVERLAY_HWND.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "gpui-panel")]
+use super::gpui_host::native_dock;
+fn native_dock_candidate(state: &SharedState) -> bool {
+    #[cfg(feature = "gpui-panel")]
+    { native_dock::candidate(state) }
+    #[cfg(not(feature = "gpui-panel"))]
+    { let _ = state; false }
+}
+fn native_dock_active() -> bool {
+    #[cfg(feature = "gpui-panel")]
+    { native_dock::active() }
+    #[cfg(not(feature = "gpui-panel"))]
+    { false }
+}
+
+// Report actual owner transitions, not requests or every auto-hide reveal.
+fn note_dock_renderer(native: bool) {
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let id = if native { 1 } else { 2 };
+    if LAST.swap(id, Ordering::Relaxed) != id {
+        crate::logging::info(if native {
+            "[gpui] native opaque dock shown after current frame"
+        } else {
+            "[dock] WebView dock visible for current presentation"
+        });
+    }
 }
 
 // Only the window thread grants or renews this after verifying the recovery
@@ -323,6 +355,30 @@ impl Drop for SlowCmd {
     }
 }
 
+/// The native dock consumes the immutable host model directly. Keep its
+/// WebView encoding lazy, so a renderer change can replay the last complete
+/// snapshot without encoding every native refresh. Normal WebView updates
+/// are still encoded on the publishing worker.
+pub(crate) struct DockPublication {
+    snapshot: Arc<crate::dock_snapshot::DockSnapshot>,
+    web_json: std::sync::OnceLock<Option<String>>,
+}
+impl DockPublication {
+    pub(crate) fn new(snapshot: Arc<crate::dock_snapshot::DockSnapshot>) -> Self {
+        let update = Self { snapshot, web_json: Default::default() };
+        if !native_dock_active() {
+            update.json();
+        }
+        update
+    }
+    fn json(&self) -> Option<&str> {
+        self.web_json.get_or_init(|| serde_json::to_string(self.snapshot.as_ref()).ok()).as_deref()
+    }
+    fn post_to(&self, webview: &WebView) {
+        if let Some(json) = self.json() { post_json(webview, json); }
+    }
+}
+
 pub(crate) enum UiCommand {
     /// The web page finished loading and registered `window.nex`.
     WebviewReady,
@@ -379,6 +435,8 @@ pub(crate) enum UiCommand {
     NativeShown(u64),
     #[cfg(feature = "gpui-panel")]
     NativeFailed,
+    #[cfg(feature = "gpui-panel")]
+    NativeDock(native_dock::Event),
     /// Show + focus the overlay (builds the WebView if not yet created).
     Show,
     /// Focus the search input without showing/reshowing the overlay.
@@ -430,7 +488,7 @@ pub(crate) enum UiCommand {
     DockRestoreTaskbar(u32),
     /// Enter or leave the dock resting mode.
     DockMode { on: bool, retry_generation: Option<u64> },
-    DockGroups { snapshot: Arc<crate::dock_snapshot::DockSnapshot>, json: String },
+    DockGroups(DockPublication),
     DockAction(super::ipc::DockInput, crate::dock_snapshot::DockAction),
     /// Ask a throttled page to measure now. Never reveal on a timer alone.
     DockFrameTimeout(u32),
@@ -663,7 +721,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     let mut dock_size = (DOCK_WIDTH, DOCK_HEIGHT);
     // The last dock payload, re-posted when the page becomes ready. Kept so a
     // startup message cannot be lost without repeating it every second.
-    let mut last_dock: Option<(Arc<crate::dock_snapshot::DockSnapshot>, String)> = None;
+    let mut last_dock: Option<DockPublication> = None;
     let mut warm_gen: u64 = 0;
     let mut was_focused = false;
     // One-shot: a single focus re-assert after hotkey-show (fights focus
@@ -796,6 +854,16 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
         event_loop.run_return(move |event, target, control_flow| {
             *control_flow = ControlFlow::Wait;
 
+            // Validate a queued fallback *at dispatch*, not just when its
+            // deadline/failure was observed. Off, fullscreen, launcher and a
+            // newer presentation can all supersede a pending rebuild.
+            #[cfg(feature = "gpui-panel")]
+            let event = match event {
+                Event::UserEvent(UiCommand::NativeDock(native_dock::Event::Fallback(epoch)))
+                    if native_dock::current_turn(dock_presentation.current(), epoch, dock_mode, launcher_active, state.lock().is_ok_and(|s| !s.visible)) =>
+                    Event::UserEvent(UiCommand::DockMode { on: true, retry_generation: None }),
+                other => other,
+            };
             match event {
                 Event::UserEvent(cmd) => match cmd {
                 #[cfg(feature = "gpui-panel")]
@@ -812,6 +880,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 }
                 #[cfg(feature = "gpui-panel")]
                 UiCommand::NativeFailed => {
+                    let retry_dock = native_dock_active() && dock_mode && !launcher_active;
+                    native_dock::disable();
+                    if retry_dock && let Some(epoch) = dock_presentation.current() {
+                        try_send_ui(&proxy, UiCommand::NativeDock(native_dock::Event::Fallback(epoch)));
+                    }
                     crate::logging::warn("[gpui] native launcher unavailable; restoring WebView launcher");
                     crate::overlay::hotkey::set_overlay_hwnd(hwnd as isize);
                     let visible = state.lock().is_ok_and(|mut s| {
@@ -842,12 +915,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         ready = true;
                         // A dock message posted before the page loaded was lost;
                         // say it again now that there is a listener.
-                        if dock_presentation.current().is_some()
+                        if dock_presentation.current().is_some() && !native_dock_active()
                             && let Some(wv) = webview.as_ref() {
                             // Seed even an immediately measured page with the current groups.
-                            if let Some((_, json)) = &last_dock {
-                                post_json(wv, json);
-                            }
+                            if let Some(update) = &last_dock { update.post_to(wv); }
                             post_dock_mode(wv, &dock_presentation, &state);
                         }
                         if !native_owner() && state.lock().map(|s| s.visible).unwrap_or(false) {
@@ -993,6 +1064,23 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 UiCommand::ProbeTick(sent_us) => {
                     super::probe::tick_handled(sent_us);
+                    #[cfg(feature = "gpui-panel")]
+                    if let Some(epoch) = native_dock::expired() {
+                        native_dock::disable();
+                        crate::logging::warn("[gpui] no current dock frame before deadline; restoring WebView dock");
+                        try_send_ui(&proxy, UiCommand::NativeDock(native_dock::Event::Fallback(epoch)));
+                    }
+                }
+                #[cfg(feature = "gpui-panel")]
+                UiCommand::Apply if native_dock_active() => {
+                    if native_dock_candidate(&state) {
+                        native_dock::refresh(&state);
+                    } else {
+                        native_dock::cancel();
+                        if let Some(epoch) = dock_presentation.current() {
+                            try_send_ui(&proxy, UiCommand::NativeDock(native_dock::Event::Fallback(epoch)));
+                        }
+                    }
                 }
                 UiCommand::Apply => {
                     // Push while visible — or while a show is pending: stale
@@ -1456,6 +1544,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             set_dock_recovery(None);
                             let _ = event_tx.send(OverlayEvent::YieldDockTaskbar);
                         }
+                        #[cfg(feature = "gpui-panel")]
+                        native_dock::cancel();
                         dock_presentation.end();
                         if let Some(wv) = webview.as_ref() {
                             post_dock_mode(wv, &dock_presentation, &state);
@@ -1967,6 +2057,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::DockWorkAreaChanged => {
+                    #[cfg(feature = "gpui-panel")]
+                    if native_dock_active() {
+                        native_dock::wake_if_open();
+                        return;
+                    }
                     if dock_presentation.current().is_some() && dock_accepts_pointer(hwnd) {
                         position_dock_window(&window, hwnd, dock_size.0, dock_size.1);
                     }
@@ -1996,7 +2091,52 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         position_dock_window(&window, hwnd, dock_size.0, dock_size.1);
                     }
                 }
+                #[cfg(feature = "gpui-panel")]
+                UiCommand::NativeDock(event) => {
+                    use native_dock::Event;
+                    match event {
+                        Event::Fallback(_) => {} // expired before dispatch
+                        Event::Action(epoch, target, action) => {
+                            if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
+                                && dock_presentation.accepts_input(epoch)
+                                && state.lock().is_ok_and(|s| !s.visible)
+                                && let Some(update) = &last_dock {
+                                crate::window_list::apply_dock_action(&update.snapshot, target, action);
+                            }
+                        }
+                        Event::Painted(proof) => {
+                            let epoch = proof.epoch;
+                            if !native_dock::owns(epoch)
+                                || !native_dock::current_turn(dock_presentation.current(), epoch, dock_mode,
+                                    launcher_active, state.lock().is_ok_and(|s| !s.visible)) {
+                                return;
+                            }
+                            // A fresh scan or DPI move can supersede the
+                            // scene even without changing the presentation.
+                            if !last_dock.as_ref().is_some_and(|u| proof.matches(&u.snapshot)) {
+                                native_dock::wake_if_open();
+                                return;
+                            }
+                            if native_dock::reveal(epoch) {
+                                dock_presentation.accept_frame(epoch);
+                                note_dock_renderer(true);
+                            } else {
+                                crate::logging::warn("[gpui] native dock could not be unveiled; restoring WebView dock");
+                                native_dock::disable();
+                                try_send_ui(&proxy, UiCommand::NativeDock(Event::Fallback(epoch)));
+                            }
+                        }
+                        Event::Failed(epoch) => {
+                            if native_dock::owns(epoch) && dock_presentation.current() == Some(epoch) {
+                                native_dock::disable();
+                                crate::logging::warn("[gpui] native dock unavailable; restoring WebView dock");
+                                try_send_ui(&proxy, UiCommand::NativeDock(Event::Fallback(epoch)));
+                            }
+                        }
+                    }
+                }
                 UiCommand::DockFrame(frame) => {
+                    if native_dock_active() { return; }
                     // Geometry and readiness are one message. The last size is
                     // not even cached for a superseded renderer turn.
                     let measured = (frame.w.clamp(1., 4096.), frame.h.clamp(DOCK_HEIGHT, MAX_HEIGHT));
@@ -2005,8 +2145,12 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     dock_size = measured;
                     layout_dock(&window, webview.as_ref(), &mut glass_layer, &state, hwnd, dock_size, true);
                     let _ = set_overlay_cloaked(hwnd, false);
+                    if dock_accepts_pointer(hwnd) && super::probe::cloaked(hwnd) == 0 {
+                        note_dock_renderer(false);
+                    }
                 }
                 UiCommand::DockFrameTimeout(epoch) => {
+                    if native_dock_active() { return; }
                     if dock_presentation.timeout(epoch) && ready
                         && let Some(wv) = webview.as_ref() {
                         post_dock_mode(wv, &dock_presentation, &state);
@@ -2022,7 +2166,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     ));
                     // The dock is a separate, optional WebView consumer. Never
                     // build one merely to measure/reveal the native launcher.
-                    if on && webview.is_none() {
+                    if on && webview.is_none() && (!native_dock_candidate(&state) || dock_presentation.recovery_button) {
                         ready = false;
                         match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {
                             Ok(wv) => {
@@ -2046,6 +2190,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             }
                         }
                     }
+                    if on && !native_dock_candidate(&state) && ready && let Some(wv) = webview.as_ref()
+                        && let Some(update) = &last_dock { update.post_to(wv); }
                     dock_mode = on;
                     if on {
                         pending_resize = None;
@@ -2064,6 +2210,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             set_dock_recovery(None);
                             let _ = event_tx.send(OverlayEvent::YieldDockTaskbar);
                         }
+                        #[cfg(feature = "gpui-panel")]
+                        native_dock::cancel();
                         dock_presentation.end();
                         if ready && let Some(wv) = webview.as_ref() {
                             post_dock_mode(wv, &dock_presentation, &state);
@@ -2076,19 +2224,21 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
-                UiCommand::DockGroups { snapshot, json } => {
-                    if ready && let Some(wv) = webview.as_ref() {
-                        post_json(wv, &json);
+                UiCommand::DockGroups(update) => {
+                    #[cfg(feature = "gpui-panel")]
+                    native_dock::groups(&update.snapshot);
+                    if !native_dock_active() && ready && let Some(wv) = webview.as_ref() {
+                        update.post_to(wv);
                     }
-                    last_dock = Some((snapshot, json));
+                    last_dock = Some(update);
                 }
                 UiCommand::DockAction(input, action) => {
                     // The same UI thread that received the click owns foreground.
                     // Never act from a hidden dock or an old launcher transition.
-                    if dock_presentation.accepts_input(input.epoch) && dock_accepts_pointer(hwnd)
+                    if !native_dock_active() && dock_presentation.accepts_input(input.epoch) && dock_accepts_pointer(hwnd)
                         && state.lock().is_ok_and(|s| !s.visible)
-                        && let Some((snapshot, _)) = &last_dock {
-                        crate::window_list::apply_dock_action(snapshot, input.target, action);
+                        && let Some(update) = &last_dock {
+                        crate::window_list::apply_dock_action(&update.snapshot, input.target, action);
                     }
                 }
                 UiCommand::CheckKeyboardState(triggered) => {
@@ -2402,6 +2552,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::Quit => {
+                    #[cfg(feature = "gpui-panel")]
+                    native_dock::disable();
                     *control_flow = ControlFlow::Exit;
                     // Post WM_QUIT to force GetMessageW in run_return to
                     // return 0. Without this, if the tao state machine is
@@ -4711,6 +4863,17 @@ fn begin_dock_presentation(
     let hwnd = window.hwnd() as HWND;
     set_dock_recovery(None);
     let epoch = dock.begin();
+    #[cfg(feature = "gpui-panel")]
+    if !dock.recovery_button && native_dock::begin(state, hwnd as isize, epoch) {
+        // Cloak/hide synchronously before processing any first-frame event.
+        // The fallback retains its view and can be reseeded on recovery.
+        let _ = set_overlay_cloaked(hwnd, true);
+        window.set_visible(false);
+        if let Some(layer) = glass.as_ref() { layer.set_visible(false); }
+        return;
+    }
+    #[cfg(feature = "gpui-panel")]
+    native_dock::cancel();
     // Never expose the old launcher or group menu when DWM cannot cloak.
     let cloaked = set_overlay_cloaked(hwnd, true);
     if !cloaked {

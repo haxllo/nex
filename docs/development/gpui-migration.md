@@ -129,10 +129,9 @@ Image tiles center-crop within their rounded border. A dedicated toolbar groups
 back navigation and the title separately from actions and shortcut keys.
 The editable search field stays focused. Arrow keys select by position;
 Ctrl+Home/End jumps to the first/last tile. Click or Enter copies the chosen
-entry through the runtime. Use **Preview** or Space on an image to fit the
-uncropped full-resolution capture inside a uniform 12-DIP inset without copying
-it; Back,
-Escape or Space returns to the same history selection. From the grid,
+entry through the runtime without recording it again. Use **Preview** or Space
+on an image to fit the uncropped full-resolution capture inside a uniform 12-DIP
+inset without copying it. Back, Escape or Space returns to the same history selection. From the grid,
 Results, Tab or Escape restores the previous results and query. An outside
 click still dismisses the launcher. Native geometry clamps both surfaces
 to the current monitor's work area.

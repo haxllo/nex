@@ -56,6 +56,8 @@ These are the keys people change first.
 | `taskbar_gate_enabled` | `false` | Legacy opt-in replacement for the Windows taskbar. It requires a healthy Nex bar and restores the taskbar if the bar is switched off or fails. GPUI-only and appbar/dock preview runs keep the Windows taskbar available regardless of this saved setting. Nex restores your previous auto-hide setting when you turn this off or quit normally. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
+Top bar diagnostics describe page and action events without logging the bar's status payload, network names, or launch paths.
+
 ## What is indexed
 
 | Key | Default | Meaning |

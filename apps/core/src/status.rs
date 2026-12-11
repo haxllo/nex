@@ -431,6 +431,7 @@ pub struct NotificationEntry {
 
 /// One reading of the machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
     /// `None` on a desktop: no battery is not the same as an empty one, and a
     /// strip that paints 0% on a machine with no battery is a strip that lies.
@@ -475,37 +476,9 @@ pub struct Status {
 }
 
 impl Status {
-    /// What the page receives.
+    /// The same wire representation consumed by the WebView bar.
     pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "battery": self.battery.map(|battery| serde_json::json!({
-                "percent": battery.percent,
-                "charging": battery.charging,
-            })),
-            "network": self.network,
-            "networks": self.networks,
-            "bluetooth": self.bluetooth,
-            "bluetoothDevices": self.bluetooth_devices,
-            // Absent rather than zero when there is no endpoint: the panel hides
-            // its slider instead of offering a control that would do nothing.
-            "audio": self.audio.map(|audio| serde_json::json!({
-                "percent": audio.percent,
-                "muted": audio.muted,
-            })),
-            "microphone": self.microphone.map(|microphone| serde_json::json!({
-                "percent": microphone.percent,
-                "muted": microphone.muted,
-            })),
-            "privacy": self.privacy,
-            "radios": self.radios,
-            "brightness": self.brightness,
-            "dnd": self.dnd,
-            "notifications": self.notifications,
-            "notificationsAvailable": self.notifications_available,
-            "appVolumes": self.app_volumes,
-            "outputDevices": self.output_devices,
-            "inputDevices": self.input_devices,
-        })
+        serde_json::json!(self)
     }
 }
 

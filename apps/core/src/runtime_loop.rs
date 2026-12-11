@@ -587,8 +587,7 @@ fn seeded_quick_launch_items(
         last_dock_scan: None,
         shell_mode,
         dock_peek: Default::default(),
-        last_dock_key: String::new(),
-        dock_order: Vec::new(),
+        dock_snapshot: None,
         icon_cache: icon_cache.clone(),
         tray_visible: tray_visible_tx,
         suppressed_uninstall_titles: Vec::new(),
@@ -862,11 +861,8 @@ struct RuntimeWorker {
     /// Whether auto-hide currently has the dock revealed.
     shell_mode: crate::overlay::shell_surface::ShellMode,
     dock_peek: crate::overlay::shell_surface::DockPeek,
-    /// The last dock payload sent, so an unchanged scan costs no re-encode.
-    last_dock_key: String,
-    /// Dock order by executable path. Kept across scans so activating an app -
-    /// which moves it to the top of the z-order - does not move its icon.
-    dock_order: Vec<String>,
+    /// Last typed publication. Unchanged scans never encode a WebView message.
+    dock_snapshot: Option<crate::dock_snapshot::DockSnapshot>,
     /// The same icon cache the overlay uses, so a dock icon is one decode.
     icon_cache: std::sync::Arc<crate::overlay::icons::IconCache>,
     /// Whether the tray should be on screen: the fallback for when the strip is off.
@@ -3001,34 +2997,21 @@ impl RuntimeWorker {
                 {
                     self.last_dock_scan = Some(std::time::Instant::now());
                     let icons = self.icon_cache.clone();
-                    let mut fresh = crate::window_list::running(&|path| {
-                        icons.data_uri_cached(path).map(|uri| uri.to_string())
-                    });
-                    // Keep each app where it was: EnumWindows is z-order, and
-                    // activating a window moves it to the front. New apps append.
-                    let mut ordered = Vec::with_capacity(fresh.len());
-                    for path in &self.dock_order {
-                        if let Some(index) = fresh.iter().position(|group| &group.path == path) {
-                            ordered.push(fresh.remove(index));
+                    let fresh = crate::window_list::running(&|path| icons.data_uri_cached(path));
+                    // A missing icon may finish decoding after the first scan.
+                    if !self.overlay.is_visible() {
+                        let missing: Vec<_> = fresh.iter().filter(|g| g.icon.is_none())
+                            .map(|g| g.path.clone()).collect();
+                        if !missing.is_empty() {
+                            self.overlay.prefetch_icons(missing);
                         }
                     }
-                    ordered.append(&mut fresh);
-                    self.dock_order = ordered.iter().map(|group| group.path.clone()).collect();
-                    let groups = ordered;
-                    // A dock icon has no search row to warm it. Queue the paths
-                    // now; the next scan picks up whatever decoded.
-                    self.overlay.prefetch_icons(
-                        groups.iter().map(|group| group.path.clone()).collect(),
-                    );
-                    let json = serde_json::json!({ "dockGroups": groups }).to_string();
-                    // Only on change: the payload carries every app icon, and
-                    // repeating it every second would re-encode and re-parse all
-                    // of them. The host keeps the last payload and re-posts it
-                    // when the page becomes ready, which is the lost-message
-                    // case this used to paper over.
-                    if json != self.last_dock_key {
-                        self.last_dock_key = json.clone();
-                        self.overlay.set_dock_groups(json);
+                    if let Some(snapshot) = crate::dock_snapshot::DockSnapshot::changed(self.dock_snapshot.as_ref(), fresh) {
+                        // Keep encoding off the input-owning UI thread.
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            self.overlay.set_dock_groups(json);
+                            self.dock_snapshot = Some(snapshot);
+                        }
                     }
                 }
                 // Game mode means never surface the progress window. Showing

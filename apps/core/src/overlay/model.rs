@@ -110,7 +110,7 @@ pub enum OverlayRowRole {
 /// Events the runtime callback receives on the worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayEvent {
-    Hotkey(i32),
+    Hotkey { id: i32, enqueued_at: std::time::Instant },
     QueryChanged(String),
     MoveSelection(i32),
     /// Return from this particular clipboard grid, never from a later show/query.
@@ -159,6 +159,8 @@ pub enum OverlayEvent {
     /// Refocus the overlay search input without showing/reshowing the overlay.
     FocusSearchInput,
     SearchResultsReady,
+    /// A dock inventory worker has a result. Data stays off the event/log path.
+    DockScanReady,
     /// Deliver the remainder of the Show-all-apps index after the first
     /// page has painted (self-scheduled by the runtime worker).
     ShowAllAppsFillRest,
@@ -243,6 +245,13 @@ pub enum OverlayEvent {
         available: bool,
         latest: Option<String>,
     },
+}
+
+impl OverlayEvent {
+    /// Timestamp an accepted detection, not key repeat, key-down or paint.
+    pub(crate) fn hotkey(id: i32) -> Self {
+        Self::Hotkey { id, enqueued_at: std::time::Instant::now() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

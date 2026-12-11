@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+mod dock_inventory;
+#[cfg(target_os = "windows")]
 use std::cell::RefCell;
 #[cfg(target_os = "windows")]
 use std::rc::Rc;
@@ -352,7 +354,7 @@ pub(crate) fn run_windows_runtime(
         .map_err(|e| RuntimeError::Overlay(format!("tray updater thread: {e}")))?;
 
     // Register the global hotkey on its own OS thread, sending
-    // `OverlayEvent::Hotkey(id)` to the shared event channel.
+    // `OverlayEvent::hotkey(id)` to the shared event channel.
     let hotkey_listener: Arc<Mutex<Option<HotkeyListener>>> = Arc::new(Mutex::new(None));
     let hotkey_issue_status: Option<String> =
         match HotkeyListener::start(&runtime_config.hotkey, event_tx.clone()) {
@@ -498,7 +500,7 @@ fn seeded_quick_launch_items(
     };
 
     // Diagnostic: if `--test-show` was passed, post a synthetic
-    // `OverlayEvent::Hotkey(1)` 2 s after the WebView host event loop
+    // `OverlayEvent::hotkey(1)` 2 s after the WebView host event loop
     // is about to start. This exercises the full show/hide path
     // without depending on a physical keyboard, so the build is
     // verifiable in a CI / scripted environment.
@@ -512,7 +514,7 @@ fn seeded_quick_launch_items(
             .name("nex-test-show".into())
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let _ = tx.send(OverlayEvent::Hotkey(1));
+                let _ = tx.send(OverlayEvent::hotkey(1));
             })
             .map_err(|e| RuntimeError::Overlay(format!("test-show thread: {e}")))?;
     }
@@ -587,6 +589,7 @@ fn seeded_quick_launch_items(
         last_dock_recovery: None,
         last_dock_mode: None,
         last_dock_scan: None,
+        dock_inventory: None,
         shell_mode,
         dock_peek: Default::default(),
         dock_snapshot: None,
@@ -862,6 +865,7 @@ struct RuntimeWorker {
     /// The dock state last sent to the overlay, and the last window scan.
     last_dock_mode: Option<bool>,
     last_dock_scan: Option<std::time::Instant>,
+    dock_inventory: Option<dock_inventory::Inventory<Vec<crate::dock_snapshot::DockGroup>>>,
     /// Whether auto-hide currently has the dock revealed.
     shell_mode: crate::overlay::shell_surface::ShellMode,
     dock_peek: crate::overlay::shell_surface::DockPeek,
@@ -1197,6 +1201,28 @@ impl RuntimeWorker {
             background: self.runtime_config.panel_background,
             theme: crate::overlay::platform::detect_system_theme(),
         });
+    }
+
+    fn request_dock_scan(&mut self) {
+        // Lazily allocate one worker only if this run actually displays a dock.
+        if self.dock_inventory.is_none() {
+            let icons = self.icon_cache.clone();
+            let events = self.event_tx.clone();
+            match dock_inventory::Inventory::spawn(
+                move || crate::window_list::running(&|path| icons.data_uri_cached(path)),
+                move || events.send(OverlayEvent::DockScanReady).is_ok(),
+            ) {
+                Ok(worker) => self.dock_inventory = Some(worker),
+                Err(error) => {
+                    self.last_dock_scan = Some(Instant::now());
+                    log_warn(&format!("[nex][dock] could not start inventory worker: {error}"));
+                    return;
+                }
+            }
+        }
+        if self.dock_inventory.as_mut().is_some_and(|worker| worker.request()) {
+            self.last_dock_scan = Some(Instant::now());
+        }
     }
 
     fn load_quick_launch_items(&mut self) {
@@ -2219,6 +2245,7 @@ impl RuntimeWorker {
     }
 
     fn on_event(&mut self, event: OverlayEvent) {
+        let received_at = Instant::now();
         // Resolve a menu intent on the owning worker. Never use the current
         // hover selection or a path provided by a renderer for this action.
         let event = if let OverlayEvent::ResultAction(request) = event {
@@ -2253,7 +2280,7 @@ impl RuntimeWorker {
         }
 
         match event {
-            OverlayEvent::Hotkey(_) => {
+            OverlayEvent::Hotkey { enqueued_at, .. } => {
                 if self.settings_open {
                     return; // Settings owns the moment — don't summon the launcher over it
                 }
@@ -2262,7 +2289,10 @@ impl RuntimeWorker {
                 // a debounce here: on receipt the two copies can arrive
                 // seconds apart (busy worker), so both pass and one press
                 // toggles twice — the first-seconds-after-launch bug.
-                log_info("[nex] hotkey_event received");
+                log_info(&format!(
+                    "[nex] hotkey_event received input_queue_ms={}",
+                    received_at.saturating_duration_since(enqueued_at).as_millis(),
+                ));
                 let overlay_visible = self.overlay.is_visible();
                 let state_before = self.overlay_state.is_visible();
                 self.overlay_state.set_visible(overlay_visible);
@@ -2962,6 +2992,30 @@ impl RuntimeWorker {
             OverlayEvent::FocusSearchInput => {
                 self.overlay.focus_search_input();
             }
+            OverlayEvent::DockScanReady => {
+                // The event carries no window titles or paths (including in debug logs).
+                let fresh = self.dock_inventory.as_mut().and_then(|inv| inv.take());
+                if self.last_dock_mode == Some(true) {
+                    if let Some(fresh) = fresh {
+                        if !self.overlay.is_visible() {
+                            let missing: Vec<_> = fresh.iter().filter(|g| g.icon.is_none())
+                                .map(|g| g.path.clone()).collect();
+                            if !missing.is_empty() {
+                                self.overlay.prefetch_icons(missing);
+                            }
+                        }
+                        if let Some(snapshot) = crate::dock_snapshot::DockSnapshot::changed(self.dock_snapshot.as_deref(), fresh) {
+                            let snapshot = Arc::new(snapshot);
+                            self.overlay.set_dock_groups(snapshot.clone());
+                            self.dock_snapshot = Some(snapshot);
+                        }
+                    } else {
+                        // A scan from before disable/re-enable just finished.
+                        // Request a current one now, not on another timer tick.
+                        self.request_dock_scan();
+                    }
+                }
+            }
             OverlayEvent::Tick => {
                 let bar_shown = crate::overlay::bar::is_shown();
                 let bar_available = crate::overlay::bar::is_available();
@@ -3013,6 +3067,9 @@ impl RuntimeWorker {
                     dock_wanted,
                     |on| self.overlay.set_dock_mode(on),
                 ) {
+                    if let Some(inventory) = &mut self.dock_inventory {
+                        inventory.invalidate();
+                    }
                     if !dock_wanted && let Some(previous) = self.dock_snapshot.as_deref()
                         && let Some(empty) = crate::dock_snapshot::DockSnapshot::changed(Some(previous), Vec::new()) {
                         // A hidden dock stops observing these windows. Force new
@@ -3032,22 +3089,7 @@ impl RuntimeWorker {
                         at.elapsed() >= std::time::Duration::from_millis(500)
                     })
                 {
-                    self.last_dock_scan = Some(std::time::Instant::now());
-                    let icons = self.icon_cache.clone();
-                    let fresh = crate::window_list::running(&|path| icons.data_uri_cached(path));
-                    // A missing icon may finish decoding after the first scan.
-                    if !self.overlay.is_visible() {
-                        let missing: Vec<_> = fresh.iter().filter(|g| g.icon.is_none())
-                            .map(|g| g.path.clone()).collect();
-                        if !missing.is_empty() {
-                            self.overlay.prefetch_icons(missing);
-                        }
-                    }
-                    if let Some(snapshot) = crate::dock_snapshot::DockSnapshot::changed(self.dock_snapshot.as_deref(), fresh) {
-                        let snapshot = Arc::new(snapshot);
-                        self.overlay.set_dock_groups(snapshot.clone());
-                        self.dock_snapshot = Some(snapshot);
-                    }
+                    self.request_dock_scan();
                 }
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen
@@ -4259,7 +4301,7 @@ mod tests {
         assert!(!wants_housekeeping(&OverlayEvent::SearchResultsReady));
         assert!(!wants_housekeeping(&OverlayEvent::MoveSelection(1)));
         assert!(!wants_housekeeping(&OverlayEvent::Submit));
-        assert!(!wants_housekeeping(&OverlayEvent::Hotkey(0)));
+        assert!(!wants_housekeeping(&OverlayEvent::hotkey(0)));
     }
 
     #[test]

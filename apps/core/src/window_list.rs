@@ -11,22 +11,22 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
+pub use crate::dock_snapshot::{DockGroup, DockTarget, DockWindow};
+use std::sync::Arc;
+
 /// One top-level window, before grouping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawWindow {
-    pub hwnd: isize,
+    pub target: DockTarget,
     pub process: String,
     pub title: String,
     pub active: bool,
 }
-
-pub use crate::dock_snapshot::{DockGroup, DockWindow};
-use std::sync::Arc;
 
 /// The running windows, grouped by executable, in z-order.
 pub fn running(icon: &dyn Fn(&str) -> Option<Arc<str>>) -> Vec<DockGroup> {
@@ -58,7 +58,7 @@ pub fn group(raw: Vec<RawWindow>, icon: &dyn Fn(&str) -> Option<Arc<str>>) -> Ve
             }
         };
         groups[slot].windows.push(DockWindow {
-            hwnd: window.hwnd,
+            target: window.target,
             title: window.title,
             active: window.active,
         });
@@ -73,7 +73,9 @@ fn enumerate() -> Vec<RawWindow> {
         // for the whole call.
         let out = unsafe { &mut *(param.0 as *mut Vec<RawWindow>) };
         // A failing per-window read skips that window, never the walk.
-        unsafe { collect(hwnd, out) };
+        if let Some(window) = unsafe { read_window(hwnd, process_path) } {
+            out.push(window);
+        }
         true.into()
     }
 
@@ -90,9 +92,9 @@ fn enumerate() -> Vec<RawWindow> {
 /// Unowned, visible, titled, not a tool window: the same rule the shell uses
 /// for "this is a task". The process id is skipped when it is ours, so the dock
 /// never lists the bar or its own popups.
-unsafe fn collect(hwnd: HWND, out: &mut Vec<RawWindow>) {
+unsafe fn read_window(hwnd: HWND, path_for: fn(u32) -> Option<String>) -> Option<RawWindow> {
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-        return;
+        return None;
     }
     // Cloaked is the shell's way of hiding a window without SW_HIDE: UWP apps,
     // the input host (TextInputHost/Windows Input Experience), and windows on
@@ -110,25 +112,25 @@ unsafe fn collect(hwnd: HWND, out: &mut Vec<RawWindow>) {
     .is_ok()
         && cloaked != 0
     {
-        return;
+        return None;
     }
     if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
-        return;
+        return None;
     }
     if unsafe { GetWindow(hwnd, GW_OWNER) }
         .map(|owner| !owner.0.is_null())
         .unwrap_or(false)
     {
-        return;
+        return None;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     if style & WS_EX_TOOLWINDOW.0 != 0 && style & WS_EX_APPWINDOW.0 == 0 {
-        return;
+        return None;
     }
     let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == 0 || pid == std::process::id() {
-        return;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread == 0 || pid == 0 || pid == std::process::id() {
+        return None;
     }
     // Explorer's desktop and taskbars are titled top-level windows too; they
     // are the shell, not an app the user would switch to.
@@ -136,24 +138,27 @@ unsafe fn collect(hwnd: HWND, out: &mut Vec<RawWindow>) {
     let class_len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
     let class = String::from_utf16_lossy(&class[..class_len]);
     if shell_class(&class) {
-        return;
+        return None;
     }
-    let Some(process) = process_path(pid) else {
-        return;
-    };
+    let process = path_for(pid)?;
     let length = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
     let mut title = vec![0u16; length + 1];
     let written = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
     let title = String::from_utf16_lossy(&title[..written]);
     if title.trim().is_empty() {
-        return;
+        return None;
     }
-    out.push(RawWindow {
-        hwnd: hwnd.0 as isize,
+    Some(RawWindow {
+        target: DockTarget {
+            hwnd: hwnd.0 as isize,
+            pid,
+            thread,
+            generation: 0,
+        },
         process,
         title,
         active: unsafe { GetForegroundWindow() } == hwnd,
-    });
+    })
 }
 
 /// Does this window rect cover the whole monitor?
@@ -213,9 +218,7 @@ fn window_is_fullscreen(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowRect, WS_OVERLAPPEDWINDOW,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowRect, WS_OVERLAPPEDWINDOW};
 
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     if style & WS_OVERLAPPEDWINDOW.0 == WS_OVERLAPPEDWINDOW.0 {
@@ -261,8 +264,8 @@ const PROCESS_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(10)
 
 /// The executable behind a process, cached for a short while.
 fn process_path(pid: u32) -> Option<String> {
-    let cache = PROCESS_PATHS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache =
+        PROCESS_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(slot) = cache.lock() {
         if let Some((path, at)) = slot.get(&pid) {
             if at.elapsed() < PROCESS_PATH_TTL {
@@ -304,8 +307,37 @@ fn query_process_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Recheck the live window and executable on the input-owning UI thread.
+pub(crate) fn apply_dock_action(
+    snapshot: &crate::dock_snapshot::DockSnapshot,
+    target: DockTarget,
+    action: crate::dock_snapshot::DockAction,
+) {
+    use crate::dock_snapshot::DockAction;
+    if !snapshot.matches_live(target, || {
+        // Bypass the scan's PID-path cache at the action boundary. A window
+        // could have disappeared since enumeration, moved desktops, or been
+        // replaced by another process.
+        let hwnd = HWND(target.hwnd as _);
+        let live = unsafe { read_window(hwnd, query_process_path) }?;
+        // Path/title reads happen after the first owner query; check it again
+        // immediately before handing the target to the Win32 action.
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (pid == live.target.pid && thread == live.target.thread)
+            .then_some((live.target, live.process))
+    }) {
+        return;
+    }
+    match action {
+        DockAction::Activate => activate(target.hwnd),
+        DockAction::Minimize => minimize(target.hwnd),
+        DockAction::Close => close(target.hwnd),
+    }
+}
+
 /// Bring a window forward, restoring it if it was minimised.
-pub fn activate(hwnd: isize) {
+fn activate(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
@@ -324,7 +356,7 @@ pub fn activate(hwnd: isize) {
 }
 
 /// Minimise a window.
-pub fn minimize(hwnd: isize) {
+fn minimize(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
 
     unsafe {
@@ -333,8 +365,8 @@ pub fn minimize(hwnd: isize) {
 }
 
 /// Ask a window to close.
-pub fn close(hwnd: isize) {
-    use windows::Win32::Foundation::{WPARAM, LPARAM as MsgParam};
+fn close(hwnd: isize) {
+    use windows::Win32::Foundation::{LPARAM as MsgParam, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     if let Err(error) =
@@ -346,11 +378,16 @@ pub fn close(hwnd: isize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RawWindow, group};
+    use super::{DockTarget, RawWindow, group};
 
     fn raw(hwnd: isize, process: &str, title: &str, active: bool) -> RawWindow {
         RawWindow {
-            hwnd,
+            target: DockTarget {
+                hwnd,
+                pid: 10,
+                thread: 20,
+                generation: 0,
+            },
             process: process.to_string(),
             title: title.to_string(),
             active,
@@ -416,10 +453,7 @@ mod tests {
 
     #[test]
     fn a_group_without_an_icon_still_exists() {
-        let groups = group(
-            vec![raw(1, r"C:\Apps\X\x.exe", "X", false)],
-            &|_| None,
-        );
+        let groups = group(vec![raw(1, r"C:\Apps\X\x.exe", "X", false)], &|_| None);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].icon, None);
     }

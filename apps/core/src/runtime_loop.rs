@@ -862,7 +862,7 @@ struct RuntimeWorker {
     shell_mode: crate::overlay::shell_surface::ShellMode,
     dock_peek: crate::overlay::shell_surface::DockPeek,
     /// Last typed publication. Unchanged scans never encode a WebView message.
-    dock_snapshot: Option<crate::dock_snapshot::DockSnapshot>,
+    dock_snapshot: Option<Arc<crate::dock_snapshot::DockSnapshot>>,
     /// The same icon cache the overlay uses, so a dock icon is one decode.
     icon_cache: std::sync::Arc<crate::overlay::icons::IconCache>,
     /// Whether the tray should be on screen: the fallback for when the strip is off.
@@ -2984,6 +2984,14 @@ impl RuntimeWorker {
                     dock_wanted,
                     |on| self.overlay.set_dock_mode(on),
                 ) {
+                    if !dock_wanted && let Some(previous) = self.dock_snapshot.as_deref()
+                        && let Some(empty) = crate::dock_snapshot::DockSnapshot::changed(Some(previous), Vec::new()) {
+                        // A hidden dock stops observing these windows. Force new
+                        // action identities when the next visible scan arrives.
+                        let empty = Arc::new(empty);
+                        self.overlay.set_dock_groups(empty.clone());
+                        self.dock_snapshot = Some(empty);
+                    }
                     self.last_dock_scan = None;
                 }
                 if dock_wanted
@@ -3006,12 +3014,10 @@ impl RuntimeWorker {
                             self.overlay.prefetch_icons(missing);
                         }
                     }
-                    if let Some(snapshot) = crate::dock_snapshot::DockSnapshot::changed(self.dock_snapshot.as_ref(), fresh) {
-                        // Keep encoding off the input-owning UI thread.
-                        if let Ok(json) = serde_json::to_string(&snapshot) {
-                            self.overlay.set_dock_groups(json);
-                            self.dock_snapshot = Some(snapshot);
-                        }
+                    if let Some(snapshot) = crate::dock_snapshot::DockSnapshot::changed(self.dock_snapshot.as_deref(), fresh) {
+                        let snapshot = Arc::new(snapshot);
+                        self.overlay.set_dock_groups(snapshot.clone());
+                        self.dock_snapshot = Some(snapshot);
                     }
                 }
                 // Game mode means never surface the progress window. Showing

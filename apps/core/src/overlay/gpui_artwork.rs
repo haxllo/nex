@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{App, Asset, Image, ImageFormat, ImageSource, Img, RenderImage, Window, img};
-use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops::FilterType};
+use image::{Frame, RgbaImage, imageops::FilterType};
 
 use super::gpui_theme::ThemeMode;
 use super::model::{OverlayRowRole, is_web_pin_target};
@@ -189,35 +189,14 @@ fn downsample_app_icon(source: RgbaImage, slot: u32) -> RgbaImage {
     let scale = f64::from(slot) / f64::from(longest);
     let width_out = (f64::from(width) * scale).round().max(1.0) as u32;
     let height_out = (f64::from(height) * scale).round().max(1.0) as u32;
-    // Filter RGB only where there is coverage: hidden RGB otherwise bleeds
-    // into translucent edges and produces dark or colored fringes.
-    let premul: ImageBuffer<Rgba<f32>, Vec<f32>> = ImageBuffer::from_fn(width, height, |x, y| {
-        let [r, g, b, a] = source.get_pixel(x, y).0;
-        let a = f32::from(a) / 255.0;
-        Rgba([
-            f32::from(r) / 255.0 * a,
-            f32::from(g) / 255.0 * a,
-            f32::from(b) / 255.0 * a,
-            a,
-        ])
-    });
-    // A low-pass triangle filter preserves coverage without introducing
-    // the ringing a sharp reconstruction filter can add to tiny glyphs.
-    let filtered = image::imageops::resize(&premul, width_out, height_out, FilterType::Triangle);
-    let channel = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-    ImageBuffer::from_fn(width_out, height_out, |x, y| {
-        let [r, g, b, a] = filtered.get_pixel(x, y).0;
-        if channel(a) == 0 {
-            Rgba([0, 0, 0, 0])
-        } else {
-            Rgba([channel(r / a), channel(g / a), channel(b / a), channel(a)])
-        }
-    })
+    // Preserve the existing low-pass filter for small GPUI glyphs.
+    super::icon_raster::resize_with_coverage(&source, width_out, height_out, FilterType::Triangle)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     #[test]
     fn gpui_compact_pins_and_list_apps_share_prefilter_size_only_at_100_percent() {

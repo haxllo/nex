@@ -961,7 +961,7 @@ const DOCK_KEEP_DIP: i32 = 120;
 /// a shown one should not vanish because the pointer moved from an icon to the
 /// window list above it.
 fn pointer_near_dock(hwnd: isize, revealed: bool) -> bool {
-    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -981,6 +981,19 @@ fn pointer_near_dock(hwnd: isize, revealed: bool) -> bool {
             || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
         {
             return revealed;
+        }
+        // A long grouped-window chooser can extend above the 120-DIP edge
+        // zone. Keep either renderer open over its actual visible bounds.
+        if crate::overlay::shell_surface::over_shown_dock(revealed, || {
+            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+            if !IsWindowVisible(hwnd).as_bool() || crate::overlay::probe::cloaked(hwnd.0) != 0 {
+                return None;
+            }
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds).ok()?;
+            Some([bounds.left, bounds.top, bounds.right, bounds.bottom])
+        }, (point.x, point.y)) {
+            return true;
         }
         let dip = if revealed { DOCK_KEEP_DIP } else { DOCK_REVEAL_DIP };
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;

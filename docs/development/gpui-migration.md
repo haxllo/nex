@@ -167,6 +167,12 @@ projection; it remains the only bar renderer at this step. While shown,
 setting changes publish on the next owner pass instead of waiting for the
 10-second status poll or rereading devices. Hidden bars refresh on reveal.
 
+The WebView host holds a renderer-independent `AppBarReservation` for its HWND.
+Preparing a hidden window only positions it. A ready bar acquires the top edge;
+repositioning never adds a second registration. Placement failure, fullscreen,
+disable and teardown release it. Only the 30-DIP strip is reserved, not the
+extra room for menus. This is shared Win32 plumbing, not a native renderer.
+
 ## Clipboard history and image preview (CIQ-362)
 
 Open the Clipboard history action with harmless text and image entries.

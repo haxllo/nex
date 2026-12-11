@@ -1,0 +1,347 @@
+//! Optional opaque running-app strip on the launcher's existing GPUI loop.
+//! Preparation is invisible. Only the Tao coordinator can reveal a painted
+//! presentation. Explorer recovery is deliberately *not* implemented here.
+mod hwnd;
+mod model;
+pub(crate) use model::current_turn;
+mod view;
+
+use super::{IconCache, SharedState, ThemeMode};
+use crate::dock_snapshot::{DockAction, DockSnapshot, DockTarget};
+use crate::overlay::host::UiCommand;
+use gpui::{
+    App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, prelude::*, px, size,
+};
+use raw_window_handle::HasWindowHandle;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+};
+use tao::event_loop::EventLoopProxy;
+type Proxy = EventLoopProxy<UiCommand>;
+pub(crate) enum Event {
+    Painted(FrameReceipt),
+    Failed(u32),
+    Fallback(u32),
+    Action(u32, DockTarget, DockAction),
+}
+pub(crate) struct FrameReceipt {
+    pub(super) viewport: (i32, i32),
+    pub(crate) epoch: u32,
+    pub(super) snapshot: Arc<DockSnapshot>,
+    foreground_revision: u64,
+}
+impl FrameReceipt {
+    pub(crate) fn matches(&self, current: &Arc<DockSnapshot>) -> bool {
+        let foreground_revision = bridge()
+            .value
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .foreground_revision;
+        self.foreground_revision == foreground_revision
+            && Arc::ptr_eq(&self.snapshot, current)
+            && hwnd::matches_view(
+                HWND_NATIVE.load(Ordering::Acquire),
+                self.viewport.0,
+                self.viewport.1,
+            )
+    }
+}
+static PLACED: AtomicU32 = AtomicU32::new(0);
+static GRANTED: AtomicU32 = AtomicU32::new(0);
+static DESIRED: AtomicU32 = AtomicU32::new(0);
+static FAILED: AtomicBool = AtomicBool::new(false);
+static HWND_NATIVE: AtomicIsize = AtomicIsize::new(0);
+#[derive(Clone, Default)]
+struct Frame {
+    epoch: u32,
+    anchor: isize,
+    mode: Option<ThemeMode>,
+    snapshot: Option<Arc<DockSnapshot>>,
+    foreground: Option<model::WindowOwner>,
+    // A→B→A can coalesce into one wake; do not let an old receipt
+    // suppress the new acknowledgment when the identity comes back.
+    foreground_revision: u64,
+    deadline: Option<std::time::Instant>,
+}
+struct Bridge {
+    value: Mutex<Frame>,
+    tx: async_channel::Sender<()>,
+    rx: async_channel::Receiver<()>,
+}
+fn bridge() -> &'static Bridge {
+    static BUS: OnceLock<Bridge> = OnceLock::new();
+    BUS.get_or_init(|| {
+        let (tx, rx) = async_channel::bounded(1);
+        Bridge {
+            value: Mutex::default(),
+            tx,
+            rx,
+        }
+    })
+}
+fn requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        model::opt_in(
+            super::requested_only(),
+            std::env::var("NEX_GPUI_NATIVE_DOCK").ok().as_deref(),
+            std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
+        )
+    })
+}
+pub(crate) fn candidate(state: &SharedState) -> bool {
+    requested()
+        && super::only_mode()
+        && !FAILED.load(Ordering::Acquire)
+        && state.lock().is_ok_and(|s| s.panel_background.is_opaque())
+}
+pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
+    if !candidate(state) {
+        cancel();
+        return false;
+    }
+    let Ok(s) = state.lock() else { return false };
+    if !s.panel_background.is_opaque() {
+        return false;
+    }
+    cancel();
+    let mut f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
+    f.anchor = anchor;
+    f.foreground = hwnd::foreground();
+    f.epoch = epoch;
+    f.deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(1500));
+    f.mode = Some(ThemeMode::for_panel(s.panel_background, s.theme, None));
+    DESIRED.store(epoch, Ordering::Release);
+    drop(f);
+    wake_if_open();
+    true
+}
+pub(crate) fn refresh(state: &SharedState) {
+    if !active() {
+        return;
+    }
+    if let Ok(s) = state.lock() {
+        let mut f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
+        let mode = Some(ThemeMode::for_panel(s.panel_background, s.theme, None));
+        if f.mode == mode {
+            return;
+        }
+        f.mode = mode;
+    }
+    wake_if_open()
+}
+pub(crate) fn groups(snapshot: &Arc<DockSnapshot>) {
+    if !requested() || FAILED.load(Ordering::Acquire) {
+        return;
+    }
+    bridge()
+        .value
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .snapshot = Some(snapshot.clone());
+    wake_if_open()
+}
+/// Reuse the existing owner tick. No work while the native dock is parked,
+/// and no repaint for an unchanged observation.
+pub(crate) fn refresh_foreground() {
+    let epoch = DESIRED.load(Ordering::Acquire);
+    if epoch == 0 {
+        return;
+    }
+    let foreground = hwnd::foreground();
+    let mut frame = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
+    if frame.epoch != epoch || frame.foreground == foreground {
+        return;
+    }
+    frame.foreground = foreground;
+    frame.foreground_revision = frame.foreground_revision.wrapping_add(1);
+    drop(frame);
+    wake_if_open();
+}
+
+pub(crate) fn active() -> bool {
+    DESIRED.load(Ordering::Acquire) != 0
+}
+pub(crate) fn granted(epoch: u32) -> bool {
+    epoch != 0 && GRANTED.load(Ordering::Acquire) == epoch
+}
+pub(crate) fn owns(epoch: u32) -> bool {
+    epoch != 0 && DESIRED.load(Ordering::Acquire) == epoch
+}
+pub(crate) fn visible_hwnd() -> Option<isize> {
+    (GRANTED.load(Ordering::Acquire) != 0)
+        .then(|| HWND_NATIVE.load(Ordering::Acquire))
+        .filter(|r| *r != 0)
+}
+pub(crate) fn reveal(epoch: u32) -> bool {
+    let raw = HWND_NATIVE.load(Ordering::Acquire);
+    if !owns(epoch) || PLACED.load(Ordering::Acquire) != epoch || !hwnd::revealable(raw) {
+        return false;
+    }
+    if hwnd::cloak(raw, false) && crate::overlay::probe::cloaked(raw as _) == 0 {
+        GRANTED.store(epoch, Ordering::Release);
+        true
+    } else {
+        GRANTED.store(0, Ordering::Release);
+        hwnd::conceal(raw);
+        false
+    }
+}
+pub(crate) fn can_dispatch(epoch: u32) -> bool {
+    granted(epoch)
+        && owns(epoch)
+        && visible_hwnd().is_some_and(|raw| {
+            hwnd::revealable(raw) && crate::overlay::probe::cloaked(raw as _) == 0
+        })
+}
+/// Reuse Tao's existing 50ms liveness tick; rapid hide/show does not spawn
+/// timers. No lock or clock read once granted or while inactive.
+pub(crate) fn expired() -> Option<u32> {
+    let epoch = DESIRED.load(Ordering::Acquire);
+    if epoch == 0 || granted(epoch) {
+        return None;
+    }
+    let f = bridge().value.lock().ok()?;
+    (f.epoch == epoch && f.deadline.is_some_and(|t| std::time::Instant::now() >= t))
+        .then_some(epoch)
+}
+pub(crate) fn cancel() {
+    let previous = DESIRED.swap(0, Ordering::AcqRel);
+    PLACED.store(0, Ordering::Release);
+    GRANTED.store(0, Ordering::Release);
+    hwnd::conceal(HWND_NATIVE.load(Ordering::Acquire));
+    if previous != 0 {
+        let _ = bridge().tx.try_send(());
+    }
+}
+pub(crate) fn disable() {
+    FAILED.store(true, Ordering::Release);
+    cancel();
+    if requested() {
+        let bus = bridge();
+        *bus.value.lock().unwrap_or_else(|p| p.into_inner()) = Frame::default();
+        bus.tx.close();
+    }
+}
+pub(crate) fn wake_if_open() {
+    if active() {
+        let _ = bridge().tx.try_send(());
+    }
+}
+fn send(proxy: &Proxy, event: Event) {
+    let _ = proxy.send_event(UiCommand::NativeDock(event));
+}
+fn create(
+    cx: &mut App,
+    proxy: &Proxy,
+    icons: &Arc<IconCache>,
+) -> Option<(WindowHandle<view::Dock>, isize)> {
+    let bounds = Bounds::centered(None, size(px(120.), px(model::STRIP)), cx);
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: WindowKind::PopUp,
+                show: false,
+                focus: false,
+                is_resizable: false,
+                is_minimizable: false,
+                is_movable: false,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Nex Dock".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| view::Dock::new(proxy.clone(), icons.clone())),
+        )
+        .ok()?;
+    let raw = handle
+        .update(cx, |_, w, _| match w.window_handle().ok()?.as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    let mut own = Some(handle.into());
+    let proxy = proxy.clone();
+    cx.on_window_closed(move |cx| {
+        if super::visibility::take_closed_owner(&mut own, &cx.windows()) {
+            let epoch = DESIRED.load(Ordering::Acquire);
+            if epoch != 0 {
+                send(&proxy, Event::Failed(epoch))
+            }
+        }
+    })
+    .detach();
+    Some((handle, raw))
+}
+pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
+    if !requested() {
+        return;
+    }
+    let rx = bridge().rx.clone();
+    cx.spawn(async move |cx| {
+        let mut window = None;
+        while rx.recv().await.is_ok() {
+            let frame = bridge()
+                .value
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let epoch = frame.epoch;
+            let anchor = frame.anchor;
+            if !owns(epoch) {
+                if !active() {
+                    hwnd::park(HWND_NATIVE.load(Ordering::Acquire));
+                }
+                continue;
+            }
+            if window.is_none() {
+                let created = cx.update(|cx| create(cx, &proxy, &icons)).ok().flatten();
+                let Some((handle, raw)) = created else {
+                    send(&proxy, Event::Failed(epoch));
+                    continue;
+                };
+                // SetWindowPos/WM_DPICHANGED/WM_SIZE can synchronously enter
+                // GPUI. Neither an App nor a Window/Entity may be borrowed.
+                if !hwnd::configure(raw) {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    send(&proxy, Event::Failed(epoch));
+                    continue;
+                }
+                HWND_NATIVE.store(raw, Ordering::Release);
+                window = Some(handle);
+            }
+            let Some(handle) = window else { continue };
+            let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
+                send(&proxy, Event::Failed(epoch));
+                continue;
+            };
+            if !owns(epoch) {
+                continue;
+            }
+            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows) {
+                send(&proxy, Event::Failed(epoch));
+                continue;
+            }
+            if owns(epoch) && PLACED.swap(epoch, Ordering::AcqRel) != epoch {
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
+            }
+        }
+        // Shutdown or permanent fallback releases the dormant tool window
+        // and its decoded artwork on the GPUI owner thread.
+        if let Some(handle) = window {
+            let _ = handle.update(cx, |dock, w, cx| {
+                dock.release(cx);
+                w.remove_window();
+            });
+        }
+    })
+    .detach()
+}

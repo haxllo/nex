@@ -37,6 +37,7 @@
 
 pub(crate) mod presentation;
 mod refresh;
+pub(crate) mod reservation;
 use presentation::BarPresentation;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,17 +51,17 @@ use super::refraction::PanelMaterial;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
-    APPBARDATA, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, QUNS_ACCEPTS_NOTIFICATIONS,
+    QUNS_ACCEPTS_NOTIFICATIONS,
     QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
-    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHAppBarMessage,
+    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, DispatchMessageW, LoadCursorW, PeekMessageW,
     PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -778,8 +779,8 @@ struct BarWindow {
     hwnd: HWND,
     machine: crate::status::Status,
     refresh: refresh::Refresh,
-    /// Whether the shell currently reserves the edge for us.
-    registered: bool,
+    /// Owns this HWND's shell reservation independently of the page.
+    edge: reservation::AppBarReservation,
     /// The page inside the reserved edge, built here on this thread.
     ///
     /// Not on the host thread: that is where the panel's environment is built, and
@@ -895,7 +896,7 @@ impl BarWindow {
 
         let mut window = Self {
             hwnd,
-            registered: false,
+            edge: reservation::AppBarReservation::new(hwnd),
             machine: read_bar_status(),
             refresh: refresh::Refresh::seeded(Instant::now()),
             page: None,
@@ -1296,70 +1297,8 @@ impl BarWindow {
         }
     }
 
-    /// Register with the shell so the edge is reserved.
-    fn reserve(&mut self) -> Result<(), String> {
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            ..Default::default()
-        };
-        // The reference branch observed duplicate reservations after failed
-        // cycles. Clear any previous slot for this HWND, never another bar's.
-        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
-        if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } == 0 {
-            return Err("the shell refused a new AppBar for the top edge".to_string());
-        }
-        self.registered = true;
-        Ok(())
-    }
-
     fn apply_position(&mut self) -> Result<(), String> {
-        use windows::Win32::UI::HiDpi::GetDpiForWindow;
-
-        let monitor = self.monitor_rect();
-        let height = bar_height_px(unsafe { GetDpiForWindow(self.hwnd) });
-        let mut rect = bar_rect(monitor, height);
-
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            uEdge: ABE_TOP,
-            rc: rect,
-            ..Default::default()
-        };
-        if self.registered {
-            // QUERYPOS lets the shell shift us around existing bars and the taskbar.
-            unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
-            rect.left = data.rc.left;
-            rect.right = data.rc.right;
-            rect.top = data.rc.top;
-            rect.bottom = rect.top + height;
-            data.rc = rect;
-            unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
-        }
-        let mut rect = data.rc;
-        if rect.right <= rect.left || rect.bottom <= rect.top {
-            return Err("the shell returned an empty AppBar strip".into());
-        }
-        // The reserved edge is the strip; the window is taller so the popup has
-        // somewhere to be drawn. `apply_region` trims the clickable area back to the
-        // strip whenever the menu is closed.
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
-        let popup_room = (BAR_MENU_AREA_DIP * dpi + 48) / 96;
-        rect.bottom = rect.top + height + popup_room;
-
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                rect.left,
-                rect.top,
-                (rect.right - rect.left).max(1),
-                (rect.bottom - rect.top).max(1),
-                SWP_NOACTIVATE,
-            )
-            .map_err(|e| format!("SetWindowPos failed: {e:?}"))?;
-        }
+        self.edge.place(BAR_MENU_AREA_DIP)?;
         self.apply_region();
         Ok(())
     }
@@ -1409,13 +1348,11 @@ impl BarWindow {
     /// The caller uses the answer to decide whether the taskbar may be gated:
     /// a bar that failed to reserve its edge must not be treated as present.
     fn show(&mut self) -> bool {
-        if !self.registered && self.reserve().is_err() {
-            return false;
-        }
-        if self.apply_position().is_err() {
+        if self.edge.acquire(BAR_MENU_AREA_DIP).is_err() {
             self.release();
             return false;
         }
+        self.apply_region();
         let visible = unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
@@ -1434,39 +1371,7 @@ impl BarWindow {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        if !self.registered {
-            return;
-        }
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            ..Default::default()
-        };
-        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
-        self.registered = false;
-    }
-
-    fn monitor_rect(&self) -> RECT {
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        };
-        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            info.rcMonitor
-        } else {
-            // No answer: stay on the primary monitor's width rather than asking for
-            // a zero-width bar, which the shell refuses.
-            RECT {
-                left: 0,
-                top: 0,
-                right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
-                bottom: 0,
-            }
-        }
+        self.edge.release();
     }
 }
 

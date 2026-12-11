@@ -1,4 +1,8 @@
 //! Device-pixel decisions shared by the rendered branch and host-independent tests.
+// Resolved --pad-x / --r-sm from style.css (bar.css supplies fallbacks only).
+pub(super) const SIDE_INSET: f32 = 16.;
+pub(super) const LANE_GAP: f32 = 6.;
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Layout {
     pub search: f32,
@@ -18,7 +22,7 @@ pub(super) fn handoff(painted: bool, presenter: bool, open_popup: bool) -> bool 
 /// Equal side lanes keep search at the screen centre. If a locale/update/battery
 /// combination cannot fit, prefer the fallback over clipped interactive targets.
 pub(super) fn status_fits(viewport: f32, search: f32, content: f32) -> bool {
-    content <= (viewport - 32. - 16. - search) * 0.5 + 0.01
+    content <= (viewport - 2. * (SIDE_INSET + LANE_GAP) - search) * 0.5 + 0.01
 }
 #[cfg(test)]
 mod gpui_bar_layout_tests {
@@ -38,8 +42,8 @@ mod gpui_bar_layout_tests {
     #[test]
     fn long_localized_clock_or_update_must_not_hide_a_button() {
         assert!(status_fits(1280., 220., 450.));
-        assert!(status_fits(824., 220., 278.));
-        assert!(!status_fits(824., 220., 279.));
+        assert!(status_fits(824., 220., 280.));
+        assert!(!status_fits(824., 220., 281.));
         assert!(!status_fits(680., 85., 300.));
     }
     #[test]

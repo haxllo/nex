@@ -1,16 +1,27 @@
 //! GPUI painter and input only. Popup commands and machine actions stay with the owner.
+mod appearance;
 use super::{Control, Events, Hit, Model, Prepare, Reply, window as win};
-use crate::overlay::gpui_chrome::glyph;
+use crate::overlay::{gpui_chrome::glyph, gpui_theme::LauncherType};
+use appearance::{
+    CONTROL, GLYPH, HAIRLINE, RADIUS, SEARCH_HOVER, SEARCH_IDLE, SEARCH_PRESSED, StatusInk, Tones,
+};
 use gpui::{prelude::*, *};
 use raw_window_handle::HasWindowHandle;
 use std::{
     cell::Cell,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+// DirectWrite can shape the bundled Inter figures with the same "tnum" feature
+// as the WebView clock. Share the descriptor instead of allocating it each tick.
+static STATUS_FONT: LazyLock<Font> = LazyLock::new(|| Font {
+    features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
+    ..font(LauncherType::FAMILY)
+});
 
 struct Strip {
     model: Model,
@@ -111,33 +122,57 @@ impl Strip {
         let ink = rgb(self.model.ink);
         div()
             .id(id)
+            .group(id)
             .flex()
             .flex_shrink_0()
-            .h(px(18.))
-            .rounded(px(6.))
+            .h(px(CONTROL))
+            .rounded(px(RADIUS))
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(move |s| s.bg(alpha(ink, 0.10)))
-            .active(move |s| s.bg(alpha(ink, 0.18)))
+            .hover(move |s| match hit {
+                Hit::Search => s
+                    .bg(alpha(ink, SEARCH_HOVER))
+                    .border_color(alpha(ink, 0.22)),
+                Hit::Update => s.bg(alpha(ink, SEARCH_HOVER)).text_color(ink),
+                _ => s.bg(alpha(ink, 0.08)),
+            })
+            .active(move |s| {
+                s.bg(alpha(
+                    ink,
+                    if hit == Hit::Search {
+                        SEARCH_PRESSED
+                    } else {
+                        0.15
+                    },
+                ))
+            })
             .on_click(move |_, _, _| {
                 if live.load(Ordering::Acquire) {
                     let _ = tx.send(Reply::Hit(hit));
                 }
             })
     }
-    fn icon(&self, id: &'static str, hit: Hit, path: &'static str, on: bool) -> impl IntoElement {
-        self.button(id, hit).w(px(18.)).child(glyph(
-            path,
-            12.,
-            alpha(rgb(self.model.ink), if on { 0.9 } else { 0.35 }),
-        ))
+    fn icon(
+        &self,
+        id: &'static str,
+        hit: Hit,
+        path: &'static str,
+        state: StatusInk,
+    ) -> impl IntoElement {
+        let ink = rgb(self.model.ink);
+        let tones = Tones::new(self.model.light_surface);
+        self.button(id, hit).w(px(CONTROL)).child(
+            glyph(path, GLYPH, alpha(ink, state.opacity(tones)))
+                .group_hover(id, move |s| s.text_color(alpha(ink, state.hover()))),
+        )
     }
 }
 impl Render for Strip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let m = &self.model;
         let fg = rgb(m.ink);
+        let tones = Tones::new(m.light_surface);
         let layout = super::policy::layout(self.band.w, self.band.dpi);
         let wide = layout.date;
         let edge = if m.light_surface {
@@ -149,22 +184,27 @@ impl Render for Strip {
             .button("bar-search", Hit::Search)
             .gap(px(6.))
             .w(px(layout.search))
-            .rounded(px(8.))
-            .bg(alpha(fg, 0.08))
+            .bg(alpha(fg, SEARCH_IDLE))
             .border_1()
-            .border_color(edge)
-            .child(glyph("bar-search.svg", 12., alpha(fg, 0.6)))
-            .child(div().text_color(alpha(fg, 0.55)).child("Search"));
+            .border_color(alpha(fg, HAIRLINE))
+            .child(glyph("bar-search.svg", GLYPH, alpha(fg, tones.secondary)))
+            .child(div().text_color(alpha(fg, tones.secondary)).child("Search"));
         let menu = self
             .button("bar-menu", Hit::Menu)
             .pl(px(9.))
             .pr(px(7.))
             .gap(px(3.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Nex"))
-            .child(glyph("bar-chevron.svg", 10., fg));
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(12.))
+                    .child("Nex"),
+            )
+            .child(glyph("bar-chevron.svg", 10., alpha(fg, tones.secondary)));
         let mut right = div()
             .relative()
             .flex_none()
+            .font(STATUS_FONT.clone())
             .whitespace_nowrap()
             .flex()
             .items_center()
@@ -172,19 +212,30 @@ impl Render for Strip {
         if let Some(v) = &m.update {
             right = right.child(
                 self.button("bar-update", Hit::Update)
-                    .px(px(5.))
-                    .gap(px(4.))
-                    .child(div().rounded_full().size(px(5.)).bg(rgb(0x34c759)))
+                    .px(px(7.))
+                    .gap(px(5.))
+                    .text_size(px(10.5))
+                    .text_color(alpha(fg, 0.85))
+                    .child(div().rounded_full().size(px(6.)).bg(fg))
                     .child(v.clone()),
             );
         }
-        for (active, tint) in [
-            (m.privacy.microphone, 0xff9f0a),
-            (m.privacy.camera, 0x32d74b),
-        ] {
-            if active {
-                right = right.child(div().size(px(5.)).rounded_full().bg(rgb(tint)));
+        if m.privacy.microphone || m.privacy.camera {
+            let mut privacy = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .px(px(2.));
+            for (active, tint) in [
+                (m.privacy.microphone, tones.microphone),
+                (m.privacy.camera, tones.camera),
+            ] {
+                if active {
+                    privacy = privacy.child(div().size(px(5.)).rounded_full().bg(rgb(tint)));
+                }
             }
+            right = right.child(privacy);
         }
         right = right
             .child(self.icon(
@@ -195,13 +246,13 @@ impl Render for Strip {
                 } else {
                     "bar-wifi.svg"
                 },
-                m.network,
+                StatusInk::from_state(m.network, false),
             ))
             .child(self.icon(
                 "bar-bluetooth",
                 Hit::Bluetooth,
                 "bar-bluetooth.svg",
-                m.bluetooth,
+                StatusInk::from_state(m.bluetooth, false),
             ))
             .child(self.icon(
                 "bar-sound",
@@ -211,12 +262,23 @@ impl Render for Strip {
                 } else {
                     "bar-sound.svg"
                 },
-                m.audio_on,
+                StatusInk::from_state(m.audio_on, m.muted),
             ));
         if let Some(b) = m.battery {
-            let mut battery = div().flex().items_center().gap(px(3.)).text_size(px(11.));
+            let ink = tones
+                .battery_warning(b.percent, b.charging)
+                .map(rgb)
+                .unwrap_or_else(|| alpha(fg, 0.85));
+            let mut battery = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .px(px(2.))
+                .text_size(px(10.))
+                .text_color(ink);
             if b.charging {
-                battery = battery.child(div().w(px(4.)).h(px(8.)).rounded(px(1.)).bg(fg))
+                battery = battery.child(div().w(px(4.)).h(px(8.)).rounded(px(1.)).bg(ink))
             }
             right = right.child(battery.child(format!("{}%", b.percent)));
         }
@@ -226,17 +288,22 @@ impl Render for Strip {
             .pl(px(10.))
             .pr(px(6.))
             .border_l_1()
-            .border_color(edge)
+            .border_color(alpha(fg, HAIRLINE))
             .gap(px(5.));
         if wide {
             clock = clock.child(
                 div()
-                    .text_color(alpha(fg, 0.65))
+                    .text_color(alpha(fg, tones.secondary))
                     .child(m.clock.date.clone()),
             );
         }
         right = right
-            .child(self.icon("bar-cc", Hit::Display, "bar-display.svg", true))
+            .child(self.icon(
+                "bar-cc",
+                Hit::Display,
+                "bar-display.svg",
+                StatusInk::Control,
+            ))
             .child(clock.child(m.clock.time.clone()));
         let overflowed = self.overflowed.clone();
         let fault = self.events.clone();
@@ -277,13 +344,14 @@ impl Render for Strip {
             .flex()
             .size_full()
             .items_center()
-            .px(px(16.))
-            .gap(px(8.))
+            .px(px(super::policy::SIDE_INSET))
+            .gap(px(super::policy::LANE_GAP))
             .overflow_hidden()
             .border_b_1()
             .border_color(edge)
-            .font_family("Segoe UI")
+            .font_family(LauncherType::FAMILY)
             .text_size(px(12.))
+            .line_height(px(15.))
             .text_color(fg)
             .bg(rgb(m.surface))
             .child(div().flex_1().min_w_0().flex().child(menu))

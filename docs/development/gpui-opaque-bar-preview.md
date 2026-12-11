@@ -86,3 +86,44 @@ is needed.
 - [ ] Repeat with the opaque GPUI preview off (WebView). At 100/125/150% Nex's
       own strip remains 30/38/45 physical pixels. Taskbar settings stay unchanged.
       If a failure occurs, record the renderer, scale and which transition failed.
+
+## Opaque strip styling (CIQ-389)
+
+Reference: the shipped `bar.html` with its own CSS, JS and embedded Inter
+font, rendered in Chromium with a synthetic clock/status profile. At a
+1920-physical-pixel width on Black and White, 100/125/150% gave logical
+widths 1920/1536/1280. The 220 × 18 DIP Search control was exactly centered
+at all three scales; at 800 DIP it measured 85 × 18. The small radius and
+outer column gap both resolve to **6 DIP**, not the standalone CSS fallback
+of 8. Each 18 × 18 status target centers 12 × 12 artwork. These are
+WebView reference measurements, not native Windows screenshots.
+
+GPUI uses the launcher's bundled Inter and tabular digits on the right;
+turning a minute must not shift the controls. It deliberately uses more
+contrast than the legacy faint styles: small secondary text reaches 4.5:1
+on both opaque surfaces, including Search hover/press. Dimmed status glyphs
+are still interactive and legible; mute has a slash instead of looking like
+a missing endpoint. A low discharging battery changes colour at 20% or
+below; a charging device keeps its neutral label. Privacy indicators are
+orange/green; the update dot is neutral so it cannot read as camera use.
+
+**Windows visual check:** use the PowerShell build/run instructions above;
+confirm the native-presented log before comparing. Record the mode, DPI
+and affected control alongside any unchecked item.
+
+- [ ] On Black and White at 100%, 125% and 150%: Nex, Search and clock share
+      one visual centre line; characters, icons and corners are not clipped.
+      Search is screen-centred. Hover and hold Search, then move out before
+      release: the fill/outline responds without moving the label or icon.
+- [ ] Hover an available and an offline status control. The target responds
+      right out to its edges; an off device still reads as off. Open Nex,
+      network, Bluetooth, sound, display and clock: each opens its own popup.
+      Click an uncovered part of Notepad below it: the first click works.
+- [ ] If convenient, compare speaker mute/unmute, an already-low laptop, or
+      an already-present update; check the cues described above. Mark unavailable
+      states N/A; do not drain a battery or trigger an update for this test.
+- [ ] At a narrower width, the date drops first and the time remains visible.
+      With a long locale/date or crowded right end, no target is half-painted:
+      the existing WebView fallback is intentional when the lane cannot fit.
+- [ ] Quit; remove the opaque preview flag and restart. The original WebView
+      strip, launcher and Windows work area behave as before.

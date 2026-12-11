@@ -347,6 +347,13 @@ general creation ID for a top-level window: identical handle/owner reuse wholly
 between scans is not detectable. Nothing here changes
 taskbar settings, and this model is not itself a native dock renderer.
 
+The dock also has a separate presentation generation. Each Win/Escape round
+trip invalidates the old dock measurement, timeout, and click; the newly
+prepared dock is revealed only after the current page reports its layout.
+A slow WebView can measure on request without revealing unconfirmed
+launcher pixels. Closing the GPUI launcher stops its own focus commands even
+if a second GPUI window still exists.
+
 ## Glass on the bar: one capture, two presenters
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.

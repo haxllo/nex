@@ -4818,38 +4818,50 @@
   const dock = $("dock");
   const dockItems = $("dock-items");
   const dockWindows = $("dock-windows");
+  let dockEpoch = 0;
   let dockSizeRaf = 0;
   let dockKey = "";
 
-  function applyDockMode(on, glass) {
+  function applyDockMode(on, glass, epoch, measureNow) {
     if (!dock) return;
-    dock.hidden = !on;
-    // The host owns whether the native glass is really behind this window;
-    // the page drops its opaque fallback only when it is.
+    const next = on && Number.isSafeInteger(epoch) && epoch > 0 ? epoch : 0;
+    if (dockEpoch !== next) {
+      if (dockSizeRaf) cancelAnimationFrame(dockSizeRaf);
+      dockSizeRaf = 0;
+      dockEpoch = next;
+      // The group chooser belongs to the old presentation, even if the same
+      // apps are running when the launcher gives the screen back to the dock.
+      if (dockWindows) {
+        dockWindows.hidden = true;
+        dockWindows.replaceChildren();
+      }
+    }
+    dock.hidden = !dockEpoch;
     dock.dataset.glass = glass ? "true" : "false";
     const panel = $("panel");
-    if (panel) panel.hidden = on;
-    if (!on) hideDockWindows();
-    if (on) sizeDock();
+    if (panel) panel.hidden = !!dockEpoch;
+    if (!dockEpoch) return;
+    if (measureNow) reportDockFrame(dockEpoch);
+    else sizeDock();
+  }
+
+  function reportDockFrame(epoch) {
+    if (!epoch || epoch !== dockEpoch || dock.hidden) return;
+    const rect = dock.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const list = dockWindows && !dockWindows.hidden ? dockWindows.getBoundingClientRect() : null;
+    // One acknowledgement carries both the measured geometry and the turn
+    // which produced it. Neither can ever be applied to a later presentation.
+    post("dockFrame", { epoch, w: Math.ceil(rect.width), h: Math.ceil(rect.height + (list?.height || 0)) });
   }
 
   function sizeDock() {
-    if (!dock || dock.hidden || dockSizeRaf) return;
+    if (!dockEpoch || dock.hidden || dockSizeRaf) return;
+    const epoch = dockEpoch;
     dockSizeRaf = requestAnimationFrame(() => {
+      if (epoch !== dockEpoch) return;
       dockSizeRaf = 0;
-      // Re-check inside the frame: the dock can be hidden between the call
-      // and the callback.
-      if (dock.hidden) return;
-      const rect = dock.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      // The window list hangs above the dock but is part of the same window:
-      // its height is added so the glass surface covers it too.
-      const list = dockWindows && !dockWindows.hidden ? dockWindows.getBoundingClientRect() : null;
-      const height = Math.ceil(rect.height + (list ? list.height : 0));
-      post("dockresize", { w: Math.ceil(rect.width), h: height });
-      // The host keeps the dock cloaked until this arrives, so the switch
-      // never shows the launcher's last frame at dock size.
-      post("dockPainted");
+      reportDockFrame(epoch);
     });
   }
 
@@ -4868,7 +4880,8 @@
    * away instead of cycling.
    */
   function showDockWindows(group) {
-    if (!dockWindows) return;
+    if (!dockWindows || !dockEpoch) return;
+    const epoch = dockEpoch;
     dockWindows.replaceChildren();
     const title = document.createElement("div");
     title.className = "dock-window-app";
@@ -4884,7 +4897,8 @@
       open.title = win.title;
       open.textContent = win.title;
       open.addEventListener("click", () => {
-        post("dockActivate", win.target);
+        if (epoch !== dockEpoch) return;
+        post("dockActivate", { epoch, target: win.target });
         hideDockWindows();
       });
       const close = document.createElement("button");
@@ -4894,8 +4908,9 @@
       close.setAttribute("aria-label", `Close ${win.title}`);
       close.textContent = "\u00d7";
       close.addEventListener("click", () => {
+        if (epoch !== dockEpoch) return;
         row.remove();
-        post("dockClose", win.target);
+        post("dockClose", { epoch, target: win.target });
         if (!dockWindows.querySelector(".dock-window-row")) hideDockWindows();
         else sizeDock();
       });
@@ -4918,26 +4933,28 @@
     let press = null;
     const button = node.button;
     button.onpointerdown = (e) => {
-      press = (e.button === 0 || e.button === 1) ? { button: e.button, target: node.target } : null;
+      press = (e.button === 0 || e.button === 1) ? { button: e.button, epoch: dockEpoch, target: node.target } : null;
     };
     button.onpointercancel = () => { press = null; };
     function takeTarget(e) {
-      const target = e.detail > 0 && press?.button === e.button ? press.target : node.target;
+      const target = e.detail > 0
+        ? (press?.button === e.button && press.epoch === dockEpoch ? press.target : null)
+        : node.target;
       press = null;
       return target;
     }
     button.onclick = (e) => {
       const target = takeTarget(e);
-      if (!target) return;
+      if (!dockEpoch || !target) return;
       for (const other of dockItems.children) other.dataset.active = "false";
       button.dataset.active = "true";
-      post("dockActivate", target);
+      post("dockActivate", { epoch: dockEpoch, target });
     };
     button.onauxclick = (e) => {
       if (e.button !== 1) return;
       e.preventDefault();
       const target = takeTarget(e);
-      if (target) post("dockMinimize", target);
+      if (dockEpoch && target) post("dockMinimize", { epoch: dockEpoch, target });
     };
   }
 
@@ -5036,7 +5053,7 @@
   window.nex = {
     apply(state) {
       if (typeof state.dockMode === "boolean") {
-        applyDockMode(state.dockMode, state.dockGlass === true);
+        applyDockMode(state.dockMode, state.dockGlass === true, state.dockEpoch, state.dockMeasureNow);
         return;
       }
       if (Array.isArray(state.dockGroups)) {

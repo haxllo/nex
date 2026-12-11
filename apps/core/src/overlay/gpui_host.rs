@@ -2572,8 +2572,14 @@ pub(crate) fn spawn(
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
                 if only_mode() {
                     let tx = commands.clone();
+                    let mut launcher = Some(window.into());
                     cx.on_window_closed(move |cx| {
-                        if cx.windows().is_empty() {
+                        // A secondary surface may outlive the launcher. Its close
+                        // must not stop search, nor may its continued existence
+                        // postpone fallback when the launcher itself is gone.
+                        if visibility::take_closed_owner(&mut launcher, &cx.windows()) {
+                            SPIKE_HWND.store(0, Ordering::Release);
+                            owned_window::hide();
                             tx.close();
                         }
                     })
@@ -2588,6 +2594,11 @@ pub(crate) fn spawn(
                     let _mirror_input = mirror_input;
                     let mut visibility = PanelVisibility::default();
                     while let Ok(command) = incoming.recv().await {
+                        // close() leaves buffered commands readable. Never run
+                        // even a queued Hide on a destroyed (possibly reused) HWND.
+                        if SPIKE_HWND.load(Ordering::Acquire) != hwnd {
+                            break;
+                        }
                         // Apply only the newest pending intent. In particular, a
                         // show followed by hide during creation must stay hidden.
                         // HideSync is a barrier: if an immediate reopen follows

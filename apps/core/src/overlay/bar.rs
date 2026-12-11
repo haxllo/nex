@@ -35,8 +35,13 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
+pub(crate) mod presentation;
+mod refresh;
+use presentation::BarPresentation;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
 
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
 
@@ -303,7 +308,7 @@ pub fn bar_panel_material(background: crate::config::PanelBackground) -> PanelMa
 /// * The foreground follows the *surface*, not the theme, for the same reason.
 ///   White opaque mode under a dark theme is a white strip with dark text, or the
 ///   text is illegible on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BarTheme {
     /// `glass`, `acrylic` or `opaque` - what `bar.css` hangs its rim on.
     pub material: &'static str,
@@ -397,79 +402,11 @@ fn glass_native(config: &BarConfig) -> bool {
     bar_native(config, crate::overlay::refraction::bar_glass_live())
 }
 
-/// The strip's palette as the page reads it - the `v` of a `barState` message.
-///
-/// The page does not decide any of this: the material, the surface from
-/// [`bar_colour`], and a foreground and border chosen against the surface. Keeping
-/// it here means the bar and the panel cannot disagree about what "black" or
-/// "light" means, and the contrast rule has one implementation, tested in this
-/// module, rather than a second one in JavaScript that drifts from it.
-///
-/// `native` is the one fact the page cannot derive: whether the worker's pane is
-/// behind it. True means drop `--bar-surface`; false means paint it, so a lost
-/// device leaves a legible strip rather than a hole.
-fn bar_state_value(
-    config: &BarConfig,
-    native: bool,
-    machine: &crate::status::Status,
-) -> serde_json::Value {
-    let theme = bar_theme(config);
-    serde_json::json!({
-        "theme": theme.theme,
-        "material": theme.material,
-        "surface": theme.surface,
-        "foreground": theme.foreground,
-        "border": theme.border,
-        "height": theme.height,
-        // How far the popups may hang below the strip before the window clips
-        // them. Sent rather than duplicated in bar.css: the window size and the
-        // panel's max-height must be the same number.
-        "menuRoom": BAR_MENU_AREA_DIP,
-        "native": native,
-        // The backdrop's own palette, scored over the strip's rect. `theme` and
-        // `foreground` above are the surface *token*, which is the right answer
-        // only when the page is what paints the strip - for glass and acrylic the
-        // text sits on refracted wallpaper and these decide what it can be read
-        // against. Sent only while the pane is live; a parked pane leaves the
-        // token to speak for itself.
-        "glassLight": native && crate::overlay::refraction::bar_glass_light(),
-        "glassInk": if native { crate::overlay::refraction::bar_glass_ink() } else { 0 },
-        // The machine's own state: battery, network, Bluetooth. Read on the frame
-        // that pushes it rather than remembered, so unplugging the mains shows up
-        // on the next push instead of whenever a cache expired. The reading is
-        // taken once by the caller and shared with its log line - this is a pile
-        // of system calls, not a field read.
-        "status": machine.json(),
-        "update": config.update.clone(),
-        "dockAutoHide": config.dock_auto_hide,
-        // The system menu, as data. The tray's popup draws the same table: a Win32
-        // menu cannot be rendered in a DOM, so the rows are the unit the two
-        // presenters share, and a row added to the table cannot appear in one
-        // surface and not the other.
-        "menu": crate::overlay::tray::menu_entries(config.game_mode)
-            .into_iter()
-            .filter(|entry| entry.on_bar)
-            .map(|entry| serde_json::json!({
-                "id": entry.id,
-                "label": entry.label,
-                "separator": entry.separator_before,
-                "checked": entry.checked,
-            }))
-            .collect::<Vec<_>>(),
-    })
-}
-
-/// The same state as a message for `PostWebMessageAsJson`.
-fn bar_state_json(
-    config: &BarConfig,
-    native: bool,
-    machine: &crate::status::Status,
-) -> String {
-    serde_json::json!({
-        "t": "barState",
-        "v": bar_state_value(config, native, machine),
-    })
-    .to_string()
+/// Only the WebView uses this transport; GPUI can consume the snapshot directly.
+#[derive(serde::Serialize)]
+struct BarMessage<'a> {
+    t: &'static str,
+    v: BarPresentation<'a>,
 }
 
 /// Send one message to the page, fire-and-forget.
@@ -514,7 +451,6 @@ fn run(
     // Edge detection for a click outside the popup: the window never activates,
     // so there is no focus loss to close it on.
     let mut mouse_down = false;
-    let mut last_status = std::time::Instant::now();
     let mut shown = false;
     let mut show_failure_reported = false;
     // Last native reading pushed to the page. None forces the first push after the
@@ -534,8 +470,10 @@ fn run(
         pump_messages();
 
         let mut restyle = false;
+        let mut presentation_changed = false;
         while let Ok(cfg) = rx.try_recv() {
             if cfg != config {
+                presentation_changed = true;
                 restyle |= cfg.background != config.background || cfg.theme != config.theme;
                 config = cfg;
             }
@@ -593,9 +531,7 @@ fn run(
 
         if let Some(w) = window.as_mut() {
             if restyle {
-                let native = glass_native(&config);
-                w.restyle(&config, native);
-                last_native = Some(native);
+                let _ = w.apply_position();
             }
             if wanted && !shown {
                 if w.show() {
@@ -653,26 +589,22 @@ fn run(
             if pointer_on_strip || menu_open {
                 w.take_page_command();
             }
-            w.drain_page_command(&config, w.actions.clone());
-            // The brightness worker reports a refusal from its own thread; tell
-            // the page once so the dead row goes away.
-            if BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed) {
-                let native = glass_native(&config);
-                w.push_state(&config, native);
-            }
-            // Status is not an event: it changes when the cable moves, not when a
-            // message arrives, so it is re-read on its own slow clock rather than
-            // waiting for something else to force a push.
-            if shown && last_status.elapsed() >= STATUS_POLL {
-                last_status = std::time::Instant::now();
-                let native = glass_native(&config);
-                w.push_state(&config, native);
-            }
-            // The worker tells us when its pane is behind the strip - or stops. A
-            // flip is one message: the page drops `--bar-surface` when there is
-            // glass, and paints the opaque token again when there is not.
+            let controls_changed = w.drain_page_command();
+            let brightness_changed = BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed);
             let native = glass_native(&config);
-            if last_native != Some(native) {
+            let pane_changed = last_native != Some(native);
+            match w.refresh.next(
+                Instant::now(), shown, presentation_changed || pane_changed,
+                controls_changed || brightness_changed, STATUS_POLL,
+            ) {
+                refresh::Update::SampleAndPresent => {
+                    w.machine = read_bar_status();
+                    w.push_state(&config, native);
+                }
+                refresh::Update::Present => w.push_state(&config, native),
+                refresh::Update::None => {}
+            }
+            if shown && pane_changed {
                 last_native = Some(native);
                 crate::logging::info(&format!(
                     "[nex][bar] native={native} live={} opaque={} enabled={}",
@@ -686,7 +618,6 @@ fn run(
                 // its child HWND on its own schedule, so visibility is not ours to
                 // toggle; only the pane's cloak is. Raising after the push keeps
                 // the surface from landing over the contents the push just set.
-                w.push_state(&config, native);
                 w.raise_page();
                 // Read back what the page actually applied. "The host sent
                 // native=true" and "the page heard it" are the two halves a
@@ -798,9 +729,20 @@ fn request_brightness(percent: u8) {
     let _ = tx.send(percent);
 }
 
+/// Sample once for the strip and all of its status popups.
+fn read_bar_status() -> crate::status::Status {
+    let mut status = crate::status::read();
+    if BRIGHTNESS_REFUSED.load(Ordering::Relaxed) {
+        status.brightness = None;
+    }
+    status
+}
+
 /// Worker-owned bar window.
 struct BarWindow {
     hwnd: HWND,
+    machine: crate::status::Status,
+    refresh: refresh::Refresh,
     /// Whether the shell currently reserves the edge for us.
     registered: bool,
     /// The page inside the reserved edge, built here on this thread.
@@ -919,6 +861,8 @@ impl BarWindow {
         let mut window = Self {
             hwnd,
             registered: false,
+            machine: read_bar_status(),
+            refresh: refresh::Refresh::seeded(Instant::now()),
             page: None,
             actions,
             menu_rect: None,
@@ -940,7 +884,7 @@ impl BarWindow {
     fn build_page(&mut self, config: &BarConfig) -> Result<(), String> {
         let actions = self.actions.clone();
         let native = glass_native(config);
-        let machine = crate::status::read();
+        let machine = &self.machine;
         crate::logging::info(&format!(
             "[nex][bar] page seeded native={native} (live={}, opaque={})",
             crate::overlay::refraction::bar_glass_live(),
@@ -948,7 +892,8 @@ impl BarWindow {
         ));
         let init = [
             "window.__NEX_BAR_STATE__ = ",
-            &bar_state_value(config, native, &machine).to_string(),
+            &serde_json::to_string(&BarPresentation::capture(config, machine, native))
+                .map_err(|err| format!("encode initial bar state: {err}"))?,
             ";\n",
             // A page that never ran leaves a flat strip and says nothing. Report
             // the failure on the only channel the host can read.
@@ -1152,11 +1097,8 @@ impl BarWindow {
     /// The popup's rectangle is the only command that changes the window: it makes
     /// the strip's window clickable below the strip, which is the one thing a 30 px
     /// window cannot offer a popup that hangs below it.
-    fn drain_page_command(
-        &mut self,
-        config: &BarConfig,
-        actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-    ) {
+    fn drain_page_command(&mut self) -> bool {
+        let mut refresh_status = false;
         let commands: Vec<_> = self
             .pending
             .lock()
@@ -1216,8 +1158,7 @@ impl BarWindow {
                     if let Err(error) = crate::status::set_dnd(on) {
                         crate::logging::warn(&format!("[nex][bar] do not disturb: {error}"));
                     }
-                    let native = glass_native(config);
-                    self.push_state(config, native);
+                    refresh_status = true;
                 }
                 crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
                     // The page flips its own icon on the click; the endpoint is
@@ -1242,9 +1183,10 @@ impl BarWindow {
                 crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::ClearNotifications) => {
                     crate::status::clear_notifications();
                 }
-                crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&actions, action),
+                crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&self.actions, action),
             }
         }
+        refresh_status
     }
 
     /// Push the strip's palette to the page.
@@ -1253,11 +1195,15 @@ impl BarWindow {
     /// not registered yet; the status payload is only for the renderer.
     fn push_state(&self, config: &BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
-            let mut machine = crate::status::read();
-            if BRIGHTNESS_REFUSED.load(Ordering::Relaxed) {
-                machine.brightness = None;
-            }
-            let json = bar_state_json(config, native, &machine);
+            let machine = &self.machine;
+            let message = BarMessage {
+                t: "barState",
+                v: BarPresentation::capture(config, machine, native),
+            };
+            let Ok(json) = serde_json::to_string(&message) else {
+                crate::logging::warn("[nex][bar] could not encode bar state");
+                return;
+            };
             post_json(page, json);
             let js = format!(
                 "document.documentElement.dataset.barNative = \"{}\";",
@@ -1454,18 +1400,6 @@ impl BarWindow {
         };
         unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
         self.registered = false;
-    }
-
-    /// Re-apply the geometry after a setting change.
-    ///
-    /// The window no longer holds a palette: `theme` and `background` reach the bar
-    /// as CSS custom properties on its page, so nothing here needs repainting. The
-    /// argument stays so the caller's shape does not change when the page arrives.
-    fn restyle(&mut self, config: &BarConfig, native: bool) {
-        let _ = self.apply_position();
-        // The window no longer holds a palette: the page does, as CSS custom
-        // properties, so a theme flip is one message rather than a repaint.
-        self.push_state(config, native);
     }
 
     fn monitor_rect(&self) -> RECT {

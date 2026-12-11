@@ -381,6 +381,15 @@ So: one capture feeds two presentations. The split is:
 | `Engine` | D2D context, effect graph, geometry, one `Presenter` | one per surface | built over `&Gpu`; panel and bar each own one |
 | `Presenter` | swapchain + DirectComposition tree for one HWND | one per surface | extracted (#487) |
 
+The [opt-in GPUI acrylic bar](gpui-acrylic-bar-preview.md) is an exception to this
+capture path. Windows supplies Desktop Acrylic on the strip's own HWND; Nex
+does not sample or blur a second copy of the desktop. GPUI paints a solid strip
+until the worker has destroyed its old bar companion (or confirmed none exists).
+A session-bound reservation prevents a new companion from appearing under the
+backdrop. The original AppBar HWND still reserves the edge and hosts the WebView
+popups; if the backdrop or handoff fails, the WebView strip resumes. The launcher
+and dock do not switch material paths.
+
 What shipped, in order:
 
 1. **`Gpu` extracted from `Engine::build`** (`Gpu::acquire`). Both engines are built over one device, so the captured mirror texture is readable by the bar without shared-handle plumbing. `worker_main` acquires a fresh `Gpu` per rebuild, so a device reset still recovers.

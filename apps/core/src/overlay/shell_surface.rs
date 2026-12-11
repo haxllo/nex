@@ -62,6 +62,18 @@ impl ShellMode {
     }
 }
 
+/// A shown chooser can extend above the fixed bottom-edge keep zone. A
+/// previous (hidden, cloaked or off-desktop) rectangle can never reveal it.
+pub(crate) fn over_shown_dock(
+    revealed: bool,
+    visible_bounds: impl FnOnce() -> Option<[i32; 4]>,
+    (x, y): (i32, i32),
+) -> bool {
+    revealed && visible_bounds().is_some_and(|[left, top, right, bottom]| {
+        left <= x && x < right && top <= y && y < bottom
+    })
+}
+
 const HIDE_DWELL: Duration = Duration::from_millis(250);
 
 /// A failed host enqueue must not be treated as a delivered mode change.
@@ -216,6 +228,19 @@ impl DockPeek {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_and_tall_visible_docks_keep_the_pointer_without_inflating_the_reveal_zone() {
+        let short = [-650, 700, -450, 760];
+        let tall = [-650, 390, -450, 760];
+        assert!(over_shown_dock(true, || Some(short), (-550, 730)));
+        assert!(over_shown_dock(true, || Some(tall), (-550, 421)));
+        assert!(!over_shown_dock(true, || Some(short), (-550, 421)));
+        assert!(!over_shown_dock(true, || Some(tall), (-450, 421)));
+        assert!(!over_shown_dock(true, || Some(tall), (-550, 760)));
+        assert!(!over_shown_dock(true, || None, (-550, 421))); // cloaked / missing HWND
+        assert!(!over_shown_dock(false, || panic!("hidden bounds must not be read"), (-550, 421)));
+    }
 
     #[test]
     fn stale_frames_timers_and_input_cannot_cross_a_dock_launcher_dock_roundtrip() {

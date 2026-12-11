@@ -72,7 +72,26 @@ click returns to the previous dock state; a maximized app leaves space for
 the strip; fullscreen gives the edge back; repeated fullscreen cycles do not
 accumulate a top gap; disabling the bar and normal quit leave no reserved
 strip. Compare 100%, 125%, and 150%, including 1920×1080 with taskbar visible.
-Do not enable taskbar replacement for this preview.
+The comparison preview (`=1`) deliberately does not hide Explorer. To test
+**dock replacement** instead, start with `NEX_APPBAR_DOCK_PREVIEW=replace`,
+one monitor, Dock auto-hide off, then turn on **Hide Windows taskbar** in
+Settings → Display. The same launcher and dock run; the top bar is optional.
+A current painted, hit-testable recovery button at the left of the dock (even
+when there are no apps) is required. A timed-out size request is not proof of
+readiness. The dock button restores Explorer and turns off the setting.
+
+One non-elevated child opens an anonymous lifetime pipe on first takeover;
+it changes only Explorer's taskbar windows and auto-hide preference after
+saving the original preference. No installed service, elevated helper, or
+permanent Explorer setting is needed. Disconnect/normal exit restores; a dead
+page or stalled UI loses its lease. If the entire Nex process tree is forcibly
+killed, the next launch restores the durable journal before any reacquisition.
+A launcher/fullscreen/auto-hidden dock intentionally yields Explorer until
+the *next* dock presentation is ready, not a promise of seamless hiding while
+the launcher is open. Multi-monitor setups fail open because Windows auto-hide
+is global and Nex has only one dock. An additional monitor restores all
+taskbars. Use `=1` or remove the flag with the **Hide Windows taskbar** setting
+off to leave replacement mode.
 
 ## Window ownership (CIQ-357)
 

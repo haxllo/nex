@@ -67,7 +67,7 @@ function layoutFixture() {
   const frames: (() => void)[] = [];
   const post = vi.fn();
   const apply = runInNewContext(layout + ';applyDockMode', {
-    dock, dockWindows, post, $: () => panel, cancelAnimationFrame: vi.fn(),
+    dock, dockWindows, dockRestore: null, post, $: () => panel, cancelAnimationFrame: vi.fn(),
     requestAnimationFrame: (cb: () => void) => frames.push(cb),
   });
   return { apply, post, frames, panel, dockWindows };
@@ -97,5 +97,36 @@ describe("dock frame ownership", () => {
     apply(false, false, null, false);
     frames[0]();
     expect(post).toHaveBeenCalledTimes(1);
+  });
+});
+
+function recoveryFixture() {
+  const restore: any = { hidden: false, contains: (node: unknown) => node === restore, getBoundingClientRect: () => ({ left: 2, top: 4, width: 40, height: 40 }) };
+  const doc = { elementFromPoint: () => restore };
+  const post = vi.fn();
+  const env = { dockRestore: restore, dockEpoch: 8, dockRecoveryPaintEpoch: 8, dock: { hidden: false }, document: doc, post };
+  const snippet = source.slice(source.indexOf('  function reportDockRecovery('), source.indexOf('  function hideDockWindows()'));
+  const pulse = runInNewContext(snippet + ';reportDockRecovery', env);
+  return { restore, doc, post, env, pulse };
+}
+
+describe("dock taskbar recovery affordance", () => {
+  it("does not renew a hidden, obscured or stale button", () => {
+    const { restore, doc, post, env, pulse } = recoveryFixture();
+    pulse(7);
+    restore.hidden = true; pulse(8);
+    restore.hidden = false; doc.elementFromPoint = () => null; pulse(8);
+    doc.elementFromPoint = () => restore; env.dock.hidden = true; pulse(8);
+    expect(post).not.toHaveBeenCalled();
+    env.dock.hidden = false; pulse(8);
+    expect(post).toHaveBeenCalledExactlyOnceWith("dockRecoveryAlive", 8);
+  });
+  it("restore works without app tiles and rejects a press carried from the previous presentation", () => {
+    const { restore, post, env } = recoveryFixture();
+    restore.onpointerdown({ button: 0 }); env.dockEpoch++;
+    restore.onclick({ detail: 1 });
+    expect(post).not.toHaveBeenCalled();
+    restore.onclick({ detail: 0 });
+    expect(post).toHaveBeenCalledExactlyOnceWith("dockRestoreTaskbar", 9);
   });
 });

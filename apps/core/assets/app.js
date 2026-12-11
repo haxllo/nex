@@ -345,7 +345,7 @@
   // panel is hidden. Two seconds apart is fast enough to notice a renderer that
   // stopped, and slow enough to cost nothing.
   setInterval(() => {
-    try { post("heartbeat", Math.round(performance.now())); } catch (_) {}
+    try { post("heartbeat", Math.round(performance.now())); reportDockRecovery(dockEpoch); } catch (_) {}
   }, 2000);
 
   // ── toast notification ────────────────────────────────────
@@ -4818,17 +4818,20 @@
   const dock = $("dock");
   const dockItems = $("dock-items");
   const dockWindows = $("dock-windows");
+  const dockRestore = $("dock-restore");
   let dockEpoch = 0;
   let dockSizeRaf = 0;
+  let dockRecoveryPaintEpoch = 0;
   let dockKey = "";
 
-  function applyDockMode(on, glass, epoch, measureNow) {
+  function applyDockMode(on, glass, epoch, measureNow, recovery = false) {
     if (!dock) return;
     const next = on && Number.isSafeInteger(epoch) && epoch > 0 ? epoch : 0;
     if (dockEpoch !== next) {
       if (dockSizeRaf) cancelAnimationFrame(dockSizeRaf);
       dockSizeRaf = 0;
       dockEpoch = next;
+      dockRecoveryPaintEpoch = 0;
       // The group chooser belongs to the old presentation, even if the same
       // apps are running when the launcher gives the screen back to the dock.
       if (dockWindows) {
@@ -4836,6 +4839,7 @@
         dockWindows.replaceChildren();
       }
     }
+    if (dockRestore) dockRestore.hidden = !dockEpoch || !recovery;
     dock.hidden = !dockEpoch;
     dock.dataset.glass = glass ? "true" : "false";
     const panel = $("panel");
@@ -4853,6 +4857,14 @@
     // One acknowledgement carries both the measured geometry and the turn
     // which produced it. Neither can ever be applied to a later presentation.
     post("dockFrame", { epoch, w: Math.ceil(rect.width), h: Math.ceil(rect.height + (list?.height || 0)) });
+    // A fallback synchronous measurement can size an initially cloaked window.
+    // It cannot prove recovery exists on screen. Wait out an actual paint.
+    if (dockRestore && !dockRestore.hidden && dockRecoveryPaintEpoch !== epoch)
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (epoch !== dockEpoch) return;
+        dockRecoveryPaintEpoch = epoch;
+        reportDockRecovery(epoch);
+      }));
   }
 
   function sizeDock() {
@@ -4863,6 +4875,27 @@
       dockSizeRaf = 0;
       reportDockFrame(epoch);
     });
+  }
+
+  // Only a painted, current, unobscured recovery control can lease Explorer.
+  function reportDockRecovery(epoch) {
+    if (!epoch || epoch !== dockEpoch || epoch !== dockRecoveryPaintEpoch || !dockRestore || dockRestore.hidden || dock.hidden) return;
+    const box = dockRestore.getBoundingClientRect();
+    if (box.width < 24 || box.height < 24) return;
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    if (hit && dockRestore.contains(hit)) post("dockRecoveryAlive", epoch);
+  }
+
+  if (dockRestore) {
+    let pressEpoch = 0;
+    dockRestore.onpointerdown = e => { pressEpoch = e.button === 0 ? dockEpoch : 0; };
+    dockRestore.onpointercancel = () => { pressEpoch = 0; };
+    dockRestore.onclick = e => {
+      if (!dockRestore.hidden && dockEpoch && (e.detail === 0 || pressEpoch === dockEpoch)) {
+        post("dockRestoreTaskbar", dockEpoch);
+      }
+      pressEpoch = 0;
+    };
   }
 
   function hideDockWindows() {
@@ -5053,7 +5086,7 @@
   window.nex = {
     apply(state) {
       if (typeof state.dockMode === "boolean") {
-        applyDockMode(state.dockMode, state.dockGlass === true, state.dockEpoch, state.dockMeasureNow);
+        applyDockMode(state.dockMode, state.dockGlass === true, state.dockEpoch, state.dockMeasureNow, state.dockRecovery);
         return;
       }
       if (Array.isArray(state.dockGroups)) {

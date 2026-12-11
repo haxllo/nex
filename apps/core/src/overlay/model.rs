@@ -140,6 +140,8 @@ pub enum OverlayEvent {
     TrayToggleGameMode,
     /// Turn the dock's pointer auto-hide on or off from the bar.
     SetDockAutoHide(bool),
+    RestoreWindowsTaskbar,
+    YieldDockTaskbar,
     TrayCheckForUpdates,
     /// Status text result from a background updater run (shown in overlay).
     UpdateStatus(String),

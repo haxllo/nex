@@ -6,16 +6,19 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ShellMode {
     Legacy,
+    /// Explicit replacement, separate from the safe comparison preview.
+    ReplaceDock,
     KeepTaskbar { dock_preview: bool },
 }
 
 impl ShellMode {
     #[cfg(target_os = "windows")]
     pub(crate) fn detect() -> Self {
-        let dock_preview = matches!(
-            std::env::var("NEX_APPBAR_DOCK_PREVIEW").as_deref(),
-            Ok("1" | "true")
-        );
+        let preview = std::env::var("NEX_APPBAR_DOCK_PREVIEW");
+        if preview.as_deref() == Ok("replace") {
+            return Self::ReplaceDock;
+        }
+        let dock_preview = matches!(preview.as_deref(), Ok("1" | "true"));
         #[cfg(feature = "gpui-panel")]
         let native_requested = super::gpui_host::requested_only();
         #[cfg(not(feature = "gpui-panel"))]
@@ -42,12 +45,17 @@ impl ShellMode {
         matches!(self, Self::Legacy) && setting && bar_enabled && bar_available
     }
 
+    pub(crate) fn dock_replacement(self) -> bool {
+        matches!(self, Self::ReplaceDock)
+    }
+
     pub(crate) fn keep_tray(self) -> bool {
-        matches!(self, Self::KeepTaskbar { .. })
+        !matches!(self, Self::Legacy)
     }
 
     pub(crate) fn dock_enabled(self, replacement: bool, bar_shown: bool) -> bool {
         match self {
+            Self::ReplaceDock => true,
             Self::KeepTaskbar { dock_preview } => dock_preview,
             Self::Legacy => replacement && bar_shown,
         }
@@ -104,6 +112,7 @@ pub(crate) struct DockPresentation {
     active: bool,
     painted: bool,
     needs_sync_measure: bool,
+    pub(crate) recovery_button: bool,
 }
 
 impl DockPresentation {
@@ -149,6 +158,19 @@ impl DockPresentation {
 
     pub(crate) fn needs_sync_measure(&self) -> bool {
         self.needs_sync_measure && !self.painted
+    }
+}
+
+/// A painted, hit-testable recovery button must renew its lease. A new turn,
+/// disabled button or missing renderer cannot inherit the last turn's proof.
+pub(crate) const RECOVERY_TTL: Duration = Duration::from_secs(5);
+pub(crate) fn recent_recovery(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|seen| now.saturating_duration_since(seen) < RECOVERY_TTL)
+}
+
+impl DockPresentation {
+    pub(crate) fn accepts_recovery(&self, epoch: u32, hit_testable: bool) -> bool {
+        self.recovery_button && hit_testable && self.accepts_input(epoch)
     }
 }
 
@@ -231,6 +253,38 @@ mod tests {
         d.end(); // fullscreen, disable or launcher takes over
         assert!(!d.timeout(b));
         assert_eq!(d.current(), None);
+    }
+
+    #[test]
+    fn takeover_requires_current_paint_hit_testing_and_a_fresh_recovery_control() {
+        let mut d = DockPresentation::default();
+        d.recovery_button = true;
+        let epoch = d.begin();
+        assert!(!d.accepts_recovery(epoch, true));
+        assert!(d.accept_frame(epoch));
+        assert!(!d.accepts_recovery(epoch, false));
+        assert!(d.accepts_recovery(epoch, true));
+        let t = Instant::now();
+        assert!(!recent_recovery(None, t));
+        assert!(recent_recovery(Some(t), t));
+        assert!(!recent_recovery(Some(t), t + RECOVERY_TTL));
+        d.end();
+        assert!(!d.accepts_recovery(epoch, true));
+        let next = d.begin();
+        assert!(!d.accept_frame(epoch));
+        assert!(d.accept_frame(next));
+        d.recovery_button = false;
+        assert!(!d.accepts_recovery(next, true));
+    }
+
+    #[test]
+    fn replacement_does_not_depend_on_a_bar_or_hide_explorer_on_startup() {
+        let mode = ShellMode::ReplaceDock;
+        assert!(mode.dock_replacement());
+        assert!(mode.keep_tray());
+        assert!(mode.dock_enabled(false, false));
+        assert!(!mode.replace_taskbar(true, true, true)); // legacy startup gate
+        assert!(!ShellMode::from_flags(true, true).dock_replacement());
     }
 
     #[test]

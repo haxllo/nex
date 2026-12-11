@@ -566,6 +566,10 @@ impl NativeOverlayShell {
         self.post(UiCommand::ApplyStatus);
     }
 
+    pub(crate) fn configure_dock_recovery(&self, enabled: bool) -> bool {
+        self.post_if_ready(UiCommand::ConfigureDockRecovery(enabled))
+    }
+
     /// Enter or leave the dock resting mode.
     pub fn set_dock_mode(&self, on: bool) -> bool {
         self.post_if_ready(UiCommand::DockMode { on, retry_generation: None })

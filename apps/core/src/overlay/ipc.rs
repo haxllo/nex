@@ -325,6 +325,12 @@ pub(crate) struct DockFramePayload {
     pub v: DockFrame,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockEpochPayload {
+    pub v: std::num::NonZeroU32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DockInput {
@@ -415,6 +421,10 @@ pub(crate) enum OverlayMessage {
     Resize(ResizePayload),
     #[serde(rename = "dockFrame")]
     DockFrame(DockFramePayload),
+    #[serde(rename = "dockRecoveryAlive")]
+    DockRecoveryAlive(DockEpochPayload),
+    #[serde(rename = "dockRestoreTaskbar")]
+    DockRestoreTaskbar(DockEpochPayload),
     #[serde(rename = "dockActivate")]
     DockActivate(DockTargetPayload),
     #[serde(rename = "dockMinimize")]
@@ -553,6 +563,8 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         "escape",
         "resize",
         "dockFrame",
+        "dockRecoveryAlive",
+        "dockRestoreTaskbar",
         "dockActivate",
         "dockMinimize",
         "dockClose",
@@ -1122,6 +1134,10 @@ mod tests {
             r#"{"t":"dockPainted"}"#, r#"{"t":"dockFrame","v":{"w":320,"h":60}}"#,
             r#"{"t":"dockFrame","v":{"epoch":0,"w":320,"h":60}}"#] {
             assert!(parse_overlay(outdated).is_err());
+        }
+        for verb in ["dockRecoveryAlive", "dockRestoreTaskbar"] {
+            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":0}}"#)).is_err());
+            assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":8}}"#)).is_ok());
         }
         for verb in ["dockActivate", "dockMinimize", "dockClose"] {
             assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":42}}"#)).is_err());

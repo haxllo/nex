@@ -6,6 +6,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 fn main() {
+    // Private pipe worker, not a launcher, CLI session or elevated helper.
+    // Do this before attaching a console (which could replace inherited stdin).
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--dock-taskbar-lease")]) {
+        nex_core::runtime::run_dock_taskbar_lease();
+        return;
+    }
     #[cfg(windows)]
     attach_parent_console_if_present();
 

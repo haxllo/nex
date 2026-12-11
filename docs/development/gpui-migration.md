@@ -356,3 +356,19 @@ changed scroll position reveals the thumb. The color eases in over 300 ms
 and fades out over 300 ms after 1.4 s idle; Windows reduced motion skips
 both transitions. Dragging or paging does not activate a result or move
 the text caret. Short lists, status and compact views have no thumb.
+
+## Typed launcher state (CIQ-359)
+
+The native launcher reads the same Rust `ShimState` that the fallback uses
+to build its WebView JSON. GPUI observes mutable access to that state under
+the existing mutex. Multiple writes before a frame require one read of the
+latest state, not a replay of intermediate results. An unchanged frame does
+not lock the host to copy the query, derive rows, reconcile the input, or
+compare pins. A visibility transition always refreshes the snapshot, even
+when a hide and reopen happened between frames. User actions still carry
+their query/row/show identity back to the host for validation.
+
+This changes the launcher state sync, not the timer policy. Media clocks,
+async artwork, compare-window geometry and hidden housekeeping keep their
+own cadence. WebView state serialization and indexer IPC are unchanged.
+The future Chat, Settings and Bar surfaces still need their own typed models.

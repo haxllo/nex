@@ -97,8 +97,8 @@ impl PanelSpike {
         self.media.open.then_some(owned_geometry::MEDIA)
     }
 
-    pub(super) fn sync_media(&mut self, visible: bool, query: &str, cx: &mut Context<Self>) {
-        if self.media.open && (!visible || query != self.media.query) {
+    pub(super) fn sync_media(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.media.open && (!visible || self.query.as_ref() != self.media.query) {
             self.media.close();
             cx.notify();
         }

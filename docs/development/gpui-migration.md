@@ -35,6 +35,42 @@ Everything is gated by the `gpui-panel` feature in `apps/core`, off by default:
 - `overlay/icons.rs` - the shared icon cache; `load_batch_off_thread`,
   `removal_epoch` and `holds` exist for the GPUI view and are feature-gated.
 
+## AppBar and dock migration (CIQ-365)
+
+Use `appbar-dock` as the behavior reference, not as a branch to merge wholesale.
+Chat is deferred. Carry the shell contract and the running-window behavior over
+before replacing the renderers:
+
+1. **Shell foundation.** Ready bar owns one AppBar reservation; fullscreen,
+   failure and shutdown release it. Preview the existing top bar and dock
+   beside the GPUI launcher without hiding the Windows taskbar. The launcher
+   remains the only focus owner when open.
+2. **Opaque native UI.** Port the top bar and dock in separate PRs. Keep Win32
+   placement, shell/work-area polling and window actions with the host. Expose
+   typed status, running-window identities and actions to GPUI without giving
+   the view authority over Win32 actions. Preserve WebView fallback.
+3. **Materials.** Acrylic first after the native window lifecycle checks pass;
+   liquid glass is a separate effort. Existing materials on the legacy renderer
+   are not replaced by this integration. Tray overflow and multiple native bars
+   have separate acceptance criteria.
+
+Set `bar_enabled = true` and choose an opaque appearance in Nex Settings.
+Start a new process with `NEX_APPBAR_DOCK_PREVIEW=1` alongside
+`NEX_GPUI_SPIKE_ONLY=1` to compare both current shell surfaces. The bar and
+dock in this preview **still use WebView2**. The dock sits above the current
+work-area edge; the Windows taskbar and Nex tray icon remain available. The
+preview also works without GPUI for fallback comparison. A GPUI-only launch
+without the preview will not replace the taskbar or show the legacy dock,
+even with a saved taskbar replacement setting. The legacy opt-in taskbar
+replacement remains available only outside those two modes.
+
+Windows checklist: Win opens focused search from the dock; Escape or outside
+click returns to the previous dock state; a maximized app leaves space for
+the strip; fullscreen gives the edge back; repeated fullscreen cycles do not
+accumulate a top gap; disabling the bar and normal quit leave no reserved
+strip. Compare 100%, 125%, and 150%, including 1920×1080 with taskbar visible.
+Do not enable taskbar replacement for this preview.
+
 ## Window ownership (CIQ-357)
 
 - Default: the Tao/WebView2 launcher is unchanged.

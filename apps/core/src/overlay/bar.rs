@@ -36,7 +36,8 @@
 //! the calls below are written from the Win32 API and this crate's own shape.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use wry::{WebView, WebViewBuilder, WebViewExtWindows, WebViewBuilderExtWindows};
 
@@ -53,7 +54,7 @@ use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, DispatchMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW,
     PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE,
@@ -494,12 +495,29 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 pub fn spawn(
     config: BarConfig,
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-) -> Sender<BarConfig> {
+) -> (Sender<BarConfig>, Option<std::thread::JoinHandle<()>>) {
     let (tx, rx) = channel::<BarConfig>();
-    let _ = std::thread::Builder::new()
+    let join = std::thread::Builder::new()
         .name("nex-bar".into())
-        .spawn(move || run(config, rx, actions));
-    tx
+        .spawn(move || run(config, rx, actions))
+        .ok();
+    (tx, join)
+}
+
+/// Give the owner time to release its AppBar, without making a hung
+/// WebView or Win32 call block the application's shutdown indefinitely.
+pub fn finish_shutdown(join: Option<std::thread::JoinHandle<()>>) {
+    if let Some(join) = join {
+        let deadline = Instant::now() + Duration::from_millis(1250);
+        while !join.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if join.is_finished() {
+            let _ = join.join();
+        } else {
+            crate::logging::warn("[nex][bar] stopped waiting for AppBar shutdown");
+        }
+    }
 }
 
 fn run(
@@ -517,6 +535,7 @@ fn run(
     let mut last_status = std::time::Instant::now();
     let mut shown = false;
     let mut show_failure_reported = false;
+    let mut retry_create_at = None;
     // Last native reading pushed to the page. None forces the first push after the
     // window appears, so a bar whose pane landed before the window did still drops
     // its surface. The pane is built on the worker's schedule, not this thread's,
@@ -527,17 +546,23 @@ fn run(
     // material-then-colour, which is the hop the user saw before it settled.
     let mut last_look: Option<(PanelMaterial, u32)> = None;
 
-    loop {
-        // The heartbeat the taskbar gate reads: a strip that stops answering
-        // must not keep Explorer hidden.
+    'owner: loop {
+        // A hung owner must never keep Explorer hidden.
         BAR_HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
         pump_messages();
 
         let mut restyle = false;
-        while let Ok(cfg) = rx.try_recv() {
-            if cfg != config {
-                restyle |= cfg.background != config.background || cfg.theme != config.theme;
-                config = cfg;
+        loop {
+            match rx.try_recv() {
+                Ok(cfg) => {
+                    if cfg.enabled != config.enabled {
+                        retry_create_at = None;
+                    }
+                    restyle |= cfg.background != config.background || cfg.theme != config.theme;
+                    config = cfg;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break 'owner,
             }
         }
 
@@ -549,8 +574,6 @@ fn run(
         // state: see bar_should_show.
         let fullscreen = crate::window_list::foreground_is_fullscreen();
         let wanted = bar_should_show(&config, fullscreen);
-        // The pane paints every look now, so it is shown whenever the strip is.
-        crate::overlay::refraction::set_bar_glass_shown(wanted);
         // One look per change: the material and the fill travel together, and a
         // repeat tick sends nothing.
         let look = (
@@ -562,7 +585,7 @@ fn run(
             crate::overlay::refraction::set_bar_look(look.0, look.1);
         }
 
-        if wanted && window.is_none() {
+        if wanted && window.is_none() && retry_create_at.is_none_or(|at| Instant::now() >= at) {
             match BarWindow::create(&config, actions.clone()) {
                 Ok(w) => {
                     // `shown` stays false until `show()` runs below. Setting it
@@ -578,6 +601,7 @@ fn run(
                     // nobody has is the flat strip again - the lens cannot be
                     // built against a window that does not exist.
                     crate::overlay::refraction::set_bar_window(w.hwnd.0 as isize);
+                    retry_create_at = None;
                     window = Some(w);
                 }
                 Err(error) => {
@@ -585,17 +609,25 @@ fn run(
                     // second apart and this would otherwise be a line a second for
                     // as long as the edge stayed taken.
                     crate::logging::warn(&format!("[nex][bar] not shown: {error}"));
-                    std::thread::sleep(std::time::Duration::from_secs(30));
-                    continue;
+                    retry_create_at = Some(Instant::now() + Duration::from_secs(30));
                 }
             }
         }
 
         if let Some(w) = window.as_mut() {
+            // Page creation can take long enough for a fullscreen app to
+            // arrive between the initial probe and the first reservation.
+            let wanted = wanted && (shown || !crate::window_list::foreground_is_fullscreen());
             if restyle {
                 let native = glass_native(&config);
-                w.restyle(&config, native);
+                w.push_state(&config, native);
                 last_native = Some(native);
+            }
+            if wanted && shown && restyle && w.apply_position().is_err() {
+                w.release();
+                shown = false;
+                BAR_SHOWN.store(false, Ordering::Relaxed);
+                BAR_AVAILABLE.store(false, Ordering::Relaxed);
             }
             if wanted && !shown {
                 if w.show() {
@@ -610,10 +642,12 @@ fn run(
                         "[nex][bar] shown, top edge reserved ({}px)",
                         bar_height_px(w_dpi())
                     ));
-                } else if !show_failure_reported {
-                    // Once per failed run, not once per poll.
-                    show_failure_reported = true;
-                    crate::logging::warn("[nex][bar] could not show; will retry");
+                } else {
+                    BAR_AVAILABLE.store(false, Ordering::Relaxed);
+                    if !show_failure_reported {
+                        show_failure_reported = true;
+                        crate::logging::warn("[nex][bar] could not show; will retry");
+                    }
                 }
             } else if !wanted && shown {
                 w.release();
@@ -631,11 +665,11 @@ fn run(
             // strip, which is the only place a click can start from - an
             // `evaluate_script` per second for a bar nobody is touching is a cost
             // with no answer at the other end.
-            pointer_on_strip = w.pointer_on_strip();
+            pointer_on_strip = shown && w.pointer_on_strip();
             // Read while the pointer is on the strip - the only place a click can
             // start from - and while a popup is open, because the menu hangs below
             // the strip and choosing a row happens outside it.
-            menu_open = w.menu_rect.is_some();
+            menu_open = shown && w.menu_rect.is_some();
             // A click outside the bar goes to another window; a no-activate bar
             // never hears about it as focus loss. The button state is polled
             // while the popup is open, and a fresh press outside both the strip
@@ -695,6 +729,9 @@ fn run(
             }
         }
 
+        // A failed or hidden strip cannot have a visible backing pane.
+        crate::overlay::refraction::set_bar_glass_shown(shown);
+
         // Wait for the next poll, but keep pumping the thread's message queue
         // while we do. WebView2 delivers its async work - the result of an
         // `ExecuteScript`, an incoming `postMessage` - through this thread's
@@ -712,8 +749,9 @@ fn run(
         } else {
             FULLSCREEN_POLL_MS
         };
-        wait_pumping(std::time::Duration::from_millis(slice));
+        wait_pumping(Duration::from_millis(slice));
     }
+    drop(window);
 }
 
 /// Sleep for `total`, pumping the thread's message queue as it goes.
@@ -925,9 +963,9 @@ impl BarWindow {
             pending_read: std::sync::Arc::new(AtomicBool::new(false)),
             pending: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         };
-        window.reserve()?;
+        // A browser startup failure must never reserve usable desktop space.
         window.apply_position()?;
-        window.build_page(&config)?;
+        window.build_page(config)?;
         Ok(window)
     }
 
@@ -1367,6 +1405,9 @@ impl BarWindow {
             hWnd: self.hwnd,
             ..Default::default()
         };
+        // The reference branch observed duplicate reservations after failed
+        // cycles. Clear any previous slot for this HWND, never another bar's.
+        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
         if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } == 0 {
             return Err("the shell refused a new AppBar for the top edge".to_string());
         }
@@ -1388,16 +1429,20 @@ impl BarWindow {
             rc: rect,
             ..Default::default()
         };
-        // QUERYPOS lets the shell shift us around existing AppBars and the taskbar.
-        // It answers with the position it will allow; the height stays ours.
-        unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
-        rect.left = data.rc.left;
-        rect.right = data.rc.right;
-        rect.top = data.rc.top;
-        rect.bottom = rect.top + height;
-        data.rc = rect;
-        unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
+        if self.registered {
+            // QUERYPOS lets the shell shift us around existing bars and the taskbar.
+            unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
+            rect.left = data.rc.left;
+            rect.right = data.rc.right;
+            rect.top = data.rc.top;
+            rect.bottom = rect.top + height;
+            data.rc = rect;
+            unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
+        }
         let mut rect = data.rc;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return Err("the shell returned an empty AppBar strip".into());
+        }
         // The reserved edge is the strip; the window is taller so the popup has
         // somewhere to be drawn. `apply_region` trims the clickable area back to the
         // strip whenever the menu is closed.
@@ -1469,16 +1514,18 @@ impl BarWindow {
         if !self.registered && self.reserve().is_err() {
             return false;
         }
-        // Nothing is invalidated here: the window paints nothing and has no class
-        // brush, so a repaint would be the shell erasing a surface that belongs to
-        // the page phase 2 embeds.
         if self.apply_position().is_err() {
+            self.release();
             return false;
         }
-        unsafe {
+        let visible = unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
+        };
+        if !visible {
+            self.release();
         }
+        visible
     }
 
     /// Hide and hand the reserved space back.
@@ -1499,18 +1546,6 @@ impl BarWindow {
         };
         unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
         self.registered = false;
-    }
-
-    /// Re-apply the geometry after a setting change.
-    ///
-    /// The window no longer holds a palette: `theme` and `background` reach the bar
-    /// as CSS custom properties on its page, so nothing here needs repainting. The
-    /// argument stays so the caller's shape does not change when the page arrives.
-    fn restyle(&mut self, config: &BarConfig, native: bool) {
-        let _ = self.apply_position();
-        // The window no longer holds a palette: the page does, as CSS custom
-        // properties, so a theme flip is one message rather than a repaint.
-        self.push_state(config, native);
     }
 
     fn monitor_rect(&self) -> RECT {
@@ -1538,6 +1573,20 @@ impl BarWindow {
 }
 
 static PROBE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+impl Drop for BarWindow {
+    fn drop(&mut self) {
+        self.release();
+        BAR_SHOWN.store(false, Ordering::Relaxed);
+        BAR_AVAILABLE.store(false, Ordering::Relaxed);
+        crate::overlay::refraction::set_bar_glass_shown(false);
+        crate::overlay::refraction::set_bar_window(0);
+        drop(self.page.take());
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
 fn probe_once(tag: &str) {
     if let Ok(mut g) = PROBE_AT.lock() {
         let now = std::time::Instant::now();

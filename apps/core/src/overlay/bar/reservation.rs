@@ -3,14 +3,18 @@
 //! page nor the popup hit region belongs to this owner.
 
 trait ShellEdge {
+    type Position: Copy + PartialEq;
+    fn query(&self, registered: bool, popup_room_dip: i32) -> Self::Position;
     fn remove(&self);
     fn register(&self) -> Result<(), String>;
-    fn place(&self, registered: bool, popup_room_dip: i32) -> Result<(), String>;
+    fn commit(&self, registered: bool, position: Self::Position) -> Result<(), String>;
 }
 
 struct Lease<S: ShellEdge> {
     shell: S,
     registered: bool,
+    // Cache the proposal, not the response. SETPOS can further adjust it.
+    last_proposal: Option<S::Position>,
 }
 
 impl<S: ShellEdge> Lease<S> {
@@ -18,6 +22,7 @@ impl<S: ShellEdge> Lease<S> {
         Self {
             shell,
             registered: false,
+            last_proposal: None,
         }
     }
 
@@ -33,14 +38,35 @@ impl<S: ShellEdge> Lease<S> {
     }
 
     fn place(&mut self, popup_room_dip: i32) -> Result<(), String> {
-        let result = self.shell.place(self.registered, popup_room_dip);
-        if result.is_err() {
-            self.release();
+        self.position(popup_room_dip, false).map(|_| ())
+    }
+
+    /// Only the live lease handles notifications. A late delivery must never
+    /// register an edge or move the hidden/preparing window.
+    fn reflow(&mut self, popup_room_dip: i32) -> Result<bool, String> {
+        if !self.registered {
+            return Ok(false);
         }
-        result
+        self.position(popup_room_dip, true)
+    }
+
+    fn position(&mut self, popup_room_dip: i32, if_changed: bool) -> Result<bool, String> {
+        let proposed = self.shell.query(self.registered, popup_room_dip);
+        // ABM_SETPOS itself broadcasts ABN_POSCHANGED. Query a fresh proposal
+        // on every drained notification, but do not rebroadcast settled geometry.
+        if if_changed && self.last_proposal == Some(proposed) {
+            return Ok(false);
+        }
+        if let Err(error) = self.shell.commit(self.registered, proposed) {
+            self.release();
+            return Err(error);
+        }
+        self.last_proposal = Some(proposed);
+        Ok(true)
     }
 
     fn release(&mut self) {
+        self.last_proposal = None;
         if std::mem::take(&mut self.registered) {
             self.shell.remove();
         }
@@ -54,12 +80,44 @@ impl<S: ShellEdge> Drop for Lease<S> {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use win32::AppBarReservation;
+pub(crate) use win32::{
+    AppBarReservation, CALLBACK_MESSAGE, callback_pending, notify, take_callback,
+};
+
+// Owner-thread state only; a Win32 call can dispatch the callback reentrantly.
+// Never borrow the lease (or send another shell message) from the window proc.
+#[derive(Default)]
+struct Notifications {
+    owner: Option<isize>,
+    pending: bool,
+}
+
+impl Notifications {
+    fn bind(&mut self, owner: isize) {
+        self.owner = Some(owner);
+        self.pending = false;
+    }
+
+    fn unbind(&mut self, owner: isize) {
+        if self.owner == Some(owner) {
+            *self = Self::default();
+        }
+    }
+
+    fn mark(&mut self, sender: isize) {
+        self.pending |= self.owner == Some(sender);
+    }
+
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod win32 {
     use super::super::{bar_height_px, bar_rect};
-    use super::{Lease, ShellEdge};
+    use super::{Lease, Notifications, ShellEdge};
+    use std::cell::RefCell;
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -69,8 +127,55 @@ mod win32 {
         ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SWP_NOACTIVATE, SetWindowPos,
+        GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SWP_NOACTIVATE, SetWindowPos, WM_APP,
     };
+
+    // Private to the NexBar window class, never a broadcast or a renderer message.
+    pub(crate) const CALLBACK_MESSAGE: u32 = WM_APP + 1;
+
+    thread_local! {
+        static CALLBACK: RefCell<Notifications> = RefCell::new(Notifications::default());
+    }
+
+    pub(crate) fn notify(hwnd: HWND, code: usize) {
+        if code == windows::Win32::UI::Shell::ABN_POSCHANGED as usize {
+            CALLBACK.with_borrow_mut(|state| state.mark(hwnd.0 as isize));
+        }
+    }
+
+    pub(crate) fn take_callback() -> bool {
+        CALLBACK.with_borrow_mut(Notifications::take)
+    }
+
+    pub(crate) fn callback_pending() -> bool {
+        CALLBACK.with_borrow(|state| state.pending)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn position_notices_from_the_bar_proc_are_owner_scoped_and_deferred() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
+
+        let owner = HWND(1_usize as _);
+        CALLBACK.with_borrow_mut(|state| state.bind(owner.0 as isize));
+        // The private callback branch only queues an owner tick. No shell
+        // call or real window is needed (or wanted) in ordinary Windows CI.
+        let deliver = |hwnd, code: u32| unsafe {
+            super::super::bar_proc(hwnd, CALLBACK_MESSAGE, WPARAM(code as usize), LPARAM(0))
+        };
+        deliver(owner, ABN_FULLSCREENAPP);
+        deliver(HWND(2_usize as _), ABN_POSCHANGED);
+        assert!(!callback_pending());
+        for _ in 0..12 {
+            deliver(owner, ABN_POSCHANGED);
+        }
+        assert!(callback_pending() && take_callback());
+        assert!(!take_callback());
+        CALLBACK.with_borrow_mut(|state| state.unbind(owner.0 as isize));
+        deliver(owner, ABN_POSCHANGED);
+        assert!(!take_callback());
+    }
 
     /// Borrows the bar's HWND, not its renderer. Release or drop this owner
     /// before destroying that HWND. It must not be cloned or shared by bars.
@@ -91,12 +196,22 @@ mod win32 {
             self.0.acquire(popup_room_dip)
         }
 
+        pub(crate) fn reflow(&mut self, popup_room_dip: i32) -> Result<bool, String> {
+            self.0.reflow(popup_room_dip)
+        }
+
         pub(crate) fn release(&mut self) {
             self.0.release();
         }
     }
 
     struct WindowEdge(HWND);
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Position {
+        strip: RECT,
+        popup_room: i32,
+    }
 
     impl WindowEdge {
         fn data(&self) -> APPBARDATA {
@@ -125,18 +240,26 @@ mod win32 {
     }
 
     impl ShellEdge for WindowEdge {
+        type Position = Position;
+
         fn remove(&self) {
+            CALLBACK.with_borrow_mut(|state| state.unbind(self.0.0 as isize));
             unsafe { SHAppBarMessage(ABM_REMOVE, &mut self.data()) };
         }
 
         fn register(&self) -> Result<(), String> {
-            if unsafe { SHAppBarMessage(ABM_NEW, &mut self.data()) } == 0 {
+            let mut data = APPBARDATA {
+                uCallbackMessage: CALLBACK_MESSAGE,
+                ..self.data()
+            };
+            if unsafe { SHAppBarMessage(ABM_NEW, &mut data) } == 0 {
                 return Err("the shell refused a new AppBar for the top edge".into());
             }
+            CALLBACK.with_borrow_mut(|state| state.bind(self.0.0 as isize));
             Ok(())
         }
 
-        fn place(&self, registered: bool, popup_room_dip: i32) -> Result<(), String> {
+        fn query(&self, registered: bool, popup_room_dip: i32) -> Position {
             let dpi = unsafe { GetDpiForWindow(self.0) };
             let height = bar_height_px(dpi);
             let mut data = APPBARDATA {
@@ -149,6 +272,20 @@ mod win32 {
                 // strip thickness before committing; never reserve popup room.
                 unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
                 data.rc.bottom = data.rc.top + height;
+            }
+            Position {
+                strip: data.rc,
+                popup_room: (popup_room_dip.max(0) * dpi.max(96) as i32 + 48) / 96,
+            }
+        }
+
+        fn commit(&self, registered: bool, position: Position) -> Result<(), String> {
+            let mut data = APPBARDATA {
+                uEdge: ABE_TOP,
+                rc: position.strip,
+                ..self.data()
+            };
+            if registered {
                 unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
             }
             let rect = data.rc;
@@ -157,7 +294,6 @@ mod win32 {
             }
             // The renderer is responsible for limiting hit testing to its
             // strip and any open popup within this extra window area.
-            let popup_room = (popup_room_dip.max(0) * dpi.max(96) as i32 + 48) / 96;
             unsafe {
                 SetWindowPos(
                     self.0,
@@ -165,7 +301,7 @@ mod win32 {
                     rect.left,
                     rect.top,
                     rect.right - rect.left,
-                    height + popup_room,
+                    rect.bottom - rect.top + position.popup_room,
                     SWP_NOACTIVATE,
                 )
                 .map_err(|e| format!("SetWindowPos failed: {e:?}"))
@@ -193,6 +329,8 @@ mod tests {
         refuse: Cell<bool>,
         fail_place: Cell<bool>,
         owns: Cell<bool>,
+        queries: Cell<usize>,
+        peer_top: Cell<i32>,
     }
 
     impl ShellEdge for &Fake {
@@ -208,7 +346,13 @@ mod tests {
             assert!(!self.owns.replace(true), "duplicate registration");
             Ok(())
         }
-        fn place(&self, registered: bool, room: i32) -> Result<(), String> {
+        type Position = (i32, i32);
+        fn query(&self, registered: bool, room: i32) -> Self::Position {
+            assert_eq!(registered, self.owns.get());
+            self.queries.set(self.queries.get() + 1);
+            (self.peer_top.get(), room)
+        }
+        fn commit(&self, registered: bool, (_, room): Self::Position) -> Result<(), String> {
             assert_eq!(registered, self.owns.get());
             self.calls.borrow_mut().push(Place(registered, room));
             if self.fail_place.get() {
@@ -216,6 +360,63 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn notifications_are_coalesced_and_scoped_to_the_current_owner() {
+        let mut signal = Notifications::default();
+        signal.mark(1); // hidden/preparing HWND
+        assert!(!signal.take());
+        signal.bind(1);
+        for _ in 0..20 {
+            signal.mark(1);
+        }
+        signal.unbind(9); // wrong owner cannot release/clear this signal
+        assert!(signal.take());
+        assert!(!signal.take());
+        signal.mark(1);
+        signal.unbind(1); // discard pending work on teardown
+        signal.bind(2);
+        signal.mark(1); // stale HWND after fallback/recreation
+        assert!(!signal.take());
+        signal.mark(2);
+        assert!(signal.take());
+    }
+
+    #[test]
+    fn shell_changes_commit_once_and_echoes_stop_after_query() {
+        let shell = Fake::default();
+        let mut lease = Lease::new(&shell);
+        assert!(!lease.reflow(420).unwrap()); // hidden
+        assert_eq!(shell.queries.get(), 0);
+        lease.acquire(420).unwrap();
+        assert!(!lease.reflow(420).unwrap()); // echo of acquisition
+        for top in [45, 72, 0] {
+            // peer registered, resized, removed
+            shell.peer_top.set(top);
+            assert!(lease.reflow(420).unwrap());
+            assert!(!lease.reflow(420).unwrap()); // echo of SETPOS
+        }
+        assert_eq!(shell.queries.get(), 8);
+        assert_eq!(
+            shell.calls.take(),
+            [
+                Remove,
+                Register,
+                Place(true, 420),
+                Place(true, 420),
+                Place(true, 420),
+                Place(true, 420)
+            ]
+        );
+        lease.release();
+        assert!(!lease.reflow(420).unwrap());
+        assert_eq!(shell.queries.get(), 8);
+        lease.acquire(420).unwrap(); // even if new geometry equals last placement
+        assert_eq!(
+            shell.calls.take(),
+            [Remove, Remove, Register, Place(true, 420)]
+        );
     }
 
     #[test]

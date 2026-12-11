@@ -9,7 +9,7 @@
 //! `unicode-segmentation` when that matters.
 
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crossbeam_channel::Sender;
 use gpui::{
@@ -22,7 +22,7 @@ use gpui::{
 
 use super::gpui_chrome::glyph;
 use super::gpui_theme::{LauncherType, Theme};
-use super::model::{OverlayEvent, ShimState, command_completion_suffix};
+use super::model::{OverlayEvent, SharedState, command_completion_suffix};
 
 /// Clamps an index into `text` down to the nearest char boundary.
 fn clamp_boundary(text: &str, index: usize) -> usize {
@@ -329,7 +329,7 @@ pub(crate) fn result_row_with_icon(
 
 /// The runtime reads the shared query when it accepts results. Publish
 /// the text before waking the worker, just as the WebView IPC handler does.
-fn publish_query_edit(state: &Mutex<ShimState>, events: &Sender<OverlayEvent>, query: &str) {
+fn publish_query_edit(state: &SharedState, events: &Sender<OverlayEvent>, query: &str) {
     {
         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
         if !state.visible {
@@ -341,7 +341,7 @@ fn publish_query_edit(state: &Mutex<ShimState>, events: &Sender<OverlayEvent>, q
 }
 
 fn publish_completion(
-    state: &Mutex<ShimState>,
+    state: &SharedState,
     events: &Sender<OverlayEvent>,
     query: &str,
     title: &str,
@@ -381,7 +381,7 @@ pub(crate) struct SearchInput {
     last_layout: Option<ShapedLine>,
     last_display_start: usize,
     last_viewport: Option<InputViewport>,
-    state: Arc<Mutex<ShimState>>,
+    state: Arc<SharedState>,
     events: Sender<OverlayEvent>,
 }
 
@@ -389,7 +389,7 @@ impl SearchInput {
     pub(crate) fn new(
         theme: Theme,
         placeholder: &str,
-        state: Arc<Mutex<ShimState>>,
+        state: Arc<SharedState>,
         events: Sender<OverlayEvent>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1232,13 +1232,17 @@ mod tests {
     }
 
     use super::*;
+    use crate::overlay::model::ShimState;
 
     #[test]
     fn gpui_first_edit_reaches_shared_query_before_search_event() {
-        let state = Mutex::new(ShimState {
-            visible: true,
-            ..ShimState::default()
-        });
+        let state = SharedState::new(
+            ShimState {
+                visible: true,
+                ..ShimState::default()
+            }
+            .into(),
+        );
         let (events, received) = crossbeam_channel::unbounded();
 
         publish_query_edit(&state, &events, "notepad");
@@ -1278,7 +1282,7 @@ mod tests {
         snapshot.visible = true;
         let revision = snapshot.set_query(">Ré");
         assert!(snapshot.set_completion_for(revision, Some("Réglages")));
-        let state = Mutex::new(snapshot);
+        let state = SharedState::new(snapshot.into());
         let (events, received) = crossbeam_channel::unbounded();
 
         assert_eq!(publish_completion(&state, &events, ">R", "Réglages"), None);
@@ -1301,7 +1305,7 @@ mod tests {
 
     #[test]
     fn gpui_hidden_edit_cannot_replace_reset_query() {
-        let state = Mutex::new(ShimState::default());
+        let state = SharedState::new(ShimState::default().into());
         let (events, received) = crossbeam_channel::unbounded();
 
         publish_query_edit(&state, &events, "stale");

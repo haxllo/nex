@@ -1,6 +1,6 @@
 //! `NativeOverlayShell` — the imperative overlay API the runtime uses.
 //!
-//! Internally the shim owns an `Arc<Mutex<ShimState>>` (the shared,
+//! Internally the shim owns an `Arc<SharedState>` (the shared,
 //! framework-agnostic snapshot of the overlay), an `Arc<IconCache>`,
 //! and a slot holding the WebView host's `EventLoopProxy<UiCommand>`.
 //! Every public setter mutates the shared state and, when the change
@@ -24,7 +24,7 @@ use tao::event_loop::EventLoopProxy;
 
 use crate::overlay::host::UiCommand;
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, ShimState};
+use crate::overlay::model::{GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
 
 /// A safe-to-clone handle to the WebView overlay. Cheap to clone
 /// (`Arc` inside) so callers like `runtime_loop.rs` can hold one
@@ -69,7 +69,7 @@ fn next_prefetch_step(notify: &Receiver<()>, work: &Mutex<Option<Vec<String>>>) 
 }
 
 struct Inner {
-    state: Arc<Mutex<ShimState>>,
+    state: Arc<SharedState>,
     icon_cache: Arc<IconCache>,
     is_running: Arc<AtomicBool>,
     /// Filled in by [`crate::overlay::host::run`] once the event loop
@@ -279,7 +279,7 @@ impl NativeOverlayShell {
                     let mut s = ShimState::default();
                     s.theme = crate::overlay::platform::detect_system_theme();
                     s.accent_color = crate::overlay::platform::detect_accent_color();
-                    s
+                    s.into()
                 })),
                 icon_cache,
                 is_running: Arc::new(AtomicBool::new(false)),
@@ -315,7 +315,7 @@ impl NativeOverlayShell {
     /// The shared overlay state. The host reads this to build the JSON
     /// snapshot it pushes to the WebView; the IPC handler writes the
     /// live `query`/`selected` values back here.
-    pub fn shared_state(&self) -> Arc<Mutex<ShimState>> {
+    pub fn shared_state(&self) -> Arc<SharedState> {
         self.inner.state.clone()
     }
 

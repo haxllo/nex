@@ -26,7 +26,7 @@ use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -50,7 +50,7 @@ use super::gpui_theme::{LauncherType, Theme, ThemeMode, register_launcher_fonts}
 use super::gpui_widgets::{ResultRowLayout, SearchInput, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{
-    OverlayEvent, OverlayRowRole, QuickLaunchItem, ShimState, quick_launch_pin_key,
+    OverlayEvent, OverlayRowRole, QuickLaunchItem, SharedState, ShimState, quick_launch_pin_key,
 };
 
 #[cfg(target_os = "windows")]
@@ -114,6 +114,19 @@ struct MirrorWake {
     change: async_channel::Sender<()>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorStep {
+    Visibility,
+    Housekeeping,
+}
+
+impl MirrorStep {
+    fn needs_state(self, changes: &super::state_bridge::Changes) -> bool {
+        // Always consume before locking, even on a forced show/hide sync.
+        changes.take() || self == Self::Visibility
+    }
+}
+
 struct MirrorTick {
     visible: Rc<Cell<bool>>,
     change: async_channel::Receiver<()>,
@@ -150,16 +163,16 @@ impl MirrorTick {
         }
     }
 
-    async fn wait(&self, timer: impl Future<Output = ()>) -> bool {
+    async fn wait(&self, timer: impl Future<Output = ()>) -> Option<MirrorStep> {
         let mut wake = pin!(self.change.recv());
         let mut timer = pin!(timer);
         poll_fn(|cx| {
             // A transition always wins over an already-expired timer.
             // Closed means the native window owner is gone.
             if let std::task::Poll::Ready(result) = wake.as_mut().poll(cx) {
-                return std::task::Poll::Ready(result.is_ok());
+                return std::task::Poll::Ready(result.ok().map(|()| MirrorStep::Visibility));
             }
-            timer.as_mut().poll(cx).map(|()| true)
+            timer.as_mut().poll(cx).map(|()| Some(MirrorStep::Housekeeping))
         })
         .await
     }
@@ -168,8 +181,29 @@ impl MirrorTick {
 #[cfg(test)]
 mod mirror_tick_tests {
     #[test]
+    fn gpui_mirror_only_reconciles_an_idle_snapshot_on_a_visibility_wake() {
+        use super::MirrorStep::{Housekeeping, Visibility};
+        use crate::overlay::state_bridge::Published;
+
+        let mut host = Published::from(0);
+        let changes = host.observe();
+        assert!(Housekeeping.needs_state(&changes)); // first snapshot
+        for _ in 0..60 {
+            assert!(!Housekeeping.needs_state(&changes));
+        }
+        assert!(Visibility.needs_state(&changes)); // even without a host edit
+        *host += 1;
+        *host += 1;
+        assert!(Visibility.needs_state(&changes));
+        assert!(!Housekeeping.needs_state(&changes)); // no redundant next frame
+        *host += 1;
+        assert!(Housekeeping.needs_state(&changes));
+        assert!(!Housekeeping.needs_state(&changes));
+    }
+
+    #[test]
     fn gpui_hidden_mirror_wakes_without_waiting_for_housekeeping() {
-        use super::{HIDDEN_MIRROR_TICK, MirrorWake, VISIBLE_MIRROR_TICK};
+        use super::{HIDDEN_MIRROR_TICK, MirrorStep, MirrorWake, VISIBLE_MIRROR_TICK};
         use std::future::{Future, pending, ready};
         use std::pin::pin;
         use std::task::{Context, Poll, Waker};
@@ -181,28 +215,43 @@ mod mirror_tick_tests {
         assert_eq!(parked.as_mut().poll(&mut cx), Poll::Pending);
 
         wake.set_visible(true);
-        assert_eq!(parked.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(
+            parked.as_mut().poll(&mut cx),
+            Poll::Ready(Some(MirrorStep::Visibility))
+        );
         assert_eq!(tick.interval(), VISIBLE_MIRROR_TICK);
         let mut visible = pin!(tick.wait(pending()));
         assert_eq!(visible.as_mut().poll(&mut cx), Poll::Pending);
         wake.set_visible(false);
         wake.set_visible(true);
-        assert_eq!(visible.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(
+            visible.as_mut().poll(&mut cx),
+            Poll::Ready(Some(MirrorStep::Visibility))
+        );
         assert_eq!(tick.interval(), VISIBLE_MIRROR_TICK);
         let mut coalesced = pin!(tick.wait(pending()));
         assert_eq!(coalesced.as_mut().poll(&mut cx), Poll::Pending);
         // The owner can coalesce hide/reopen into a fresh Show even
         // while the previous state still says visible.
         wake.set_visible(true);
-        assert_eq!(coalesced.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(
+            coalesced.as_mut().poll(&mut cx),
+            Poll::Ready(Some(MirrorStep::Visibility))
+        );
 
         let mut hiding = pin!(tick.wait(pending()));
         wake.set_visible(false);
-        assert_eq!(hiding.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(
+            hiding.as_mut().poll(&mut cx),
+            Poll::Ready(Some(MirrorStep::Visibility))
+        );
         assert_eq!(tick.interval(), HIDDEN_MIRROR_TICK);
-        assert_eq!(pin!(tick.wait(ready(()))).poll(&mut cx), Poll::Ready(true));
+        assert_eq!(
+            pin!(tick.wait(ready(()))).poll(&mut cx),
+            Poll::Ready(Some(MirrorStep::Housekeeping))
+        );
         drop(wake);
-        assert_eq!(pin!(tick.wait(ready(()))).poll(&mut cx), Poll::Ready(false));
+        assert_eq!(pin!(tick.wait(ready(()))).poll(&mut cx), Poll::Ready(None));
     }
 }
 
@@ -708,13 +757,15 @@ struct PanelSpike {
     search: Entity<SearchInput>,
     result_menu: Option<result_menu::ResultMenu>,
     consumed_surface_key: Option<&'static str>,
-    state: Arc<Mutex<ShimState>>,
+    state: Arc<SharedState>,
     icon_cache: Arc<IconCache>,
     icons: HashMap<String, CachedIcon>,
     /// Last `IconCache::removal_epoch` seen; a change means the cache let
     /// icons go and `icons` must follow.
     icon_epoch: u64,
     icon_loads: IconLoads,
+    /// Cold paths still need background loads; a warm unchanged list needs no scan.
+    artwork_pending: bool,
     /// Clipboard thumbnails by `Thumbnail::key`, for the rows on screen.
     thumbnails: HashMap<String, CachedThumbnail>,
     rows: Vec<RowView>,
@@ -724,6 +775,7 @@ struct PanelSpike {
     content_pending: bool,
     rows_revision: u64,
     row_element_scope: SharedString,
+    host_visible: bool,
     synced_once: bool,
     events: Sender<OverlayEvent>,
     results_scroll: ListState,
@@ -748,7 +800,7 @@ impl PanelSpike {
         theme: Theme,
         comparison_theme: Option<ThemeMode>,
         search: Entity<SearchInput>,
-        state: Arc<Mutex<ShimState>>,
+        state: Arc<SharedState>,
         icon_cache: Arc<IconCache>,
         events: Sender<OverlayEvent>,
         tick: MirrorTick,
@@ -756,13 +808,17 @@ impl PanelSpike {
     ) -> Self {
         // Keep the visible bridge frame-paced. Native transitions wake it
         // immediately; hidden housekeeping need not wake at 60 Hz.
+        let changes = state.lock().unwrap_or_else(|e| e.into_inner()).observe();
         cx.spawn(async move |this, cx| {
-            while tick
+            while let Some(step) = tick
                 .wait(cx.background_executor().timer(tick.interval()))
                 .await
             {
                 let Ok(surface_height) = this.update(cx, |this, cx| {
-                    this.sync_host(cx);
+                    if step.needs_state(&changes) {
+                        this.sync_host(cx);
+                    }
+                    this.maintain_frame(cx);
                     this.secondary_surface().map(|(_, height)| height)
                 }) else {
                     break;
@@ -797,6 +853,7 @@ impl PanelSpike {
             icon_cache,
             icons: HashMap::new(),
             icon_loads: IconLoads::default(),
+            artwork_pending: true,
             thumbnails: HashMap::new(),
             rows: Vec::new(),
             rows_key: None,
@@ -805,6 +862,7 @@ impl PanelSpike {
             content_pending: false,
             rows_revision: 0,
             row_element_scope: "gpui-result-0".into(),
+            host_visible: false,
             synced_once: false,
             result_menu: None,
             consumed_surface_key: None,
@@ -882,14 +940,12 @@ impl PanelSpike {
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
             )
         };
+        self.host_visible = visible;
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
-        if self.notes_open()
-            && (query != self.query.as_ref() || self.search.read(cx).is_composing())
-        {
+        if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
         }
-        self.sync_media(visible && !bento_view && !self.power_open(), &query, cx);
         self.apply_palette(mode, cx);
         let presentation_changed =
             status_change.is_some() || content_pending != self.content_pending;
@@ -939,24 +995,20 @@ impl PanelSpike {
             self.pointer_active = false;
             self.probe_on_render = false;
         }
-        // sync_icons needs mutable access to the view. Move the existing
-        // allocation out briefly instead of copying the pin metadata.
-        let pins = std::mem::take(&mut self.pins);
-        let rows = std::mem::take(&mut self.rows);
-        let icons_changed = self.sync_icons(&rows, &pins, cx);
-        self.pins = pins;
-        if rows_revision != self.rows_revision || !self.synced_once {
+        self.artwork_pending |= rows_changed || pins_changed || bento_view != self.bento_view;
+        // Thumbnail identity belongs to the row snapshot, not to a frame.
+        if rows_changed {
+            let rows = std::mem::take(&mut self.rows);
             self.sync_thumbnails(&rows, cx);
+            self.rows = rows;
         }
-        self.rows = rows;
         if !self.synced_once {
             self.synced_once = true;
             // Search text can contain credentials or private paths.
             // Log only counters, never the input or pasted text.
             crate::logging::info(&format!(
-                "[gpui] first host sync: {} rows, {} icons",
-                self.rows.len(),
-                self.icons.len()
+                "[gpui] first host sync: {} rows",
+                self.rows.len()
             ));
         }
         let placeholder = placeholder_hint.unwrap_or_else(|| "Type to search".to_string());
@@ -976,7 +1028,6 @@ impl PanelSpike {
             || grid_view != self.grid_view
             || bento_view != self.bento_view
             || pins_changed
-            || icons_changed
         {
             let query_changed = query != self.query.as_ref();
             if self.rows_revision != rows_revision {
@@ -999,6 +1050,28 @@ impl PanelSpike {
             if query_changed {
                 self.results_scroll.scroll_to(ListOffset::default());
             }
+            cx.notify();
+        }
+    }
+
+    // These sources can change without any ShimState write. Preserve their
+    // original cadence without polling/cloning host text, pins or rows.
+    fn maintain_frame(&mut self, cx: &mut Context<Self>) {
+        if self.notes_open() && self.search.read(cx).is_composing() {
+            self.close_notes(cx);
+        }
+        self.sync_media(self.host_visible && !self.bento_view && !self.power_open(), cx);
+        let epoch = self.icon_cache.removal_epoch();
+        if !self.artwork_pending && epoch == self.icon_epoch {
+            return;
+        }
+        // Move the allocations out briefly instead of copying the row/pin metadata.
+        let pins = std::mem::take(&mut self.pins);
+        let rows = std::mem::take(&mut self.rows);
+        let changed = self.sync_icons(&rows, &pins, epoch, cx);
+        self.rows = rows;
+        self.pins = pins;
+        if changed {
             cx.notify();
         }
     }
@@ -1028,10 +1101,10 @@ impl PanelSpike {
         &mut self,
         rows: &[RowView],
         pins: &[QuickLaunchItem],
+        epoch: u64,
         cx: &mut Context<Self>,
     ) -> bool {
         let mut changed = false;
-        let epoch = self.icon_cache.removal_epoch();
         if epoch != self.icon_epoch {
             self.icon_epoch = epoch;
             let cache = self.icon_cache.clone();
@@ -1059,6 +1132,7 @@ impl PanelSpike {
                 None => cold.push(path.as_str()),
             }
         }
+        self.artwork_pending = !cold.is_empty();
         let batch = self.icon_loads.plan(cold, Instant::now());
         if batch.is_empty() {
             return changed;
@@ -2384,7 +2458,7 @@ impl Render for PanelSpike {
 pub(crate) fn spawn(
     panel_hwnd: isize,
     proxy: tao::event_loop::EventLoopProxy<super::host::UiCommand>,
-    state: Arc<Mutex<ShimState>>,
+    state: Arc<SharedState>,
     icon_cache: Arc<IconCache>,
     event_tx: Sender<OverlayEvent>,
 ) {
@@ -2557,6 +2631,7 @@ pub(crate) fn spawn(
                                                 .then_some(s.show_id)?
                                         };
                                         panel.sync_host(cx);
+                                        panel.maintain_frame(cx);
                                         panel.prepare_show(cx);
                                         window.focus(&panel.search.read(cx).focus_handle(cx));
                                         let indices = panel.visible_indices();

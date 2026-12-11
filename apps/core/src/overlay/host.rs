@@ -220,8 +220,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::Theme;
-use crate::overlay::model::{OverlayEvent, OverlayRowRole, ShimState, TileSize};
+use crate::overlay::model::{OverlayEvent, OverlayRowRole, SharedState, ShimState, Theme, TileSize};
 
 use super::launcher_metrics::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, WINDOW_WIDTH};
 /// The dock rests at the launcher's compact height; its width is the page's to
@@ -454,7 +453,7 @@ pub(crate) enum UiCommand {
 /// Everything [`run`] needs. Built by the runtime before it hands the
 /// main thread to the event loop.
 pub(crate) struct Host {
-    pub(crate) state: Arc<Mutex<ShimState>>,
+    pub(crate) state: Arc<SharedState>,
     pub(crate) proxy_slot: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>>,
     pub(crate) icon_cache: Arc<IconCache>,
     pub(crate) event_tx: Sender<OverlayEvent>,
@@ -2969,7 +2968,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
 /// Build a WebView on `window` with the custom protocol + IPC handler.
 fn build_webview(
     window: &Window,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     proxy: &EventLoopProxy<UiCommand>,
     event_tx: &Sender<OverlayEvent>,
     acrylic_available: bool,
@@ -3101,7 +3100,7 @@ fn empty_response() -> Response<std::borrow::Cow<'static, [u8]>> {
 /// rejected with a log line instead of being silently coerced.
 fn handle_ipc(
     body: &str,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     proxy: &EventLoopProxy<UiCommand>,
     event_tx: &Sender<OverlayEvent>,
 ) {
@@ -3561,7 +3560,7 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 /// runs under the lock (~microseconds).
 /// Native glass renders only in glass panel mode: opaque black/white
 /// panels paint solid and the layer stays parked (no capture, no wait).
-fn glass_active(state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>) -> bool {
+fn glass_active(state: &Arc<SharedState>) -> bool {
     crate::overlay::platform::transparency_enabled()
         && !crate::overlay::refraction::glass_failed()
         && state
@@ -3571,7 +3570,7 @@ fn glass_active(state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::S
 }
 
 fn native_glass_expected(
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
 ) -> bool {
     crate::overlay::platform::transparency_enabled()
         && !crate::overlay::refraction::glass_failed()
@@ -3601,7 +3600,7 @@ fn mark_show_start() -> Instant {
 /// Start one logical show cycle and invalidate any previous frame/fallback
 /// result. The identifier makes delayed page acknowledgements harmless.
 fn begin_pending_show(
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     show_pending: &mut bool,
 ) -> u64 {
     if !*show_pending {
@@ -3637,7 +3636,7 @@ fn glass_timeout_may_arm(
 /// it has already appeared.
 fn arm_glass_show_timeout(
     proxy: &EventLoopProxy<UiCommand>,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     show_pending: bool,
     webview_ready: bool,
     armed_for: &mut Option<u64>,
@@ -3698,7 +3697,7 @@ fn glass_transition(active: bool, applied: Option<bool>) -> Option<bool> {
 /// ever picks between two look constant sets.
 fn sync_glass_material(
     glass_layer: &Option<crate::overlay::refraction::GlassLayer>,
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     static APPLIED: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
     let acrylic = matches!(
@@ -3725,7 +3724,7 @@ fn sync_glass_material(
 
 fn sync_glass_layer(
     glass_layer: &Option<crate::overlay::refraction::GlassLayer>,
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     // Which material the layer draws. Cheap (a compare against the last value
     // sent) and idempotent, so it can run on every Show/Apply.
@@ -3762,7 +3761,7 @@ fn sync_glass_layer(
 /// first would uncloak whatever the last session left presented.
 fn prepare_glass_show(
     glass_layer: &Option<crate::overlay::refraction::GlassLayer>,
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     if glass_active(state) {
         // Keep the transition memo in sync with the show path. In particular,
@@ -3780,7 +3779,7 @@ fn prepare_glass_show(
 /// the pointer never left the panel, and the page cannot ask the OS.
 fn refresh_pointer_over_panel(
     hwnd: HWND,
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
@@ -3808,7 +3807,7 @@ fn capture_exclusion_needed(mode: crate::config::PanelBackground, glass_native: 
 /// The background the panel will actually paint with, after the transparency
 /// and glass-failure fallbacks.
 fn effective_panel_mode(
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) -> crate::config::PanelBackground {
     let (mut mode, light, show_fallback) = state
         .lock()
@@ -3835,7 +3834,7 @@ fn effective_panel_mode(
 /// and idempotent: the flag is only touched when the answer changes, so this
 /// runs on every Show/Apply.
 fn sync_capture_exclusion(
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     static APPLIED: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
     let hwnd = OVERLAY_HWND.load(Ordering::SeqCst);
@@ -3865,7 +3864,7 @@ fn sync_capture_exclusion(
 /// on every Show and Apply — including per keystroke.
 fn sync_webview_background(
     webview: Option<&wry::WebView>,
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     // Capture visibility tracks the material, not the window (see
     // sync_capture_exclusion). Before the early return so a live mode switch
@@ -3900,7 +3899,7 @@ fn sync_webview_background(
 
 fn push_state(
     webview: &Option<WebView>,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     icons: &Arc<IconCache>,
     show_pending: bool,
 ) {
@@ -3951,7 +3950,7 @@ fn push_glass_ink(webview: &Option<WebView>, ink: u8) {
 /// Push only a status text change (lightweight, no full re-render).
 /// Mirrors push_selected: the JS side detects the missing `rows` field
 /// and applies the status without rebuilding the result list.
-fn push_status(webview: &Option<WebView>, state: &Arc<Mutex<ShimState>>) {
+fn push_status(webview: &Option<WebView>, state: &Arc<SharedState>) {
     let Some(wv) = webview else { return };
     let status = state
         .lock()
@@ -4217,7 +4216,7 @@ fn snapshot_icons_json(s: &ShimState, icons: &Arc<IconCache>, show_pending: bool
 /// shown: DWM composes the default frame ring around the hidden window (the
 /// boot ghost), so the border must stay NONE until the first show re-applies
 /// real chrome.
-fn apply_window_chrome(window: &Window, state: &Arc<Mutex<ShimState>>, suppress_border: bool) -> bool {
+fn apply_window_chrome(window: &Window, state: &Arc<SharedState>, suppress_border: bool) -> bool {
     let (dark, glass_native) = state
         .lock()
         .map(|s| (s.theme == Theme::Dark, s.glass_native))
@@ -4284,7 +4283,7 @@ fn set_dwm_attribute<T>(hwnd: HWND, attribute: i32, value: &T) -> bool {
 /// about to be composed. Region changes send window-position messages, so
 /// set the DWM attributes after any region change to leave the desired frame
 /// state as the final operation before reveal/resize.
-fn sync_window_frame(window: &Window, state: &Arc<Mutex<ShimState>>, suppress_border: bool) {
+fn sync_window_frame(window: &Window, state: &Arc<SharedState>, suppress_border: bool) {
     let (dark, glass_native) = state
         .lock()
         .map(|s| (s.theme == Theme::Dark, s.glass_native))
@@ -4295,7 +4294,7 @@ fn sync_window_frame(window: &Window, state: &Arc<Mutex<ShimState>>, suppress_bo
 
 fn sync_window_frame_if_mode_changed(
     window: &Window,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     suppress_border: bool,
 ) {
     let opaque_panel = effective_panel_mode(state).is_opaque();
@@ -4664,7 +4663,7 @@ fn apply_window_height(
     webview: Option<&WebView>,
     glass: &mut Option<crate::overlay::refraction::GlassLayer>,
     h: f64,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     let limit = launcher_height_limit(window);
     let h = h.min(limit);
@@ -4702,7 +4701,7 @@ fn show_dock(
     window: &Window,
     webview: Option<&WebView>,
     glass: &mut Option<crate::overlay::refraction::GlassLayer>,
-    state: &Arc<Mutex<ShimState>>,
+    state: &Arc<SharedState>,
     hwnd: HWND,
     size: (f64, f64),
 ) {
@@ -4943,7 +4942,7 @@ fn hide_overlay_window(
     hwnd: HWND,
     window: &Window,
     glass: &Option<crate::overlay::refraction::GlassLayer>,
-    state: &std::sync::Arc<std::sync::Mutex<crate::overlay::model::ShimState>>,
+    state: &Arc<SharedState>,
 ) {
     // Spike glass vanishes with the panel.
     if let Some(layer) = glass {

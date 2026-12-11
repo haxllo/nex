@@ -5,6 +5,13 @@
 //! the web UI. The IPC handler writes back the live `query`/`selected`
 //! values so the runtime's getters stay correct.
 
+/// The fallback keeps its plain mutex. The native build additionally exposes
+/// frame-coalesced invalidation on mutable access, not a second state store.
+#[cfg(feature = "gpui-panel")]
+pub(crate) type SharedState = std::sync::Mutex<super::state_bridge::Published<ShimState>>;
+#[cfg(not(feature = "gpui-panel"))]
+pub(crate) type SharedState = std::sync::Mutex<ShimState>;
+
 /// One row in the visible result list. Mirrors the legacy
 /// `OverlayRow` so `runtime_overlay_rows` can build it without
 /// changes.
@@ -1088,6 +1095,42 @@ mod tests {
         s.bento_view = false;
         s.visible = false;
         assert!(s.resolve_result_action(req(0, RunAs)).is_none());
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_typed_feed_exposes_only_the_current_query_generation_after_reopen() {
+        let state = SharedState::new(ShimState::default().into());
+        let changes = state.lock().unwrap().observe();
+        assert!(changes.take());
+        let old = {
+            let mut host = state.lock().unwrap();
+            host.visible = true;
+            let old = host.set_query("a");
+            assert!(host.replace_rows(vec![app("Before", 2)], old));
+            old
+        };
+        assert!(changes.take());
+        let old_rows = state.lock().unwrap().rows_revision;
+        {
+            let mut host = state.lock().unwrap();
+            // A hide/reset/reopen with the *same text*, all before the next frame.
+            host.visible = false;
+            host.set_query("");
+            host.clear_rows();
+            host.visible = true;
+            let current = host.set_query("a");
+            assert!(!host.replace_rows(vec![app("Late", 3)], old));
+            assert!(host.replace_rows(vec![app("After", 5)], current));
+        }
+        assert!(changes.take());
+        {
+            let host = state.lock().unwrap();
+            assert_eq!(host.rows[0].title, "After");
+            assert_ne!(host.rows_revision, old_rows);
+        }
+        assert!(!changes.take(), "rendering a snapshot is not a publication");
+        assert!(state.lock().unwrap().select_gpui_row(old_rows, 0, "a").is_none());
     }
 
     #[test]

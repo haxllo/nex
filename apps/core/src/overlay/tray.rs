@@ -1,5 +1,8 @@
 #![cfg(target_os = "windows")]
 
+mod pump;
+pub(crate) use pump::TrayPump;
+
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
@@ -303,10 +306,6 @@ pub(crate) struct TrayIcon {
     state: Arc<Mutex<TrayState>>,
 }
 
-// SAFETY: HWND is a Windows handle that can be safely sent between
-// threads. All mutable state is behind Arc<Mutex<>>.
-unsafe impl Send for TrayIcon {}
-
 impl TrayIcon {
     pub(crate) fn create(
         event_tx: Sender<OverlayEvent>,
@@ -365,7 +364,11 @@ impl TrayIcon {
             ));
         }
 
-        let icon_handle = Self::load_icon()?;
+        let icon_handle = Self::load_icon().inspect_err(|_| {
+            // The HWND holds a borrowed pointer to state. Never leave that
+            // pointer in a window after a failed creation.
+            unsafe { DestroyWindow(msg_hwnd) };
+        })?;
 
         // NIM_ADD — only succeeds after the message window exists
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -379,12 +382,13 @@ impl TrayIcon {
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data as *const NOTIFYICONDATAW) };
         if ok == 0 {
-            // Destroy the message window but keep the icon handle in
-            // the returned struct so Drop can destroy it.
-            unsafe { DestroyWindow(msg_hwnd) };
+            let error = unsafe { GetLastError() };
+            unsafe {
+                DestroyWindow(msg_hwnd);
+                DestroyIcon(icon_handle as _);
+            }
             return Err(format!(
-                "Shell_NotifyIconW(NIM_ADD) failed: {}",
-                unsafe { GetLastError() }
+                "Shell_NotifyIconW(NIM_ADD) failed: {error}"
             ));
         }
 

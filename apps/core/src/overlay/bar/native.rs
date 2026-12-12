@@ -27,6 +27,9 @@ enum Hit {
     Clock,
 }
 impl Hit {
+    fn align_start(self) -> bool {
+        matches!(self, Self::Menu | Self::Sound | Self::Display)
+    }
     fn route(self) -> Option<&'static str> {
         Some(match self {
             Self::Menu => "bar-menu",
@@ -50,6 +53,7 @@ struct Model {
     surface: u32,
     ink: u32,
     light_surface: bool,
+    open: Option<Hit>,
     update: Option<String>,
     clock: Clock,
     wired: bool,
@@ -67,7 +71,8 @@ impl Model {
         Self {
             surface: ((colour & 255) << 16) | (colour & 0xff00) | ((colour >> 16) & 255),
             light_surface,
-            ink: if light_surface { 0x373737 } else { 0xc8c8c8 },
+            open: None,
+            ink: render::appearance::base_ink(light_surface),
             update: config.update.clone().filter(|s| !s.trim().is_empty()),
             clock,
             wired: machine
@@ -86,10 +91,10 @@ impl Model {
 enum Reply {
     UnsupportedLayout,
     Frame(isize),
-    Hit(Hit),
+    Hit(Hit, i32),
     Pong,
     Page(Option<Clock>),
-    Popup(Option<BarCommand>),
+    Popup(Hit, Option<BarCommand>),
 }
 enum Control {
     Model(Model),
@@ -148,6 +153,7 @@ struct Session {
     next_ping: Instant,
     next_page: Instant,
     popup_due: Option<Instant>,
+    last_popup: Option<Hit>,
     last_ui: Instant,
     last_page: Instant,
     started: Instant,
@@ -244,6 +250,7 @@ impl BarWindow {
                 next_ping: now,
                 next_page: now,
                 popup_due: None,
+                last_popup: None,
                 last_ui: now,
                 last_page: now,
                 started: now,
@@ -280,14 +287,15 @@ impl BarWindow {
                         return false;
                     }
                 }
-                Reply::Hit(hit) if self.popup_only => hits.push(hit),
-                Reply::Hit(_) => {}
-                Reply::Popup(Some(cmd)) if self.popup_only => {
+                Reply::Hit(hit, edge) if self.popup_only => hits.push((hit, edge)),
+                Reply::Hit(_, _) => {}
+                Reply::Popup(hit, Some(cmd)) if self.popup_only => {
                     s.popup_due = None;
+                    s.last_popup = matches!(cmd, BarCommand::Popup(_)).then_some(hit);
                     popups.push(cmd)
                 }
-                Reply::Popup(None) => return false,
-                Reply::Popup(_) => {}
+                Reply::Popup(_, None) => return false,
+                Reply::Popup(_, _) => {}
             }
         }
         if s.control.is_closed()
@@ -339,7 +347,10 @@ impl BarWindow {
             }
             s.probe_pending = true;
         }
-        let model = Model::capture(config, &self.machine, s.clock.clone());
+        let mut model = Model::capture(config, &self.machine, s.clock.clone());
+        // Escape, an outside click or a panel command can dismiss without
+        // clicking the strip again. The applied host region is authoritative.
+        model.open = self.menu_rect.as_ref().and(s.last_popup);
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
                 return false;
@@ -371,14 +382,15 @@ impl BarWindow {
         {
             queue.extend(popups)
         }
-        for hit in hits {
+        for (hit, edge) in hits {
             if let Some(route) = hit.route() {
                 let session = self.strip.session.as_mut().unwrap();
                 session.popup_due = Some(now + Duration::from_secs(3));
                 let reply = session.sender.clone();
                 // route is a Rust enum's fixed identifier, never external input.
+                let start = hit.align_start();
                 let js = format!(
-                    "(()=>{{if(!window.__NEX_BAR_TOGGLE_POPUP__?.('{route}'))return null;const rect=window.__NEX_BAR_POPUP__;window.__NEX_BAR_POPUP__='';return rect}})()"
+                    "(()=>{{if(!window.__NEX_BAR_TOGGLE_POPUP__?.('{route}',{{ edge: {edge}, start: {start} }}))return null;const rect=window.__NEX_BAR_POPUP__;window.__NEX_BAR_POPUP__='';return rect}})()"
                 );
                 if self.page.as_ref().is_none_or(|page| {
                     page.evaluate_script_with_callback(&js, move |v| {
@@ -388,7 +400,7 @@ impl BarWindow {
                             .filter(|c| {
                                 matches!(c, BarCommand::Popup(_) | BarCommand::PopupClosed)
                             });
-                        let _ = reply.send(Reply::Popup(cmd));
+                        let _ = reply.send(Reply::Popup(hit, cmd));
                     })
                     .is_err()
                 }) {
@@ -430,7 +442,7 @@ mod gpui_native_bar_tests {
         let (tx, rx) = mpsc::channel();
         let alive = Arc::new(AtomicBool::new(false));
         let late = Events { tx, hwnd: 0, alive };
-        assert!(late.send(Reply::Hit(Hit::Search)).is_err());
+        assert!(late.send(Reply::Hit(Hit::Search, 40)).is_err());
         assert!(late.send(Reply::Frame(99)).is_err());
         assert!(rx.try_recv().is_err());
     }

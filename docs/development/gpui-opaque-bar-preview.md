@@ -4,8 +4,8 @@ With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
 `NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
 enable Windows taskbar replacement, hide Explorer, or migrate the popup
 panels. Without the preview switch, without GPUI, on acrylic/glass, or on an
-unusually narrow monitor (<680 logical pixels), the original bar remains. A status cluster that cannot
-fit its lane also stays on WebView rather than hiding a control.
+unusually narrow monitor (<680 logical pixels), the original bar remains. If the two menu runs together cannot fit, Nex also stays on WebView
+rather than hiding a control.
 
 The original AppBar HWND keeps the **single shell reservation** and WebView2
 still supplies the menu, network, Bluetooth, sound, display/Focus and calendar
@@ -42,7 +42,7 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 
 Tick passes; for a failure, give the scale/material and what happened.
 
-- [ ] On first show there is one strip, no empty/doubled reserve. Confirm the native-presented diagnostic. At 100/125/150% the top reserve is 30/38/45 physical pixels; Search stays centered. At 820 logical pixels or narrower the date is omitted.
+- [ ] On first show there is one strip, no empty/doubled reserve. Confirm the native-presented diagnostic. At 100/125/150% the top reserve is 30/38/45 physical pixels; Search is in the left menu. At 820 logical pixels or narrower the date is omitted.
 - [ ] Type a few letters in a blank Notepad document. Without focusing Nex intentionally, click each of Nex menu, network, Bluetooth, sound, display and clock/calendar. Exactly one correct popup appears. At 125% and 150%, its first and last rows are clickable at the painted position below the strip, not one strip-height above or below.
 - [ ] Re-click a toggle or press Escape to dismiss; type again without clicking Notepad: the letters still go into the same document. Open a popup again and click an uncovered part of Notepad below or beside it: that **first click** lands in Notepad. No tall invisible window intercepts the click. (Search is intentionally different: it focuses the launcher.)
 - [ ] Search opens the launcher intentionally; type on first open. If an update indicator is already present, it opens the normal update view. Do not change devices, execute power actions, or clear notifications for this test.
@@ -89,41 +89,58 @@ is needed.
       own strip remains 30/38/45 physical pixels. Taskbar settings stay unchanged.
       If a failure occurs, record the renderer, scale and which transition failed.
 
-## Native bar design (CIQ-389)
+## Native menu bar design (CIQ-389)
 
-The original WebView bar is a feature reference, not the visual target. The
-native strip keeps one 30-DIP row and aligns three zones:
+The WebView **AppBar and Dock are feature prototypes**, not visual
+specifications. Preserve working shell behavior, commands and recovery.
+Design both native features for their jobs; do not carry forward a visual
+defect or an interaction merely because it was present in the prototype.
 
-- **Nex and updates, left.** Versions stay with the update action on wide
-  displays, with a concise update label at lower widths.
-- **Search, center.** A quiet, centered pill grows from 96 to 148 to 184 DIP
-  with more space. The two side lanes stay equal regardless of active devices.
-- **Status and time, right.** Privacy dots are isolated indicators. Network
-  and Bluetooth share a soft group, Sound/Display/Battery share a second group,
-  and a short divider separates the clock. The time is the strongest text on
-  this side; the date recedes and drops on the narrowest layout.
+The GPUI AppBar is a desktop menu, not a second launcher compact row.
+The center is deliberately quiet. No permanent search field or boxes surround
+the menus or status icons. The single 30-DIP reservation is unchanged.
 
-Targets are 22 DIP high and status icons have 24-DIP-wide buttons. Muted audio,
-unavailable devices, charging, and low discharging battery remain distinct.
-Black and White use the same hierarchy; the contrast tests check the grouped
-surface as well as the Search hover/press fills. No command, AppBar reservation,
-popup route, or material changes. When long locale labels cannot fit, use the
-existing WebView fallback instead of clipping an interactive control.
+- **Left:** the Nex mark and word open the system menu; Search opens the
+  existing launcher; Sound opens the mixer; Display opens brightness and
+  dock controls. Sound's glyph reports mute without opening the mixer.
+  A real available update adds its own action. No fake File/Edit menus imply
+  control of another application.
+- **Right:** privacy indicators, network and Bluetooth, battery when present,
+  then date and time. Battery combines a level meter with a percentage and a
+  separate charging mark. The clock still opens the calendar and notifications.
+  Sound and Display are not duplicated here.
+- **Responsive:** below 1100 logical pixels the optional update version goes;
+  at 820 and below only the date goes. The complete command set remains.
+  The command and status runs share the full available width. If localized
+  content still cannot fit, the existing fallback wins over clipped controls.
+- **Interaction:** each popup opens beneath its actual GPUI button and stays
+  within the screen edge. The menu highlight follows the host's open panel,
+  including dismissal outside the bar; it is not a second open/close system.
+  The six retained popup routes are unchanged. Position is cleared before
+  returning to WebView. Popup material and glass self-reflection are separate
+  changes; this branch tests the opaque strip, not material appearance.
+- **Legibility:** menu text is 13 DIP, status artwork 15 DIP, and buttons are
+  24 DIP high. Primary ink is nearly black on White, nearly white on Black.
+  Opaque-theme fixtures check small-label/offline contrast of at least 4.5:1
+  through hover and press, and primary labels at least 10:1.
 
 **Local acceptance:** use the PowerShell steps above. The startup opt-out is
-not full runtime isolation; see [testing.md](testing.md). Verify the GPUI log first,
-then mark passes at 100%, 125% and 150% for Black and White:
+not full runtime isolation; see [testing.md](testing.md). Confirm the GPUI log first.
 
-- [ ] Nex and updates read as one left-side area; Search remains exactly
-      centered when the update label, battery, or privacy indicators appear.
-- [ ] Network/Bluetooth read as one group; Sound/Display/Battery as another.
-      The date/time is easy to pick out without using a loud third pill.
-- [ ] Individual buttons have clear hover and pressed states. Group
-      backgrounds, gaps and the clock divider cannot open a popup.
-- [ ] Open each existing popup; it aligns with the strip and does not steal
-      focus. The first click outside reaches a blank editor underneath.
-- [ ] The date drops at narrow widths; no text or hit target is visibly cut.
-      The reserved height is unchanged. Removing the preview flag returns
-      the WebView bar.
-- [ ] Mark unavailable battery, update or privacy states N/A rather than
-      forcing system changes. Note the theme, scale, and control for a failure.
+- [ ] At 100/125/150%, switch White and Black. At rest there is no Search
+      pill or status tray background. Menu titles, date, icons and offline
+      state are readable without hovering. The clock is visually distinct.
+- [ ] From a blank editor open Sound, then Display: each opens under the
+      **left edge of its own title**, not at the old right-hand control. The
+      highlight moves to the active menu and clears on toggle/outside close.
+- [ ] Click the Nex mark, Network, Bluetooth and clock. Right-side popups
+      align to their own right edge and do not overflow the monitor. At 125%
+      and 150%, first and last panel rows are clickable beneath the pointer.
+- [ ] Search takes typed input immediately. All menus remain reachable on
+      narrow displays. If available, observe mute, updates, charging and
+      privacy status without forcing a system change; otherwise mark N/A.
+- [ ] Clicking outside reaches the editor on the first click. Fullscreen and
+      normal maximize still respect the bar policy; quitting releases the
+      only reservation. With the preview flag removed, retained WebView
+      menus open at their own original positions. Report theme, scale,
+      menu and observed result for any failure.

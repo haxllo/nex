@@ -1,11 +1,8 @@
 //! GPUI painter and input only. Popup commands and machine actions stay with the owner.
-mod appearance;
+pub(super) mod appearance;
 use super::{Control, Events, Hit, Model, Prepare, Reply, window as win};
 use crate::overlay::{gpui_chrome::glyph, gpui_theme::LauncherType};
-use appearance::{
-    CLOCK_DIVIDER, CONTROL, CONTROL_W, GLYPH, GROUP_RADIUS, GROUP_TINT, HAIRLINE, RADIUS,
-    SEARCH_HOVER, SEARCH_IDLE, SEARCH_PRESSED, StatusInk, Tones,
-};
+use appearance::{CONTROL, CONTROL_W, GLYPH, HOVER, PRESSED, RADIUS, StatusInk, Tones};
 use gpui::{prelude::*, *};
 use raw_window_handle::HasWindowHandle;
 use std::{
@@ -121,9 +118,15 @@ impl Strip {
         let tx = self.events.clone();
         let live = self.alive.clone();
         let ink = rgb(self.model.ink);
-        div()
+        // Mouse positions jitter across a wide menu title. Measure the actual
+        // button edge instead, including on keyboard clicks. Normalizing it to
+        // the viewport keeps popup placement independent of the WebView scale.
+        let edge = Rc::new(Cell::new(0_i32));
+        let painted = edge.clone();
+        let button = div()
             .id(id)
             .group(id)
+            .relative()
             .flex()
             .flex_shrink_0()
             .h(px(CONTROL))
@@ -131,40 +134,33 @@ impl Strip {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(move |s| match hit {
-                Hit::Search => s
-                    .bg(alpha(ink, SEARCH_HOVER))
-                    .border_color(alpha(ink, 0.22)),
-                Hit::Update => s.bg(alpha(ink, SEARCH_HOVER)).text_color(ink),
-                _ => s.bg(alpha(ink, 0.08)),
-            })
-            .active(move |s| {
-                s.bg(alpha(
-                    ink,
-                    if hit == Hit::Search {
-                        SEARCH_PRESSED
-                    } else {
-                        0.15
-                    },
-                ))
-            })
+            .when(self.model.open == Some(hit), |s| s.bg(alpha(ink, PRESSED)))
+            .hover(move |s| s.bg(alpha(ink, HOVER)))
+            .active(move |s| s.bg(alpha(ink, PRESSED)))
             .on_click(move |_, _, _| {
                 if live.load(Ordering::Acquire) {
-                    let _ = tx.send(Reply::Hit(hit));
+                    let _ = tx.send(Reply::Hit(hit, edge.get()));
                 }
-            })
-    }
-    // Identical outer shape, but no group-level click target: only the
-    // existing individual controls can open a popup.
-    fn cluster(&self) -> Div {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(1.))
-            .px(px(1.))
-            .rounded(px(GROUP_RADIUS))
-            .bg(alpha(rgb(self.model.ink), GROUP_TINT))
+            });
+        if hit.route().is_none() {
+            return button;
+        }
+        button.child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, w, _| {
+                    let x = if hit.align_start() {
+                        b.left()
+                    } else {
+                        b.right()
+                    };
+                    let width = f32::from(w.viewport_size().width).max(1.);
+                    painted.set((10_000. * f32::from(x) / width).round().clamp(0., 10_000.) as i32);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
     fn icon(
         &self,
@@ -187,58 +183,60 @@ impl Render for Strip {
         let fg = rgb(m.ink);
         let tones = Tones::new(m.light_surface);
         let layout = super::policy::layout(self.band.w, self.band.dpi);
-        let wide = layout.date;
-        let group_gap = if layout.dense { 4. } else { 8. };
-        let edge = if m.light_surface {
-            rgba(0x00000017)
-        } else {
-            rgba(0xffffff1a)
-        };
-        let search = self
-            .button("bar-search", Hit::Search)
-            .gap(px(7.))
-            .w(px(layout.search))
-            .rounded_full()
-            .bg(alpha(fg, SEARCH_IDLE))
-            .border_1()
-            .border_color(alpha(fg, HAIRLINE))
-            .child(glyph("bar-search.svg", GLYPH, alpha(fg, tones.secondary)))
-            .child(div().text_color(alpha(fg, tones.secondary)).child("Search"));
-        let menu = self
+        let edge = alpha(fg, 0.13);
+        // Menus are real Nex commands, not fake File/Edit menus pretending
+        // to control the foreground app. Only the hover/press is a surface.
+        let brand = self
             .button("bar-menu", Hit::Menu)
-            .pl(px(7.))
-            .pr(px(5.))
-            .gap(px(5.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(12.))
-                    .child("Nex"),
-            )
-            .child(glyph("bar-chevron.svg", 10., alpha(fg, tones.secondary)));
+            .px(px(8.))
+            .gap(px(7.))
+            .child(glyph("brand.svg", 16., fg))
+            .child(div().font_weight(FontWeight::BOLD).child("Nex"));
+        let menu = |id, hit, label| {
+            self.button(id, hit)
+                .px(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(label)
+        };
+        let sound_icon = if m.muted {
+            "bar-muted.svg"
+        } else {
+            "bar-sound.svg"
+        };
         let mut left = div()
             .flex()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .items_center()
-            .gap(px(group_gap))
-            .child(menu);
+            .whitespace_nowrap()
+            .child(brand)
+            .child(menu("bar-search", Hit::Search, "Search"))
+            .child(
+                self.button("bar-sound", Hit::Sound)
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .child(glyph(
+                        sound_icon,
+                        GLYPH,
+                        alpha(
+                            fg,
+                            StatusInk::from_state(m.audio_on, m.muted).opacity(tones),
+                        ),
+                    ))
+                    .child("Sound"),
+            )
+            .child(menu("bar-cc", Hit::Display, "Display"));
         if let Some(version) = &m.update {
-            // Keep updates with Nex. The optional version is bounded so even a
-            // long release label cannot consume the centered Search lane.
             let mut update = self
                 .button("bar-update", Hit::Update)
-                .px(px(7.))
+                .px(px(8.))
                 .gap(px(5.))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(alpha(fg, 0.85))
-                .bg(alpha(fg, GROUP_TINT))
+                .text_size(px(12.))
+                .child(glyph("command-update.svg", 13., fg))
                 .child("Update");
-            if !layout.dense {
+            if layout.version {
                 update = update.child(
                     div()
-                        .max_w(px(88.))
+                        .max_w(px(80.))
                         .truncate()
                         .text_color(alpha(fg, tones.secondary))
                         .child(version.clone()),
@@ -253,7 +251,7 @@ impl Render for Strip {
             .whitespace_nowrap()
             .flex()
             .items_center()
-            .gap(px(group_gap));
+            .gap(px(2.));
         if m.privacy.microphone || m.privacy.camera {
             let mut privacy = div()
                 .flex_none()
@@ -271,8 +269,7 @@ impl Render for Strip {
             }
             right = right.child(privacy);
         }
-        let connection = self
-            .cluster()
+        right = right
             .child(self.icon(
                 "bar-network",
                 Hit::Network,
@@ -289,95 +286,79 @@ impl Render for Strip {
                 "bar-bluetooth.svg",
                 StatusInk::from_state(m.bluetooth, false),
             ));
-        let mut device = self
-            .cluster()
-            .child(self.icon(
-                "bar-sound",
-                Hit::Sound,
-                if m.muted {
-                    "bar-muted.svg"
-                } else {
-                    "bar-sound.svg"
-                },
-                StatusInk::from_state(m.audio_on, m.muted),
-            ))
-            .child(self.icon(
-                "bar-cc",
-                Hit::Display,
-                "bar-display.svg",
-                StatusInk::Control,
-            ));
         if let Some(b) = m.battery {
             let ink = tones
                 .battery_warning(b.percent, b.charging)
                 .map(rgb)
-                .unwrap_or_else(|| alpha(fg, 0.85));
-            let mut battery = div()
+                .unwrap_or(fg);
+            let meter = div()
+                .flex()
+                .items_center()
+                .w(px(18.))
+                .h(px(9.))
+                .border_1()
+                .border_color(alpha(ink, 0.75))
+                .rounded(px(2.))
+                .p(px(1.))
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(14. * f32::from(b.percent.min(100)) / 100.))
+                        .rounded(px(1.))
+                        .bg(ink),
+                );
+            let battery = div()
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(3.))
-                .pl(px(3.))
-                .pr(px(6.))
-                .text_size(px(10.5))
-                .text_color(ink);
-            if b.charging {
-                battery = battery.child(div().w(px(4.)).h(px(8.)).rounded(px(1.)).bg(ink))
-            }
-            device = device.child(battery.child(format!("{}%", b.percent)));
+                .px(px(6.))
+                .child(meter)
+                .child(div().w(px(2.)).h(px(4.)).bg(alpha(ink, 0.75)))
+                .when(b.charging, |el| {
+                    el.child(glyph("command-generic.svg", 11., ink))
+                })
+                .child(
+                    div()
+                        .pl(px(4.))
+                        .text_size(px(12.))
+                        .text_color(ink)
+                        .child(format!("{}%", b.percent)),
+                );
+            right = right.child(battery);
         }
-        let mut clock = self.button("bar-clock", Hit::Clock).px(px(5.)).gap(px(6.));
-        if wide {
+        let mut clock = self.button("bar-clock", Hit::Clock).px(px(8.)).gap(px(8.));
+        if layout.date {
             clock = clock.child(
                 div()
                     .text_color(alpha(fg, tones.secondary))
                     .child(m.clock.date.clone()),
             );
         }
-        right = right
-            .child(connection)
-            .child(device)
-            .child(
+        right = right.child(
+            clock.child(
                 div()
-                    .w(px(1.))
-                    .h(px(12.))
-                    .flex_none()
-                    .bg(alpha(fg, CLOCK_DIVIDER)),
-            )
-            .child(
-                clock.child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(m.clock.time.clone()),
-                ),
-            );
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(m.clock.time.clone()),
+            ),
+        );
         let overflowed = self.overflowed.clone();
         let fault = self.events.clone();
-        let right = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .justify_end()
-            .overflow_hidden()
-            .child(
-                right.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            if !super::policy::status_fits(
-                                f32::from(window.viewport_size().width),
-                                layout.search,
-                                f32::from(bounds.size.width),
-                            ) && !overflowed.replace(true)
-                            {
-                                let _ = fault.send(Reply::UnsupportedLayout);
-                            }
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
-            );
+        right = right.child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, window, _| {
+                    if !super::policy::row_fits(
+                        f32::from(window.viewport_size().width),
+                        f32::from(b.right()),
+                    ) && !overflowed.replace(true)
+                    {
+                        let _ = fault.send(Reply::UnsupportedLayout);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
         let first = self.first.clone();
         let events = self.events.clone();
         let alive = self.alive.clone();
@@ -391,17 +372,17 @@ impl Render for Strip {
             .size_full()
             .items_center()
             .px(px(super::policy::SIDE_INSET))
-            .gap(px(super::policy::LANE_GAP))
+            .gap(px(4.))
             .overflow_hidden()
             .border_b_1()
             .border_color(edge)
             .font_family(LauncherType::FAMILY)
-            .text_size(px(12.))
-            .line_height(px(15.))
+            .text_size(px(13.))
+            .line_height(px(17.))
             .text_color(fg)
             .bg(rgb(m.surface))
             .child(left)
-            .child(search)
+            .child(div().flex_1().min_w_0())
             .child(right)
             .child(
                 canvas(

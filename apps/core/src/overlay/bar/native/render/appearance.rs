@@ -1,18 +1,15 @@
 //! Visual roles only: these values must never change the AppBar reservation
 //! or popup routing. The palette follows the actual surface,
 //! not the Windows light/dark preference (Black and White can override it).
-pub(super) const CONTROL: f32 = 22.;
-pub(super) const CONTROL_W: f32 = 24.;
-pub(super) const GROUP_RADIUS: f32 = 7.;
-pub(super) const GROUP_TINT: f32 = 0.04;
-pub(super) const CLOCK_DIVIDER: f32 = 0.18;
-pub(super) const GLYPH: f32 = 12.;
-pub(super) const RADIUS: f32 = 6.;
-pub(super) const SEARCH_IDLE: f32 = 0.08;
-pub(super) const SEARCH_HOVER: f32 = 0.14;
-pub(super) const SEARCH_PRESSED: f32 = 0.18;
-pub(super) const HAIRLINE: f32 = 0.12;
-
+pub(super) const CONTROL: f32 = 24.;
+pub(super) const CONTROL_W: f32 = 28.;
+pub(super) const GLYPH: f32 = 15.;
+pub(super) const RADIUS: f32 = 4.;
+pub(super) const HOVER: f32 = 0.075;
+pub(super) const PRESSED: f32 = 0.12;
+pub(in super::super) fn base_ink(light: bool) -> u32 {
+    if light { 0x16181b } else { 0xf1f2f4 }
+}
 #[derive(Clone, Copy)]
 pub(super) struct Tones {
     pub secondary: f32,
@@ -25,16 +22,16 @@ impl Tones {
     pub(super) fn new(light: bool) -> Self {
         if light {
             Self {
-                secondary: 0.80,
-                off: 0.60,
+                secondary: 0.86,
+                off: 0.74,
                 low_battery: 0xa83d18,
-                microphone: 0xb85b00,
-                camera: 0x15803d,
+                microphone: 0x9c4a00,
+                camera: 0x116832,
             }
         } else {
             Self {
-                secondary: 0.75,
-                off: 0.52,
+                secondary: 0.81,
+                off: 0.68,
                 low_battery: 0xff8a65,
                 microphone: 0xff9f0a,
                 camera: 0x30d158,
@@ -51,7 +48,6 @@ pub(super) enum StatusInk {
     On,
     Off,
     Muted,
-    Control,
 }
 impl StatusInk {
     pub(super) fn from_state(on: bool, muted: bool) -> Self {
@@ -65,15 +61,14 @@ impl StatusInk {
     }
     pub(super) fn opacity(self, tones: Tones) -> f32 {
         match self {
-            Self::On => 0.90,
+            Self::On => 1.00,
             Self::Off => tones.off,
-            Self::Muted => 0.76,
-            Self::Control => 0.85,
+            Self::Muted => 0.92,
         }
     }
     pub(super) fn hover(self) -> f32 {
         // Keep offline distinguishable even while the pointer is over it.
-        if matches!(self, Self::Off) { 0.76 } else { 1.0 }
+        if matches!(self, Self::Off) { 0.82 } else { 1.0 }
     }
 }
 
@@ -104,21 +99,26 @@ mod gpui_bar_appearance_tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
     #[test]
-    fn small_labels_remain_legible_on_the_actual_opaque_surface_and_all_search_fills() {
-        for (light, bg, ink) in [(false, 0x121212, 0xc8c8c8), (true, 0xfafafa, 0x373737)] {
+    fn enabled_controls_and_small_labels_keep_contrast_through_press() {
+        for (light, bg) in [(false, 0x121212), (true, 0xfafafa)] {
+            let ink = base_ink(light);
             let tones = Tones::new(light);
-            for a in [0., SEARCH_IDLE, SEARCH_HOVER, SEARCH_PRESSED] {
-                let fill = blend(ink, bg, a);
-                assert!(contrast(blend(ink, fill, tones.secondary), fill) >= 4.5);
+            for fill in [0., HOVER, PRESSED].map(|a| blend(ink, bg, a)) {
+                for opacity in [
+                    tones.secondary,
+                    tones.off,
+                    StatusInk::Muted.opacity(tones),
+                    1.,
+                ] {
+                    assert!(contrast(blend(ink, fill, opacity), fill) >= 4.5);
+                }
+                // Dominant menu labels on White should read as ink, not disabled copy.
+                assert!(contrast(ink, fill) >= 10.);
             }
             assert!(contrast(tones.low_battery, bg) >= 4.5);
             for dot in [tones.microphone, tones.camera] {
-                assert!(contrast(dot, bg) >= 3.0);
+                assert!(contrast(dot, bg) >= 4.5);
             }
-            let group = blend(ink, bg, GROUP_TINT);
-            assert!(contrast(blend(ink, group, tones.off), group) >= 3.0);
-            assert!(contrast(blend(ink, group, tones.secondary), group) >= 4.5);
-            assert!(contrast(tones.low_battery, group) >= 4.5);
         }
     }
     #[test]

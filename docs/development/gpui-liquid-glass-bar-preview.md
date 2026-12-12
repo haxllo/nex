@@ -28,9 +28,9 @@ existing WebView available. No flags are enabled automatically.
 
 ## Local verification (Windows PowerShell)
 
-Use a disposable Windows 11 account/VM: normal startup synchronizes its Run
-entry, and a temporary APPDATA alone does not isolate that entry. Quit any
-existing Nex process normally. Enable the top bar, choose **Glass**, and keep
+Use Windows 11 and the startup opt-out below. It protects the installed
+startup entry, not the rest of the runtime. For full isolation use a
+disposable Windows account/VM. Quit any existing Nex process normally. Enable the top bar, choose **Glass**, and keep
 taskbar replacement off. Use a harmless moving test pattern for the first
 handoff, not private information. Leave the pointer away from the bar initially.
 
@@ -39,6 +39,7 @@ $env:CARGO_TARGET_DIR='G:\nex-target' # or another existing build drive
 $env:CARGO_BUILD_JOBS='1'
 cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 if ($LASTEXITCODE) { throw 'Build failed' }
+$env:NEX_SKIP_STARTUP_SYNC='1'
 $env:NEX_GPUI_SPIKE_ONLY='1'
 $env:NEX_GPUI_LIQUID_GLASS_BAR='1'
 $exe=Join-Path $env:CARGO_TARGET_DIR 'release\NexUIProcess.exe'

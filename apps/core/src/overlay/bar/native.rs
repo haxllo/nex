@@ -428,7 +428,7 @@ impl BarWindow {
         let mut model = Model::capture(config, &self.machine, s.clock.clone());
         if s.menu
             .as_ref()
-            .is_some_and(|menu| menu.changed(&model, config.game_mode))
+            .is_some_and(|menu| menu.changed(&model, config))
         {
             if let Some(old) = s.menu.take() {
                 old.close_from_strip();
@@ -474,8 +474,7 @@ impl BarWindow {
                     edge,
                     &session.model,
                     foreground,
-                    config.game_mode,
-                    config.dock_auto_hide,
+                    config,
                     hit,
                     &self.machine,
                     self.machine_revision,

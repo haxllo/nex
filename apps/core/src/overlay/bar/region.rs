@@ -64,7 +64,7 @@ impl LayoutRect {
     }
 }
 
-/// Fractional physical edges and radius of the CSS border box. Pre-rounding
+/// Fractional physical edges and radius of a popup face. Pre-rounding
 /// logical pixels (or snapping top/width separately) clips the final ink at
 /// fractional scaling, e.g. a 38-DIP edge at 125% starts at 47.5 physical px.
 #[derive(Clone, Copy)]
@@ -87,6 +87,24 @@ impl PopupFace {
             radius: edge((12 * 64).min(w / 2).min(h / 2)),
         }
     }
+    /// GPUI 0.2.2's Windows quad shader uses saturate(0.5 - signed_distance)
+    /// at pixel centers. ink_bands tests the closest point on each pixel box.
+    /// Increasing *only* its radius by 0.5 device px puts those two tests in
+    /// the same coordinates: (r+0.5)-(x+1) == r-(x+0.5). The outer bounds
+    /// do not grow. A partially covered pixel is kept; a clear tip is not.
+    #[cfg(feature = "gpui-panel")]
+    pub(super) fn from_quad(w: i32, h: i32, radius_px: f32) -> Option<Self> {
+        if !radius_px.is_finite() || radius_px <= 0. || radius_px * 2. > w.min(h) as f32 {
+            return None;
+        }
+        Some(Self {
+            l: 0.,
+            t: 0.,
+            r: f64::from(w),
+            b: f64::from(h),
+            radius: f64::from(radius_px) + 0.5,
+        })
+    }
     pub(super) fn bounds(self, ink: bool) -> BoxPx {
         let Self { l, t, r, b, .. } = self;
         if ink {
@@ -100,7 +118,7 @@ impl PopupFace {
             )
         }
     }
-    /// WebView2 supplies alpha; GDI must not discard pixels partially inside
+    /// The renderer supplies alpha; GDI must not discard pixels partially inside
     /// the curve. For each corner row find its closest approach to the circle
     /// center, emitting exactly the pixels with a positive geometric overlap.
     /// An offscreen popup is intersected, not reshaped. Its center is one band.
@@ -281,6 +299,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_quad_region_matches_the_shader_at_fractional_scale() {
+        for dpi in [96, 110, 120, 144, 168, 192] {
+            let dip = |n| (n * dpi + 48) / 96;
+            let radius = 16.0 * (dpi as f32 / 96.);
+            let r = f64::from(radius);
+            for (w, h) in [(244, 190), (350, 430), (308, 254), (150, 100)] {
+                let (w, h) = (dip(w), dip(h));
+                let face = PopupFace::from_quad(w, h, radius).unwrap();
+                assert_eq!(face.bounds(true), BoxPx(0, 0, w, h));
+                let mut rows = Vec::new();
+                face.ink_bands(face.bounds(true), |span| rows.push(span));
+                assert!(rows.len() <= 2 * r.ceil() as usize + 1);
+                let mut next = 0;
+                for BoxPx(left, top, right, bottom) in rows {
+                    assert_eq!(top, next, "gap or overlapping bands");
+                    assert!(top < bottom && bottom <= h);
+                    next = bottom;
+                    for y in top..bottom {
+                        for x in 0..w {
+                            // Independent of the scan converter: mirror the
+                            // shader's pixel-center distance from the quad.
+                            let dx = (r - (f64::from(x.min(w - 1 - x)) + 0.5)).max(0.);
+                            let dy = (r - (f64::from(y.min(h - 1 - y)) + 0.5)).max(0.);
+                            let alpha = (0.5 + r - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+                            assert_eq!(
+                                (left..right).contains(&x),
+                                alpha > 0.,
+                                "DPI {dpi}, {w}x{h}, ({x},{y}), alpha {alpha}"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(next, h);
+            }
+        }
+        for radius in [0., -1., f32::NAN, f32::INFINITY, 101.] {
+            assert!(PopupFace::from_quad(200, 300, radius).is_none());
+        }
+        assert!(PopupFace::from_quad(0, 200, 16.).is_none());
     }
 
     #[cfg(windows)]

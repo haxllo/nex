@@ -882,10 +882,11 @@
             <div class="row">
               <div class="row-label">
                 <label class="name" for="dockEnabled">Dock</label>
-                <span class="hint" id="dockHint" aria-live="polite">Replace the Windows taskbar when the dock is ready. One display only.</span>
+                <span class="hint" id="dockHint" aria-live="polite">Keep the Windows taskbar hidden while Nex runs. One display only.</span>
+                <span class="hint" id="dockShortcut">Restore shortcut: <strong>Ctrl+Alt+Shift+F11</strong></span>
               </div>
               <label class="toggle row-control">
-                <input type="checkbox" id="dockEnabled" aria-describedby="dockHint"/>
+                <input type="checkbox" id="dockEnabled" aria-describedby="dockHint dockShortcut"/>
                 <span class="slider"></span>
               </label>
             </div>

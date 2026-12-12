@@ -519,7 +519,7 @@ fn seeded_quick_launch_items(
         event_tx.clone(),
     );
     let (taskbar, taskbar_join) =
-        match crate::overlay::taskbar::spawn() {
+        match crate::overlay::taskbar::spawn(tray.guard.clone()) {
             Ok((sender, join)) => (Some(sender), Some(join)),
             Err(error) => {
                 crate::logging::warn(&format!(
@@ -788,6 +788,7 @@ fn spawn_recent_documents_refresh(_service: &Arc<RwLock<CoreService>>) {
 }
 
 struct DesktopHost<'a> {
+    route: crate::overlay::shell_surface::recovery::Access,
     overlay: &'a NativeOverlayShell,
     worker: &'a mut Option<std::sync::mpsc::Sender<crate::overlay::taskbar::TaskbarGateConfig>>,
 }
@@ -810,6 +811,9 @@ impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
     }
     fn recovery_fresh(&self) -> bool {
         crate::overlay::host::dock_recovery_fresh()
+    }
+    fn escape_route(&self) -> crate::overlay::shell_surface::recovery::Access {
+        self.route
     }
     fn send_lease(&mut self, enabled: bool) -> bool {
         let request = crate::overlay::taskbar::TaskbarGateConfig { enabled };
@@ -1210,12 +1214,18 @@ impl RuntimeWorker {
             self.last_tray_visible = Some(tray_visible);
             self.tray.visible(tray_visible);
         }
+        let now = Instant::now();
+        let mut route = self.tray.recovery(plan.recovery(), &self.runtime_config.hotkey, now);
+        if !crate::overlay::probe::ui_responsive() {
+            route = crate::overlay::shell_surface::recovery::Access::Lost;
+        }
         let was_shown = self.dock.shown();
         let mut status = self.dock.sync(
             plan,
             self.runtime_config.dock_auto_hide,
-            Instant::now(),
+            now,
             &mut DesktopHost {
+                route,
                 overlay: &self.overlay,
                 worker: &mut self.taskbar,
             },
@@ -2642,25 +2652,24 @@ impl RuntimeWorker {
                 // working toggle look like a dead one.
                 self.push_bar_config();
             }
-            release @ (OverlayEvent::YieldDockTaskbar | OverlayEvent::RestoreWindowsTaskbar) => {
-                self.dock.release(&mut DesktopHost {
-                    overlay: &self.overlay,
-                    worker: &mut self.taskbar,
-                });
-                if matches!(release, OverlayEvent::RestoreWindowsTaskbar) {
-                    self.runtime_config.dock_enabled = Some(false);
-                    self.runtime_config.taskbar_gate_enabled = false;
-                    // Even a read-only config must not trap this session.
-                    let saved = self.save_config_and_prevent_reload();
-                    if let Err(error) = &saved {
-                        log_warn(&format!("[nex] restored taskbar for this session; {error}"));
-                    }
-                    self.sync_desktop();
-                    if self.settings_open {
-                        self.overlay.settings_save_result(serde_json::json!({
-                            "dockRestored": true, "persisted": saved.is_ok()
-                        }).to_string());
-                    }
+            // An intentional presentation handoff is not a request to
+            // reveal Explorer. Only the independent shortcut can bridge it.
+            OverlayEvent::YieldDockTaskbar => self.dock.transition(),
+            OverlayEvent::RestoreWindowsTaskbar => {
+                self.tray.guard.revoke();
+                self.runtime_config.dock_enabled = Some(false);
+                self.runtime_config.taskbar_gate_enabled = false;
+                // Revoke before doing any potentially blocking disk I/O.
+                self.sync_desktop();
+                // Even a read-only config must not trap this session.
+                let saved = self.save_config_and_prevent_reload();
+                if let Err(error) = &saved {
+                    log_warn(&format!("[nex] restored taskbar for this session; {error}"));
+                }
+                if self.settings_open {
+                    self.overlay.settings_save_result(serde_json::json!({
+                        "dockRestored": true, "persisted": saved.is_ok()
+                    }).to_string());
                 }
             }
             OverlayEvent::SetDockAutoHide(on) => {

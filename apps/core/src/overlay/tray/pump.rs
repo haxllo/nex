@@ -1,6 +1,8 @@
 //! The thread creating the notification HWND must also dispatch its
 //! messages. Sleep on both inputs; neither a timer nor a busy loop is needed.
 use super::TrayClient;
+use crate::overlay::shell_surface::recovery::{Access, Challenge, Guard, SHORTCUT};
+use std::time::Instant;
 use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -18,12 +20,14 @@ use windows_sys::Win32::{
 enum Change {
     Visible(bool),
     GameMode(bool),
+    Probe(Challenge),
     Stop,
 }
 
 pub(crate) struct TrayPump {
     tx: mpsc::Sender<Change>,
     wake: Arc<OwnedHandle>,
+    pub(crate) guard: Guard,
 }
 
 impl TrayPump {
@@ -35,15 +39,40 @@ impl TrayPump {
         // SAFETY: a fresh, non-inheritable event. The last participant closes it.
         let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
         let worker = wake.clone();
+        let guard = Guard::default();
+        let proof = guard.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("nex-tray-updater".into())
             .spawn(move || {
+                // On panic, WM_QUIT or a failed wait, the forwarder must not
+                // accept old receipts even if the tray still exists in Explorer.
+                struct Revoke(Guard);
+                impl Drop for Revoke {
+                    fn drop(&mut self) {
+                        self.0.revoke();
+                    }
+                }
+                let _revoke = Revoke(proof.clone());
                 let mut tray = client.start();
                 loop {
                     for change in rx.try_iter() {
                         match change {
                             Change::Stop => return,
+                            Change::Probe(challenge) => {
+                                if challenge.on && tray.is_none() && client.visible {
+                                    tray = client.start();
+                                }
+                                let answer = tray.as_mut().map_or(Access::Lost, |icon| {
+                                    icon.verify_restore(challenge.on, &proof)
+                                });
+                                proof.answer(challenge, answer);
+                                if challenge.on && answer == Access::Lost {
+                                    // Explorer may have restarted. Drop the old
+                                    // registration and recreate on the next pulse.
+                                    tray = None;
+                                }
+                            }
                             Change::Visible(show) => client.set_visible(&mut tray, show),
                             Change::GameMode(on) => {
                                 client.remember_game_mode(on);
@@ -76,11 +105,29 @@ impl TrayPump {
                     }
                 }
             })?;
-        Ok(Self { tx, wake })
+        Ok(Self { tx, wake, guard })
     }
 
     fn post(&self, change: Change) -> bool {
         self.tx.send(change).is_ok() && unsafe { SetEvent(self.wake.as_raw_handle()) != 0 }
+    }
+
+    pub(crate) fn recovery(&self, requested: bool, launcher: &str, now: Instant) -> Access {
+        // A low-level launcher hook can own this chord even if Windows
+        // accepted registration. Never steal it, including a live rebind.
+        let conflict = requested
+            && launcher.split('+').count() >= 4
+            && crate::settings::validate_hotkey(launcher).as_deref() == Ok(SHORTCUT);
+        if let Some(probe) = self.guard.challenge(requested && !conflict, now)
+            && !self.post(Change::Probe(probe))
+        {
+            self.guard.revoke();
+        }
+        if conflict {
+            Access::Conflict
+        } else {
+            self.guard.access(now)
+        }
     }
 
     pub(crate) fn visible(&self, show: bool) {
@@ -94,6 +141,7 @@ impl TrayPump {
 
 impl Drop for TrayPump {
     fn drop(&mut self) {
+        self.guard.revoke();
         self.post(Change::Stop);
     }
 }

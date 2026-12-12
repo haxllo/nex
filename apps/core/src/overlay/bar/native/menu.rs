@@ -288,14 +288,7 @@ pub(super) fn request(
         row.label = "Update available".into();
         row.detail = model.update.clone().unwrap_or_default();
     }
-    let rows = &panel.rows;
-    // Insets + header + rows, including section rules. If the work area is short
-    // the list scrolls; the metric is never fed into ABM_SETPOS.
-    let height = 18
-        + 25
-        + rows.len() as i32 * 29
-        + rows.iter().filter(|r| r.level.is_some()).count() as i32 * 25
-        + rows.iter().filter(|r| r.separator).count() as i32 * 5;
+    let height = rhythm::natural_height(&panel.rows);
     let r = menu_policy::place(
         Rect {
             x: strip.x,
@@ -312,7 +305,7 @@ pub(super) fn request(
         edge,
         strip.dpi,
         if hit == Hit::Controls {
-            254
+            rhythm::CONTROLS_HEIGHT
         } else if hit == Hit::Clock {
             430
         } else if hit == Hit::Menu {
@@ -414,6 +407,8 @@ struct Menu {
 mod calendar_ui;
 #[path = "menu_center.rs"]
 mod center_ui;
+#[path = "menu_rhythm.rs"]
+mod rhythm;
 #[path = "menu_slider.rs"]
 mod slider;
 impl Menu {
@@ -553,6 +548,112 @@ impl Menu {
         cx.notify();
     }
 }
+impl Menu {
+    fn secondary(&self) -> Rgba {
+        rgb(if self.light { 0x51545d } else { 0xbdc0c8 })
+    }
+
+    fn accent(&self) -> Rgba {
+        rgb(if self.light { 0x393fa5 } else { 0xb5b8ff })
+    }
+
+    fn hover_fill(&self) -> Rgba {
+        rgb(if self.light { 0xebecf4 } else { 0x303139 })
+    }
+
+    fn focus_ink(&self) -> Rgba {
+        rgb(if self.light { 0x5659ce } else { 0x9498ff })
+    }
+
+    fn divider(&self) -> Div {
+        div()
+            .flex_none()
+            .h(px(rhythm::SEPARATOR))
+            .pt(px(rhythm::SMALL_GAP))
+            .px(px(rhythm::INSET))
+            .child(div().h(px(rhythm::STROKE)).bg(rgb(if self.light {
+                0xdedfe4
+            } else {
+                0x38393e
+            })))
+    }
+
+    fn section(&self, separate: bool) -> Div {
+        // Keep exactly one direct list child per model row for scroll_to_item.
+        div()
+            .flex_none()
+            .when(separate, |s| s.child(self.divider()))
+    }
+
+    /// The same press identity, focus ring and hit rectangle for command rows,
+    /// header shortcuts and notification actions. An inert label is never a button.
+    fn target(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let button = div()
+            .id(("popup-item", i))
+            .rounded(px(rhythm::RADIUS))
+            .flex()
+            .gap(px(rhythm::GAP))
+            .items_center()
+            .px(px(rhythm::TARGET_PAD))
+            .border(px(rhythm::STROKE))
+            .border_color(transparent_black());
+        let Some(choice) = self.panel.rows[i].choice else {
+            return button;
+        };
+        let revision = self.revision;
+        let hover = self.hover_fill();
+        button
+            .cursor_pointer()
+            .when(self.selected == Some(i), |s| {
+                s.bg(hover).border_color(self.focus_ink())
+            })
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, _| {
+                    v.pressed =
+                        (v.presented && v.revision == revision).then_some((revision, choice));
+                }),
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if v.presented
+                    && v.revision == revision
+                    && v.pressed.take() == Some((revision, choice))
+                {
+                    v.activate(choice, cx);
+                }
+            }))
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        let header = div()
+            .h(px(rhythm::BUTTON))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(rhythm::SMALL_GAP))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(15.));
+        if let Some(page) = self.page {
+            return self.center_header(header, page, cx);
+        }
+        header
+            .px(px(rhythm::INSET))
+            .child(div().flex_1().min_w_0().truncate().child(self.panel.title))
+            .when(!self.panel.badge.is_empty(), |s| {
+                s.child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(self.secondary())
+                        .max_w(px(100.))
+                        .truncate()
+                        .child(self.panel.badge),
+                )
+            })
+    }
+}
+
 impl Render for Menu {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
@@ -615,7 +716,6 @@ impl Render for Menu {
             win::finish_paint(hwnd);
         }
         let ink = rgb(self.ink);
-        let hover = if self.light { 0xe6e8eb } else { 0x34363b };
         let mut list = div()
             .id("nex-menu-rows")
             .min_h_0()
@@ -650,67 +750,27 @@ impl Render for Menu {
                 list = list.child(self.notification_row(i, r, choice, cx));
                 continue;
             }
-            let mut section = div();
-            if r.separator {
-                section = section.child(
-                    div()
-                        .h(px(5.))
-                        .pt(px(2.))
-                        .child(div().h(px(1.)).bg(rgb(if self.light {
-                            0xdddee0
-                        } else {
-                            0x383a3d
-                        }))),
-                );
-            }
+            let section = self.section(r.separator);
             if let (Some(Choice::Level(rail)), Some(level)) = (r.choice, r.level) {
                 list = list.child(section.child(self.level_row(i, rail, &r.label, level, cx)));
                 continue;
             }
-            let revision = self.revision;
-            let quiet = if self.light { 0x54575b } else { 0xb3b6bb };
-            let row = div()
-                .id(("popup-row", i))
-                .h(px(if r.heading { 24. } else { 29. }))
-                .px(px(8.))
-                .rounded(px(5.))
-                .flex()
-                .gap(px(8.))
-                .items_center()
-                .justify_between()
+            let row = self
+                .target(i, cx)
+                .h(px(rhythm::height(r)))
                 .when(r.heading, |s| {
                     s.font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(11.))
-                        .text_color(rgb(quiet))
+                        .text_color(self.secondary())
                 })
-                .when_some(r.choice, |s, choice| {
-                    s.cursor_pointer()
-                        .when(self.selected == Some(i), |s| s.bg(rgb(hover)))
-                        .hover(move |s| s.bg(rgb(hover)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |v, _, _, _| {
-                                v.pressed = (v.presented && v.revision == revision)
-                                    .then_some((revision, choice));
-                            }),
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if v.presented
-                                && v.revision == revision
-                                && v.pressed.take() == Some((revision, choice))
-                            {
-                                v.activate(choice, cx)
-                            }
-                        }))
-                })
-                .child(div().min_w_0().truncate().child(r.label.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
                 .when(!r.detail.is_empty(), |s| {
                     s.child(
                         div()
                             .max_w(px(118.))
                             .truncate()
                             .text_size(px(12.))
-                            .text_color(rgb(quiet))
+                            .text_color(self.secondary())
                             .child(r.detail.clone()),
                     )
                 })
@@ -750,19 +810,25 @@ impl Render for Menu {
                         div()
                             .flex_none()
                             .text_size(px(12.))
-                            .text_color(rgb(quiet))
+                            .text_color(self.secondary())
                             .child("↗"),
                     ),
                     _ => row,
                 })
-                .when(r.checked, |s| s.child("✓"));
+                .when(r.checked, |s| {
+                    s.child(crate::overlay::gpui_chrome::glyph(
+                        "controls-check.svg",
+                        16.,
+                        self.accent(),
+                    ))
+                });
             list = list.child(section.child(row));
         }
         div()
             .size_full()
             .flex()
             .flex_col()
-            .p(px(8.))
+            .p(px(rhythm::FRAME))
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -770,29 +836,9 @@ impl Render for Menu {
             .text_color(ink)
             .font_family(LauncherType::FAMILY)
             .text_size(px(13.))
-            .child(if let Some(page) = self.page {
-                self.center_header(page, cx)
-            } else {
-                div()
-                    .h(px(25.))
-                    .flex_none()
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .justify_between()
-                    .child(self.panel.title)
-                    .when(!self.panel.badge.is_empty(), |s| {
-                        s.child(
-                            div()
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .text_size(px(11.))
-                                .bg(rgb(if self.light { 0xe9eaed } else { 0x35373c }))
-                                .child(self.panel.badge),
-                        )
-                    })
-            })
+            .line_height(px(18.))
+            .child(self.header(cx))
+            .child(self.divider())
             .child(list)
     }
 }

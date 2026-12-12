@@ -1,7 +1,7 @@
 //! Calendar and explicit per-item actions share the menu's scroll, focus,
 //! keyboard, foreground restoration, clipping and DPI lifetime.
 use super::super::{calendar, menu_model::Row};
-use super::{Choice, Context, Menu, MouseButton, Ordering, div, px, rgb};
+use super::{Choice, Context, Menu, Ordering, div, px, rgb, rhythm};
 use gpui::{prelude::*, *};
 
 impl Menu {
@@ -24,17 +24,17 @@ impl Menu {
         direction: i32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover = rgb(if self.light { 0xe6e8eb } else { 0x34363b });
+        let hover = self.hover_fill();
         div()
             .id(label)
             .flex_none()
-            .h(px(26.))
-            .min_w(px(26.))
-            .px(px(7.))
+            .h(px(rhythm::BUTTON))
+            .min_w(px(rhythm::BUTTON))
+            .px(px(rhythm::INSET))
             .flex()
             .justify_center()
             .items_center()
-            .rounded(px(6.))
+            .rounded(px(rhythm::RADIUS))
             .text_size(px(if direction == 0 { 12. } else { 18. }))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -55,15 +55,15 @@ impl Menu {
         let cells = cal.month.cells(locale.first, cal.today);
         let quiet = rgb(if self.light { 0x606269 } else { 0xa4a7ae });
         let accent = rgb(if self.light { 0x2453b6 } else { 0x9dbfff });
-        let mut grid = div().px(px(4.)).pb(px(6.)).child(
+        let mut grid = div().pb(px(rhythm::SMALL_GAP)).child(
             div()
                 .flex()
                 .items_center()
-                .h(px(34.))
-                .gap(px(2.))
+                .h(px(rhythm::ROW))
+                .gap(px(rhythm::SMALL_GAP))
                 .child(
                     div()
-                        .pl(px(5.))
+                        .pl(px(rhythm::INSET))
                         .min_w_0()
                         .flex_1()
                         .truncate()
@@ -85,6 +85,7 @@ impl Menu {
                 .justify_center()
         };
         let mut weekdays = div()
+            .px(px(rhythm::SMALL_GAP))
             .flex()
             .items_center()
             .h(px(24.))
@@ -96,7 +97,11 @@ impl Menu {
         }
         grid = grid.child(weekdays);
         for week in cells.chunks_exact(7) {
-            let mut row = div().flex().items_center().h(px(27.));
+            let mut row = div()
+                .px(px(rhythm::SMALL_GAP))
+                .flex()
+                .items_center()
+                .h(px(27.));
             for i in 0..7 {
                 let d = week[col(i)];
                 row = row.child(
@@ -130,46 +135,23 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> Div {
         let clear = choice == Choice::ClearShown;
-        let revision = self.revision;
-        let quiet = rgb(if self.light { 0x54575b } else { 0xb3b6bb });
-        let hover = rgb(if self.light { 0xe6e8eb } else { 0x34363b });
+        let quiet = self.secondary();
         let label = match (clear, self.confirming) {
             (true, true) => "Confirm dismissal",
             (true, false) => "Clear shown",
             _ => "Dismiss",
         };
-        let button = div()
-            .id(("dismiss-notification", i))
+        let button = self
+            .target(i, cx)
             .flex_none()
-            .flex()
-            .items_center()
-            .px(px(7.))
-            .h(px(26.))
-            .rounded(px(6.))
-            .cursor_pointer()
+            .h(px(rhythm::BUTTON))
             .text_size(px(12.))
-            .text_color(rgb(if self.light { 0x244fa8 } else { 0xa7c4ff }))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.accent())
             .when(clear && self.confirming, |s| {
                 s.text_color(rgb(if self.light { 0x9e2526 } else { 0xffaaa8 }))
             })
-            .when(self.selected == Some(i), |s| s.bg(hover))
-            .hover(move |s| s.bg(hover))
-            .child(label)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, _, _, _| {
-                    v.pressed =
-                        (v.presented && v.revision == revision).then_some((revision, choice));
-                }),
-            )
-            .on_click(cx.listener(move |v, _, _, cx| {
-                if v.presented
-                    && v.revision == revision
-                    && v.pressed.take() == Some((revision, choice))
-                {
-                    v.activate(choice, cx);
-                }
-            }));
+            .child(label);
         let mut content = div().min_w_0().flex_1().flex().flex_col().gap(px(1.));
         if let Some(meta) = &row.meta {
             content = content.child(
@@ -197,15 +179,15 @@ impl Menu {
                     .child(row.detail.clone()),
             );
         }
-        div()
-            .px(px(8.))
-            .py(px(7.))
-            .border_t_1()
-            .border_color(rgb(if self.light { 0xdddee0 } else { 0x383a3d }))
-            .flex()
-            .gap(px(6.))
-            .items_center()
-            .child(content)
-            .child(button)
+        self.section(true).child(
+            div()
+                .pl(px(rhythm::INSET))
+                .py(px(rhythm::SMALL_GAP))
+                .flex()
+                .gap(px(rhythm::GAP))
+                .items_center()
+                .child(content)
+                .child(button),
+        )
     }
 }

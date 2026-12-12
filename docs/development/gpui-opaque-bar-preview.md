@@ -2,17 +2,38 @@
 
 With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
 `NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
-enable Windows taskbar replacement, hide Explorer, or migrate the remaining Calendar/Notifications panel. Without the preview switch, without GPUI, on acrylic/glass, or on an
-unusually narrow monitor (<680 logical pixels), the original bar remains. If the two menu runs together cannot fit, Nex also stays on WebView
-rather than hiding a control.
+enable Windows taskbar replacement or hide Explorer. Without the preview
+switch, without GPUI, on acrylic/glass, or on an unusually narrow monitor
+(<680 logical pixels), the original bar remains. If the two menu runs
+together cannot fit, Nex stays on WebView rather than hiding a control.
 
-The original AppBar HWND keeps the **single shell reservation** and WebView2
-still supplies Calendar/Notifications.
-Nex, Network, Bluetooth, Display and Sound each use the same bounded native popup window design; none reserves space. Only the open connectivity panel receives its display snapshot. Windows radio IDs stay on the host and out of all renderer state and diagnostics. When native is active that HWND's region is empty when closed; only
-the measured popup below the strip becomes hittable. The native strip is a
-separate non-activating tool window, not another reservation. Search and
-Updates use the original host actions. Status is a bounded projection of
-the existing host reading, not a second poll of Windows. The Rust owner samples the Windows short date and time together at the local minute boundary; the page is not a clock or frame-readiness oracle. No OS device identifiers or notifications are passed into the native renderer.
+The original AppBar HWND keeps the **single shell reservation**. All six
+dropdowns (Nex, Network, Bluetooth, Display, Sound and Calendar) now use
+bounded native windows; none reserves space. In this intermediate stack
+the original WebView is still constructed and health-checked for fallback,
+but GPUI no longer sends any popup-open request into JavaScript. The native
+strip is a separate non-activating tool window. Search and Updates use the
+original host actions. Windows device identities stay on the host. The Rust
+owner samples short date and time together at the local minute boundary.
+
+**Calendar** uses the Windows regional first weekday, short weekday labels,
+and a six-week Gregorian grid with neighboring dates. The visible month
+follows local midnight unless the user is browsing another month. Today or
+T returns to this month. The month label uses the Windows year/month format
+when Gregorian; the numeric year-month fallback avoids applying a different
+calendar to those cells.
+
+Only a presented native Calendar subscribes to notification history in GPUI.
+It starts empty on every open. A bounded WinRT worker checks existing access
+without requesting it. Denial, timeouts and read failures clear old rows.
+Only the latest 30 entries with verified identities are listed. A deliberate
+Dismiss names a slot in the presented revision. **Clear shown** requires
+confirmation and only targets that batch, not all notifications in Windows.
+The worker checks access and rereads the matching item (including its full
+creation timestamp, app identity and contents) directly before removal.
+Windows exposes removal by ID, not an atomic compare-and-remove. Opening
+notification settings hands Do not disturb control to Windows; the native
+menu does not write the global toast preference.
 
 Display reads the current AppBar monitor off the UI thread. DDC/CI is optional:
 only one physical output with a readable brightness range and the brightness
@@ -32,11 +53,11 @@ device or session cannot redirect a stale gesture to a different one. If
 endpoints are missing, the menu still offers **Open sound settings**.
 
 A replacement starts cloaked. The owner checks its generation, device-pixel
-client size/DPI, a completed content frame, and the remaining popup bridge
+client size/DPI, a completed content frame, and the retained fallback presenter
 before switching. Failure, timeout, fullscreen, disable, display/scale changes
 and launcher loss cannot make a late frame replace the fallback. Existing
 popup actions remain host-authoritative. Look for the diagnostic
-`[nex][bar] native opaque strip presented; WebView serves popups only`:
+`[nex][bar] native opaque strip presented; six native dropdowns`:
 a working fallback in the same place is **not** evidence that GPUI rendered.
 The `native=true` and `strip glass live=true` messages describe the retained
 WebView bar's background, not the GPUI renderer. When the native preview is
@@ -74,6 +95,7 @@ Tick passes; for a failure, give the scale/material and what happened.
 - [ ] Type a few letters in a blank Notepad document. Without focusing Nex intentionally, click each of Nex menu, network, Bluetooth, sound, display and clock/calendar. Exactly one correct popup appears. At 125% and 150%, its first and last rows are clickable at the painted position below the strip, not one strip-height above or below.
 - [ ] Open **Nex**: the log says `[nex][bar] native Nex dropdown presented`. Arrow keys select real rows, Home/End move to the ends, Escape closes, and the first outside click reaches the app you clicked. Reopen, choose **Nex settings** once by keyboard and once by click; each invocation should open settings once. Do not invoke lock, sleep, restart, shutdown, sign out, or Quit for this test.
 - [ ] At 100%, 125%, 150%, check smooth corners, readable Black/White text, and first/last rows on small work areas. Alternate Nex → Sound → Nex rapidly: only one menu should remain visible. Check that crossing a minute changes the clock with all menus closed.
+- [ ] Click the clock. Look for `[nex][bar] native Calendar dropdown presented`. Check six rows, the local week start, adjacent dates, today, previous/next arrows, Left/Right and T. A long list scrolls without moving the strip. An empty or unavailable list still offers notification settings. Do not grant access, dismiss or clear notifications, or change Windows preferences.
 - [ ] Click Network and Bluetooth. Each opens below its corresponding icon; its log diagnostic contains `native Network dropdown presented` or `native Bluetooth dropdown presented`. Only one popup appears as you switch directly between them. Known Bluetooth devices are not labeled connected; Network distinguishes Online, Local, and Offline.
 - [ ] Arrow keys navigate enabled actions but skip informational device rows. An absent or ambiguous radio has no toggle. **Open network settings** and **Open Bluetooth settings** open their corresponding Windows Settings pages; no real radio needs to be toggled. Long inventories scroll; the Settings action remains reachable using End. Press Escape or click outside to dismiss.
 - [ ] Open Sound and compare the default output/input and any active app names with Windows Sound settings. With only one device or no input, missing controls are not fake zero readings; the Settings row remains reachable. A slider and its explicit mute action are separate. Opening, scrolling or dismissing the mixer does not change volume, mute, devices or microphone privacy. No hardware changes are required.
@@ -154,8 +176,8 @@ the menus or status icons. The single 30-DIP reservation is unchanged.
 - **Interaction:** each popup opens beneath its actual GPUI button and stays
   within the screen edge. The menu highlight follows the host's open panel,
   including dismissal outside the bar; it is not a second open/close system.
-  The six retained popup routes are unchanged. Position is cleared before
-  returning to WebView. Popup material and glass self-reflection are separate
+  All six native popups share one ownership model. Position is cleared
+  before returning to WebView. Popup material and glass self-reflection are separate
   changes; this branch tests the opaque strip, not material appearance.
 - **Legibility:** menu text is 13 DIP, status artwork 15 DIP, and buttons are
   24 DIP high. Primary ink is nearly black on White, nearly white on Black.

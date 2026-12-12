@@ -171,21 +171,8 @@ impl Strip {
                     ),
             );
         }
-        controls = controls.child(glyph("controls-home.svg", 17., ink)).when(
-            m.open == Some(Hit::Controls),
-            |s| {
-                s.child(
-                    div()
-                        .absolute()
-                        .bottom(px(-2.))
-                        .left(px(7.))
-                        .right(px(7.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(accent),
-                )
-            },
-        );
+        // Use the same rounded open state as Nex and Calendar.
+        controls = controls.child(glyph("controls-home.svg", 17., ink));
         div()
             .flex()
             .size_full()

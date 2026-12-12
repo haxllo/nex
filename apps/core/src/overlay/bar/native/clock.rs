@@ -7,26 +7,48 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::SYSTEMTIME,
-    Globalization::{DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS},
+    Globalization::{
+        DATE_SHORTDATE, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, LOCALE_IDATE,
+        TIME_NOSECONDS,
+    },
     System::SystemInformation::GetLocalTime,
 };
+use windows_sys::core::w;
 
 pub(super) fn label(buf: &[u16], n: i32) -> Option<String> {
     let used = buf.get(..usize::try_from(n).ok()?)?.strip_suffix(&[0])?;
     (!used.is_empty()).then(|| String::from_utf16_lossy(used))
 }
 
+// LOCALE_IDATE: 0 = MDY, 1 = DMY, 2 = YMD. Let Windows supply the
+// localized weekday and month names, including grammatical month forms.
+fn strip_picture(order: u16) -> *const u16 {
+    if order == u16::from(b'1') {
+        w!("ddd, d MMM")
+    } else {
+        w!("ddd, MMM d")
+    }
+}
+
+// Older notification timestamps must keep the year. Only the strip
+// abbreviates today's date; both dates still share local time formatting.
 pub(super) fn sample(at: &SYSTEMTIME) -> Clock {
-    // Null locale/format uses the user's Windows regional settings, including
-    // their calendar and 12/24-hour override. Both labels use the SAME sample.
+    format_sample(at, None)
+}
+
+fn format_sample(at: &SYSTEMTIME, strip_order: Option<u16>) -> Clock {
+    let (flags, picture) = match strip_order {
+        Some(order) => (0, strip_picture(order)),
+        None => (DATE_SHORTDATE, ptr::null()),
+    };
     let mut date = [0u16; 128];
     let mut time = [0u16; 64];
     unsafe {
         let d = GetDateFormatEx(
             ptr::null(),
-            DATE_SHORTDATE,
+            flags,
             at,
-            ptr::null(),
+            picture,
             date.as_mut_ptr(),
             date.len() as i32,
             ptr::null(),
@@ -53,7 +75,21 @@ fn next_minute(second: u16, millis: u16) -> Duration {
 pub(super) fn read(now: Instant) -> (Clock, Instant) {
     let mut at = SYSTEMTIME::default();
     unsafe { GetLocalTime(&mut at) };
-    (sample(&at), now + next_minute(at.wSecond, at.wMilliseconds))
+    // Query on the minute, not on every paint. A missing order leaves
+    // the zero-initialized buffer and falls back to month before day.
+    let mut order = [0u16; 2];
+    unsafe {
+        GetLocaleInfoEx(
+            ptr::null(),
+            LOCALE_IDATE,
+            order.as_mut_ptr(),
+            order.len() as i32,
+        )
+    };
+    (
+        format_sample(&at, Some(order[0])),
+        now + next_minute(at.wSecond, at.wMilliseconds),
+    )
 }
 
 #[cfg(test)]
@@ -78,6 +114,38 @@ mod gpui_clock_tests {
         assert!(!late.date.is_empty() && !late.time.is_empty());
         assert_eq!(early.date, late.date);
         assert_ne!(early.time, late.time);
+    }
+    #[test]
+    fn strip_uses_short_weekday_and_month_names_in_regional_order() {
+        let at = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 5,
+            ..Default::default()
+        };
+        // Fix the language for these assertions, independently of the runner's locale.
+        for (order, expected) in [
+            (b'0', "Sat, Dec 5"),
+            (b'1', "Sat, 5 Dec"),
+            (b'2', "Sat, Dec 5"),
+        ] {
+            let mut buf = [0u16; 64];
+            let n = unsafe {
+                GetDateFormatEx(
+                    w!("en-US"),
+                    0,
+                    &at,
+                    strip_picture(order.into()),
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    ptr::null(),
+                )
+            };
+            assert_eq!(label(&buf, n).as_deref(), Some(expected));
+        }
+        let strip = format_sample(&at, Some(b'1'.into()));
+        assert!(!strip.date.is_empty());
+        assert_eq!(strip.time, sample(&at).time);
     }
     #[test]
     fn refresh_at_local_minute_not_a_rolling_sixty_second_timer() {

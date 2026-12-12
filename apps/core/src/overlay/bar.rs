@@ -658,14 +658,19 @@ fn run(
             }
             let controls_changed = w.drain_page_command();
             let brightness_changed = BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed);
+            let radios_changed = crate::status::take_radio_update();
             let native = glass_native(&config);
             let pane_changed = last_native != Some(native);
             match w.refresh.next(
                 Instant::now(), shown, presentation_changed || pane_changed,
-                controls_changed || brightness_changed, STATUS_POLL,
+                controls_changed || brightness_changed || radios_changed, STATUS_POLL,
             ) {
                 refresh::Update::SampleAndPresent => {
                     w.machine = read_bar_status();
+                    #[cfg(feature = "gpui-panel")]
+                    {
+                        w.machine_revision = w.machine_revision.wrapping_add(1);
+                    }
                     w.push_state(&config, native);
                 }
                 refresh::Update::Present => w.push_state(&config, native),
@@ -844,6 +849,8 @@ struct BarWindow {
     popup_only: bool,
     region_failed: std::cell::Cell<bool>,
     machine: crate::status::Status,
+    #[cfg(feature = "gpui-panel")]
+    machine_revision: u64,
     refresh: refresh::Refresh,
     /// Owns this HWND's shell reservation independently of the page.
     edge: reservation::AppBarReservation,
@@ -968,6 +975,8 @@ impl BarWindow {
             popup_only: false,
             region_failed: Default::default(),
             machine: read_bar_status(),
+            #[cfg(feature = "gpui-panel")]
+            machine_revision: 0,
             refresh: refresh::Refresh::seeded(Instant::now()),
             page: None,
             actions,

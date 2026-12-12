@@ -2,7 +2,8 @@
 //! the strip itself never activates, and pixels outside the menu still belong
 //! to the underlying app. No browser, shell reservation or global key hook here.
 use super::{
-    Band, Events, Reply,
+    Band, Events, Hit, Reply,
+    menu_model::{self, Choice, Panel},
     menu_policy::{self, Rect},
     window as win,
 };
@@ -47,26 +48,6 @@ impl Foreground {
     }
 }
 
-#[derive(Clone)]
-struct Entry {
-    id: &'static str,
-    label: String,
-    separator: bool,
-    checked: bool,
-}
-fn entries(game_mode: bool) -> Vec<Entry> {
-    tray::menu_entries(game_mode)
-        .into_iter()
-        .filter(|r| r.on_bar)
-        .map(|r| Entry {
-            id: r.id,
-            label: r.label,
-            separator: r.separator_before,
-            checked: r.checked,
-        })
-        .collect()
-}
-
 pub(super) fn allowed(id: &str, game_mode: bool) -> bool {
     tray::menu_entries(game_mode)
         .iter()
@@ -86,12 +67,49 @@ impl Lifetime {
 }
 pub(super) struct Lease {
     lifetime: Arc<Lifetime>,
-    close: async_channel::Sender<()>,
+    close: async_channel::Sender<(u64, Panel)>,
+    pub(super) hit: Hit,
+    pub(super) revision: u64,
+    sample_revision: u64,
+    pub(super) radio_id: Option<String>,
+    projected: Panel,
     pub(super) due: Option<Instant>,
     previous: Option<Foreground>,
     palette: (u32, bool),
 }
 impl Lease {
+    pub(super) fn refresh(
+        &mut self,
+        game: bool,
+        machine: &crate::status::Status,
+        revision: u64,
+    ) -> Result<(), &'static str> {
+        if self.hit == Hit::Menu || self.sample_revision == revision {
+            return Ok(());
+        }
+        let panel = menu_model::capture(self.hit, game, machine);
+        let radio_id = menu_model::unique_radio(machine, self.hit).map(|r| r.device_id.clone());
+        if panel != self.projected || radio_id != self.radio_id {
+            let next = self.revision.wrapping_add(1);
+            match self.close.try_send((next, panel.clone())) {
+                Ok(()) => {
+                    self.revision = next;
+                    self.projected = panel;
+                    self.radio_id = radio_id;
+                }
+                Err(async_channel::TrySendError::Full(_)) => return Ok(()),
+                Err(async_channel::TrySendError::Closed(_)) => {
+                    return Err("native dropdown channel closed");
+                }
+            }
+        }
+        self.sample_revision = revision;
+        Ok(())
+    }
+    pub(super) fn return_target(&self) -> Option<Foreground> {
+        self.previous
+    }
+
     pub(super) fn changed(&self, model: &super::Model, game_mode: bool) -> bool {
         self.palette != (model.surface, game_mode)
     }
@@ -121,9 +139,9 @@ impl Drop for Lease {
 
 pub(super) struct Request {
     lifetime: Arc<Lifetime>,
-    close: async_channel::Receiver<()>,
+    close: async_channel::Receiver<(u64, Panel)>,
     band: Band,
-    entries: Vec<Entry>,
+    panel: Panel,
     surface: u32,
     ink: u32,
     light: bool,
@@ -138,6 +156,9 @@ pub(super) fn request(
     model: &super::Model,
     previous: Option<Foreground>,
     game_mode: bool,
+    hit: Hit,
+    machine: &crate::status::Status,
+    revision: u64,
     events: Events,
     now: Instant,
 ) -> Option<(Lease, Request)> {
@@ -155,7 +176,8 @@ pub(super) fn request(
         }
     }
     let work = info.rcWork;
-    let rows = entries(game_mode);
+    let panel = menu_model::capture(hit, game_mode, machine);
+    let rows = &panel.rows;
     // Insets + header + rows, including section rules. If the work area is short
     // the list scrolls; the metric is never fed into ABM_SETPOS.
     let height =
@@ -175,7 +197,12 @@ pub(super) fn request(
         },
         edge,
         strip.dpi,
-        height,
+        if hit == Hit::Menu {
+            height
+        } else {
+            height.clamp(160, 354)
+        },
+        hit != Hit::Menu,
     )?;
     let lifetime = Arc::new(Lifetime {
         token,
@@ -187,6 +214,11 @@ pub(super) fn request(
         Lease {
             lifetime: lifetime.clone(),
             close: tx,
+            hit,
+            sample_revision: revision,
+            revision: 0,
+            radio_id: menu_model::unique_radio(machine, hit).map(|r| r.device_id.clone()),
+            projected: panel.clone(),
             due: Some(now + Duration::from_secs(3)),
             previous,
             palette: (model.surface, game_mode),
@@ -201,7 +233,7 @@ pub(super) fn request(
                 h: r.h,
                 dpi: strip.dpi,
             },
-            entries: rows,
+            panel,
             surface: model.surface,
             ink: model.ink,
             light: model.light_surface,
@@ -216,8 +248,10 @@ struct Menu {
     events: Events,
     band: Band,
     previous: Option<Foreground>,
-    rows: Vec<Entry>,
+    panel: Panel,
+    revision: u64,
     selected: Option<usize>,
+    pressed: Option<(u64, Choice)>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     surface: u32,
@@ -229,7 +263,7 @@ struct Menu {
 }
 
 impl Menu {
-    fn finish(&mut self, choice: Option<&'static str>, restore: bool) {
+    fn finish(&mut self, choice: Option<Choice>, restore: bool) {
         if self.done {
             return;
         }
@@ -250,23 +284,32 @@ impl Menu {
             }
             let _ = self
                 .events
-                .send(Reply::MenuDone(self.lifetime.token, choice));
+                .send(Reply::MenuDone(self.lifetime.token, self.revision, choice));
         }
     }
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.presented || e.keystroke.modifiers.modified() {
             return;
         }
-        let n = self.rows.len();
         match e.keystroke.key.as_str() {
             "up" | "down" => {
-                self.selected = menu_policy::step(self.selected, n, e.keystroke.key == "down")
+                self.selected = menu_model::selectable(
+                    &self.panel.rows,
+                    self.selected,
+                    e.keystroke.key == "down",
+                )
             }
-            "home" => self.selected = (n > 0).then_some(0),
-            "end" => self.selected = n.checked_sub(1),
+            "home" | "end" => {
+                self.selected =
+                    menu_model::selectable(&self.panel.rows, None, e.keystroke.key == "home")
+            }
             "enter" | "space" if !e.is_held => {
-                if let Some(id) = self.selected.and_then(|i| self.rows.get(i)).map(|r| r.id) {
-                    self.finish(Some(id), true)
+                if let Some(choice) = self
+                    .selected
+                    .and_then(|i| self.panel.rows.get(i))
+                    .and_then(|r| r.choice)
+                {
+                    self.finish(Some(choice), true)
                 }
             }
             "escape" => self.finish(None, true),
@@ -324,7 +367,11 @@ impl Render for Menu {
                         return;
                     }
                     v.presented = true;
-                    crate::logging::info("[nex][bar] native Nex dropdown presented");
+                    crate::logging::info(match v.panel.title {
+                        "Network" => "[nex][bar] native Network dropdown presented",
+                        "Bluetooth" => "[nex][bar] native Bluetooth dropdown presented",
+                        _ => "[nex][bar] native Nex dropdown presented",
+                    });
                     let _ = v.events.send(Reply::MenuReady(v.lifetime.token));
                     cx.notify();
                 });
@@ -340,8 +387,7 @@ impl Render for Menu {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
-        for (i, r) in self.rows.iter().enumerate() {
-            let id = r.id;
+        for (i, r) in self.panel.rows.iter().enumerate() {
             let mut section = div();
             if r.separator {
                 section = section.child(
@@ -355,23 +401,94 @@ impl Render for Menu {
                         }))),
                 );
             }
+            let revision = self.revision;
+            let quiet = if self.light { 0x54575b } else { 0xb3b6bb };
             let row = div()
-                .id(id)
-                .h(px(29.))
+                .id(("popup-row", i))
+                .h(px(if r.heading { 24. } else { 29. }))
                 .px(px(8.))
                 .rounded(px(5.))
                 .flex()
+                .gap(px(8.))
                 .items_center()
                 .justify_between()
-                .cursor_pointer()
-                .when(self.selected == Some(i), |s| s.bg(rgb(hover)))
-                .hover(move |s| s.bg(rgb(hover)))
-                .on_click(cx.listener(move |v, _, _, _| {
-                    if v.presented {
-                        v.finish(Some(id), true)
+                .when(r.heading, |s| {
+                    s.font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(11.))
+                        .text_color(rgb(quiet))
+                })
+                .when_some(r.choice, |s, choice| {
+                    s.cursor_pointer()
+                        .when(self.selected == Some(i), |s| s.bg(rgb(hover)))
+                        .hover(move |s| s.bg(rgb(hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _, _, _| {
+                                v.pressed = (v.presented && v.revision == revision)
+                                    .then_some((revision, choice));
+                            }),
+                        )
+                        .on_click(cx.listener(move |v, _, _, _| {
+                            if v.presented
+                                && v.revision == revision
+                                && v.pressed.take() == Some((revision, choice))
+                            {
+                                v.finish(Some(choice), true)
+                            }
+                        }))
+                })
+                .child(div().min_w_0().truncate().child(r.label.clone()))
+                .when(!r.detail.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .max_w(px(118.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(quiet))
+                            .child(r.detail.clone()),
+                    )
+                })
+                .when_some(r.choice, |row, choice| match choice {
+                    Choice::Radio { on, .. } => {
+                        // Choice carries the requested next state; draw only
+                        // the last state Windows reported, never an optimistic flip.
+                        let active = !on;
+                        let track = if active {
+                            if self.light { 0x2559bd } else { 0x769ffa }
+                        } else if self.light {
+                            0x787d84
+                        } else {
+                            0x626870
+                        };
+                        row.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .w(px(26.))
+                                .h(px(15.))
+                                .px(px(2.))
+                                .rounded_full()
+                                .bg(rgb(track))
+                                .when(active, |s| s.justify_end())
+                                .child(div().size(px(11.)).rounded_full().bg(rgb(
+                                    if active && !self.light {
+                                        0x14223b
+                                    } else {
+                                        0xffffff
+                                    },
+                                ))),
+                        )
                     }
-                }))
-                .child(r.label.clone())
+                    Choice::Windows(_) => row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(rgb(quiet))
+                            .child("↗"),
+                    ),
+                    _ => row,
+                })
                 .when(r.checked, |s| s.child("✓"));
             list = list.child(section.child(row));
         }
@@ -395,7 +512,18 @@ impl Render for Menu {
                     .flex()
                     .items_center()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Nex"),
+                    .justify_between()
+                    .child(self.panel.title)
+                    .when(!self.panel.badge.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .text_size(px(11.))
+                                .bg(rgb(if self.light { 0xe9eaed } else { 0x35373c }))
+                                .child(self.panel.badge),
+                        )
+                    }),
             )
             .child(list)
     }
@@ -434,8 +562,10 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     events: req.events.clone(),
                     band: r,
                     previous: req.previous,
-                    rows: req.entries,
+                    panel: req.panel,
+                    revision: 0,
                     selected: None,
+                    pressed: None,
                     focus: cx.focus_handle(),
                     scroll: ScrollHandle::new(),
                     surface: req.surface,
@@ -490,7 +620,26 @@ pub(super) fn open(req: Request, cx: &mut App) {
     win::sync_client_size(hwnd, r);
     win::finish_paint(hwnd);
     cx.spawn(async move |cx| {
-        let _ = req.close.recv().await;
+        while let Ok((revision, panel)) = req.close.recv().await {
+            if handle
+                .update(cx, |v, _, cx| {
+                    let selected = v
+                        .selected
+                        .and_then(|i| v.panel.rows.get(i))
+                        .and_then(|r| r.choice);
+                    v.pressed = None;
+                    v.selected = selected.and_then(|choice| {
+                        panel.rows.iter().position(|r| r.choice == Some(choice))
+                    });
+                    v.panel = panel;
+                    v.revision = revision;
+                    cx.notify();
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
         let _ = handle.update(cx, |_, w, _| w.remove_window());
     })
     .detach();
@@ -498,11 +647,11 @@ pub(super) fn open(req: Request, cx: &mut App) {
 
 #[cfg(test)]
 mod gpui_native_menu_tests {
-    use super::{allowed, entries, tray};
+    use super::{Choice, Hit, allowed, menu_model, tray};
     use crate::overlay::model::OverlayEvent;
     #[test]
-    fn nex_popup_uses_the_real_safe_settings_entry_and_never_routes_an_unlisted_id() {
-        let rows = entries(false);
+    fn settings_row_still_dispatches_the_safe_host_event_once() {
+        let rows = menu_model::capture(Hit::Menu, false, &Default::default()).rows;
         assert_eq!(
             rows.len(),
             tray::menu_entries(false)
@@ -511,21 +660,23 @@ mod gpui_native_menu_tests {
                 .count()
         );
         assert!(!allowed("open", false) && !allowed("not-a-real-row", true));
-        let settings = rows.iter().find(|r| r.id == "settings").unwrap();
-        assert!(allowed(settings.id, false));
+        let choice = rows
+            .iter()
+            .find(|r| r.choice == Some(Choice::Nex("settings")))
+            .unwrap()
+            .choice;
+        let Some(Choice::Nex(id)) = choice else {
+            panic!("expected settings")
+        };
+        assert!(allowed(id, false));
         let (tx, rx) = crossbeam_channel::unbounded();
-        super::super::super::dispatch_bar_action(
-            &tx,
-            super::super::BarAction::Menu(settings.id.into()),
-        );
-        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::OpenSettings)));
-        assert!(rx.try_recv().is_err());
+        super::super::super::dispatch_bar_action(&tx, super::super::BarAction::Menu(id.into()));
+        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::OpenSettings)) && rx.try_recv().is_err());
         assert!(
-            entries(true)
+            menu_model::capture(Hit::Menu, true, &Default::default())
+                .rows
                 .iter()
-                .find(|r| r.id == "game-mode")
-                .unwrap()
-                .checked
+                .any(|r| r.checked && r.choice == Some(Choice::Nex("game-mode")))
         );
     }
 }

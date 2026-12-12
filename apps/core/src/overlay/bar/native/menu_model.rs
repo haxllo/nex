@@ -1,0 +1,322 @@
+//! Only the open popup's display projection goes to GPUI. The OS radio ID
+//! stays with the AppBar owner, and no action contains an SSID/device name.
+use super::Hit;
+use crate::{
+    overlay::tray,
+    status::{RadioSwitch, Status},
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Choice {
+    Nex(&'static str),
+    Windows(Hit),
+    Radio { panel: Hit, on: bool },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub label: String,
+    pub detail: String,
+    pub separator: bool,
+    pub checked: bool,
+    pub choice: Option<Choice>,
+    pub heading: bool,
+}
+impl Row {
+    fn new(label: impl Into<String>, detail: impl Into<String>, choice: Option<Choice>) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            separator: false,
+            checked: false,
+            choice,
+            heading: false,
+        }
+    }
+    fn heading(s: &str) -> Self {
+        Self {
+            heading: true,
+            ..Self::new(s, "", None)
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Panel {
+    pub title: &'static str,
+    pub badge: &'static str,
+    pub rows: Vec<Row>,
+}
+pub(super) fn kind(hit: Hit) -> Option<&'static str> {
+    match hit {
+        Hit::Network => Some("wifi"),
+        Hit::Bluetooth => Some("bluetooth"),
+        _ => None,
+    }
+}
+pub(super) fn unique_radio(machine: &Status, hit: Hit) -> Option<&RadioSwitch> {
+    let kind = kind(hit)?;
+    let mut radios = machine.radios.iter().filter(|r| r.kind == kind);
+    let one = radios.next()?;
+    (radios.next().is_none() && one.controllable && !one.device_id.is_empty()).then_some(one)
+}
+fn shown(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(180).collect()
+}
+pub(super) fn capture(hit: Hit, game_mode: bool, machine: &Status) -> Panel {
+    if hit == Hit::Menu {
+        return Panel {
+            title: "Nex",
+            badge: "",
+            rows: tray::menu_entries(game_mode)
+                .into_iter()
+                .filter(|r| r.on_bar)
+                .map(|r| Row {
+                    label: r.label,
+                    detail: String::new(),
+                    separator: r.separator_before,
+                    checked: r.checked,
+                    choice: Some(Choice::Nex(r.id)),
+                    heading: false,
+                })
+                .collect(),
+        };
+    }
+    let network = hit == Hit::Network;
+    let title = if network { "Network" } else { "Bluetooth" };
+    let radio = unique_radio(machine, hit);
+    let count = machine
+        .radios
+        .iter()
+        .filter(|r| Some(r.kind) == kind(hit))
+        .count();
+    let badge = if network {
+        if machine.network {
+            "Online"
+        } else if machine.networks.iter().any(|a| a.connected) {
+            "Local"
+        } else {
+            "Offline"
+        }
+    } else {
+        match (radio, count) {
+            (Some(r), _) if r.on => "On",
+            (Some(_), _) => "Off",
+            (_, n) if n > 1 => "Multiple radios",
+            _ => "Unavailable",
+        }
+    };
+    let mut rows = vec![Row::new(
+        if network { "Wi-Fi" } else { "Bluetooth" },
+        match (radio, count) {
+            (Some(r), _) if r.on => "On",
+            (Some(_), _) => "Off",
+            (_, n) if n > 1 => "Manage radios in Windows",
+            _ => "Not available",
+        },
+        radio.map(|r| Choice::Radio {
+            panel: hit,
+            on: !r.on,
+        }),
+    )];
+    // A bounded display projection never drops the Settings route. Overflows
+    // are disclosed rather than silently passing a huge inventory to the UI.
+    const MAX: usize = 64;
+    if network {
+        if machine.networks.is_empty() {
+            rows.push(Row::new("No active network adapters", "", None));
+        }
+        let mut left = MAX;
+        for connected in [true, false] {
+            let group = machine.networks.iter().filter(|a| a.connected == connected);
+            if left == 0 || group.clone().next().is_none() {
+                continue;
+            }
+            rows.push(Row::heading(if connected {
+                "Connected"
+            } else {
+                "Available"
+            }));
+            for adapter in group.take(left) {
+                let label = adapter
+                    .ssid
+                    .as_deref()
+                    .filter(|s| adapter.kind == "wifi" && !s.is_empty())
+                    .unwrap_or(&adapter.name);
+                let detail = match adapter.kind {
+                    "wifi" => "Wi-Fi",
+                    "ethernet" => "Wired",
+                    _ => "Network",
+                };
+                rows.push(Row::new(
+                    shown(label),
+                    if detail == label { "" } else { detail },
+                    (!connected).then_some(Choice::Windows(hit)),
+                ));
+                left -= 1;
+            }
+        }
+        if machine.networks.len() > MAX {
+            rows.push(Row::new(
+                format!(
+                    "{} more adapters in Windows Settings",
+                    machine.networks.len() - MAX
+                ),
+                "",
+                None,
+            ));
+        }
+    } else {
+        rows.push(Row::heading("Known devices"));
+        if count > 1 {
+            rows.push(Row::new("For all radios, see Bluetooth settings", "", None));
+        }
+        if radio.is_some_and(|r| !r.on) {
+            rows.push(Row::new("Bluetooth is off", "", None));
+        } else if machine.bluetooth_devices.is_empty() {
+            rows.push(Row::new(
+                if count == 0 {
+                    "No Bluetooth devices reported"
+                } else {
+                    "No devices reported"
+                },
+                "",
+                None,
+            ));
+        } else {
+            rows.extend(
+                machine
+                    .bluetooth_devices
+                    .iter()
+                    .take(MAX)
+                    .map(|s| Row::new(shown(s), "", None)),
+            );
+            if machine.bluetooth_devices.len() > MAX {
+                rows.push(Row::new(
+                    format!(
+                        "{} more devices in Windows Settings",
+                        machine.bluetooth_devices.len() - MAX
+                    ),
+                    "",
+                    None,
+                ));
+            }
+        }
+    }
+    rows.push(Row {
+        separator: true,
+        ..Row::new(
+            if network {
+                "Open network settings"
+            } else {
+                "Open Bluetooth settings"
+            },
+            "",
+            Some(Choice::Windows(hit)),
+        )
+    });
+    Panel { title, badge, rows }
+}
+pub(super) fn selectable(rows: &[Row], current: Option<usize>, forward: bool) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut cursor = current;
+    for _ in 0..rows.len() {
+        cursor = super::menu_policy::step(cursor, rows.len(), forward);
+        if rows.get(cursor?).is_some_and(|r| r.choice.is_some()) {
+            return cursor;
+        }
+    }
+    None
+}
+pub(super) fn radio_action<'a>(
+    hit: Hit,
+    requested: Hit,
+    on: bool,
+    displayed_id: Option<&str>,
+    machine: &'a Status,
+) -> Option<&'a RadioSwitch> {
+    let radio = unique_radio(machine, hit)?;
+    (hit == requested && Some(radio.device_id.as_str()) == displayed_id && radio.on != on)
+        .then_some(radio)
+}
+#[cfg(test)]
+mod gpui_native_connectivity_tests {
+    use super::*;
+    fn radio(id: &str, on: bool) -> RadioSwitch {
+        RadioSwitch {
+            kind: "wifi",
+            name: "fixture".into(),
+            on,
+            device_id: id.into(),
+            controllable: true,
+        }
+    }
+    #[test]
+    fn stale_missing_and_ambiguous_hardware_never_authorizes_a_toggle() {
+        let mut s = Status::default();
+        for radios in [
+            vec![],
+            vec![radio("other", true)],
+            vec![radio("old", false)],
+            vec![RadioSwitch {
+                controllable: false,
+                ..radio("old", true)
+            }],
+            vec![radio("old", true), radio("other", true)],
+        ] {
+            s.radios = radios;
+            assert!(radio_action(Hit::Network, Hit::Network, false, Some("old"), &s).is_none());
+            assert!(
+                capture(Hit::Network, false, &s)
+                    .rows
+                    .iter()
+                    .any(|r| r.choice == Some(Choice::Windows(Hit::Network)))
+            );
+        }
+        s.radios = vec![radio("old", true)];
+        assert!(radio_action(Hit::Network, Hit::Network, false, Some("old"), &s).is_some());
+        assert!(radio_action(Hit::Bluetooth, Hit::Network, false, Some("old"), &s).is_none());
+        assert!(!serde_json::to_string(&s.radios).unwrap().contains("old"));
+        assert!(!format!("{:?}", s.radios).contains("old"));
+    }
+    #[test]
+    fn read_only_rows_are_not_clickable_and_keyboard_skips_them() {
+        let mut s = Status::default();
+        s.bluetooth_devices = vec!["paired speaker".into()];
+        let p = capture(Hit::Bluetooth, false, &s);
+        let index = selectable(&p.rows, None, true).unwrap();
+        assert_eq!(p.rows[index].choice, Some(Choice::Windows(Hit::Bluetooth)));
+        assert_eq!(selectable(&p.rows, Some(index), true), Some(index));
+        assert!(
+            p.rows
+                .iter()
+                .find(|r| r.label == "paired speaker")
+                .unwrap()
+                .choice
+                .is_none()
+        );
+    }
+    #[test]
+    fn an_adapter_is_not_an_internet_probe_and_a_paired_device_is_not_claimed_connected() {
+        use crate::status::NetworkAdapter;
+        let mut s = Status::default();
+        s.networks.push(NetworkAdapter {
+            name: "Adapter".into(),
+            kind: "wifi",
+            ssid: Some("Fixture SSID".into()),
+            connected: true,
+        });
+        let p = capture(Hit::Network, false, &s);
+        assert_eq!(p.badge, "Local");
+        assert!(
+            p.rows
+                .iter()
+                .find(|r| r.label == "Fixture SSID")
+                .unwrap()
+                .choice
+                .is_none()
+        );
+        s.network = true;
+        assert_eq!(capture(Hit::Network, false, &s).badge, "Online");
+    }
+}

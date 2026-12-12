@@ -9,6 +9,8 @@
 //! Nothing in this module decides what a status *looks* like. It reports the
 //! machine; the page turns that into ink, the same division the palette uses.
 
+mod radio_policy;
+
 /// The battery, when the machine has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Battery {
@@ -390,13 +392,30 @@ fn bluetooth_devices() -> Vec<String> {
 }
 
 /// A radio the strip can switch, and whether it is on.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RadioSwitch {
     /// "wifi" or "bluetooth" - what the row is, not what the API calls it.
     pub kind: &'static str,
     pub on: bool,
     /// The radio's own name, for a machine with two of one kind.
     pub name: String,
+    /// Local-only WinRT interface ID; never serialize, log or send to GPUI.
+    #[serde(skip)]
+    pub(crate) device_id: String,
+    #[serde(skip)]
+    pub(crate) controllable: bool,
+}
+
+// Keep OS identifiers out of diagnostic formatting, not just JSON.
+impl std::fmt::Debug for RadioSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioSwitch")
+            .field("kind", &self.kind)
+            .field("on", &self.on)
+            .field("name", &self.name)
+            .field("controllable", &self.controllable)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether the microphone and camera are in use right now.
@@ -734,11 +753,23 @@ static RADIOS: std::sync::OnceLock<std::sync::Mutex<Vec<RadioSwitch>>> = std::sy
 /// What the page can ask a radio to do.
 #[cfg(windows)]
 enum RadioCmd {
-    Set { kind: String, on: bool },
+    Set {
+        kind: String,
+        on: bool,
+        device_id: String,
+    },
 }
 
 #[cfg(windows)]
 static RADIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<RadioCmd>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static RADIO_UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn take_radio_update() -> bool {
+    RADIO_UPDATED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
 
 fn radios_slot() -> &'static std::sync::Mutex<Vec<RadioSwitch>> {
     RADIOS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -760,16 +791,29 @@ fn radios() -> Vec<RadioSwitch> {
 /// require elevation, which would make a Wi-Fi button on the strip ask for a UAC prompt.
 /// The WinRT path switches the same radios the Settings app does, unelevated.
 pub fn set_radio(kind: &str, on: bool) {
-    #[cfg(windows)]
+    // Older bar callers know only the kind. Never guess between two radios.
+    if let Some(r) = radios_slot()
+        .lock()
+        .ok()
+        .and_then(|rows| radio_policy::unique(rows.iter().filter(|r| r.kind == kind)).cloned())
     {
-        let sender = radio_worker();
-        let _ = sender.send(RadioCmd::Set {
-            kind: kind.to_string(),
+        set_checked_radio(&r, on);
+    }
+}
+
+/// A delayed click is conditional, not a request to toggle whichever adapter
+/// happens to enumerate first. The worker repeats the identity/state check.
+pub(crate) fn set_checked_radio(r: &RadioSwitch, on: bool) {
+    #[cfg(windows)]
+    if r.controllable && r.on != on && !r.device_id.is_empty() {
+        let _ = radio_worker().send(RadioCmd::Set {
+            kind: r.kind.to_string(),
             on,
+            device_id: r.device_id.clone(),
         });
     }
     #[cfg(not(windows))]
-    let _ = (kind, on);
+    let _ = (r, on);
 }
 
 /// Start the radio worker, once per process, and hand back its command channel.
@@ -795,27 +839,42 @@ fn radio_worker() -> &'static std::sync::mpsc::Sender<RadioCmd> {
                     crate::logging::warn(&format!("[nex][status] RoInitialize: {error}"));
                 }
                 loop {
-                    // Apply what the strip asked for first: a radio that was just
-                    // switched off must be read back as off, not as the state it had a
-                    // second ago.
-                    while let Ok(RadioCmd::Set { kind, on }) = rx.try_recv() {
-                        if let Err(error) = apply_radio(&kind, on) {
-                            crate::logging::warn(&format!(
-                                "[nex][status] radio {kind} -> {on}: {error}"
-                            ));
-                        }
-                    }
                     match read_radios() {
                         Ok(found) => {
-                            if let Ok(mut slot) = radios_slot().lock() {
+                            if let Ok(mut slot) = radios_slot().lock()
+                                && *slot != found
+                            {
                                 *slot = found;
+                                RADIO_UPDATED.store(true, std::sync::atomic::Ordering::Release);
                             }
                         }
                         Err(error) => {
+                            if let Ok(mut slot) = radios_slot().lock()
+                                && !slot.is_empty()
+                            {
+                                slot.clear();
+                                RADIO_UPDATED.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             crate::logging::warn(&format!("[nex][status] radios: {error}"));
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    // Read periodically when idle, but never make a button press
+                    // wait behind the five-second interval. OS ownership stays here.
+                    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                        Ok(RadioCmd::Set {
+                            kind,
+                            on,
+                            device_id,
+                        }) => {
+                            if let Err(error) = apply_radio(&kind, &device_id, on) {
+                                crate::logging::warn(&format!(
+                                    "[nex][status] radio {kind} -> {on}: {error}"
+                                ));
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             });
         if let Err(error) = worker {
@@ -852,12 +911,22 @@ fn read_radios() -> Result<Vec<RadioSwitch>, String> {
             // that has one button per kind.
             _ => continue,
         };
-        let on = matches!(radio.State(), Ok(RadioState::On));
+        let (on, controllable) = match radio.State() {
+            Ok(RadioState::On) => (true, true),
+            Ok(RadioState::Off) => (false, true),
+            _ => (false, false),
+        };
         let name = radio
             .Name()
             .map(|name| name.to_string_lossy())
             .unwrap_or_default();
-        out.push(RadioSwitch { kind, on, name });
+        out.push(RadioSwitch {
+            kind,
+            on,
+            name,
+            device_id: id.to_string_lossy(),
+            controllable,
+        });
     }
     Ok(out)
 }
@@ -1067,37 +1136,66 @@ fn notification_text(
 
 /// Switch one radio by kind.
 #[cfg(windows)]
-fn apply_radio(kind: &str, on: bool) -> Result<(), String> {
+fn apply_radio(kind: &str, displayed_id: &str, on: bool) -> Result<(), String> {
     use windows::Devices::Enumeration::DeviceInformation;
     use windows::Devices::Radios::{Radio, RadioKind, RadioState};
-
     let selector = Radio::GetDeviceSelector().map_err(|e| format!("selector: {e}"))?;
     let infos = DeviceInformation::FindAllAsyncAqsFilter(&selector)
         .map_err(|e| format!("find radios: {e}"))?
         .get()
         .map_err(|e| format!("find radios (wait): {e}"))?;
 
-    let wanted = if on { RadioState::On } else { RadioState::Off };
+    let mut chosen = None;
     for info in infos {
         let Ok(id) = info.Id() else { continue };
-        let Ok(pending) = Radio::FromIdAsync(&id) else { continue };
-        let Ok(radio) = pending.get() else { continue };
-        let matched = match (radio.Kind(), kind) {
-            (Ok(RadioKind::WiFi), "wifi") => true,
-            (Ok(RadioKind::Bluetooth), "bluetooth") => true,
-            _ => false,
+        let Ok(radio) = Radio::FromIdAsync(&id).and_then(|pending| pending.get()) else {
+            continue;
         };
-        if !matched {
+        if !matches!(
+            (radio.Kind(), kind),
+            (Ok(RadioKind::WiFi), "wifi") | (Ok(RadioKind::Bluetooth), "bluetooth")
+        ) {
             continue;
         }
-        radio
-            .SetStateAsync(wanted)
-            .map_err(|e| format!("set state: {e}"))?
-            .get()
-            .map_err(|e| format!("set state (wait): {e}"))?;
-        return Ok(());
+        if chosen.is_some() {
+            return Err("multiple matching radios; use Windows Settings".into());
+        }
+        chosen = Some((radio, id));
     }
-    Err(format!("no {kind} radio found"))
+    let (radio, id) = chosen.ok_or("radio no longer available")?;
+    let state = match radio.State() {
+        Ok(RadioState::On) => Some(true),
+        Ok(RadioState::Off) => Some(false),
+        _ => None,
+    };
+    if !radio_policy::still_matches(displayed_id, &id.to_string_lossy(), state, on) {
+        return Err("radio identity or state changed; reopen the panel".into());
+    }
+    let wanted = if on { RadioState::On } else { RadioState::Off };
+    let result = radio
+        .SetStateAsync(wanted)
+        .and_then(|op| op.get())
+        .map_err(|e| format!("set state: {e}"))?;
+    radio_access_result(result)
+}
+
+#[cfg(windows)]
+fn radio_access_result(result: windows::Devices::Radios::RadioAccessStatus) -> Result<(), String> {
+    use windows::Devices::Radios::RadioAccessStatus;
+    if result == RadioAccessStatus::Allowed {
+        Ok(())
+    } else {
+        Err("Windows did not allow the requested radio change".into())
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn gpui_winrt_radio_change_requires_an_explicit_allowed_result() {
+    use windows::Devices::Radios::RadioAccessStatus as S;
+    assert!(radio_access_result(S::Allowed).is_ok());
+    for denied in [S::DeniedByUser, S::DeniedBySystem, S::Unspecified] {
+        assert!(radio_access_result(denied).is_err());
+    }
 }
 
 /// Whether the microphone and camera are in use, from the consent store.

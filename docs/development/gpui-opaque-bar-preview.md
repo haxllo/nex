@@ -2,13 +2,13 @@
 
 With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
 `NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
-enable Windows taskbar replacement, hide Explorer, or migrate the other five popup panels. Without the preview switch, without GPUI, on acrylic/glass, or on an
+enable Windows taskbar replacement, hide Explorer, or migrate the remaining three popup panels. Without the preview switch, without GPUI, on acrylic/glass, or on an
 unusually narrow monitor (<680 logical pixels), the original bar remains. If the two menu runs together cannot fit, Nex also stays on WebView
 rather than hiding a control.
 
 The original AppBar HWND keeps the **single shell reservation** and WebView2
-still supplies network, Bluetooth, sound, display/Focus and calendar panels.
-The Nex menu is a separate bounded GPUI window; it does not reserve any space. When native is active that HWND's region is empty when closed; only
+still supplies Sound, Display/Focus and Calendar/Notifications.
+Nex, Network and Bluetooth each use the same bounded native popup window design; none reserves space. Only the open connectivity panel receives its display snapshot. Windows radio IDs stay on the host and out of all renderer state and diagnostics. When native is active that HWND's region is empty when closed; only
 the measured popup below the strip becomes hittable. The native strip is a
 separate non-activating tool window, not another reservation. Search and
 Updates use the original host actions. Status is a bounded projection of
@@ -57,6 +57,8 @@ Tick passes; for a failure, give the scale/material and what happened.
 - [ ] Type a few letters in a blank Notepad document. Without focusing Nex intentionally, click each of Nex menu, network, Bluetooth, sound, display and clock/calendar. Exactly one correct popup appears. At 125% and 150%, its first and last rows are clickable at the painted position below the strip, not one strip-height above or below.
 - [ ] Open **Nex**: the log says `[nex][bar] native Nex dropdown presented`. Arrow keys select real rows, Home/End move to the ends, Escape closes, and the first outside click reaches the app you clicked. Reopen, choose **Nex settings** once by keyboard and once by click; each invocation should open settings once. Do not invoke lock, sleep, restart, shutdown, sign out, or Quit for this test.
 - [ ] At 100%, 125%, 150%, check smooth corners, readable Black/White text, and first/last rows on small work areas. Alternate Nex → Sound → Nex rapidly: only one menu should remain visible. Check that crossing a minute changes the clock with all menus closed.
+- [ ] Click Network and Bluetooth. Each opens below its corresponding icon; its log diagnostic contains `native Network dropdown presented` or `native Bluetooth dropdown presented`. Only one popup appears as you switch directly between them. Known Bluetooth devices are not labeled connected; Network distinguishes Online, Local, and Offline.
+- [ ] Arrow keys navigate enabled actions but skip informational device rows. An absent or ambiguous radio has no toggle. **Open network settings** and **Open Bluetooth settings** open their corresponding Windows Settings pages; no real radio needs to be toggled. Long inventories scroll; the Settings action remains reachable using End. Press Escape or click outside to dismiss.
 - [ ] Re-click a toggle or press Escape to dismiss; type again without clicking Notepad: the letters still go into the same document. Open a popup again and click an uncovered part of Notepad below or beside it: that **first click** lands in Notepad. No tall invisible window intercepts the click. (Search is intentionally different: it focuses the launcher.)
 - [ ] Search opens the launcher intentionally; type on first open. If an update indicator is already present, it opens the normal update view. Do not change devices, execute power actions, or clear notifications for this test.
 - [ ] Switch Black ↔ White and compare text/icon contrast; test with/without a monitor scale change. Reopen the menu: still one popup, no stale pixels or displaced clicks. Acrylic/glass continue using the previous bar.

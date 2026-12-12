@@ -2,6 +2,7 @@
 //! The fallback keeps painting until *both* the GPUI strip and popup presenter answer.
 mod clock;
 mod menu;
+mod menu_model;
 mod menu_policy;
 mod policy;
 mod render;
@@ -30,17 +31,20 @@ enum Hit {
     Clock,
 }
 impl Hit {
+    fn native_menu(self) -> bool {
+        matches!(self, Self::Menu | Self::Network | Self::Bluetooth)
+    }
     fn align_start(self) -> bool {
         matches!(self, Self::Menu | Self::Sound | Self::Display)
     }
     fn route(self) -> Option<&'static str> {
         Some(match self {
-            Self::Network => "bar-network",
-            Self::Bluetooth => "bar-bluetooth",
             Self::Sound => "bar-sound",
             Self::Display => "bar-cc",
             Self::Clock => "bar-clock-button",
-            Self::Menu | Self::Search | Self::Update => return None,
+            Self::Menu | Self::Network | Self::Bluetooth | Self::Search | Self::Update => {
+                return None;
+            }
         })
     }
 }
@@ -95,7 +99,7 @@ enum Reply {
     Pong,
     Presenter(bool),
     MenuReady(usize),
-    MenuDone(usize, Option<&'static str>),
+    MenuDone(usize, u64, Option<menu_model::Choice>),
     MenuFailed(usize),
     Popup(usize, Hit, Option<PresenterCommand>),
 }
@@ -317,17 +321,52 @@ impl BarWindow {
                         menu.due = None;
                     }
                 }
-                Reply::MenuDone(t, row) => {
+                Reply::MenuDone(t, revision, choice) => {
                     if s.menu.as_ref().is_some_and(|m| m.token() == t) {
-                        s.menu.take();
-                        if let Some(id) = row.filter(|id| menu::allowed(id, config.game_mode)) {
-                            super::dispatch_bar_action(&self.actions, BarAction::Menu(id.into()));
+                        let Some(lease) = s.menu.take() else { continue };
+                        if lease.revision != revision {
+                            continue;
+                        }
+                        match choice {
+                            Some(menu_model::Choice::Nex(id))
+                                if lease.hit == Hit::Menu
+                                    && menu::allowed(id, config.game_mode) =>
+                            {
+                                super::dispatch_bar_action(
+                                    &self.actions,
+                                    BarAction::Menu(id.into()),
+                                )
+                            }
+                            Some(menu_model::Choice::Windows(hit)) if lease.hit == hit => match hit
+                            {
+                                Hit::Network => super::dispatch_bar_action(
+                                    &self.actions,
+                                    BarAction::SystemNetwork,
+                                ),
+                                Hit::Bluetooth => super::open_system_settings(
+                                    "ms-settings:bluetooth",
+                                    "Bluetooth",
+                                ),
+                                _ => {}
+                            },
+                            Some(menu_model::Choice::Radio { panel, on }) => {
+                                if let Some(r) = menu_model::radio_action(
+                                    lease.hit,
+                                    panel,
+                                    on,
+                                    lease.radio_id.as_deref(),
+                                    &self.machine,
+                                ) {
+                                    crate::status::set_checked_radio(r, on);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
                 Reply::MenuFailed(t) => {
                     if s.menu.as_ref().is_some_and(|m| m.token() == t) {
-                        return Err("native Nex menu could not prepare a usable window");
+                        return Err("native dropdown could not prepare a usable window");
                     }
                 }
                 Reply::Presenter(ready) => {
@@ -367,7 +406,7 @@ impl BarWindow {
             .and_then(|m| m.due)
             .is_some_and(|t| now >= t)
         {
-            return Err("native Nex menu failed to present a correctly sized frame");
+            return Err("native dropdown failed to present a correctly sized frame");
         }
         if s.popup_due.is_some_and(|at| now >= at) {
             return Err("popup presenter did not acknowledge the click");
@@ -417,11 +456,14 @@ impl BarWindow {
         }
         // Escape, an outside click or a panel command can dismiss without
         // clicking the strip again. The applied host region is authoritative.
-        model.open = if s.menu.is_some() {
-            Some(Hit::Menu)
-        } else {
-            self.menu_rect.as_ref().and(s.last_popup)
-        };
+        if let Some(menu) = s.menu.as_mut() {
+            menu.refresh(config.game_mode, &self.machine, self.machine_revision)?;
+        }
+        model.open = s
+            .menu
+            .as_ref()
+            .map(|m| m.hit)
+            .or(self.menu_rect.as_ref().and(s.last_popup));
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
                 return Err("native renderer could not accept the view state");
@@ -454,17 +496,18 @@ impl BarWindow {
         }
         for (hit, edge, foreground) in hits {
             let session = self.strip.session.as_mut().unwrap();
-            let toggled_closed = if let Some(menu) = session.menu.take() {
+            let (previous_hit, foreground) = if let Some(menu) = session.menu.take() {
+                let previous = (Some(menu.hit), menu.return_target());
                 menu.close_from_strip();
-                true
+                previous
             } else {
-                false
+                (None, foreground)
             };
             let generation = NEXT.fetch_add(1, Ordering::Relaxed);
             session.web_request = generation;
             session.popup_due = None;
-            if hit == Hit::Menu {
-                if toggled_closed {
+            if hit.native_menu() {
+                if previous_hit == Some(hit) {
                     continue;
                 }
                 // Closing the page synchronously in its JS queue precedes all later
@@ -489,14 +532,17 @@ impl BarWindow {
                     &session.model,
                     foreground,
                     config.game_mode,
+                    hit,
+                    &self.machine,
+                    self.machine_revision,
                     session.sender.clone(),
                     now,
                 )
-                .ok_or("insufficient work area for native Nex menu")?;
+                .ok_or("insufficient work area for native dropdown")?;
                 session
                     .control
                     .try_send(Control::OpenMenu(request))
-                    .map_err(|_| "could not schedule native Nex menu")?;
+                    .map_err(|_| "could not schedule native dropdown")?;
                 session.menu = Some(lease);
                 continue;
             }
@@ -570,16 +616,13 @@ mod gpui_native_bar_tests {
     #[test]
     fn only_unported_popup_buttons_use_a_page_route() {
         let mut ids = std::collections::HashSet::new();
-        for hit in [
-            Hit::Network,
-            Hit::Bluetooth,
-            Hit::Sound,
-            Hit::Display,
-            Hit::Clock,
-        ] {
+        for hit in [Hit::Sound, Hit::Display, Hit::Clock] {
             assert!(ids.insert(hit.route().unwrap()));
         }
-        assert_eq!(Hit::Menu.route(), None);
+        for hit in [Hit::Menu, Hit::Network, Hit::Bluetooth] {
+            assert!(hit.native_menu());
+            assert_eq!(hit.route(), None);
+        }
         assert_eq!(Hit::Search.route(), None);
         assert_eq!(Hit::Update.route(), None);
     }

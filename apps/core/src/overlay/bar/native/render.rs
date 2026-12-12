@@ -207,13 +207,13 @@ impl Strip {
                     let _ = tx.send(Reply::Hit(
                         hit,
                         edge.get(),
-                        (hit == Hit::Menu)
+                        hit.native_menu()
                             .then(super::menu::Foreground::current)
                             .flatten(),
                     ));
                 }
             });
-        if hit != Hit::Menu && hit.route().is_none() {
+        if !hit.native_menu() && hit.route().is_none() {
             return button;
         }
         button.child(

@@ -473,3 +473,15 @@ reason `ui_warm_release_ms` exists as a knob.
 - [architecture.md](architecture.md) for where the overlay sits in the process model
 - [testing.md](testing.md) for how to verify layout and glass work
 - [../adr/](../adr/) for the stack and renderer decisions
+
+### Opt-in native GPUI strip lens (CIQ-393)
+
+`NEX_GPUI_LIQUID_GLASS_BAR=1` plus the native owner and saved Glass material
+put a band-sized shader swapchain in the lower DirectComposition slot of the
+GPUI strip's own HWND. Its premultiplied upper slot holds the controls; no
+new AppBar or z-ordering companion is used. Capture exclusion and a completed
+park of the legacy companion precede a receipt for the same token, band,
+output and post-handoff DXGI pixel timestamp. Pointer-only updates cannot
+make pre-exclusion pixels recent. The shader crops strictly to the reservation.
+See [the preview and Windows checklist](gpui-liquid-glass-bar-preview.md) for
+unsupported outputs, capture failures and live visual verification.

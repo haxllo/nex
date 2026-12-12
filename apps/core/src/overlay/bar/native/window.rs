@@ -141,7 +141,7 @@ pub(super) fn finish_paint(hwnd: isize) {
 /// The transparent GPUI framebuffer is meaningful only on its DirectComposition
 /// swap chain (the alternative ignores alpha). Its Win32 backend adds
 /// WS_EX_NOREDIRECTIONBITMAP exactly when that path is available.
-fn acrylic_allowed(hwnd: HWND) -> bool {
+fn transparency_allowed(hwnd: HWND) -> bool {
     use windows_sys::Win32::{
         Graphics::Dwm::DwmIsCompositionEnabled,
         UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -174,7 +174,7 @@ fn attribute(hwnd: HWND, id: i32) -> Option<i32> {
 pub(super) fn acrylic_active(hwnd: isize, dark: bool) -> bool {
     use windows_sys::Win32::Graphics::Dwm::*;
     let h = hwnd as HWND;
-    acrylic_allowed(h)
+    transparency_allowed(h)
         && attribute(h, DWMWA_SYSTEMBACKDROP_TYPE) == Some(DWMSBT_TRANSIENTWINDOW)
         && attribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE).is_some_and(|v| (v != 0) == dark)
 }
@@ -190,7 +190,7 @@ pub(super) fn prepare_acrylic(hwnd: isize, dark: bool) -> bool {
     let set = |id: i32, value: i32| unsafe {
         DwmSetWindowAttribute(h, id as _, &value as *const _ as _, 4) >= 0
     };
-    acrylic_allowed(h)
+    transparency_allowed(h)
         && unsafe { DwmExtendFrameIntoClientArea(h, &margins) >= 0 }
         && set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark))
         && set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
@@ -227,4 +227,15 @@ mod gpui_acrylic_hwnd_tests {
             wm::DestroyWindow(h).unwrap();
         }
     }
+}
+
+pub(super) fn lens_allowed(hwnd: isize) -> bool {
+    // The Win11 check rejects older implementations where EXCLUDEFROMCAPTURE
+    // was only equivalent to MONITOR (a black rectangle in the lens).
+    transparency_allowed(hwnd as _)
+        && attribute(
+            hwnd as _,
+            windows_sys::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE,
+        )
+        .is_some()
 }

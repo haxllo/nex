@@ -6,6 +6,7 @@ mod render;
 mod window;
 use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::{BarAction, BarCommand};
+use crate::overlay::refraction::native_lens;
 use material::StripMaterial;
 use std::{
     sync::{
@@ -88,6 +89,7 @@ impl Model {
 enum Reply {
     UnsupportedLayout,
     BackdropUnavailable,
+    LensUpdate,
     BackdropFrame(isize),
     Frame(isize),
     Hit(Hit),
@@ -139,6 +141,7 @@ static START: OnceLock<async_channel::Sender<Prepare>> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 struct Session {
     material: StripMaterial,
+    lens: Option<native_lens::Lease>,
     park: Option<crate::overlay::refraction::bar_plane::Park>,
     park_started: Option<Instant>,
     backdrop_sent: bool,
@@ -242,6 +245,7 @@ impl BarWindow {
             }
             self.strip.session = Some(Session {
                 material,
+                lens: None,
                 park: None,
                 park_started: None,
                 backdrop_sent: false,
@@ -278,9 +282,10 @@ impl BarWindow {
         while let Ok(reply) = s.events.try_recv() {
             match reply {
                 Reply::UnsupportedLayout => return false,
+                Reply::LensUpdate => {}
                 Reply::BackdropUnavailable => {
                     crate::logging::info(
-                        "[nex][bar] native acrylic unavailable; retaining WebView",
+                        "[nex][bar] native backdrop unavailable; retaining WebView",
                     );
                     return false;
                 }
@@ -290,9 +295,11 @@ impl BarWindow {
                     }
                     s.park_started = None;
                     s.last_ui = now;
-                    crate::logging::info(
-                        "[nex][bar] native system acrylic frame; WebView serves popups only",
-                    );
+                    crate::logging::info(if s.material == StripMaterial::LiquidGlass {
+                        "[nex][bar] native liquid glass frame; WebView serves popups only"
+                    } else {
+                        "[nex][bar] native system acrylic frame; WebView serves popups only"
+                    });
                 }
                 Reply::Frame(h) => {
                     s.hwnd = h;
@@ -337,6 +344,12 @@ impl BarWindow {
             {
                 return false;
             }
+            if s.material == StripMaterial::LiquidGlass
+                && s.hwnd != 0
+                && !window::lens_allowed(s.hwnd)
+            {
+                return false;
+            }
             s.next_ping = now + Duration::from_secs(2);
             if s.control.try_send(Control::Ping).is_err() {
                 return false;
@@ -377,7 +390,19 @@ impl BarWindow {
             }
             s.probe_pending = true;
         }
-        let model = Model::capture(config, &self.machine, s.clock.clone());
+        let mut model = Model::capture(config, &self.machine, s.clock.clone());
+        let mut lens_ready = false;
+        if let Some(lens) = s.lens.as_ref() {
+            match lens.status() {
+                native_lens::Status::Failed => return false,
+                native_lens::Status::Pending => {}
+                native_lens::Status::Ready(palette) => {
+                    model.light_surface = palette.light;
+                    model.ink = palette.colour();
+                    lens_ready = true;
+                }
+            }
+        }
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
                 return false;
@@ -394,8 +419,10 @@ impl BarWindow {
                 self.menu_rect.is_some(),
             )
         {
-            if let StripMaterial::SystemAcrylic { dark } = s.material {
-                if !window::acrylic_active(s.hwnd, dark) {
+            if s.material.transparent() {
+                if let StripMaterial::SystemAcrylic { dark } = s.material
+                    && !window::acrylic_active(s.hwnd, dark)
+                {
                     return false;
                 }
                 // Handoff starts on a fully painted opaque GPUI frame. The
@@ -426,10 +453,32 @@ impl BarWindow {
             && let Some(park) = s.park.as_ref()
         {
             if park.ready() {
-                if s.control.try_send(Control::ShowBackdrop).is_err() {
-                    return false;
+                if s.material == StripMaterial::LiquidGlass && s.lens.is_none() {
+                    let b = s.band;
+                    let key = native_lens::Key {
+                        owner: self.hwnd.0 as _,
+                        content: s.hwnd,
+                        token: s.token,
+                        x: b.x,
+                        y: b.y,
+                        w: b.w,
+                        h: b.h,
+                        dpi: b.dpi,
+                    };
+                    let events = s.sender.clone();
+                    s.lens = native_lens::Lease::begin(key, s.alive.clone(), move || {
+                        let _ = events.send(Reply::LensUpdate);
+                    });
+                    if s.lens.is_none() {
+                        return false;
+                    }
                 }
-                s.backdrop_sent = true;
+                if s.material != StripMaterial::LiquidGlass || lens_ready {
+                    if s.control.try_send(Control::ShowBackdrop).is_err() {
+                        return false;
+                    }
+                    s.backdrop_sent = true;
+                }
             }
         }
         if !popups.is_empty()

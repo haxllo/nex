@@ -78,6 +78,13 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                 let _ = p.events.send(Reply::BackdropUnavailable);
                 return false;
             }
+            if p.material == super::StripMaterial::LiquidGlass
+                && (!win::lens_allowed(hwnd)
+                    || !crate::overlay::refraction::native_lens::exclude_content(hwnd))
+            {
+                let _ = p.events.send(Reply::BackdropUnavailable);
+                return false;
+            }
             v.hwnd = hwnd;
             cx.notify();
             true

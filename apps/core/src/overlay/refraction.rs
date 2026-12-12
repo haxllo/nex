@@ -122,8 +122,12 @@ pub(crate) fn set_capture_exclusion(hwnd: isize, exclude: bool) -> bool {
 
 /// Refraction is on by default; an explicit zero keeps the Acrylic fallback.
 pub fn enabled() -> bool {
-    !glass_failed()
-        && std::env::var("NEX_REFRACT_LAB")
+    !glass_failed() && configured_enabled()
+}
+/// The capture-free AppBar honors the explicit opt-out without depending on
+/// the launcher's unrelated DXGI device health.
+pub(super) fn configured_enabled() -> bool {
+    std::env::var("NEX_REFRACT_LAB")
             .map(|value| {
                 !matches!(
                     value.trim().to_ascii_lowercase().as_str(),

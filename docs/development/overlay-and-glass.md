@@ -362,7 +362,12 @@ A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
 
-## Glass on the bar: one capture, two presenters
+## Prototype bar renderer: one capture, two presenters
+
+**Current Glass:** the [capture-free AppBar preview](gpui-liquid-glass-bar-preview.md)
+replaces the strip's monitor-mirror route for both GPUI and WebView foregrounds.
+The DXGI design below is history for Glass; it still describes the
+launcher and the bar worker used by other looks.
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.
 
@@ -390,7 +395,9 @@ backdrop. The original AppBar HWND still reserves the edge and hosts the WebView
 popups; if the backdrop or handoff fails, the WebView strip resumes. The launcher
 and dock do not switch material paths.
 
-What shipped, in order:
+What shipped in the WebView prototype, in order (the monitor-mirror **Glass**
+strip items below are historical, superseded by the capture-free AppBar Glass
+section; they are not the source or optics of the current Glass strip):
 
 1. **`Gpu` extracted from `Engine::build`** (`Gpu::acquire`). Both engines are built over one device, so the captured mirror texture is readable by the bar without shared-handle plumbing. `worker_main` acquires a fresh `Gpu` per rebuild, so a device reset still recovers.
 2. **The bar's glass window + second `Engine`** in `worker_main`. Same worker thread, same capture, second `Presenter` bound to the bar's glass HWND. The bar thread publishes its HWND through `refraction::set_bar_window`; the worker reads it per pass and logs `[nex][refract] bar window published hwnd=...`.
@@ -473,3 +480,13 @@ reason `ui_warm_release_ms` exists as a knob.
 - [architecture.md](architecture.md) for where the overlay sits in the process model
 - [testing.md](testing.md) for how to verify layout and glass work
 - [../adr/](../adr/) for the stack and renderer decisions
+
+### Capture-free AppBar Glass (CIQ-351, CIQ-393)
+
+The old WebView and initial GPUI prototypes sampled the finished desktop and
+could reflect Nex's own foreground. For the Glass setting, both AppBar
+foregrounds now share a compositor host-backdrop layer ordered below them.
+The center is unshifted; only the top/bottom rims refract, with a theme wash
+behind the controls. The launcher shader is unchanged. Without a verified
+compositor layer the strip stays solid, not a stale desktop crop. See the
+[optical differences and Windows checklist](gpui-liquid-glass-bar-preview.md).

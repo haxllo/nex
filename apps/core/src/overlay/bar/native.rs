@@ -229,6 +229,13 @@ impl BarWindow {
         }
         false
     }
+    pub(super) fn lens_controls(&self) -> Option<windows::Win32::Foundation::HWND> {
+        self.strip
+            .session
+            .as_ref()
+            .filter(|s| s.material == StripMaterial::LiquidGlass && window::owned(s.hwnd, s.token))
+            .map(|s| windows::Win32::Foundation::HWND(s.hwnd as _))
+    }
     pub(super) fn stop_strip(&mut self) {
         let was_live = self.popup_only;
         self.reset_popup_backdrop();
@@ -240,7 +247,7 @@ impl BarWindow {
             if let Some(page) = self.page.as_ref() {
                 // Already queued evaluations run first, then the old session is
                 // closed and its parked clicks are discarded, not replayed on fallback.
-                let _=page.evaluate_script("document.documentElement.dataset.popupAcrylic='false';window.__NEX_BAR_CLOSE_POPUP__?.();window.__NEX_BAR_POPUP__='';window.__NEX_BAR_CMD__='';");
+                let _=page.evaluate_script("delete document.documentElement.dataset.popupOnly;document.documentElement.dataset.popupAcrylic='false';window.__NEX_BAR_CLOSE_POPUP__?.();window.__NEX_BAR_POPUP__='';window.__NEX_BAR_CMD__='';");
             }
             self.menu_rect = None;
             let _ = self.apply_region();
@@ -254,7 +261,8 @@ impl BarWindow {
             return;
         }
         let start = START.get();
-        let material = material::mode(config);
+        let material =
+            material::strip_mode(config, self.host_lens.ready(), self.host_lens.failed());
         let band = if shown && material.is_some() {
             window::from_host(self.hwnd.0 as _)
         } else {
@@ -351,8 +359,12 @@ impl BarWindow {
         }
     }
     fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> Result<(), &'static str> {
+        let clean_lens = self.host_lens.ready();
         let can_handoff = !self.popup_only && !self.pointer_on_strip();
         let s = self.strip.session.as_mut().ok_or("session missing")?;
+        if s.material == StripMaterial::LiquidGlass && !clean_lens {
+            return Err("clean compositor lens is unavailable");
+        }
         let mut hits = Vec::new();
         let mut popups = Vec::new();
         while let Ok(reply) = s.events.try_recv() {
@@ -360,7 +372,7 @@ impl BarWindow {
                 Reply::UnsupportedLayout => return Err("native controls do not fit in the band"),
                 Reply::BackdropUnavailable => {
                     crate::logging::info(
-                        "[nex][bar] native acrylic unavailable; retaining WebView",
+                        "[nex][bar] native material unavailable; retaining WebView",
                     );
                     return Err(
                         "material frame was unavailable or did not match its native window",
@@ -374,9 +386,11 @@ impl BarWindow {
                     }
                     s.park_started = None;
                     s.last_ui = now;
-                    crate::logging::info(
-                        "[nex][bar] native system acrylic frame; WebView serves popups only",
-                    );
+                    crate::logging::info(if s.material == StripMaterial::LiquidGlass {
+                        "[nex][bar] native compositor lens frame; WebView serves popups only"
+                    } else {
+                        "[nex][bar] native system acrylic frame; WebView serves popups only"
+                    });
                 }
                 Reply::Frame(h) => {
                     s.hwnd = h;
@@ -513,6 +527,13 @@ impl BarWindow {
                 s.park_started = Some(now);
             }
             let hwnd = s.hwnd;
+            if s.material == StripMaterial::LiquidGlass
+                && !self
+                    .host_lens
+                    .order_for(self.hwnd, Some(windows::Win32::Foundation::HWND(hwnd as _)))
+            {
+                return Err("material could not complete its native handoff");
+            }
             let opaque = s.material == StripMaterial::Opaque;
             self.popup_only = true;
             if !self.apply_region() {
@@ -521,18 +542,26 @@ impl BarWindow {
             if !window::cloak(hwnd, false) {
                 return Err("DWM could not reveal the native window");
             }
+            if let Some(page) = &self.page {
+                let _ = page.evaluate_script("document.documentElement.dataset.popupOnly='true'");
+            }
             if opaque {
                 crate::logging::info(
-                    "[nex][bar] native opaque strip presented; WebView serves popups only",
+                    if config.background == crate::config::PanelBackground::Glass {
+                        "[nex][bar] native solid Glass fallback presented; WebView serves popups only"
+                    } else {
+                        "[nex][bar] native opaque strip presented; WebView serves popups only"
+                    },
                 );
             }
         }
         if let Some(s) = self.strip.session.as_mut()
             && self.popup_only
             && !s.backdrop_sent
-            && let Some(park) = s.park.as_ref()
         {
-            if park.ready() {
+            if (s.material == StripMaterial::LiquidGlass && clean_lens)
+                || s.park.as_ref().is_some_and(|park| park.ready())
+            {
                 if s.control.try_send(Control::ShowBackdrop).is_err() {
                     return Err("native acrylic backdrop handoff unavailable");
                 }

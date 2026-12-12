@@ -62,7 +62,10 @@ impl<'a> BarPresentation<'a> {
 
     pub(crate) fn capture(config: &'a BarConfig, status: &'a Status, native: bool) -> Self {
         use crate::overlay::refraction::{bar_glass_ink, bar_glass_light};
-        let (light, ink) = if native {
+        let (light, ink) = if native && config.background == crate::config::PanelBackground::Glass {
+            // Theme wash is on the compositor underlay, not measured from the DXGI mirror.
+            (config.theme == crate::overlay::model::Theme::Light, 100)
+        } else if native {
             (bar_glass_light(), bar_glass_ink())
         } else {
             (false, 0)

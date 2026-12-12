@@ -108,6 +108,10 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                 ));
                 return false;
             }
+            if p.material == super::StripMaterial::LiquidGlass && !win::gpui_alpha(hwnd) {
+                let _ = p.events.send(Reply::BackdropUnavailable);
+                return false;
+            }
             if let super::StripMaterial::SystemAcrylic { dark } = p.material
                 && !win::prepare_acrylic(hwnd, dark)
             {

@@ -332,7 +332,7 @@ fn prepare_desktop_acrylic(hwnd: isize, dark: bool) -> bool {
 
 // GPUI needs its DirectComposition alpha swap chain. The independently
 // transparent WebView2 presenter is not a GPUI swap chain.
-fn gpui_alpha(hwnd: isize) -> bool {
+pub(super) fn gpui_alpha(hwnd: isize) -> bool {
     unsafe { GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP as isize != 0 }
 }
 pub(super) fn acrylic_active(hwnd: isize, dark: bool) -> bool {

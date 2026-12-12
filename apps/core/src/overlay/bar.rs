@@ -38,6 +38,7 @@
 pub(crate) mod presentation;
 #[cfg(feature = "gpui-panel")]
 pub(super) mod native;
+mod host_lens;
 mod refresh;
 mod region;
 pub(crate) mod reservation;
@@ -544,7 +545,7 @@ fn run(
                     // behind this window, and it reads the slot per pass. A handle
                     // nobody has is the flat strip again - the lens cannot be
                     // built against a window that does not exist.
-                    crate::overlay::refraction::set_bar_window(w.hwnd.0 as isize);
+                    crate::overlay::refraction::set_bar_window(if config.background == crate::config::PanelBackground::Glass { 0 } else { w.hwnd.0 as isize });
                     retry_create_at = None;
                     window = Some(w);
                 }
@@ -622,6 +623,15 @@ fn run(
             // strip, which is the only place a click can start from - an
             // `evaluate_script` per second for a bar nobody is touching is a cost
             // with no answer at the other end.
+            // Glass never publishes this foreground HWND to the DXGI strip worker:
+            // the monitor mirror already contains the bar. Keep that worker for other looks.
+            let glass_selected = config.background == crate::config::PanelBackground::Glass;
+            crate::overlay::refraction::set_bar_window(if glass_selected { 0 } else { w.hwnd.0 as isize });
+            #[cfg(feature = "gpui-panel")]
+            let native_foreground = w.lens_controls();
+            #[cfg(not(feature = "gpui-panel"))]
+            let native_foreground = None;
+            w.host_lens.update(w.hwnd, native_foreground, shown && glass_selected, config.theme == crate::overlay::model::Theme::Light);
             #[cfg(feature = "gpui-panel")]
             w.drive_strip(shown, &config);
             pointer_on_strip = shown && !w.popup_only && w.pointer_on_strip();
@@ -658,7 +668,7 @@ fn run(
             #[cfg(not(feature = "gpui-panel"))]
             let popup_changed = false;
             let brightness_changed = BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed);
-            let native = glass_native(&config);
+            let native = if glass_selected { w.host_lens.ready() } else { glass_native(&config) };
             let pane_changed = last_native != Some(native);
             match w.refresh.next(
                 Instant::now(), shown, presentation_changed || pane_changed || popup_changed,
@@ -819,6 +829,7 @@ struct BarWindow {
     hwnd: HWND,
     #[cfg(feature = "gpui-panel")]
     strip: native::Controller,
+    host_lens: host_lens::Controller,
     popup_only: bool,
     region_failed: std::cell::Cell<bool>,
     machine: crate::status::Status,
@@ -943,6 +954,7 @@ impl BarWindow {
             edge: reservation::AppBarReservation::new(hwnd),
             #[cfg(feature = "gpui-panel")]
             strip: Default::default(),
+            host_lens: Default::default(),
             popup_only: false,
             region_failed: Default::default(),
             machine: read_bar_status(),
@@ -967,7 +979,7 @@ impl BarWindow {
     /// message later is the gap, not the fix.
     fn build_page(&mut self, config: &BarConfig) -> Result<(), String> {
         let actions = self.actions.clone();
-        let native = glass_native(config);
+        let native = config.background != crate::config::PanelBackground::Glass && glass_native(config);
         let machine = &self.machine;
         crate::logging::info(&format!(
             "[nex][bar] page seeded native={native} (live={}, opaque={})",
@@ -1420,6 +1432,7 @@ impl BarWindow {
     /// Unregistering is the part that matters: a hidden bar that keeps its strip
     /// leaves a fullscreen app with a top edge it cannot draw on.
     fn release(&mut self) {
+        self.host_lens.clear();
         #[cfg(feature = "gpui-panel")]
         self.stop_strip();
         unsafe {

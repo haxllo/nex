@@ -1456,3 +1456,8 @@ html[data-popup-acrylic="true"][data-bar-material="acrylic"] .bar-menu {
   outline: none;
   box-shadow: var(--ring);
 }
+
+/* GPUI owns strip foreground after the handoff. Keep geometry for popup anchors,
+   but do not paint a second clock, search control, or set of icons. */
+html[data-popup-only="true"] #bar { visibility: hidden; }
+html[data-popup-only="true"] #bar .bar-menu:not([hidden]) { visibility: visible; }

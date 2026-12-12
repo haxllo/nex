@@ -151,16 +151,17 @@ describe("bar page state", () => {
     const panel = {dataset: {} as Record<string,string>, hidden: false, getBoundingClientRect: () => a};
     const hidden = {...panel, dataset: {} as Record<string,string>, hidden: true};
     const root = Object.assign(fakeRoot(), {querySelectorAll: (s: string) => s === ".bar-menu" ? [panel,hidden] : []});
-    const value = {material:"glass", native:true, popupGlassRect:[44,38,242,100]};
+    const value = {material:"glass", native:true, popupGlassRect:[2842,2445,15482,6419]};
     receive(root, barState(value));
-    expect(panel.dataset.popupGlass).toBe("44,38,242,100");
+    expect(panel.dataset.popupGlass).toBe("2842,2445,15482,6419");
     expect(hidden.dataset.popupGlass).toBeUndefined();
     for (const patch of [{native:false},{material:"acrylic"},{popupGlassRect:null},
       {popupGlassRect:[44,38,242,101]},{popupGlassRect:[44,38,242,"100"]}]) {
       receive(root, barState({...value, ...patch}));
       expect(panel.dataset.popupGlass).toBeUndefined();
     }
-    a.height += 8;
+    // Even an edge change that would round to the same integer DIP revokes the receipt.
+    a.height += 0.1;
     receive(root, barState(value));
     expect(panel.dataset.popupGlass).toBeUndefined();
   });

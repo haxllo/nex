@@ -107,7 +107,7 @@
       popupTheme: THEMES.has(raw.popupTheme) ? raw.popupTheme : null,
       popupGlassKey: raw.material === "glass" && raw.native === true &&
         Array.isArray(raw.popupGlassRect) && raw.popupGlassRect.length === 4 &&
-        raw.popupGlassRect.every(n => Number.isInteger(n) && n >= 0 && n <= 16384) &&
+        raw.popupGlassRect.every(n => Number.isInteger(n) && n >= 0 && n <= 16384 * 64) &&
         raw.popupGlassRect[2] > 0 && raw.popupGlassRect[3] > 0 ? raw.popupGlassRect.join(",") : "",
       popupAcrylic: raw.popupAcrylic === true && raw.material === "acrylic",
       material: MATERIALS.has(raw.material) ? raw.material : null,
@@ -469,13 +469,13 @@
     return true;
   }
 
-  /** The host's command for an open popup, measured in DIPs. */
+  /** Measured in 1/64 CSS px: keep fractional layout until the host snaps each edge at its DPI. */
   function popupCommand(rect) {
-    return "menuopen|" + popupBoundsKey(rect);
+    return "menulayout|" + popupBoundsKey(rect);
   }
 
   function popupBoundsKey(rect) {
-    return [rect.left, rect.top, rect.width, rect.height].map(Math.round).join(",");
+    return [rect.left, rect.top, rect.width, rect.height].map(n => Math.round(n * 64)).join(",");
   }
 
   function applyPopupGlass(root, receipt) {

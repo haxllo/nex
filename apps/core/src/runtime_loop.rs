@@ -2736,7 +2736,6 @@ impl RuntimeWorker {
                 let snap = crate::settings_snapshot::build(
                     &self.runtime_config, theme, self.dock_requested(), self.dock_status,
                 );
-                crate::runtime::log_info(&format!("[nex] settings snapshot: {snap}"));
                 self.overlay.open_settings(snap);
             }
             OverlayEvent::CheckUpdates => {

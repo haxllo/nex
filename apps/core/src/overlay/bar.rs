@@ -315,6 +315,9 @@ pub struct BarTheme {
     pub material: &'static str,
     /// `dark` or `light` - the token set around the strip.
     pub theme: &'static str,
+    /// Popup ink follows its own saved surface, not the strip's sampled wallpaper.
+    #[serde(rename = "popupTheme")]
+    pub popup_theme: &'static str,
     /// CSS colour for `--bar-surface`.
     pub surface: String,
     /// CSS colour for `--bar-foreground`, chosen against `surface`.
@@ -366,6 +369,7 @@ pub fn bar_theme(config: &BarConfig) -> BarTheme {
             T::Light => "light",
             _ => "dark",
         },
+        popup_theme: if light { "light" } else { "dark" },
         surface: css_hex(colour),
         // The panel's own text tokens: --text on dark, --text on light.
         foreground: if light { "#373737" } else { "#c8c8c8" }.to_string(),
@@ -649,11 +653,15 @@ fn run(
                 w.take_page_command();
             }
             let controls_changed = w.drain_page_command();
+            #[cfg(feature = "gpui-panel")]
+            let popup_changed = w.sync_popup_backdrop(shown && !w.region_failed.get(), &config);
+            #[cfg(not(feature = "gpui-panel"))]
+            let popup_changed = false;
             let brightness_changed = BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed);
             let native = glass_native(&config);
             let pane_changed = last_native != Some(native);
             match w.refresh.next(
-                Instant::now(), shown, presentation_changed || pane_changed,
+                Instant::now(), shown, presentation_changed || pane_changed || popup_changed,
                 controls_changed || brightness_changed, STATUS_POLL,
             ) {
                 refresh::Update::SampleAndPresent => {
@@ -1272,9 +1280,13 @@ impl BarWindow {
     fn push_state(&self, config: &BarConfig, native: bool) {
         if let Some(page) = self.page.as_ref() {
             let machine = &self.machine;
+            #[cfg(feature = "gpui-panel")]
+            let popup_acrylic = self.popup_acrylic_live();
+            #[cfg(not(feature = "gpui-panel"))]
+            let popup_acrylic = false;
             let message = BarMessage {
                 t: "barState",
-                v: BarPresentation::capture(config, machine, native),
+                v: BarPresentation { popup_acrylic, ..BarPresentation::capture(config, machine, native) },
             };
             let Ok(json) = serde_json::to_string(&message) else {
                 crate::logging::warn("[nex][bar] could not encode bar state");
@@ -1380,7 +1392,7 @@ impl BarWindow {
             region::BoxPx(x, y, x.saturating_add(scale(p.width)), y.saturating_add(scale(p.height)))
         });
         region::geometry(client.right, client.bottom, strip_h, self.popup_only, popup)
-            .is_some_and(|shape| region::install(self.hwnd, shape))
+            .is_some_and(|shape| region::install(self.hwnd, shape, scale(12)))
     }
 
     /// Show the strip, and say whether it really is on screen.

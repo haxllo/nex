@@ -36,7 +36,7 @@ const { state, apply, receive, heightPx, send, parkAction, parkPopup, statusValu
 
 type FakeRoot = {
   dataset: Record<string, string>;
-  style: { setProperty: (name: string, value: string) => void };
+  style: { setProperty: (name: string, value: string) => void; removeProperty: (name: string) => void };
   vars: Map<string, string>;
 };
 
@@ -47,7 +47,7 @@ function fakeRoot(): FakeRoot {
   const vars = new Map<string, string>();
   return {
     dataset: {},
-    style: { setProperty: (name: string, value: string) => vars.set(name, value) },
+    style: { setProperty: (name: string, value: string) => vars.set(name, value), removeProperty: (name: string) => vars.delete(name) },
     vars,
   };
 }
@@ -120,6 +120,30 @@ describe("bar page state", () => {
     const absent = fakeRoot();
     receive(absent, barState({}));
     expect(absent.dataset.barNative).toBe("false");
+  });
+
+  it("never recolours an open popup based on the strip's wallpaper sample", () => {
+    const root = fakeRoot();
+    for (const material of ["opaque", "acrylic", "glass"]) {
+      receive(root, barState({ material, theme: "light", popupTheme: "dark", native: true, glassLight: true }));
+      expect(root.dataset.theme).toBe("light");
+      expect(root.dataset.popupTheme).toBe("dark");
+    }
+  });
+
+  it("exposes backdrop pixels only for an independently confirmed acrylic popup", () => {
+    const root = fakeRoot();
+    receive(root, barState({ material: "acrylic", native: false, popupAcrylic: true }));
+    expect(root.dataset.popupAcrylic).toBe("true");
+    for (const stale of [
+      { material: "glass", popupAcrylic: true },
+      { material: "opaque", popupAcrylic: true },
+      { material: "acrylic", native: true },
+      { material: "acrylic", popupAcrylic: "true" }
+    ]) {
+      receive(root, barState(stale));
+      expect(root.dataset.popupAcrylic).toBe("false");
+    }
   });
 
   it("sets the height in device-independent pixels", () => {

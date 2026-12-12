@@ -138,10 +138,8 @@ pub(super) fn finish_paint(hwnd: isize) {
     }
 }
 
-/// The transparent GPUI framebuffer is meaningful only on its DirectComposition
-/// swap chain (the alternative ignores alpha). Its Win32 backend adds
-/// WS_EX_NOREDIRECTIONBITMAP exactly when that path is available.
-fn acrylic_allowed(hwnd: HWND) -> bool {
+/// Never drop a solid reading surface when Windows requests reduced transparency.
+fn desktop_acrylic_allowed() -> bool {
     use windows_sys::Win32::{
         Graphics::Dwm::DwmIsCompositionEnabled,
         UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -152,8 +150,7 @@ fn acrylic_allowed(hwnd: HWND) -> bool {
         ..Default::default()
     };
     unsafe {
-        GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP as isize != 0
-            && DwmIsCompositionEnabled(&mut enabled) >= 0
+        DwmIsCompositionEnabled(&mut enabled) >= 0
             && enabled != 0
             && SystemParametersInfoW(
                 SPI_GETHIGHCONTRAST,
@@ -171,14 +168,14 @@ fn attribute(hwnd: HWND, id: i32) -> Option<i32> {
     (unsafe { DwmGetWindowAttribute(hwnd, id as _, &mut value as *mut _ as _, 4) } >= 0)
         .then_some(value)
 }
-pub(super) fn acrylic_active(hwnd: isize, dark: bool) -> bool {
+fn desktop_acrylic_active(hwnd: isize, dark: bool) -> bool {
     use windows_sys::Win32::Graphics::Dwm::*;
     let h = hwnd as HWND;
-    acrylic_allowed(h)
+    desktop_acrylic_allowed()
         && attribute(h, DWMWA_SYSTEMBACKDROP_TYPE) == Some(DWMSBT_TRANSIENTWINDOW)
         && attribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE).is_some_and(|v| (v != 0) == dark)
 }
-pub(super) fn prepare_acrylic(hwnd: isize, dark: bool) -> bool {
+fn prepare_desktop_acrylic(hwnd: isize, dark: bool) -> bool {
     use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
     let h = hwnd as HWND;
     let margins = MARGINS {
@@ -190,11 +187,43 @@ pub(super) fn prepare_acrylic(hwnd: isize, dark: bool) -> bool {
     let set = |id: i32, value: i32| unsafe {
         DwmSetWindowAttribute(h, id as _, &value as *const _ as _, 4) >= 0
     };
-    acrylic_allowed(h)
+    desktop_acrylic_allowed()
         && unsafe { DwmExtendFrameIntoClientArea(h, &margins) >= 0 }
         && set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark))
         && set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
-        && acrylic_active(hwnd, dark)
+        && desktop_acrylic_active(hwnd, dark)
+}
+
+// GPUI needs its DirectComposition alpha swap chain. The independently
+// transparent WebView2 presenter is not a GPUI swap chain.
+fn gpui_alpha(hwnd: isize) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP as isize != 0 }
+}
+pub(super) fn acrylic_active(hwnd: isize, dark: bool) -> bool {
+    gpui_alpha(hwnd) && desktop_acrylic_active(hwnd, dark)
+}
+pub(super) fn prepare_acrylic(hwnd: isize, dark: bool) -> bool {
+    gpui_alpha(hwnd) && prepare_desktop_acrylic(hwnd, dark)
+}
+
+pub(super) fn set_popup_acrylic(hwnd: isize, dark: bool) -> bool {
+    prepare_desktop_acrylic(hwnd, dark)
+}
+pub(super) fn popup_acrylic_matches(hwnd: isize, dark: bool) -> bool {
+    desktop_acrylic_active(hwnd, dark)
+}
+pub(super) fn clear_popup_acrylic(hwnd: isize) {
+    use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
+    let none = DWMSBT_NONE;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_SYSTEMBACKDROP_TYPE as _,
+            &none as *const _ as _,
+            4,
+        );
+        DwmExtendFrameIntoClientArea(hwnd as _, &MARGINS::default());
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +232,8 @@ mod gpui_acrylic_hwnd_tests {
     #[test]
     fn missing_or_non_composited_window_never_advertises_desktop_acrylic() {
         assert!(!acrylic_active(0, true));
+        assert!(!set_popup_acrylic(0, true));
+        assert!(!popup_acrylic_matches(0, false));
         // Disposable, hidden plain HWND: it has no premultiplied GPUI content.
         // Never register an AppBar or change a desktop/user preference in CI.
         use windows::{Win32::UI::WindowsAndMessaging as wm, core::w};

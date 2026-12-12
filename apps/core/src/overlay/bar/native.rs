@@ -166,14 +166,63 @@ impl Drop for Session {
         self.control.close();
     }
 }
+#[derive(Clone, Copy)]
+struct PopupBackdrop {
+    dark: bool,
+    verified: bool,
+    next_probe: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Controller {
     session: Option<Session>,
     retry: Option<Instant>,
+    // State belongs to the clipped popup presenter, never the GPUI strip HWND.
+    popup_backdrop: Option<PopupBackdrop>,
 }
 impl BarWindow {
+    /// DWM covers the complete client area, so only arm it while the existing
+    /// presenter owns an open, rounded popup region *and no strip pixels*.
+    /// Prepare/verify before allowing WebView2 to paint a translucent face.
+    pub(super) fn sync_popup_backdrop(&mut self, shown: bool, config: &BarConfig) -> bool {
+        let now = Instant::now();
+        let wanted = (shown && self.popup_only && self.menu_rect.is_some())
+            .then(|| material::mode(config))
+            .flatten();
+        let Some(StripMaterial::SystemAcrylic { dark }) = wanted else {
+            return self.reset_popup_backdrop();
+        };
+        let previous = self.strip.popup_backdrop;
+        if previous.is_some_and(|p| p.dark == dark && now < p.next_probe) {
+            return false;
+        }
+        let h = self.hwnd.0 as isize;
+        let active = (previous.is_some_and(|p| p.dark == dark && p.verified)
+            && window::popup_acrylic_matches(h, dark))
+            || window::set_popup_acrylic(h, dark);
+        if !active {
+            // Also undo a partial installation (frame extended but no backdrop).
+            window::clear_popup_acrylic(h);
+        }
+        self.strip.popup_backdrop = Some(PopupBackdrop { dark, verified: active, next_probe: now + Duration::from_secs(2) });
+        if active && !previous.is_some_and(|p| p.dark == dark && p.verified) {
+            crate::logging::info("[nex][bar] system acrylic on clipped popup presenter");
+        }
+        active != previous.is_some_and(|p| p.verified)
+    }
+    pub(super) fn popup_acrylic_live(&self) -> bool {
+        self.strip.popup_backdrop.is_some_and(|p| p.verified)
+    }
+    fn reset_popup_backdrop(&mut self) -> bool {
+        if let Some(previous) = self.strip.popup_backdrop.take() {
+            window::clear_popup_acrylic(self.hwnd.0 as _);
+            return previous.verified;
+        }
+        false
+    }
     pub(super) fn stop_strip(&mut self) {
         let was_live = self.popup_only;
+        self.reset_popup_backdrop();
         // Revoke the click generation and cloak native *before* returning the edge
         // to the WebView. Never briefly expose two independently live input owners.
         self.strip.session.take();
@@ -182,7 +231,7 @@ impl BarWindow {
             if let Some(page) = self.page.as_ref() {
                 // Already queued evaluations run first, then the old session is
                 // closed and its parked clicks are discarded, not replayed on fallback.
-                let _=page.evaluate_script("window.__NEX_BAR_CLOSE_POPUP__?.();window.__NEX_BAR_POPUP__='';window.__NEX_BAR_CMD__='';");
+                let _=page.evaluate_script("document.documentElement.dataset.popupAcrylic='false';window.__NEX_BAR_CLOSE_POPUP__?.();window.__NEX_BAR_POPUP__='';window.__NEX_BAR_CMD__='';");
             }
             self.menu_rect = None;
             let _ = self.apply_region();

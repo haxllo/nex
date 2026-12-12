@@ -433,18 +433,63 @@ html[data-bar-native="true"] #bar {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: var(--bar-row-y);
-  border-radius: var(--r-lg);
-  background: var(--bg-raised);
+  border-radius: 12px; /* native popup region uses the same radius */
+  background: var(--popup-base);
   /* One edge: a real 1 px border with the ringless lift. Drawing the border and
      `--shadow-pop`'s own 1 px ring put two edges on every corner, which reads as
      a doubled, slightly diagonal seam. */
   border: 1px solid var(--border-strong);
-  /* The panel is opaque on purpose: the strip's window is transparent below the
-     row, so a translucent panel would show the app beneath it unblurred. */
   box-shadow: var(--shadow-pop-soft);
   color: var(--text);
   font-size: var(--bar-fs);
   text-align: left;
+}
+
+/* Dropdowns are separate reading surfaces. Do not use the strip's wallpaper
+   sample for content which may sit above a different window underneath. */
+.bar-menu {
+  color-scheme: dark;
+  --popup-base: #22252b;
+  --text: #f5f7fa;
+  --text-dim: #d3d9e2;
+  --accent: #b5daff;
+  --on-accent: #13293b;
+  --focus: #b5daff;
+  --popup-positive: #80e6ad;
+  --popup-warning: #ffca73;
+  --popup-negative: #ffacac;
+}
+html[data-popup-theme="light"] .bar-menu {
+  color-scheme: light;
+  --popup-base: #f7f8fa;
+  --text: #111b29;
+  --text-dim: #364151;
+  --accent: #104c81;
+  --on-accent: #fff;
+  --focus: #104c81;
+  --popup-positive: #17633c;
+  --popup-warning: #7a4605;
+  --popup-negative: #962c30;
+}
+.bar-menu {
+  --bar-foreground: var(--text);
+  --bar-fill: color-mix(in srgb, var(--text) 8%, transparent);
+  --bar-fill-hover: color-mix(in srgb, var(--text) 14%, transparent);
+  --bar-hairline: color-mix(in srgb, var(--text) 18%, transparent);
+  --border: var(--bar-hairline);
+  --border-strong: color-mix(in srgb, var(--text) 24%, transparent);
+  --ring: inset 0 0 0 2px var(--focus);
+}
+html[data-popup-acrylic="true"][data-bar-material="acrylic"] .bar-menu {
+  /* DWM supplies the blur under this transparent WebView2. The bounded tint
+     keeps small type legible even above a white/dark window. */
+  background: color-mix(in srgb, var(--popup-base) 76%, transparent);
+}
+@media (forced-colors: active) {
+  html[data-popup-acrylic][data-bar-material] .bar-menu {
+    background: Canvas;
+    color: CanvasText;
+  }
 }
 
 /* The left end's menu hangs under the left end. Every other popup belongs to
@@ -596,15 +641,15 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-popup-value[data-state="on"]::before {
-  background: #30d158;
+  background: var(--popup-positive);
 }
 
 .bar-popup-value[data-state="local"]::before {
-  background: #ff9f0a;
+  background: var(--popup-warning);
 }
 
 .bar-popup-value[data-state="off"]::before {
-  background: #ff453a;
+  background: var(--popup-negative);
 }
 
 /* One rhythm for every block under the first: the rule above owns the space,
@@ -712,7 +757,7 @@ html[data-bar-native="true"] #bar {
 
 .bar-cc-state {
   font-size: 10px;
-  opacity: 0.7;
+  color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -874,11 +919,11 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-panel-note[data-on="true"]::before {
-  background: #30d158;
+  background: var(--popup-positive);
 }
 
 .bar-panel-note[data-on="false"]::before {
-  background: #ff9f0a;
+  background: var(--popup-warning);
 }
 
 /* Endpoint rows are pickers: one per device, the active one marked with a dot.
@@ -1010,7 +1055,7 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-list-item[data-tone="on"] .bar-list-name::before {
-  background: #30d158;
+  background: var(--popup-positive);
 }
 
 /* The one row action: an adapter that is present but not connected can only be
@@ -1199,7 +1244,7 @@ html[data-bar-native="true"] #bar {
 
 .bar-vol-app[data-muted="true"] .bar-vol-app-name,
 .bar-vol-app[data-muted="true"] .bar-vol-app-level {
-  opacity: 0.55;
+  color: var(--text-dim);
 }
 
 .bar-vol-app-slider {
@@ -1277,12 +1322,12 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-cal-day[data-in-month="false"] {
-  opacity: 0.3;
+  color: var(--text-dim);
 }
 
 .bar-cal-day[data-today="true"] {
   background: var(--accent, #4c8dff);
-  color: #fff;
+  color: var(--on-accent);
   font-weight: 600;
 }
 

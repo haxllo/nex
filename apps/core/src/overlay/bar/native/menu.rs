@@ -74,6 +74,7 @@ pub(super) struct Lease {
     pub(super) radio_id: Option<String>,
     pub(super) brightness_token: u64,
     pub(super) sound: Option<super::sound::Binding>,
+    pub(super) calendar: Option<super::calendar::Subscription>,
     last_dock_auto_hide: bool,
     projected: Panel,
     pub(super) due: Option<Instant>,
@@ -88,6 +89,24 @@ impl Lease {
         machine: &crate::status::Status,
         revision: u64,
     ) -> Result<(), &'static str> {
+        if let Some(feed) = self.calendar.as_mut() {
+            if self.due.is_none()
+                && let Some(panel) = feed.refresh()
+            {
+                let next = self.revision.wrapping_add(1);
+                match self.close.try_send((next, panel)) {
+                    Ok(()) => {
+                        feed.published();
+                        self.revision = next;
+                    }
+                    Err(async_channel::TrySendError::Full(_)) => {}
+                    Err(async_channel::TrySendError::Closed(_)) => {
+                        return Err("Calendar channel closed");
+                    }
+                }
+            }
+            return Ok(());
+        }
         if self.hit == Hit::Menu
             || (self.sample_revision == revision
                 && (self.hit != Hit::Display || self.last_dock_auto_hide == dock_auto_hide))
@@ -158,6 +177,7 @@ impl Drop for Lease {
 }
 
 pub(super) struct Request {
+    calendar: bool,
     lifetime: Arc<Lifetime>,
     close: async_channel::Receiver<(u64, Panel)>,
     band: Band,
@@ -221,13 +241,19 @@ pub(super) fn request(
         },
         edge,
         strip.dpi,
-        if hit == Hit::Menu {
+        if hit == Hit::Clock {
+            430
+        } else if hit == Hit::Menu {
             height
         } else {
             height.clamp(160, 354)
         },
         !hit.align_start(),
-        if hit == Hit::Menu { 244 } else { 306 },
+        match hit {
+            Hit::Menu => 244,
+            Hit::Clock => 350,
+            _ => 306,
+        },
     )?;
     let lifetime = Arc::new(Lifetime {
         token,
@@ -241,6 +267,7 @@ pub(super) fn request(
             close: tx,
             hit,
             sample_revision: revision,
+            calendar: (hit == Hit::Clock).then(Default::default),
             sound: (hit == Hit::Sound).then(|| super::sound::Binding::new(machine)),
             last_dock_auto_hide: dock_auto_hide,
             brightness_token: if hit == Hit::Display {
@@ -256,6 +283,7 @@ pub(super) fn request(
             palette: (model.surface, game_mode),
         },
         Request {
+            calendar: hit == Hit::Clock,
             lifetime,
             close: rx,
             band: Band {
@@ -276,6 +304,9 @@ pub(super) fn request(
 }
 
 struct Menu {
+    calendar: Option<super::calendar::Calendar>,
+    confirming: bool,
+    calendar_labels: Option<super::calendar::Labels>,
     lifetime: Arc<Lifetime>,
     events: Events,
     band: Band,
@@ -296,6 +327,8 @@ struct Menu {
     done: bool,
 }
 
+#[path = "menu_calendar.rs"]
+mod calendar_ui;
 #[path = "menu_slider.rs"]
 mod slider;
 impl Menu {
@@ -323,11 +356,25 @@ impl Menu {
                 .send(Reply::MenuDone(self.lifetime.token, self.revision, choice));
         }
     }
-    fn activate(&mut self, choice: Choice) {
+    fn activate(&mut self, choice: Choice, cx: &mut Context<Self>) {
         if !self.presented || self.done {
             return;
         }
-        if matches!(choice, Choice::AudioMute { .. } | Choice::Device { .. }) {
+        if matches!(choice, Choice::Dismiss(_) | Choice::ClearShown) {
+            if choice == Choice::ClearShown && !self.confirming {
+                self.confirming = true;
+                cx.notify();
+                return;
+            }
+            self.confirming = false;
+            self.selected = None;
+            let _ = self.events.send(Reply::NotificationAction(
+                self.lifetime.token,
+                self.revision,
+                choice,
+            ));
+            cx.notify();
+        } else if matches!(choice, Choice::AudioMute { .. } | Choice::Device { .. }) {
             let _ = self.events.send(Reply::AudioAction(
                 self.lifetime.token,
                 self.revision,
@@ -354,7 +401,30 @@ impl Menu {
                 return;
             }
         }
-        match e.keystroke.key.as_str() {
+        let key = e.keystroke.key.as_str();
+        if self.calendar.is_some() {
+            let delta = match key {
+                "left" | "pageup" => Some(-1),
+                "right" | "pagedown" => Some(1),
+                "t" => Some(0),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                self.change_month(delta, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "escape" && self.confirming {
+                self.confirming = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !matches!(key, "enter" | "space") {
+                self.confirming = false;
+            }
+        }
+        match key {
             "up" | "down" => {
                 self.selected = menu_model::selectable(
                     &self.panel.rows,
@@ -373,7 +443,7 @@ impl Menu {
                     .and_then(|r| r.choice)
                 {
                     if !matches!(choice, Choice::Level(_)) {
-                        self.activate(choice)
+                        self.activate(choice, cx)
                     }
                 }
             }
@@ -381,7 +451,8 @@ impl Menu {
             _ => return,
         }
         if let Some(i) = self.selected {
-            self.scroll.scroll_to_item(i)
+            self.scroll
+                .scroll_to_item(i + usize::from(self.calendar.is_some()))
         }
         cx.stop_propagation();
         cx.notify();
@@ -436,6 +507,7 @@ impl Render for Menu {
                         "Network" => "[nex][bar] native Network dropdown presented",
                         "Bluetooth" => "[nex][bar] native Bluetooth dropdown presented",
                         "Display" => "[nex][bar] native Display dropdown presented",
+                        "Calendar" => "[nex][bar] native Calendar dropdown presented",
                         "Sound" => "[nex][bar] native Sound dropdown presented",
                         _ => "[nex][bar] native Nex dropdown presented",
                     });
@@ -454,7 +526,24 @@ impl Render for Menu {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
+        if let Some(cal) = &mut self.calendar {
+            let now = super::calendar::today();
+            if cal.today != now {
+                cal.refresh(now);
+                self.calendar_labels = None;
+            }
+            let cal = *cal;
+            self.calendar_labels
+                .get_or_insert_with(|| super::calendar::labels(cal));
+            if let Some(labels) = &self.calendar_labels {
+                list = list.child(self.month_grid(cal, labels, cx));
+            }
+        }
         for (i, r) in self.panel.rows.iter().enumerate() {
+            if let Some(choice @ (Choice::Dismiss(_) | Choice::ClearShown)) = r.choice {
+                list = list.child(self.notification_row(i, r, choice, cx));
+                continue;
+            }
             let mut section = div();
             if r.separator {
                 section = section.child(
@@ -499,12 +588,12 @@ impl Render for Menu {
                                     .then_some((revision, choice));
                             }),
                         )
-                        .on_click(cx.listener(move |v, _, _, _| {
+                        .on_click(cx.listener(move |v, _, _, cx| {
                             if v.presented
                                 && v.revision == revision
                                 && v.pressed.take() == Some((revision, choice))
                             {
-                                v.activate(choice)
+                                v.activate(choice, cx)
                             }
                         }))
                 })
@@ -629,6 +718,11 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 })
                 .detach();
                 Menu {
+                    calendar: req
+                        .calendar
+                        .then(|| super::calendar::Calendar::new(super::calendar::today())),
+                    confirming: false,
+                    calendar_labels: None,
                     lifetime: req.lifetime.clone(),
                     events: req.events.clone(),
                     band: r,
@@ -701,11 +795,16 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         .and_then(|i| v.panel.rows.get(i))
                         .and_then(|r| r.choice);
                     v.pressed = None;
+                    v.confirming = false;
                     v.drag = None;
                     v.last_set = None;
-                    v.selected = selected.and_then(|choice| {
-                        panel.rows.iter().position(|r| r.choice == Some(choice))
-                    });
+                    // An index is not an identity. Never carry focus to a
+                    // replacement notification at the same visual slot.
+                    v.selected = selected
+                        .filter(|c| !matches!(c, Choice::Dismiss(_) | Choice::ClearShown))
+                        .and_then(|choice| {
+                            panel.rows.iter().position(|r| r.choice == Some(choice))
+                        });
                     v.panel = panel;
                     v.revision = revision;
                     cx.notify();

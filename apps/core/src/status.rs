@@ -10,6 +10,7 @@
 //! machine; the page turns that into ink, the same division the palette uses.
 
 pub(crate) mod display;
+pub(crate) mod notifications;
 mod radio_policy;
 
 /// The battery, when the machine has one.
@@ -438,8 +439,13 @@ pub struct Audio {
 }
 
 /// One toast the shell still holds, for the bar's notification panel.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NotificationEntry {
+    // Host-only receipt. The legacy JSON timestamp loses sub-second precision.
+    #[serde(skip)]
+    pub(crate) ticks: i64,
+    #[serde(skip)]
+    pub(crate) app_id: String,
     /// The shell's id, which is what dismissing it takes.
     pub id: u32,
     pub app: String,
@@ -447,6 +453,12 @@ pub struct NotificationEntry {
     pub body: String,
     /// Unix seconds.
     pub created: i64,
+}
+
+impl std::fmt::Debug for NotificationEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotificationEntry(<redacted>)")
+    }
 }
 
 /// One reading of the machine.
@@ -507,7 +519,9 @@ impl Status {
 
 /// Read the machine now.
 pub fn read() -> Status {
-    read_with_brightness(brightness(), 0)
+    let mut status = read_with_brightness(brightness(), 0);
+    notifications::update_page(true, &mut status);
+    status
 }
 
 pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status {
@@ -524,8 +538,8 @@ pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status
         brightness: level,
         brightness_generation: generation,
         dnd: dnd(),
-        notifications: notifications(),
-        notifications_available: notifications_available(),
+        notifications: Vec::new(),
+        notifications_available: None,
         // Read from the worker's cache: `sessions()` and `devices()` are COM calls, and
         // COM on the bar's thread is WebView2's STA - calling it there is what made
         // WebView2 refuse its environment with "Cannot change thread mode after it is
@@ -988,146 +1002,13 @@ fn read_radios() -> Result<Vec<RadioSwitch>, String> {
     Ok(out)
 }
 
-/// Recent toasts, as the notification worker last read them.
-static NOTIFICATIONS: std::sync::OnceLock<std::sync::Mutex<Vec<NotificationEntry>>> =
-    std::sync::OnceLock::new();
-/// 0 unknown, 1 allowed, 2 denied.
-static NOTIFICATIONS_ACCESS: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-static NOTIFICATION_TX: std::sync::OnceLock<std::sync::mpsc::Sender<NotificationCmd>> =
-    std::sync::OnceLock::new();
-
-enum NotificationCmd {
-    Dismiss(u32),
-    Clear,
-}
-
-fn notifications_slot() -> &'static std::sync::Mutex<Vec<NotificationEntry>> {
-    NOTIFICATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-fn notifications() -> Vec<NotificationEntry> {
-    let _ = notification_worker();
-    notifications_slot()
-        .lock()
-        .map(|slot| slot.clone())
-        .unwrap_or_default()
-}
-
-fn notifications_available() -> Option<bool> {
-    let _ = notification_worker();
-    match NOTIFICATIONS_ACCESS.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Some(true),
-        2 => Some(false),
-        _ => None,
-    }
-}
-
-/// Dismiss one toast by the shell's id.
+/// Legacy page actions are limited to its last published batch, too.
 pub fn dismiss_notification(id: u32) {
-    let _ = notification_worker().send(NotificationCmd::Dismiss(id));
+    notifications::dismiss_page(Some(id));
 }
 
-/// Dismiss every toast.
 pub fn clear_notifications() {
-    let _ = notification_worker().send(NotificationCmd::Clear);
-}
-
-/// Start the notification reader, once per process.
-///
-/// WinRT needs its own apartment and `IAsyncOperation::get()` blocks, so this is a
-/// thread of its own for the same reason as the radio worker: the bar's thread is
-/// WebView2's STA. Access is asked once; a user who changes it in Windows Settings
-/// gets a fresh answer on the next launch.
-fn notification_worker() -> &'static std::sync::mpsc::Sender<NotificationCmd> {
-    NOTIFICATION_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<NotificationCmd>();
-        let worker = std::thread::Builder::new()
-            .name("nex-notifications".into())
-            .spawn(move || {
-                use std::sync::atomic::Ordering;
-                use windows::UI::Notifications::Management::{
-                    UserNotificationListener, UserNotificationListenerAccessStatus,
-                };
-                use windows::UI::Notifications::NotificationKinds;
-
-                // Multithreaded: this worker blocks on `get()` and a
-                // single-threaded apartment would deadlock waiting on itself.
-                if let Err(error) = unsafe {
-                    windows::Win32::System::WinRT::RoInitialize(
-                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-                    )
-                } {
-                    crate::logging::warn(&format!(
-                        "[nex][status] notifications RoInitialize: {error}"
-                    ));
-                }
-                let listener = match UserNotificationListener::Current() {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        crate::logging::warn(&format!("[nex][status] notifications: {error}"));
-                        NOTIFICATIONS_ACCESS.store(2, Ordering::Relaxed);
-                        return;
-                    }
-                };
-                let allowed = matches!(
-                    listener.GetAccessStatus(),
-                    Ok(UserNotificationListenerAccessStatus::Allowed)
-                );
-                NOTIFICATIONS_ACCESS.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
-                if !allowed {
-                    return;
-                }
-
-                let apply = |command: NotificationCmd| {
-                    let _ = match command {
-                        NotificationCmd::Dismiss(id) => listener.RemoveNotification(id),
-                        NotificationCmd::Clear => listener.ClearNotifications(),
-                    };
-                };
-
-                loop {
-                    while let Ok(command) = rx.try_recv() {
-                        apply(command);
-                    }
-                    match listener.GetNotificationsAsync(NotificationKinds::Toast) {
-                        Ok(operation) => match operation.get() {
-                            Ok(list) => {
-                                let mut found = Vec::new();
-                                for index in 0..list.Size().unwrap_or(0) {
-                                    let Ok(item) = list.GetAt(index) else { continue };
-                                    if let Some(entry) = notification_entry(&item) {
-                                        found.push(entry);
-                                    }
-                                }
-                                found.sort_by_key(|entry| std::cmp::Reverse(entry.created));
-                                found.truncate(30);
-                                if let Ok(mut slot) = notifications_slot().lock() {
-                                    *slot = found;
-                                }
-                            }
-                            Err(error) => {
-                                crate::logging::warn(&format!(
-                                    "[nex][status] notifications read: {error}"
-                                ));
-                            }
-                        },
-                        Err(error) => {
-                            crate::logging::warn(&format!("[nex][status] notifications: {error}"));
-                        }
-                    }
-                    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                        Ok(command) => apply(command),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
-        if let Err(error) = worker {
-            crate::logging::warn(&format!("[nex][status] notification thread: {error}"));
-        }
-        tx
-    })
+    notifications::dismiss_page(None);
 }
 
 /// One shell toast as a row, or `None` when it has no identity left.
@@ -1135,18 +1016,19 @@ fn notification_entry(
     item: &windows::UI::Notifications::UserNotification,
 ) -> Option<NotificationEntry> {
     let id = item.Id().ok()?;
-    let app = item
-        .AppInfo()
-        .and_then(|info| info.DisplayInfo())
-        .and_then(|display| display.DisplayName())
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-    let created = item
-        .CreationTime()
-        .map(|time| time.UniversalTime / 10_000_000 - 11_644_473_600)
-        .unwrap_or(0);
+    let info = item.AppInfo().ok()?;
+    let app_id = info.AppUserModelId().ok()?.to_string_lossy();
+    let ticks = item.CreationTime().ok()?.UniversalTime;
+    if ticks <= 0 || app_id.is_empty() {
+        return None;
+    }
+    let app = info.DisplayInfo().and_then(|display| display.DisplayName())
+        .map(|name| name.to_string_lossy()).unwrap_or_default();
+    let created = ticks / 10_000_000 - 11_644_473_600;
     let (title, body) = notification_text(item);
     Some(NotificationEntry {
+        ticks,
+        app_id,
         id,
         app,
         title,

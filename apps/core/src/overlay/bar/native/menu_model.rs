@@ -28,13 +28,16 @@ pub(super) enum Choice {
     },
     Level(Rail),
     Windows(Hit),
+    Dismiss(u8),
+    ClearShown,
     Radio {
         panel: Hit,
         on: bool,
     },
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Row {
+    pub meta: Option<String>,
     pub label: String,
     pub detail: String,
     pub separator: bool,
@@ -50,6 +53,7 @@ impl Row {
         choice: Option<Choice>,
     ) -> Self {
         Self {
+            meta: None,
             label: label.into(),
             detail: detail.into(),
             separator: false,
@@ -66,11 +70,20 @@ impl Row {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Panel {
     pub title: &'static str,
     pub badge: &'static str,
     pub rows: Vec<Row>,
+}
+// A menu can contain private notification text. Never print row contents.
+impl std::fmt::Debug for Panel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Panel")
+            .field("title", &self.title)
+            .field("row_count", &self.rows.len())
+            .finish()
+    }
 }
 pub(super) fn kind(hit: Hit) -> Option<&'static str> {
     match hit {
@@ -97,6 +110,9 @@ pub(super) fn capture_with_settings(
     machine: &Status,
     dock_auto_hide: bool,
 ) -> Panel {
+    if hit == Hit::Clock {
+        return super::calendar::panel(&crate::status::notifications::policy::View::Checking);
+    }
     if hit == Hit::Sound {
         return super::sound::panel(machine);
     }
@@ -144,6 +160,7 @@ pub(super) fn capture_with_settings(
                 .into_iter()
                 .filter(|r| r.on_bar)
                 .map(|r| Row {
+                    meta: None,
                     label: r.label,
                     detail: String::new(),
                     separator: r.separator_before,

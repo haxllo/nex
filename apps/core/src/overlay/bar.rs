@@ -668,16 +668,19 @@ fn run(
             }
             let controls_changed = w.drain_page_command();
 
+            let page_menu = menu_open && !w.popup_only;
+            let notifications_changed = crate::status::notifications::update_page(page_menu, &mut w.machine);
             let radios_changed = crate::status::take_radio_update();
             let native = glass_native(&config);
             let pane_changed = last_native != Some(native);
             match w.refresh.next(
-                Instant::now(), shown, presentation_changed || pane_changed,
+                Instant::now(), shown, presentation_changed || pane_changed || notifications_changed,
                 controls_changed || brightness_changed || radios_changed, STATUS_POLL,
             ) {
                 refresh::Update::SampleAndPresent => {
                     let reading = w.brightness.reading();
                     w.machine = crate::status::read_with_brightness(reading.level, reading.token);
+                    crate::status::notifications::update_page(page_menu, &mut w.machine);
                     #[cfg(feature = "gpui-panel")]
                     {
                         w.machine_revision = w.machine_revision.wrapping_add(1);

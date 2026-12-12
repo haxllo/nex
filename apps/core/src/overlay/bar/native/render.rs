@@ -213,7 +213,7 @@ impl Strip {
                     ));
                 }
             });
-        if !hit.native_menu() && hit.route().is_none() {
+        if !hit.native_menu() {
             return button;
         }
         button.child(

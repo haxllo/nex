@@ -1,5 +1,6 @@
 //! Opt-in opaque renderer. BarWindow remains the only AppBar owner throughout.
 //! The fallback keeps painting until *both* the GPUI strip and popup presenter answer.
+mod calendar;
 mod clock;
 mod level_policy;
 mod menu;
@@ -9,7 +10,7 @@ mod policy;
 mod render;
 mod sound;
 mod window;
-use super::{BarConfig, BarWindow, PresenterCommand, presenter_command};
+use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::BarAction;
 use std::{
     sync::{
@@ -36,25 +37,16 @@ impl Hit {
     fn native_menu(self) -> bool {
         matches!(
             self,
-            Self::Menu | Self::Network | Self::Bluetooth | Self::Display | Self::Sound
+            Self::Menu
+                | Self::Network
+                | Self::Bluetooth
+                | Self::Display
+                | Self::Sound
+                | Self::Clock
         )
     }
     fn align_start(self) -> bool {
         matches!(self, Self::Menu | Self::Sound | Self::Display)
-    }
-    fn route(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Clock => "bar-clock-button",
-            Self::Menu
-            | Self::Network
-            | Self::Bluetooth
-            | Self::Display
-            | Self::Sound
-            | Self::Search
-            | Self::Update => {
-                return None;
-            }
-        })
     }
 }
 
@@ -111,8 +103,8 @@ enum Reply {
     SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
     AudioAction(usize, u64, menu_model::Choice),
+    NotificationAction(usize, u64, menu_model::Choice),
     MenuFailed(usize),
-    Popup(usize, Hit, Option<PresenterCommand>),
 }
 enum Control {
     Model(Model),
@@ -173,10 +165,7 @@ struct Session {
     next_page: Instant,
     next_clock: Instant,
     presenter_ready: bool,
-    web_request: usize,
-    popup_due: Option<Instant>,
     menu: Option<menu::Lease>,
-    last_popup: Option<Hit>,
     last_ui: Instant,
     last_page: Instant,
     started: Instant,
@@ -299,10 +288,7 @@ impl BarWindow {
                 presenter_ready: false,
                 next_ping: now,
                 next_page: now,
-                popup_due: None,
-                web_request: 0,
                 menu: None,
-                last_popup: None,
                 last_ui: now,
                 last_page: now,
                 started: now,
@@ -318,7 +304,6 @@ impl BarWindow {
     fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> Result<(), &'static str> {
         let s = self.strip.session.as_mut().ok_or("session missing")?;
         let mut hits = Vec::new();
-        let mut popups = Vec::new();
         while let Ok(reply) = s.events.try_recv() {
             match reply {
                 Reply::UnsupportedLayout => return Err("native controls do not fit in the band"),
@@ -358,6 +343,17 @@ impl BarWindow {
                         crate::status::apply_checked_audio(action);
                     }
                 }
+                Reply::NotificationAction(t, revision, choice) => {
+                    if let Some(menu) = s.menu.as_mut().filter(|m| {
+                        m.hit == Hit::Clock
+                            && m.token() == t
+                            && m.revision == revision
+                            && m.due.is_none()
+                    }) && let Some(calendar) = &mut menu.calendar
+                    {
+                        calendar.remove(choice);
+                    }
+                }
                 Reply::AudioAction(t, revision, choice) => {
                     if let Some(binding) = s
                         .menu
@@ -384,7 +380,11 @@ impl BarWindow {
                 Reply::MenuDone(t, revision, choice) => {
                     if s.menu.as_ref().is_some_and(|m| m.token() == t) {
                         let Some(lease) = s.menu.take() else { continue };
-                        if lease.revision != revision {
+                        // A Calendar refresh cannot redirect this fixed Settings
+                        // URI; it should not swallow a click while access loads.
+                        let settings = lease.hit == Hit::Clock
+                            && choice == Some(menu_model::Choice::Windows(Hit::Clock));
+                        if lease.revision != revision && !settings {
                             continue;
                         }
                         match choice {
@@ -407,6 +407,10 @@ impl BarWindow {
                             }
                             Some(menu_model::Choice::Windows(hit)) if lease.hit == hit => match hit
                             {
+                                Hit::Clock => super::open_system_settings(
+                                    "ms-settings:notifications",
+                                    "notification",
+                                ),
                                 Hit::Sound => super::dispatch_bar_action(
                                     &self.actions,
                                     BarAction::SystemSound,
@@ -455,16 +459,6 @@ impl BarWindow {
                 }
                 Reply::Hit(hit, edge, fg) if self.popup_only => hits.push((hit, edge, fg)),
                 Reply::Hit(..) => {}
-                Reply::Popup(token, _, _) if token != s.web_request => {}
-                Reply::Popup(_, hit, Some(cmd)) if self.popup_only => {
-                    s.popup_due = None;
-                    s.last_popup = matches!(cmd, PresenterCommand::Popup(_)).then_some(hit);
-                    popups.push(cmd)
-                }
-                Reply::Popup(_, _, None) => {
-                    return Err("popup presenter returned no valid rectangle");
-                }
-                Reply::Popup(..) => {}
             }
         }
         if s.control.is_closed() {
@@ -482,9 +476,6 @@ impl BarWindow {
             .is_some_and(|t| now >= t)
         {
             return Err("native dropdown failed to present a correctly sized frame");
-        }
-        if s.popup_due.is_some_and(|at| now >= at) {
-            return Err("popup presenter did not acknowledge the click");
         }
         if !self.popup_only && now.duration_since(s.started) > Duration::from_secs(12) {
             return Err(if !s.presenter_ready {
@@ -539,11 +530,7 @@ impl BarWindow {
                 self.machine_revision,
             )?;
         }
-        model.open = s
-            .menu
-            .as_ref()
-            .map(|m| m.hit)
-            .or(self.menu_rect.as_ref().and(s.last_popup));
+        model.open = s.menu.as_ref().map(|m| m.hit);
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
                 return Err("native renderer could not accept the view state");
@@ -565,14 +552,7 @@ impl BarWindow {
             if !window::cloak(hwnd, false) {
                 return Err("DWM could not reveal the native window");
             }
-            crate::logging::info(
-                "[nex][bar] native opaque strip presented; WebView serves popups only",
-            );
-        }
-        if !popups.is_empty()
-            && let Ok(mut queue) = self.pending.lock()
-        {
-            queue.extend(popups)
+            crate::logging::info("[nex][bar] native opaque strip presented; six native dropdowns");
         }
         for (hit, edge, foreground) in hits {
             let session = self.strip.session.as_mut().unwrap();
@@ -583,9 +563,6 @@ impl BarWindow {
             } else {
                 (None, foreground)
             };
-            let generation = NEXT.fetch_add(1, Ordering::Relaxed);
-            session.web_request = generation;
-            session.popup_due = None;
             if hit.native_menu() {
                 if previous_hit == Some(hit) {
                     continue;
@@ -627,39 +604,13 @@ impl BarWindow {
                 session.menu = Some(lease);
                 continue;
             }
-            if let Some(route) = hit.route() {
-                let session = self.strip.session.as_mut().unwrap();
-                session.popup_due = Some(now + Duration::from_secs(3));
-                let reply = session.sender.clone();
-                // route is a Rust enum's fixed identifier, never external input.
-                let start = hit.align_start();
-                let js = format!(
-                    "(()=>{{if(!window.__NEX_BAR_TOGGLE_POPUP__?.('{route}',{{ edge: {edge}, start: {start} }}))return null;const rect=window.__NEX_BAR_POPUP__;window.__NEX_BAR_POPUP__='';return rect}})()"
-                );
-                if self.page.as_ref().is_none_or(|page| {
-                    page.evaluate_script_with_callback(&js, move |v| {
-                        let cmd = serde_json::from_str::<String>(&v)
-                            .ok()
-                            .and_then(|v| presenter_command(&v))
-                            .filter(|c| {
-                                matches!(
-                                    c,
-                                    PresenterCommand::Popup(_) | PresenterCommand::PopupClosed
-                                )
-                            });
-                        let _ = reply.send(Reply::Popup(generation, hit, cmd));
-                    })
-                    .is_err()
-                }) {
-                    return Err("could not send the popup command to the presenter");
-                }
-            } else {
-                self.dismiss_popup();
-                if hit == Hit::Search {
-                    super::dispatch_bar_action(&self.actions, BarAction::Search)
-                } else if config.update.as_ref().is_some_and(|s| !s.trim().is_empty()) {
-                    super::dispatch_bar_action(&self.actions, BarAction::Menu("updates".into()))
-                }
+            self.dismiss_popup();
+            if hit == Hit::Search {
+                super::dispatch_bar_action(&self.actions, BarAction::Search)
+            } else if hit == Hit::Update
+                && config.update.as_ref().is_some_and(|s| !s.trim().is_empty())
+            {
+                super::dispatch_bar_action(&self.actions, BarAction::Menu("updates".into()))
             }
         }
         Ok(())
@@ -695,22 +646,18 @@ mod gpui_native_bar_tests {
         assert!(rx.try_recv().is_err());
     }
     #[test]
-    fn only_unported_popup_buttons_use_a_page_route() {
-        let mut ids = std::collections::HashSet::new();
-        for hit in [Hit::Clock] {
-            assert!(ids.insert(hit.route().unwrap()));
-        }
+    fn all_six_popups_are_native_and_direct_commands_are_not_menus() {
         for hit in [
             Hit::Menu,
             Hit::Network,
             Hit::Bluetooth,
             Hit::Display,
             Hit::Sound,
+            Hit::Clock,
         ] {
             assert!(hit.native_menu());
-            assert_eq!(hit.route(), None);
         }
-        assert_eq!(Hit::Search.route(), None);
-        assert_eq!(Hit::Update.route(), None);
+        assert!(!Hit::Clock.align_start());
+        assert!(!Hit::Search.native_menu() && !Hit::Update.native_menu());
     }
 }

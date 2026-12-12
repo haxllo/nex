@@ -11,12 +11,12 @@ use windows_sys::Win32::{
     System::SystemInformation::GetLocalTime,
 };
 
-fn label(buf: &[u16], n: i32) -> Option<String> {
+pub(super) fn label(buf: &[u16], n: i32) -> Option<String> {
     let used = buf.get(..usize::try_from(n).ok()?)?.strip_suffix(&[0])?;
     (!used.is_empty()).then(|| String::from_utf16_lossy(used))
 }
 
-fn sample(at: &SYSTEMTIME) -> Clock {
+pub(super) fn sample(at: &SYSTEMTIME) -> Clock {
     // Null locale/format uses the user's Windows regional settings, including
     // their calendar and 12/24-hour override. Both labels use the SAME sample.
     let mut date = [0u16; 128];

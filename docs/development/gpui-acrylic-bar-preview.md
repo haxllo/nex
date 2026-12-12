@@ -22,17 +22,17 @@ fallback is tracked separately.
 
 Use Windows 11 22H2 or later with desktop composition, transparency effects on,
 and the pointer away from the strip during handoff. Quit Nex normally first.
-For a PR build, run this in a disposable Windows account/VM, not your
-installed-app account: normal Nex startup synchronizes the current user's
-Windows Run entry to the binary and preference in use. A temporary APPDATA
-folder does **not** isolate that entry. Enable Nex's top bar, select Acrylic,
-and leave Windows taskbar replacement off.
+Use the startup opt-out in the launch below to protect the installed
+startup entry. It does not isolate the rest of Nex's data or settings.
+Use a disposable Windows account/VM if you need full isolation. Enable
+Nex's top bar, select Acrylic, and leave Windows taskbar replacement off.
 
 ```powershell
 cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 $exe = (Resolve-Path (Join-Path $target 'release\NexUIProcess.exe')).Path
+$env:NEX_SKIP_STARTUP_SYNC = '1'
 $env:NEX_GPUI_SPIKE_ONLY = '1'
 $env:NEX_GPUI_ACRYLIC_BAR = '1'
 $p = Start-Process -FilePath $exe -ArgumentList '--foreground' -PassThru

@@ -4,8 +4,8 @@ mod material;
 mod policy;
 mod render;
 mod window;
-use super::{BarConfig, BarWindow};
-use crate::overlay::ipc::{BarAction, BarCommand};
+use super::{BarConfig, BarWindow, PresenterCommand, presenter_command};
+use crate::overlay::ipc::BarAction;
 use material::StripMaterial;
 use std::{
     sync::{
@@ -96,7 +96,7 @@ enum Reply {
     Hit(Hit, i32),
     Pong,
     Page(Option<Clock>),
-    Popup(Hit, Option<BarCommand>),
+    Popup(Hit, Option<PresenterCommand>),
 }
 enum Control {
     Model(Model),
@@ -412,7 +412,7 @@ impl BarWindow {
                 Reply::Hit(_, _) => {}
                 Reply::Popup(hit, Some(cmd)) if self.popup_only => {
                     s.popup_due = None;
-                    s.last_popup = matches!(cmd, BarCommand::Popup(_)).then_some(hit);
+                    s.last_popup = matches!(cmd, PresenterCommand::Popup(_)).then_some(hit);
                     popups.push(cmd)
                 }
                 Reply::Popup(_, None) => return Err("popup presenter returned no valid rectangle"),
@@ -587,9 +587,9 @@ impl BarWindow {
                     page.evaluate_script_with_callback(&js, move |v| {
                         let cmd = serde_json::from_str::<String>(&v)
                             .ok()
-                            .and_then(|v| crate::overlay::ipc::parse_bar_command(&v))
+                            .and_then(|v| presenter_command(&v))
                             .filter(|c| {
-                                matches!(c, BarCommand::Popup(_) | BarCommand::PopupClosed)
+                                matches!(c, PresenterCommand::Popup(_) | PresenterCommand::PopupClosed)
                             });
                         let _ = reply.send(Reply::Popup(hit, cmd));
                     })

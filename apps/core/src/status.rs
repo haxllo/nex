@@ -9,6 +9,7 @@
 //! Nothing in this module decides what a status *looks* like. It reports the
 //! machine; the page turns that into ink, the same division the palette uses.
 
+pub(crate) mod display;
 mod radio_policy;
 
 /// The battery, when the machine has one.
@@ -478,6 +479,9 @@ pub struct Status {
     /// Monitor brightness 0-100, when the panel answers. `None` on a display that
     /// cannot report it, so the row is hidden rather than shown dead.
     pub brightness: Option<u8>,
+    /// Local AppBar worker ticket; the renderer cannot name a monitor.
+    #[serde(skip)]
+    pub(crate) brightness_generation: u64,
     /// Do Not Disturb: Windows' toast suppression, which is the closest thing the
     /// platform offers to a focus mode.
     pub dnd: bool,
@@ -503,6 +507,10 @@ impl Status {
 
 /// Read the machine now.
 pub fn read() -> Status {
+    read_with_brightness(brightness(), 0)
+}
+
+pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status {
     Status {
         battery: battery(),
         network: network(),
@@ -513,7 +521,8 @@ pub fn read() -> Status {
         microphone: microphone(),
         privacy: privacy(),
         radios: radios(),
-        brightness: brightness(),
+        brightness: level,
+        brightness_generation: generation,
         dnd: dnd(),
         notifications: notifications(),
         notifications_available: notifications_available(),
@@ -1315,38 +1324,7 @@ fn privacy() -> Privacy {
 /// to hide the row instead of showing a slider that does nothing.
 #[cfg(windows)]
 fn brightness() -> Option<u8> {
-    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
-    use windows_sys::Win32::Graphics::Gdi::{
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    };
-
-    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-    // SAFETY: the point is a value; the monitor handle is only read from.
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
-    if monitor.is_null() {
-        return None;
-    }
-    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
-    // SAFETY: three live out parameters; a FALSE answer leaves them untouched.
-    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
-        return None;
-    }
-    if maximum <= minimum {
-        return None;
-    }
-    let span = maximum - minimum;
-    // A display can answer the query and still refuse to change: external monitors over
-    // DisplayPort/HDMI usually do exactly that, and the first version of this reported
-    // them as "0%" - a level that looked real and could not be moved. Asking it to hold
-    // the level it already has costs nothing and settles the question, so the row is
-    // hidden instead of lying.
-    // SAFETY: the handle and the level both came from the call above.
-    if unsafe { SetMonitorBrightness(monitor, current) } == 0 {
-        return None;
-    }
-    Some(
-        ((current.saturating_sub(minimum) as f32 / span as f32) * 100.0).round() as u8,
-    )
+    display::Physical::open(display::Target::primary()?)?.level()
 }
 
 #[cfg(not(windows))]
@@ -1357,31 +1335,10 @@ fn brightness() -> Option<u8> {
 /// Set the primary monitor's brightness, 0-100.
 #[cfg(windows)]
 pub fn set_brightness(percent: u8) -> Result<(), String> {
-    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-
-    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-    // SAFETY: as in `brightness`.
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
-    if monitor.is_null() {
-        return Err("no primary monitor".to_string());
-    }
-    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
-    // SAFETY: three live out parameters.
-    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
-        return Err("this display does not report brightness".to_string());
-    }
-    if maximum <= minimum {
-        return Err("this display has one brightness level".to_string());
-    }
-    let span = maximum - minimum;
-    let wanted = minimum + ((percent.min(100) as f32 / 100.0) * span as f32).round() as u32;
-    // SAFETY: the handle came from `MonitorFromPoint` and the level is inside the
-    // range the display reported.
-    if unsafe { SetMonitorBrightness(monitor, wanted) } == 0 {
-        return Err("the display refused the level".to_string());
-    }
-    Ok(())
+    let target = display::Target::primary().ok_or("no primary display")?;
+    display::Physical::open(target)
+        .ok_or("no unambiguous brightness control")?
+        .set(percent)
 }
 
 #[cfg(not(windows))]

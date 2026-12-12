@@ -15,6 +15,7 @@ pub(super) fn place(
     dpi: u32,
     height: i32,
     end: bool,
+    width: i32,
 ) -> Option<Rect> {
     if !(0..=10_000).contains(&edge)
         || dpi == 0
@@ -36,7 +37,7 @@ pub(super) fn place(
         .checked_sub(gap)?
         .checked_sub(y)?;
     let h = dip(height)?.min(available_h);
-    let w = dip(if end { 306 } else { 244 })?.min(x1.checked_sub(x0)?);
+    let w = dip(width)?.min(x1.checked_sub(x0)?);
     // If not even a few usable rows fit, leave the tested presenter in charge.
     if w < dip(150)? || h < dip(100)? {
         return None;
@@ -77,12 +78,12 @@ mod gpui_menu_policy_tests {
                 w: 1920,
                 h: 640,
             };
-            let first = place(strip, work, 100, dpi, 284, false).unwrap();
+            let first = place(strip, work, 100, dpi, 284, false, 244).unwrap();
             assert_eq!(first.x, -1901);
             assert_eq!(first.y, work.y + (4 * dpi as i32 + 48) / 96);
-            let right = place(strip, work, 8000, dpi, 284, true).unwrap();
+            let right = place(strip, work, 8000, dpi, 284, true, 306).unwrap();
             assert_eq!(right.x + right.w, -384);
-            let last = place(strip, work, 10000, dpi, 284, false).unwrap();
+            let last = place(strip, work, 10000, dpi, 284, false, 244).unwrap();
             assert!(last.x + last.w <= -(4 * dpi as i32 + 48) / 96);
             assert!(last.y + last.h <= work.y + work.h);
         }
@@ -101,9 +102,9 @@ mod gpui_menu_policy_tests {
             w: 900,
             h: 180,
         };
-        assert_eq!(place(strip, work, 0, 96, 320, false).unwrap().h, 172);
-        assert!(place(strip, Rect { h: 20, ..work }, 0, 96, 320, false).is_none());
-        assert!(place(strip, work, 10001, 96, 320, false).is_none());
+        assert_eq!(place(strip, work, 0, 96, 320, false, 244).unwrap().h, 172);
+        assert!(place(strip, Rect { h: 20, ..work }, 0, 96, 320, false, 244).is_none());
+        assert!(place(strip, work, 10001, 96, 320, false, 244).is_none());
     }
     #[test]
     fn keyboard_selects_only_real_rows_wraps_and_skips_separators() {

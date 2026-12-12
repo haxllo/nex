@@ -6,9 +6,16 @@ use crate::{
     status::{RadioSwitch, Status},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rail {
+    Brightness,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     Nex(&'static str),
+    DockAutoHide(bool),
+    Level(Rail),
     Windows(Hit),
     Radio { panel: Hit, on: bool },
 }
@@ -20,6 +27,7 @@ pub(super) struct Row {
     pub checked: bool,
     pub choice: Option<Choice>,
     pub heading: bool,
+    pub level: Option<u8>,
 }
 impl Row {
     fn new(label: impl Into<String>, detail: impl Into<String>, choice: Option<Choice>) -> Self {
@@ -30,6 +38,7 @@ impl Row {
             checked: false,
             choice,
             heading: false,
+            level: None,
         }
     }
     fn heading(s: &str) -> Self {
@@ -62,6 +71,50 @@ fn shown(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(180).collect()
 }
 pub(super) fn capture(hit: Hit, game_mode: bool, machine: &Status) -> Panel {
+    capture_with_settings(hit, game_mode, machine, false)
+}
+pub(super) fn capture_with_settings(
+    hit: Hit,
+    game_mode: bool,
+    machine: &Status,
+    dock_auto_hide: bool,
+) -> Panel {
+    if hit == Hit::Display {
+        let mut rows = Vec::new();
+        if let Some(level) = machine
+            .brightness
+            .filter(|_| machine.brightness_generation != 0)
+        {
+            rows.push(Row {
+                level: Some(level),
+                ..Row::new("Brightness", "", Some(Choice::Level(Rail::Brightness)))
+            });
+        } else {
+            rows.push(Row::new(
+                "Brightness unavailable for this display",
+                "",
+                None,
+            ));
+        }
+        rows.push(Row {
+            separator: true,
+            ..Row::new(
+                "Dock auto-hide",
+                if dock_auto_hide { "On" } else { "Off" },
+                Some(Choice::DockAutoHide(!dock_auto_hide)),
+            )
+        });
+        rows.push(Row::new(
+            "Open display settings",
+            "",
+            Some(Choice::Windows(hit)),
+        ));
+        return Panel {
+            title: "Display",
+            badge: "",
+            rows,
+        };
+    }
     if hit == Hit::Menu {
         return Panel {
             title: "Nex",
@@ -76,6 +129,7 @@ pub(super) fn capture(hit: Hit, game_mode: bool, machine: &Status) -> Panel {
                     checked: r.checked,
                     choice: Some(Choice::Nex(r.id)),
                     heading: false,
+                    level: None,
                 })
                 .collect(),
         };
@@ -249,6 +303,32 @@ mod gpui_native_connectivity_tests {
             on,
             device_id: id.into(),
             controllable: true,
+        }
+    }
+    #[test]
+    fn display_without_a_verified_physical_monitor_keeps_settings_and_dock_actions_only() {
+        let mut machine = Status::default();
+        machine.brightness = Some(49);
+        for valid in [false, true] {
+            machine.brightness_generation = if valid { 8 } else { 0 };
+            let p = capture_with_settings(Hit::Display, false, &machine, true);
+            assert_eq!(
+                p.rows
+                    .iter()
+                    .any(|r| r.choice == Some(Choice::Level(Rail::Brightness))
+                        && r.level == Some(49)),
+                valid
+            );
+            assert!(
+                p.rows
+                    .iter()
+                    .any(|r| r.choice == Some(Choice::DockAutoHide(false)))
+            );
+            assert!(
+                p.rows
+                    .iter()
+                    .any(|r| r.choice == Some(Choice::Windows(Hit::Display)))
+            );
         }
     }
     #[test]

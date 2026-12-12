@@ -335,7 +335,7 @@ describe("GPUI's popup-only companion", () => {
     const toggle=nativePopupRouter(entries,open,close)!;
     for (const [index,id] of ids.entries()) {
       expect(toggle(id)).toBe(true);
-      expect(open).toHaveBeenLastCalledWith(entries[index]);
+      expect(open).toHaveBeenLastCalledWith(entries[index], undefined);
       expect(toggle(id)).toBe(true);
       expect(close).toHaveBeenLastCalledWith(false);
     }
@@ -369,5 +369,25 @@ describe("AppBar dropdown interaction", () => {
     }
     expect(bar.statusValue({brightness: 0}).brightness).toBe(0);
     expect(bar.statusValue({brightness: 62}).brightness).toBe(62);
+  });
+});
+
+describe("menu bar popup placement", () => {
+  const {popupLeft} = (globalThis as unknown as { NexBar: {
+    popupLeft(anchor: unknown, panel: number, viewport: number): number | null
+  } }).NexBar;
+  it("opens left menus at the clicked label, not above the legacy status button", () => {
+    for (const width of [1280, 1536, 1920]) {
+      const edge = Math.round(10000 * 139 / width);
+      expect(popupLeft({edge, start:true}, 288, width)).toBe(139);
+      expect(popupLeft({edge: 9500, start:false}, 288, width)).toBe(Math.round(.95*width-288));
+    }
+  });
+  it("keeps a popup on-screen at either edge and refuses malformed anchors", () => {
+    expect(popupLeft({edge:0,start:false},288,680)).toBe(8);
+    expect(popupLeft({edge:10000,start:true},288,680)).toBe(384);
+    for (const bad of [undefined, {}, {edge:NaN,start:true}, {edge:10001,start:false}, {edge:100,start:"yes"}]) {
+      expect(popupLeft(bad,288,680)).toBeNull();
+    }
   });
 });

@@ -63,6 +63,7 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             })
         },
     ) else {
+        crate::logging::warn("[nex][bar] GPUI preview could not create its native window");
         return;
     };
     let prepared = handle
@@ -82,6 +83,7 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         })
         .unwrap_or(false);
     if !prepared {
+        crate::logging::warn("[nex][bar] GPUI preview could not prepare the exact native band");
         let _ = handle.update(cx, |_, w, _| w.remove_window());
         return;
     }

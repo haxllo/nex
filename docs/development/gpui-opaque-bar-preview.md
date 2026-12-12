@@ -24,6 +24,11 @@ and launcher loss cannot make a late frame replace the fallback. Existing
 popup actions remain host-authoritative. Look for the diagnostic
 `[nex][bar] native opaque strip presented; WebView serves popups only`:
 a working fallback in the same place is **not** evidence that GPUI rendered.
+The `native=true` and `strip glass live=true` messages describe the retained
+WebView bar's background, not the GPUI renderer. When the native preview is
+requested, `GPUI opaque preview bridge installed` confirms initialization and
+`GPUI preview unavailable` or `GPUI preview fallback` reports why the old
+renderer remained visible. These diagnostics do not include user content.
 
 ## Local verification (Windows PowerShell)
 

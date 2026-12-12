@@ -170,6 +170,7 @@ impl Drop for Session {
 pub(super) struct Controller {
     session: Option<Session>,
     retry: Option<Instant>,
+    last_gate: Option<&'static str>,
 }
 impl BarWindow {
     pub(super) fn stop_strip(&mut self) {
@@ -195,12 +196,32 @@ impl BarWindow {
         if !opted_in() {
             return;
         }
-        let Some(start) = START.get() else { return };
-        let band = (shown
-            && config.background.is_opaque()
-            && crate::overlay::gpui_host::owner_hwnd().is_some())
-        .then(|| window::from_host(self.hwnd.0 as _))
-        .flatten();
+        let start = START.get();
+        let band = if shown && config.background.is_opaque() {
+            window::from_host(self.hwnd.0 as _)
+        } else {
+            None
+        };
+        let gate = if !shown {
+            None
+        } else if !config.background.is_opaque() {
+            Some("Black or White is required for this preview")
+        } else if crate::overlay::gpui_host::owner_hwnd().is_none() {
+            Some("native GPUI launcher window is unavailable")
+        } else if start.is_none() {
+            Some("GPUI AppBar bridge was not installed")
+        } else if band.is_none() {
+            Some("invalid or unsupported shell band geometry")
+        } else {
+            None
+        };
+        if gate != self.strip.last_gate {
+            self.strip.last_gate = gate;
+            if let Some(reason) = gate {
+                crate::logging::warn(&format!("[nex][bar] GPUI preview unavailable: {reason}"));
+            }
+        }
+        let band = if gate.is_none() { band } else { None };
         if self
             .strip
             .session
@@ -209,7 +230,9 @@ impl BarWindow {
         {
             self.stop_strip();
         }
-        let Some(band) = band else { return };
+        let (Some(start), Some(band)) = (start, band) else {
+            return;
+        };
         let now = Instant::now();
         if self.strip.session.is_none() {
             if self.menu_rect.is_some() || self.strip.retry.is_some_and(|t| now < t) {
@@ -234,6 +257,7 @@ impl BarWindow {
                 control: rx,
             };
             if start.try_send(prep).is_err() {
+                crate::logging::warn("[nex][bar] GPUI preview fallback: prepare queue unavailable");
                 self.strip.retry = Some(now + Duration::from_secs(20));
                 return;
             }
@@ -257,20 +281,19 @@ impl BarWindow {
                 probe_pending: false,
             });
         }
-        if !self.poll_strip(config, now) {
+        if let Err(reason) = self.poll_strip(config, now) {
+            crate::logging::warn(&format!("[nex][bar] GPUI preview fallback: {reason}"));
             self.stop_strip();
             self.strip.retry = Some(now + Duration::from_secs(20));
         }
     }
-    fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> bool {
-        let Some(s) = self.strip.session.as_mut() else {
-            return false;
-        };
+    fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> Result<(), &'static str> {
+        let s = self.strip.session.as_mut().ok_or("session missing")?;
         let mut hits = Vec::new();
         let mut popups = Vec::new();
         while let Ok(reply) = s.events.try_recv() {
             match reply {
-                Reply::UnsupportedLayout => return false,
+                Reply::UnsupportedLayout => return Err("native controls do not fit in the band"),
                 Reply::Frame(h) => {
                     s.hwnd = h;
                     s.last_ui = now
@@ -284,7 +307,7 @@ impl BarWindow {
                 Reply::Page(None) => {
                     s.probe_pending = false;
                     if self.popup_only {
-                        return false;
+                        return Err("popup presenter stopped returning a valid clock");
                     }
                 }
                 Reply::Hit(hit, edge) if self.popup_only => hits.push((hit, edge)),
@@ -294,22 +317,35 @@ impl BarWindow {
                     s.last_popup = matches!(cmd, BarCommand::Popup(_)).then_some(hit);
                     popups.push(cmd)
                 }
-                Reply::Popup(_, None) => return false,
+                Reply::Popup(_, None) => return Err("popup presenter returned no valid rectangle"),
                 Reply::Popup(_, _) => {}
             }
         }
-        if s.control.is_closed()
-            || now.duration_since(s.last_ui) > Duration::from_secs(9)
-            || now.duration_since(s.last_page) > Duration::from_secs(30)
-            || s.popup_due.is_some_and(|at| now >= at)
-            || (!self.popup_only && now.duration_since(s.started) > Duration::from_secs(12))
-        {
-            return false;
+        if s.control.is_closed() {
+            return Err("native window or its control channel closed before handoff");
+        }
+        if now.duration_since(s.last_ui) > Duration::from_secs(9) {
+            return Err("native renderer did not answer its heartbeat");
+        }
+        if now.duration_since(s.last_page) > Duration::from_secs(30) {
+            return Err("WebView presenter heartbeat expired");
+        }
+        if s.popup_due.is_some_and(|at| now >= at) {
+            return Err("popup presenter did not acknowledge the click");
+        }
+        if !self.popup_only && now.duration_since(s.started) > Duration::from_secs(12) {
+            return Err(if s.clock.time.is_empty() {
+                "handoff timed out waiting for popup presenter clock"
+            } else if s.hwnd == 0 {
+                "handoff timed out waiting for first correctly sized native frame"
+            } else {
+                "handoff timed out waiting for an idle strip"
+            });
         }
         if now >= s.next_ping {
             s.next_ping = now + Duration::from_secs(2);
             if s.control.try_send(Control::Ping).is_err() {
-                return false;
+                return Err("native renderer heartbeat could not be queued");
             }
         }
         if now >= s.next_page && !s.probe_pending {
@@ -343,7 +379,7 @@ impl BarWindow {
                 })
                 .is_err()
             }) {
-                return false;
+                return Err("could not send the clock probe to the popup presenter");
             }
             s.probe_pending = true;
         }
@@ -353,12 +389,12 @@ impl BarWindow {
         model.open = self.menu_rect.as_ref().and(s.last_popup);
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
-                return false;
+                return Err("native renderer could not accept the view state");
             }
             s.model = model;
         }
         if s.hwnd != 0 && (!window::owned(s.hwnd, s.token) || !window::placed(s.hwnd, s.band)) {
-            return false;
+            return Err("native window no longer owns the exact shell band");
         }
         if !self.popup_only
             && policy::handoff(
@@ -370,8 +406,11 @@ impl BarWindow {
         {
             let hwnd = self.strip.session.as_ref().unwrap().hwnd;
             self.popup_only = true;
-            if !self.apply_region() || !window::cloak(hwnd, false) {
-                return false;
+            if !self.apply_region() {
+                return Err("could not clip WebView to its popup region");
+            }
+            if !window::cloak(hwnd, false) {
+                return Err("DWM could not reveal the native window");
             }
             crate::logging::info(
                 "[nex][bar] native opaque strip presented; WebView serves popups only",
@@ -404,7 +443,7 @@ impl BarWindow {
                     })
                     .is_err()
                 }) {
-                    return false;
+                    return Err("could not send the popup command to the presenter");
                 }
             } else {
                 self.dismiss_popup();
@@ -415,7 +454,7 @@ impl BarWindow {
                 }
             }
         }
-        true
+        Ok(())
     }
 }
 pub(in crate::overlay) fn install(cx: &mut gpui::App) {
@@ -426,6 +465,7 @@ pub(in crate::overlay) fn install(cx: &mut gpui::App) {
     if START.set(tx).is_err() {
         return;
     }
+    crate::logging::info("[nex][bar] GPUI opaque preview bridge installed");
     cx.spawn(async move |cx| {
         while let Ok(p) = rx.recv().await {
             let _ = cx.update(|cx| render::start(p, cx));

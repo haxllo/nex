@@ -1,5 +1,8 @@
 //! Opt-in opaque renderer. BarWindow remains the only AppBar owner throughout.
 //! The fallback keeps painting until *both* the GPUI strip and popup presenter answer.
+mod clock;
+mod menu;
+mod menu_policy;
 mod policy;
 mod render;
 mod window;
@@ -32,13 +35,12 @@ impl Hit {
     }
     fn route(self) -> Option<&'static str> {
         Some(match self {
-            Self::Menu => "bar-menu",
             Self::Network => "bar-network",
             Self::Bluetooth => "bar-bluetooth",
             Self::Sound => "bar-sound",
             Self::Display => "bar-cc",
             Self::Clock => "bar-clock-button",
-            Self::Search | Self::Update => return None,
+            Self::Menu | Self::Search | Self::Update => return None,
         })
     }
 }
@@ -89,13 +91,17 @@ impl Model {
 enum Reply {
     UnsupportedLayout,
     Frame(isize),
-    Hit(Hit, i32),
+    Hit(Hit, i32, Option<menu::Foreground>),
     Pong,
-    Page(Option<Clock>),
-    Popup(Hit, Option<PresenterCommand>),
+    Presenter(bool),
+    MenuReady(usize),
+    MenuDone(usize, Option<&'static str>),
+    MenuFailed(usize),
+    Popup(usize, Hit, Option<PresenterCommand>),
 }
 enum Control {
     Model(Model),
+    OpenMenu(menu::Request),
     Ping,
 }
 // A fast click can leave the strip before the host ever samples the cursor.
@@ -150,7 +156,11 @@ struct Session {
     clock: Clock,
     next_ping: Instant,
     next_page: Instant,
+    next_clock: Instant,
+    presenter_ready: bool,
+    web_request: usize,
     popup_due: Option<Instant>,
+    menu: Option<menu::Lease>,
     last_popup: Option<Hit>,
     last_ui: Instant,
     last_page: Instant,
@@ -239,7 +249,8 @@ impl BarWindow {
             let (tx, events) = mpsc::channel();
             let (control, rx) = async_channel::bounded(6);
             let alive = Arc::new(AtomicBool::new(true));
-            let model = Model::capture(config, &self.machine, Clock::default());
+            let (clock, next_clock) = clock::read(now);
+            let model = Model::capture(config, &self.machine, clock.clone());
             let sender = Events {
                 tx,
                 hwnd: self.hwnd.0 as _,
@@ -268,10 +279,14 @@ impl BarWindow {
                 control,
                 hwnd: 0,
                 model,
-                clock: Clock::default(),
+                clock,
+                next_clock,
+                presenter_ready: false,
                 next_ping: now,
                 next_page: now,
                 popup_due: None,
+                web_request: 0,
+                menu: None,
                 last_popup: None,
                 last_ui: now,
                 last_page: now,
@@ -297,26 +312,45 @@ impl BarWindow {
                     s.last_ui = now
                 }
                 Reply::Pong => s.last_ui = now,
-                Reply::Page(Some(clock)) => {
-                    s.clock = clock;
-                    s.last_page = now;
-                    s.probe_pending = false
-                }
-                Reply::Page(None) => {
-                    s.probe_pending = false;
-                    if self.popup_only {
-                        return Err("popup presenter stopped returning a valid clock");
+                Reply::MenuReady(t) => {
+                    if let Some(menu) = s.menu.as_mut().filter(|m| m.token() == t) {
+                        menu.due = None;
                     }
                 }
-                Reply::Hit(hit, edge) if self.popup_only => hits.push((hit, edge)),
-                Reply::Hit(_, _) => {}
-                Reply::Popup(hit, Some(cmd)) if self.popup_only => {
+                Reply::MenuDone(t, row) => {
+                    if s.menu.as_ref().is_some_and(|m| m.token() == t) {
+                        s.menu.take();
+                        if let Some(id) = row.filter(|id| menu::allowed(id, config.game_mode)) {
+                            super::dispatch_bar_action(&self.actions, BarAction::Menu(id.into()));
+                        }
+                    }
+                }
+                Reply::MenuFailed(t) => {
+                    if s.menu.as_ref().is_some_and(|m| m.token() == t) {
+                        return Err("native Nex menu could not prepare a usable window");
+                    }
+                }
+                Reply::Presenter(ready) => {
+                    s.probe_pending = false;
+                    s.presenter_ready = ready;
+                    if ready {
+                        s.last_page = now;
+                    } else if self.popup_only {
+                        return Err("popup presenter stopped answering");
+                    }
+                }
+                Reply::Hit(hit, edge, fg) if self.popup_only => hits.push((hit, edge, fg)),
+                Reply::Hit(..) => {}
+                Reply::Popup(token, _, _) if token != s.web_request => {}
+                Reply::Popup(_, hit, Some(cmd)) if self.popup_only => {
                     s.popup_due = None;
                     s.last_popup = matches!(cmd, PresenterCommand::Popup(_)).then_some(hit);
                     popups.push(cmd)
                 }
-                Reply::Popup(_, None) => return Err("popup presenter returned no valid rectangle"),
-                Reply::Popup(_, _) => {}
+                Reply::Popup(_, _, None) => {
+                    return Err("popup presenter returned no valid rectangle");
+                }
+                Reply::Popup(..) => {}
             }
         }
         if s.control.is_closed() {
@@ -328,12 +362,19 @@ impl BarWindow {
         if now.duration_since(s.last_page) > Duration::from_secs(30) {
             return Err("WebView presenter heartbeat expired");
         }
+        if s.menu
+            .as_ref()
+            .and_then(|m| m.due)
+            .is_some_and(|t| now >= t)
+        {
+            return Err("native Nex menu failed to present a correctly sized frame");
+        }
         if s.popup_due.is_some_and(|at| now >= at) {
             return Err("popup presenter did not acknowledge the click");
         }
         if !self.popup_only && now.duration_since(s.started) > Duration::from_secs(12) {
-            return Err(if s.clock.time.is_empty() {
-                "handoff timed out waiting for popup presenter clock"
+            return Err(if !s.presenter_ready {
+                "handoff timed out waiting for popup presenter"
             } else if s.hwnd == 0 {
                 "handoff timed out waiting for first correctly sized native frame"
             } else {
@@ -347,44 +388,40 @@ impl BarWindow {
             }
         }
         if now >= s.next_page && !s.probe_pending {
-            let seconds = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let delay = if s.clock.time.is_empty() {
-                1
-            } else {
-                (60 - seconds % 60).min(18)
-            };
-            s.next_page = now + Duration::from_secs(delay);
+            s.next_page = now + Duration::from_secs(if s.presenter_ready { 18 } else { 1 });
             let reply = s.sender.clone();
-            // Localized date/time are already formatted by the retained page.
-            // Neither private notification contents nor device identifiers cross to GPUI.
-            const JS: &str = "(()=>typeof window.__NEX_BAR_TOGGLE_POPUP__==='function'?window.__NEX_BAR_CLOCK__?.():null)()";
+            // This tests only the page-hosted popup handlers.
+            // Neither the strip clock nor a paint receipt depends on DOM timers.
+            const JS: &str = "typeof window.__NEX_BAR_TOGGLE_POPUP__ === 'function'";
             if self.page.as_ref().is_none_or(|page| {
                 page.evaluate_script_with_callback(JS, move |v| {
-                    let clock = serde_json::from_str::<[String; 2]>(&v)
-                        .ok()
-                        .filter(|[d, t]| {
-                            !d.is_empty()
-                                && !t.is_empty()
-                                && t != "--:--"
-                                && d.len() <= 128
-                                && t.len() <= 64
-                        })
-                        .map(|[date, time]| Clock { date, time });
-                    let _ = reply.send(Reply::Page(clock));
+                    let _ = reply.send(Reply::Presenter(v == "true"));
                 })
                 .is_err()
             }) {
-                return Err("could not send the clock probe to the popup presenter");
+                return Err("could not probe the popup presenter");
             }
             s.probe_pending = true;
         }
+        if now >= s.next_clock {
+            (s.clock, s.next_clock) = clock::read(now);
+        }
         let mut model = Model::capture(config, &self.machine, s.clock.clone());
+        if s.menu
+            .as_ref()
+            .is_some_and(|menu| menu.changed(&model, config.game_mode))
+        {
+            if let Some(old) = s.menu.take() {
+                old.close_from_strip();
+            }
+        }
         // Escape, an outside click or a panel command can dismiss without
         // clicking the strip again. The applied host region is authoritative.
-        model.open = self.menu_rect.as_ref().and(s.last_popup);
+        model.open = if s.menu.is_some() {
+            Some(Hit::Menu)
+        } else {
+            self.menu_rect.as_ref().and(s.last_popup)
+        };
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
                 return Err("native renderer could not accept the view state");
@@ -395,11 +432,7 @@ impl BarWindow {
             return Err("native window no longer owns the exact shell band");
         }
         if !self.popup_only
-            && policy::handoff(
-                s.hwnd != 0,
-                !s.clock.time.is_empty(),
-                self.menu_rect.is_some(),
-            )
+            && policy::handoff(s.hwnd != 0, s.presenter_ready, self.menu_rect.is_some())
             && !self.pointer_on_strip()
         {
             let hwnd = self.strip.session.as_ref().unwrap().hwnd;
@@ -419,7 +452,54 @@ impl BarWindow {
         {
             queue.extend(popups)
         }
-        for (hit, edge) in hits {
+        for (hit, edge, foreground) in hits {
+            let session = self.strip.session.as_mut().unwrap();
+            let toggled_closed = if let Some(menu) = session.menu.take() {
+                menu.close_from_strip();
+                true
+            } else {
+                false
+            };
+            let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+            session.web_request = generation;
+            session.popup_due = None;
+            if hit == Hit::Menu {
+                if toggled_closed {
+                    continue;
+                }
+                // Closing the page synchronously in its JS queue precedes all later
+                // page opens. The Win32 presenter is clipped back immediately, so
+                // it cannot steal input from the independent native menu.
+                self.dismiss_popup();
+                // Results from a read that started under the prior presenter
+                // must not reinstall its click region over this native popup.
+                self.pending = Default::default();
+                self.pending_read = Default::default();
+                self.menu_rect = None;
+                if !self.apply_region() {
+                    return Err("could not withdraw previous popup");
+                }
+                let session = self.strip.session.as_mut().unwrap();
+                let token = NEXT.fetch_add(1, Ordering::Relaxed);
+                let (lease, request) = menu::request(
+                    token,
+                    session.hwnd,
+                    session.band,
+                    edge,
+                    &session.model,
+                    foreground,
+                    config.game_mode,
+                    session.sender.clone(),
+                    now,
+                )
+                .ok_or("insufficient work area for native Nex menu")?;
+                session
+                    .control
+                    .try_send(Control::OpenMenu(request))
+                    .map_err(|_| "could not schedule native Nex menu")?;
+                session.menu = Some(lease);
+                continue;
+            }
             if let Some(route) = hit.route() {
                 let session = self.strip.session.as_mut().unwrap();
                 session.popup_due = Some(now + Duration::from_secs(3));
@@ -440,7 +520,7 @@ impl BarWindow {
                                     PresenterCommand::Popup(_) | PresenterCommand::PopupClosed
                                 )
                             });
-                        let _ = reply.send(Reply::Popup(hit, cmd));
+                        let _ = reply.send(Reply::Popup(generation, hit, cmd));
                     })
                     .is_err()
                 }) {
@@ -483,15 +563,14 @@ mod gpui_native_bar_tests {
         let (tx, rx) = mpsc::channel();
         let alive = Arc::new(AtomicBool::new(false));
         let late = Events { tx, hwnd: 0, alive };
-        assert!(late.send(Reply::Hit(Hit::Search, 40)).is_err());
+        assert!(late.send(Reply::Hit(Hit::Search, 40, None)).is_err());
         assert!(late.send(Reply::Frame(99)).is_err());
         assert!(rx.try_recv().is_err());
     }
     #[test]
-    fn every_popup_button_routes_to_a_distinct_presenter_and_host_actions_do_not() {
+    fn only_unported_popup_buttons_use_a_page_route() {
         let mut ids = std::collections::HashSet::new();
         for hit in [
-            Hit::Menu,
             Hit::Network,
             Hit::Bluetooth,
             Hit::Sound,
@@ -500,6 +579,7 @@ mod gpui_native_bar_tests {
         ] {
             assert!(ids.insert(hit.route().unwrap()));
         }
+        assert_eq!(Hit::Menu.route(), None);
         assert_eq!(Hit::Search.route(), None);
         assert_eq!(Hit::Update.route(), None);
     }

@@ -18,6 +18,20 @@ before the glass material existed.
 Closing the panel does not shut Nex down. The web view stays resident so that the
 next press is a show rather than a cold start.
 
+## All apps
+
+Choose **All apps** on the dock, in the Nex menu on the top bar, or from
+the tray icon. Nex opens an app-only grid without changing your usual list or
+grid preference. The optional native dock comparison still uses the menu
+entry rather than a button on its own strip.
+
+Pinned apps come first, followed by up to eight recently launched apps.
+The other apps appear under their initials. An app appears only once. Type
+part of a name to filter the entire index, including other pages. Use the
+arrow keys to move between tiles, **Page Up** or **Page Down** to change
+pages, and **Enter** or a click to launch. Clear the search to browse
+again or press **Escape** to dismiss.
+
 ## Keyboard
 
 These work whenever the search field has focus.

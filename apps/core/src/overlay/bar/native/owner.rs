@@ -123,6 +123,42 @@ impl Desktop for Owner {
         w.edge.acquire(0).map_err(|_| "shell refused the edge")?;
         Ok(window::exact_host(w.hwnd.0 as _) == Some(s.band))
     }
+    fn work_area_excludes_strip(&self) -> Result<bool, &'static str> {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+        };
+        let w = self.window.as_ref().ok_or("shell owner missing")?;
+        let band = w.strip.session.as_ref().ok_or("missing frame")?.band;
+        let monitor = unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONULL) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.0.is_null() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return Err("cannot verify AppBar work area");
+        }
+        // Compare physical coordinates on this HWND's monitor. A peer bar
+        // may have reserved additional space above or below our strip.
+        Ok(super::lifetime::excludes_strip(
+            band.y,
+            band.h,
+            info.rcWork.top,
+        ))
+    }
+
+    fn reassert(&mut self) -> Result<bool, &'static str> {
+        let w = self.window.as_mut().ok_or("shell owner missing")?;
+        let s = w.strip.session.as_ref().ok_or("missing frame")?;
+        crate::logging::warn(
+            "[nex][bar] work area overlaps the native strip; reasserting the top edge",
+        );
+        // ABM_SETPOS always reports success and a stale work area may
+        // still yield the *same* ABM_QUERYPOS result. Bypass the echo
+        // cache once on this existing registration, never on every callback.
+        w.edge.place(0).map_err(|_| "could not reassert AppBar")?;
+        Ok(window::exact_host(w.hwnd.0 as _) == Some(s.band))
+    }
+
     fn reveal(&mut self) -> Result<(), &'static str> {
         let w = self.window.as_mut().ok_or("shell owner missing")?;
         let s = w.strip.session.as_ref().ok_or("missing renderer")?;

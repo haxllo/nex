@@ -29,6 +29,10 @@ WebView bar's background, not the GPUI renderer. When the native preview is
 requested, `GPUI opaque preview bridge installed` confirms initialization and
 `GPUI preview unavailable` or `GPUI preview fallback` reports why the old
 renderer remained visible. These diagnostics do not include user content.
+The preview overrides GPUI's titleless non-client insets for this window only, as
+the native dock does. The full 30-DIP window is client area. It must still match
+the reserved client rectangle and DPI exactly before reveal; placement failures
+report both requested and observed client bounds.
 
 ## Local verification (Windows PowerShell)
 

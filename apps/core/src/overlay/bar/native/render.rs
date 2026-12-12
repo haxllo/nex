@@ -74,7 +74,13 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             }) else {
                 return false;
             };
-            if !p.alive.load(Ordering::Acquire) || !win::prepare(hwnd, p.token, p.band) {
+            if !p.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            if let Err(reason) = win::prepare(hwnd, p.token, p.band) {
+                crate::logging::warn(&format!(
+                    "[nex][bar] GPUI preview could not prepare the exact native band: {reason}"
+                ));
                 return false;
             }
             v.hwnd = hwnd;
@@ -83,7 +89,6 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         })
         .unwrap_or(false);
     if !prepared {
-        crate::logging::warn("[nex][bar] GPUI preview could not prepare the exact native band");
         let _ = handle.update(cx, |_, w, _| w.remove_window());
         return;
     }

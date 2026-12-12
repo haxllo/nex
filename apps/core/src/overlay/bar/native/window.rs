@@ -51,6 +51,12 @@ unsafe extern "system" fn no_activate(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    // The AppBar is a fixed edge strip, not a normal titleless GPUI window.
+    // GPUI adds its own non-client insets even after the style is WS_POPUP.
+    // The full outer rectangle must be drawable and hit-testable.
+    if msg == WM_NCCALCSIZE {
+        return 0;
+    }
     if msg == WM_NCHITTEST {
         return HTCLIENT as isize;
     }
@@ -72,17 +78,24 @@ pub(super) fn cloak(hwnd: isize, on: bool) -> bool {
     let value = i32::from(on);
     unsafe { DwmSetWindowAttribute(hwnd as _, DWMWA_CLOAK as _, &value as *const _ as _, 4) >= 0 }
 }
-pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> bool {
+pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> Result<(), String> {
     unsafe {
         let h = hwnd as HWND;
-        if SetPropW(h, PROP.as_ptr(), token as _) == 0 || !cloak(hwnd, true) {
-            return false;
+        if SetPropW(h, PROP.as_ptr(), token as _) == 0 {
+            return Err(format!(
+                "set window owner: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        SetWindowLongPtrW(
-            h,
-            GWL_STYLE,
-            (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as isize,
-        );
+        if !cloak(hwnd, true) {
+            return Err("DWM refused to cloak the window".into());
+        }
+        let style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        SetWindowLongPtrW(h, GWL_STYLE, style as isize);
+        let actual_style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        if actual_style & style != style || actual_style & (WS_CAPTION | WS_THICKFRAME) != 0 {
+            return Err(format!("borderless style rejected: 0x{actual_style:08x}"));
+        }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         SetWindowLongPtrW(
             h,
@@ -94,12 +107,12 @@ pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> bool {
             != (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize
             || actual_ex & WS_EX_APPWINDOW as isize != 0
         {
-            return false;
+            return Err("nonactivating tool-window styles rejected".into());
         }
-        if SetWindowSubclass(h, Some(no_activate), 0x4e4252, 0) == 0 {
-            return false;
+        if !install_subclass(h) {
+            return Err("could not install borderless, nonactivating window handler".into());
         }
-        SetWindowPos(
+        if SetWindowPos(
             h,
             HWND_TOPMOST,
             b.x,
@@ -107,21 +120,47 @@ pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> bool {
             b.w,
             b.h,
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        ) != 0
-            && placed(hwnd, b)
+        ) == 0
+        {
+            return Err(format!(
+                "set band position: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let actual = client_band(h);
+        let visible = IsWindowVisible(h) != 0;
+        if actual != Some(b) || !visible {
+            return Err(format!(
+                "expected client band {b:?}; observed {actual:?}, visible={visible}"
+            ));
+        }
+        Ok(())
     }
 }
-pub(super) fn placed(hwnd: isize, b: Band) -> bool {
+
+fn install_subclass(hwnd: HWND) -> bool {
+    unsafe { SetWindowSubclass(hwnd, Some(no_activate), 0x4e4252, 0) != 0 }
+}
+
+fn client_band(h: HWND) -> Option<Band> {
     unsafe {
-        let h = hwnd as HWND;
         let mut r = RECT::default();
         let mut p = POINT::default();
-        GetClientRect(h, &mut r) != 0
-            && ClientToScreen(h, &mut p) != 0
-            && (p.x, p.y, r.right, r.bottom) == (b.x, b.y, b.w, b.h)
-            && GetDpiForWindow(h) == b.dpi
-            && IsWindowVisible(h) != 0
+        if GetClientRect(h, &mut r) == 0 || ClientToScreen(h, &mut p) == 0 {
+            return None;
+        }
+        Some(Band {
+            x: p.x,
+            y: p.y,
+            w: r.right,
+            h: r.bottom,
+            dpi: GetDpiForWindow(h),
+        })
     }
+}
+
+pub(super) fn placed(hwnd: isize, b: Band) -> bool {
+    client_band(hwnd as HWND) == Some(b) && unsafe { IsWindowVisible(hwnd as HWND) != 0 }
 }
 pub(super) fn withdraw(hwnd: isize, token: usize) {
     if owned(hwnd, token) && !cloak(hwnd, true) {
@@ -135,5 +174,91 @@ pub(super) fn withdraw(hwnd: isize, token: usize) {
 pub(super) fn finish_paint(hwnd: isize) {
     unsafe {
         PostMessageW(hwnd as _, WM_PAINT, 0, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Reproduce the pinned GPUI titleless window's client-inset behavior
+    // without starting GPUI, reserving an AppBar, showing or focusing a window.
+    unsafe extern "system" fn titleless(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_NCCALCSIZE && w != 0 {
+            let p = l as *mut NCCALCSIZE_PARAMS;
+            unsafe { (*p).rgrc[0].top += 8 };
+            return 0;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+
+    #[test]
+    fn gpui_appbar_client_band_has_no_titleless_insets() {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                40,
+                40,
+                720,
+                30,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!h.is_null());
+            let _guard = TestWindow(h);
+            let b = Band {
+                x: 40,
+                y: 40,
+                w: 720,
+                h: 30,
+                dpi: GetDpiForWindow(h),
+            };
+            let position = || {
+                assert_ne!(
+                    SetWindowPos(
+                        h,
+                        std::ptr::null_mut(),
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER
+                    ),
+                    0
+                );
+                client_band(h)
+            };
+            assert_ne!(SetWindowSubclass(h, Some(titleless), 0x4e4251, 0), 0);
+            assert_eq!(
+                position(),
+                Some(Band {
+                    y: b.y + 8,
+                    h: b.h - 8,
+                    ..b
+                })
+            );
+            assert!(install_subclass(h));
+            assert_eq!(position(), Some(b));
+            assert_eq!(IsWindowVisible(h), 0);
+        }
     }
 }

@@ -368,15 +368,16 @@ A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
 
-## Glass on the bar: one capture, two presenters
+## Legacy AppBar Glass: one capture, two presenters
 
-Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.
+This section describes the **legacy** overlay. The GPUI-native AppBar uses
+a solid surface and native menus; it does not run this renderer. Do not use
+the old page or a failed backdrop transform as its fallback.
 
-**The constraint.** DXGI allows exactly one `DuplicateOutput` per output. A second one on the same monitor fails `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`, and an abandoned
-duplicator leaves the output refusing until it settles (see the note near
-`refraction.rs:542`). The bar and the panel are live at the same time, so the bar
-**cannot** be a second `GlassLayer` and it cannot own a second capture. Duplication of
-effort here is not a style question - it does not work.
+[Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput)
+allows one duplication interface per **process and output**. The session's
+concurrent-process limit is separate. The legacy foreground and the bar share
+the same duplication interface in one process.
 
 So: one capture feeds two presentations. The split is:
 
@@ -393,7 +394,10 @@ What shipped, in order:
 2. **The bar's glass window + second `Engine`** in `worker_main`. Same worker thread, same capture, second `Presenter` bound to the bar's glass HWND. The bar thread publishes its HWND through `refraction::set_bar_window`; the worker reads it per pass and logs `[nex][refract] bar window published hwnd=...`.
 3. **The strip, not the pane.** The engine picks its crop from the glass window's on-screen position, so the bar's glass window sits at the top strip and the top of the desktop is the source. There is no parallel "bar rect" path through the renderer.
 4. **Strip geometry.** The strip has its own `bar_lens_range`: a 30 px band at the screen edge has no bottom corners to round, and the panel-shaped `lens_range` would read as a squashed panel. The corner radius is per-engine (`Engine::corner_radius`): the panel keeps `CORNER_RADIUS`, the bar passes `0.0`, so the strip is **square** — the rounded silhouette was reading as a second artefact at the strip's own edge. Rounded can come back per-surface later; `bar_corner_radius` is kept for it.
-5. **The rim band is sized per surface, and a strip cannot carry a panel's.** `bezel` is a fraction of the shape's short side, which is right for the panel: 0.421 of 417 px is a ~12 px band at the outer edge where no text lives. The same fraction of a 30 px strip is a 21-of-30 px bend zone, so the strip's own contents sit inside the rim and come out smeared - not a capture artefact, not duplication, just text in the bend. `Look::bar` (bezel 0.15, about 4.5 px) is the strip's lens, selected by `corner_radius == 0.0`, which is already this surface's signal that it is a strip. The launcher needed no equivalent because its content is never near its band.
+5. **A narrower bend does not isolate the source.** The strip selects
+   `Look::bar` via `corner_radius == 0.0`. That reduces the rim but will not remove
+   already-composited text. A future rounded implementation must not use its
+   corner radius to decide whether the surface is a strip or a launcher.
 6. **The strip's window is clipped to the strip.** The glass window is grown by `SHADOW_MARGIN` on every side for the contact shadow, but on a full-width bar that band lies over the app's own title bar: the shader paints the shadow slab over it and the band hit-tests in front of it, so the app's controls below the bar cannot be clicked. `clip_bar_glass_region` trims the bar's glass window (via `SetWindowRgn`) to `SHADOW_MARGIN + strip_h` — exactly the strip's bottom edge — so the band is neither painted over nor hit-tested in front of the app, and a click there falls through. The worker also pumps its message queue (`pump_thread_messages`) at the top of each pass and while it blocks for the next frame: without that the strip's `WM_SETCURSOR`/`WM_NCHITTEST` go unanswered, which is the busy cursor and the "not responding" dialog. The panel's own margin still needs the same treatment — that is CIQ-327.
 7. **The pane paints every look, including opaque.** The strip used to paint its opaque modes from the page and park the glass pane under them. That cannot work: WebView2 hides its `WRY_WEBVIEW` child HWND on its own schedule, so the page applied `native=false` while the child sat hidden and the strip was a transparent hole showing the app behind it. `ShowWindow(SW_SHOWNA)` on that child does not survive the browser re-hiding it. So opaque is a material, not a page: `PanelMaterial::Opaque` with `glass_ps::Look::solid(fill)` — every optic term zero (depth 0 kills the bend and its rim), frost 0, tint at alpha 1, no contact shadow — so the fragment is a flat fill with the panel's own silhouette on the same present path as the glass. The pane therefore presents in all three modes and is never parked, and the page is only the fallback for a lost device (`native == false`).
 8. **One look per change, applied before the frame.** `set_bar_look(material, fill)` hands the strip's whole appearance over as one decision, read by the worker at the top of each pass; splitting it into material-then-colour let a theme change paint the previous surface for a frame or two — the visible hop between themes. `bar_panel_material` is the single mapping from `panel_background` to material, used by the bar thread and by the page's `data-bar-material`, so the two cannot disagree about what "black" means.
@@ -421,42 +425,63 @@ What shipped, in order:
 
 Invariants a later change must not break:
 
-- **The bar's page** *is* `WDA_EXCLUDEFROMCAPTURE`, and it has to be: the page
-  draws the strip's contents, and the pane's duplicator captures the whole desktop,
-  so an unexcluded page puts its own text into the pane's source and the rim bends
-  it - a crisp clock with a smeared copy shifted a few px inward, exactly at the
-  edge. Excluding the page is the only way to keep our pixels out of the one
-  capture DXGI allows. The consequence is that a screenshot no longer sees the
-  strip's text; verification runs read it with `NEX_BAR_CAPTURE_VISIBLE=1`, which
-  skips the exclusion and logs
-  `page left visible to capture ... (verification only)`. Production never sets it.
-  The default path logs `page excluded from capture`; if that line is missing or
-  says `NOT`, bent rim text is the failure to expect.
+- The legacy panel and resting dock share a foreground HWND. In
+  `overlay/host.rs`, `sync_capture_exclusion` requests exclusion on it when
+  native glass is active. `overlay/refraction.rs` separately requests exclusion
+  for its glass panes. The AppBar **foreground** is a different HWND, published
+  by `overlay/bar/legacy.rs` via `set_bar_window`. It has no equivalent request.
+  Its contents can therefore be part of the desktop frame the lens distorts.
+- The legacy strip engine takes its dimensions from primary width and
+  `bar_height_px(96)`, uses a 44-pixel shadow margin, and crops the shared
+  frame from the bar's screen position minus the capture origin and 58 pixels
+  of padding. At output-relative y=0 and height 30, the requested source
+  [-58, 88) clips to [0, 88): that includes the entire foreground. Scaling
+  the margins or changing the bend does not recover the pixels underneath it.
 - **Never** build a second `DuplicateOutput`. One feed, N presenters.
 - **Never** build a WebView2 environment without `overlay::lock_webview_build`. Two
   concurrent creations over one user-data folder fail `ERROR_INVALID_STATE`.
 - **Never** build the bar's page on the host thread: it blocked the UI for 7.7 s
   (`ui_cmd_slow cmd=BarWindow ms=7753`).
 
-**How to verify it, because a screenshot cannot show glass.** The panel is
-excluded from capture; the bar is not. So sample the strip's pixels and make the
-desktop behind it change:
+### AppBar source calibration (CIQ-351)
+
+An exclusion request is not proof of what either backend returns.
+[Display affinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity)
+on older systems can produce a mask; a clear DXGI
+[protected-content flag](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info)
+does not prove a usable background either. The Windows compositor's
+[host backdrop](https://learn.microsoft.com/en-us/uwp/api/windows.ui.composition.compositor.createhostbackdropbrush)
+is not a general-purpose shader texture. Windows rejected transforming that
+brush on the tested AppBar (#633); a tinted blur is not proof of refraction.
+
+The integration test `appbar_glass_probe` runs a generated-data WARP test in
+the Windows suite. **Only** its explicitly ignored `desktop_source` test can
+open monitor sources. If testing, use a disposable account or VM with one
+local, unrotated SDR display, no private content, and Nex closed. Both
+Desktop Duplication and Windows Graphics Capture receive full monitor frames.
+The test shows its own synthetic windows, never disables capture indicators,
+and does not save frames. It copies 24 sample points on the GPU; a compute
+shader reduces them to one 32-bit classification, the only CPU readback.
 
 ```powershell
-# top strip, in device pixels; x across the monitor, y inside the bar
-powershell -NoProfile -ExecutionPolicy Bypass -File /g/sample.ps1
+cargo test --locked --release -p nex --test appbar_glass_probe
+# Optional only on the isolated display above. Review the default-No dialog.
+$env:NEX_ALLOW_SYNTHETIC_GLASS_PROBE = '1'
+try {
+  cargo test --locked --release -p nex --test appbar_glass_probe desktop_source -- --ignored --exact --nocapture
+} finally {
+  Remove-Item Env:NEX_ALLOW_SYNTHETIC_GLASS_PROBE -ErrorAction SilentlyContinue
+}
 ```
 
-- A flat `#202020` (dark) or `#f3f3f3` (light) means the page is painting its token and there is no lens, or the lens is not presenting.
-- Refracted desktop means the strip's pixels move when a window behind the bar moves. That is the pass condition, and it is measured, not eyeballed.
-- Ask the user for a phone photo only to judge whether it *looks* right; a photo is the only capture of the material itself.
-
-State now: steps 1-5 ship on this branch; the reserve, the strip pane and the
-palette all exist. The strip is still flat `#202020` in a last-measured session,
-which is correct only if the pane is not presenting - so the pass condition is a
-pixel sample of the strip with a window moving behind it, not a screenshot. The
-`native` flag is what tells the page to drop its surface; a page that stays opaque
-over a presenting pane is exactly the "flat `#202020`" symptom above.
+Read **each backend separately**. Both temporary foreground windows must
+return `Front → Background → Background → Front`, with a new backing pattern
+at every phase. A separate exposed marker rejects queued frames. Black,
+mismatched or stale observations are not evidence of usable glass. The test
+reports success if at least one backend qualifies on those points. This is
+not a production green light: test the real presenter and material, privacy
+and consent UX, capture indicators, display transitions and performance
+separately. No renderer or setting is changed by this test.
 
 ## The warm release
 

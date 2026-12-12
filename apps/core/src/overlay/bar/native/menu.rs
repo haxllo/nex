@@ -3,7 +3,7 @@
 //! to the underlying app. No browser, shell reservation or global key hook here.
 use super::{
     Band, Events, Hit, Reply,
-    menu_model::{self, Choice, Panel},
+    menu_model::{self, Choice, Panel, Rail},
     menu_policy::{self, Rect},
     window as win,
 };
@@ -72,6 +72,8 @@ pub(super) struct Lease {
     pub(super) revision: u64,
     sample_revision: u64,
     pub(super) radio_id: Option<String>,
+    pub(super) brightness_token: u64,
+    last_dock_auto_hide: bool,
     projected: Panel,
     pub(super) due: Option<Instant>,
     previous: Option<Foreground>,
@@ -81,21 +83,34 @@ impl Lease {
     pub(super) fn refresh(
         &mut self,
         game: bool,
+        dock_auto_hide: bool,
         machine: &crate::status::Status,
         revision: u64,
     ) -> Result<(), &'static str> {
-        if self.hit == Hit::Menu || self.sample_revision == revision {
+        if self.hit == Hit::Menu
+            || (self.sample_revision == revision
+                && (self.hit != Hit::Display || self.last_dock_auto_hide == dock_auto_hide))
+        {
             return Ok(());
         }
-        let panel = menu_model::capture(self.hit, game, machine);
+        let panel = menu_model::capture_with_settings(self.hit, game, machine, dock_auto_hide);
         let radio_id = menu_model::unique_radio(machine, self.hit).map(|r| r.device_id.clone());
-        if panel != self.projected || radio_id != self.radio_id {
+        let brightness_token = if self.hit == Hit::Display {
+            machine.brightness_generation
+        } else {
+            0
+        };
+        if panel != self.projected
+            || radio_id != self.radio_id
+            || self.brightness_token != brightness_token
+        {
             let next = self.revision.wrapping_add(1);
             match self.close.try_send((next, panel.clone())) {
                 Ok(()) => {
                     self.revision = next;
                     self.projected = panel;
                     self.radio_id = radio_id;
+                    self.brightness_token = brightness_token;
                 }
                 Err(async_channel::TrySendError::Full(_)) => return Ok(()),
                 Err(async_channel::TrySendError::Closed(_)) => {
@@ -103,6 +118,7 @@ impl Lease {
                 }
             }
         }
+        self.last_dock_auto_hide = dock_auto_hide;
         self.sample_revision = revision;
         Ok(())
     }
@@ -156,6 +172,7 @@ pub(super) fn request(
     model: &super::Model,
     previous: Option<Foreground>,
     game_mode: bool,
+    dock_auto_hide: bool,
     hit: Hit,
     machine: &crate::status::Status,
     revision: u64,
@@ -176,12 +193,15 @@ pub(super) fn request(
         }
     }
     let work = info.rcWork;
-    let panel = menu_model::capture(hit, game_mode, machine);
+    let panel = menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide);
     let rows = &panel.rows;
     // Insets + header + rows, including section rules. If the work area is short
     // the list scrolls; the metric is never fed into ABM_SETPOS.
-    let height =
-        18 + 25 + rows.len() as i32 * 29 + rows.iter().filter(|r| r.separator).count() as i32 * 5;
+    let height = 18
+        + 25
+        + rows.len() as i32 * 29
+        + rows.iter().filter(|r| r.level.is_some()).count() as i32 * 25
+        + rows.iter().filter(|r| r.separator).count() as i32 * 5;
     let r = menu_policy::place(
         Rect {
             x: strip.x,
@@ -202,7 +222,8 @@ pub(super) fn request(
         } else {
             height.clamp(160, 354)
         },
-        hit != Hit::Menu,
+        !hit.align_start(),
+        if hit == Hit::Menu { 244 } else { 306 },
     )?;
     let lifetime = Arc::new(Lifetime {
         token,
@@ -216,6 +237,12 @@ pub(super) fn request(
             close: tx,
             hit,
             sample_revision: revision,
+            last_dock_auto_hide: dock_auto_hide,
+            brightness_token: if hit == Hit::Display {
+                machine.brightness_generation
+            } else {
+                0
+            },
             revision: 0,
             radio_id: menu_model::unique_radio(machine, hit).map(|r| r.device_id.clone()),
             projected: panel.clone(),
@@ -252,6 +279,8 @@ struct Menu {
     revision: u64,
     selected: Option<usize>,
     pressed: Option<(u64, Choice)>,
+    drag: Option<(Rail, u64, u8)>,
+    last_set: Option<(Rail, u8, Instant)>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     surface: u32,
@@ -262,6 +291,8 @@ struct Menu {
     done: bool,
 }
 
+#[path = "menu_slider.rs"]
+mod slider;
 impl Menu {
     fn finish(&mut self, choice: Option<Choice>, restore: bool) {
         if self.done {
@@ -291,6 +322,19 @@ impl Menu {
         if !self.presented || e.keystroke.modifiers.modified() {
             return;
         }
+        if let Some(row) = self.selected.and_then(|i| self.panel.rows.get(i))
+            && let (Some(Choice::Level(rail)), Some(level)) = (row.choice, row.level)
+        {
+            let start = self
+                .last_set
+                .filter(|(r, _, t)| *r == rail && t.elapsed() < Duration::from_millis(650))
+                .map_or(level, |(_, v, _)| v);
+            if let Some(value) = super::level_policy::adjust(start, e.keystroke.key.as_str()) {
+                self.send_level(rail, value);
+                cx.stop_propagation();
+                return;
+            }
+        }
         match e.keystroke.key.as_str() {
             "up" | "down" => {
                 self.selected = menu_model::selectable(
@@ -309,7 +353,9 @@ impl Menu {
                     .and_then(|i| self.panel.rows.get(i))
                     .and_then(|r| r.choice)
                 {
-                    self.finish(Some(choice), true)
+                    if !matches!(choice, Choice::Level(_)) {
+                        self.finish(Some(choice), true)
+                    }
                 }
             }
             "escape" => self.finish(None, true),
@@ -370,6 +416,7 @@ impl Render for Menu {
                     crate::logging::info(match v.panel.title {
                         "Network" => "[nex][bar] native Network dropdown presented",
                         "Bluetooth" => "[nex][bar] native Bluetooth dropdown presented",
+                        "Display" => "[nex][bar] native Display dropdown presented",
                         _ => "[nex][bar] native Nex dropdown presented",
                     });
                     let _ = v.events.send(Reply::MenuReady(v.lifetime.token));
@@ -400,6 +447,10 @@ impl Render for Menu {
                             0x383a3d
                         }))),
                 );
+            }
+            if let (Some(Choice::Level(rail)), Some(level)) = (r.choice, r.level) {
+                list = list.child(section.child(self.level_row(i, rail, &r.label, level, cx)));
+                continue;
             }
             let revision = self.revision;
             let quiet = if self.light { 0x54575b } else { 0xb3b6bb };
@@ -449,7 +500,7 @@ impl Render for Menu {
                     )
                 })
                 .when_some(r.choice, |row, choice| match choice {
-                    Choice::Radio { on, .. } => {
+                    Choice::Radio { on, .. } | Choice::DockAutoHide(on) => {
                         // Choice carries the requested next state; draw only
                         // the last state Windows reported, never an optimistic flip.
                         let active = !on;
@@ -566,6 +617,8 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     revision: 0,
                     selected: None,
                     pressed: None,
+                    drag: None,
+                    last_set: None,
                     focus: cx.focus_handle(),
                     scroll: ScrollHandle::new(),
                     surface: req.surface,
@@ -628,6 +681,8 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         .and_then(|i| v.panel.rows.get(i))
                         .and_then(|r| r.choice);
                     v.pressed = None;
+                    v.drag = None;
+                    v.last_set = None;
                     v.selected = selected.and_then(|choice| {
                         panel.rows.iter().position(|r| r.choice == Some(choice))
                     });

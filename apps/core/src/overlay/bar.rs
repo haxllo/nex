@@ -38,6 +38,8 @@
 pub(crate) mod presentation;
 #[cfg(feature = "gpui-panel")]
 pub(super) mod native;
+mod brightness;
+mod brightness_io;
 mod refresh;
 mod region;
 pub(crate) mod reservation;
@@ -626,6 +628,7 @@ fn run(
             // strip, which is the only place a click can start from - an
             // `evaluate_script` per second for a bar nobody is touching is a cost
             // with no answer at the other end.
+            let brightness_changed = w.brightness.update(w.hwnd.0 as _, shown, geometry_dirty);
             #[cfg(feature = "gpui-panel")]
             w.drive_strip(shown, &config);
             pointer_on_strip = shown && !w.popup_only && w.pointer_on_strip();
@@ -657,7 +660,7 @@ fn run(
                 w.take_page_command();
             }
             let controls_changed = w.drain_page_command();
-            let brightness_changed = BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed);
+
             let radios_changed = crate::status::take_radio_update();
             let native = glass_native(&config);
             let pane_changed = last_native != Some(native);
@@ -666,7 +669,8 @@ fn run(
                 controls_changed || brightness_changed || radios_changed, STATUS_POLL,
             ) {
                 refresh::Update::SampleAndPresent => {
-                    w.machine = read_bar_status();
+                    let reading = w.brightness.reading();
+                    w.machine = crate::status::read_with_brightness(reading.level, reading.token);
                     #[cfg(feature = "gpui-panel")]
                     {
                         w.machine_revision = w.machine_revision.wrapping_add(1);
@@ -770,55 +774,6 @@ fn w_dpi() -> u32 {
     unsafe { GetDpiForSystem() }.max(96)
 }
 
-/// The display refused a brightness change this session.
-///
-/// `status::brightness()` only offers a level after a no-op set succeeds, but
-/// DDC/CI can answer the probe and refuse the real level. Once is enough: the
-/// row is suppressed rather than inviting the same dead drag every ten seconds.
-static BRIGHTNESS_REFUSED: AtomicBool = AtomicBool::new(false);
-/// A refusal landed and the page has not been told yet.
-static BRIGHTNESS_DIRTY: AtomicBool = AtomicBool::new(false);
-/// The one worker that talks to the monitor, and the last level asked for.
-static BRIGHTNESS_TX: std::sync::OnceLock<Sender<u8>> = std::sync::OnceLock::new();
-
-/// Set the display's brightness off the bar thread.
-///
-/// DDC/CI is a monitor round trip: on a display that answers slowly - or not
-/// at all - the call blocks for seconds, and this thread also owns the strip's
-/// WebView, so blocking it froze the pointer while the slider moved. One
-/// worker owns the call and drains the channel to the newest value, so a drag
-/// cannot queue a hundred monitor writes behind itself.
-fn request_brightness(percent: u8) {
-    let tx = BRIGHTNESS_TX.get_or_init(|| {
-        let (tx, rx) = channel::<u8>();
-        let _ = std::thread::Builder::new()
-            .name("nex-brightness".into())
-            .spawn(move || {
-                while let Ok(mut latest) = rx.recv() {
-                    while let Ok(next) = rx.try_recv() {
-                        latest = next;
-                    }
-                    if let Err(error) = crate::status::set_brightness(latest) {
-                        BRIGHTNESS_REFUSED.store(true, Ordering::Relaxed);
-                        BRIGHTNESS_DIRTY.store(true, Ordering::Relaxed);
-                        crate::logging::warn(&format!("[nex][bar] brightness: {error}"));
-                    }
-                }
-            });
-        tx
-    });
-    let _ = tx.send(percent);
-}
-
-/// Sample once for the strip and all of its status popups.
-fn read_bar_status() -> crate::status::Status {
-    let mut status = crate::status::read();
-    if BRIGHTNESS_REFUSED.load(Ordering::Relaxed) {
-        status.brightness = None;
-    }
-    status
-}
-
 /// Only this presenter understands fractional CSS layout. Keep actions and the
 /// legacy whole-DIP popup command on the existing shared IPC parser.
 #[derive(Clone, Debug)]
@@ -849,6 +804,7 @@ struct BarWindow {
     popup_only: bool,
     region_failed: std::cell::Cell<bool>,
     machine: crate::status::Status,
+    brightness: brightness::Worker,
     #[cfg(feature = "gpui-panel")]
     machine_revision: u64,
     refresh: refresh::Refresh,
@@ -974,7 +930,8 @@ impl BarWindow {
             strip: Default::default(),
             popup_only: false,
             region_failed: Default::default(),
-            machine: read_bar_status(),
+            machine: crate::status::read_with_brightness(None, 0),
+            brightness: brightness::Worker::new(),
             #[cfg(feature = "gpui-panel")]
             machine_revision: 0,
             refresh: refresh::Refresh::seeded(Instant::now()),
@@ -1254,7 +1211,7 @@ impl BarWindow {
                 ) => {
                     // Off this thread: a monitor round trip can block for
                     // seconds, and this thread is the strip's WebView.
-                    request_brightness(percent);
+                    self.brightness.set(self.hwnd.0 as _, self.machine.brightness_generation, percent);
                 }
                 PresenterCommand::Action(
                     crate::overlay::ipc::BarAction::AppVolume { id, percent },
@@ -1437,6 +1394,7 @@ impl BarWindow {
     /// Unregistering is the part that matters: a hidden bar that keeps its strip
     /// leaves a fullscreen app with a top edge it cannot draw on.
     fn release(&mut self) {
+        self.brightness.update(self.hwnd.0 as _, false, false);
         #[cfg(feature = "gpui-panel")]
         self.stop_strip();
         unsafe {

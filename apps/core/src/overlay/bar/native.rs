@@ -1,6 +1,7 @@
 //! Opt-in opaque renderer. BarWindow remains the only AppBar owner throughout.
 //! The fallback keeps painting until *both* the GPUI strip and popup presenter answer.
 mod clock;
+mod level_policy;
 mod menu;
 mod menu_model;
 mod menu_policy;
@@ -32,7 +33,10 @@ enum Hit {
 }
 impl Hit {
     fn native_menu(self) -> bool {
-        matches!(self, Self::Menu | Self::Network | Self::Bluetooth)
+        matches!(
+            self,
+            Self::Menu | Self::Network | Self::Bluetooth | Self::Display
+        )
     }
     fn align_start(self) -> bool {
         matches!(self, Self::Menu | Self::Sound | Self::Display)
@@ -40,9 +44,13 @@ impl Hit {
     fn route(self) -> Option<&'static str> {
         Some(match self {
             Self::Sound => "bar-sound",
-            Self::Display => "bar-cc",
             Self::Clock => "bar-clock-button",
-            Self::Menu | Self::Network | Self::Bluetooth | Self::Search | Self::Update => {
+            Self::Menu
+            | Self::Network
+            | Self::Bluetooth
+            | Self::Display
+            | Self::Search
+            | Self::Update => {
                 return None;
             }
         })
@@ -99,6 +107,7 @@ enum Reply {
     Pong,
     Presenter(bool),
     MenuReady(usize),
+    SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
     MenuFailed(usize),
     Popup(usize, Hit, Option<PresenterCommand>),
@@ -321,6 +330,16 @@ impl BarWindow {
                         menu.due = None;
                     }
                 }
+                Reply::SetLevel(token, revision, menu_model::Rail::Brightness, value) => {
+                    if let Some(menu) = s.menu.as_ref().filter(|m| {
+                        m.token() == token && m.revision == revision && m.hit == Hit::Display
+                    }) && menu.brightness_token == self.machine.brightness_generation
+                        && self.machine.brightness.is_some()
+                    {
+                        self.brightness
+                            .set(self.hwnd.0 as _, menu.brightness_token, value);
+                    }
+                }
                 Reply::MenuDone(t, revision, choice) => {
                     if s.menu.as_ref().is_some_and(|m| m.token() == t) {
                         let Some(lease) = s.menu.take() else { continue };
@@ -337,8 +356,19 @@ impl BarWindow {
                                     BarAction::Menu(id.into()),
                                 )
                             }
+                            Some(menu_model::Choice::DockAutoHide(on))
+                                if lease.hit == Hit::Display && on != config.dock_auto_hide =>
+                            {
+                                super::dispatch_bar_action(
+                                    &self.actions,
+                                    BarAction::DockAutoHide(on),
+                                )
+                            }
                             Some(menu_model::Choice::Windows(hit)) if lease.hit == hit => match hit
                             {
+                                Hit::Display => {
+                                    super::open_system_settings("ms-settings:display", "display")
+                                }
                                 Hit::Network => super::dispatch_bar_action(
                                     &self.actions,
                                     BarAction::SystemNetwork,
@@ -457,7 +487,12 @@ impl BarWindow {
         // Escape, an outside click or a panel command can dismiss without
         // clicking the strip again. The applied host region is authoritative.
         if let Some(menu) = s.menu.as_mut() {
-            menu.refresh(config.game_mode, &self.machine, self.machine_revision)?;
+            menu.refresh(
+                config.game_mode,
+                config.dock_auto_hide,
+                &self.machine,
+                self.machine_revision,
+            )?;
         }
         model.open = s
             .menu
@@ -532,6 +567,7 @@ impl BarWindow {
                     &session.model,
                     foreground,
                     config.game_mode,
+                    config.dock_auto_hide,
                     hit,
                     &self.machine,
                     self.machine_revision,
@@ -616,10 +652,10 @@ mod gpui_native_bar_tests {
     #[test]
     fn only_unported_popup_buttons_use_a_page_route() {
         let mut ids = std::collections::HashSet::new();
-        for hit in [Hit::Sound, Hit::Display, Hit::Clock] {
+        for hit in [Hit::Sound, Hit::Clock] {
             assert!(ids.insert(hit.route().unwrap()));
         }
-        for hit in [Hit::Menu, Hit::Network, Hit::Bluetooth] {
+        for hit in [Hit::Menu, Hit::Network, Hit::Bluetooth, Hit::Display] {
             assert!(hit.native_menu());
             assert_eq!(hit.route(), None);
         }

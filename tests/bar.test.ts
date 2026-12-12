@@ -36,7 +36,7 @@ const { state, apply, receive, heightPx, send, parkAction, parkPopup, statusValu
 
 type FakeRoot = {
   dataset: Record<string, string>;
-  style: { setProperty: (name: string, value: string) => void };
+  style: { setProperty: (name: string, value: string) => void; removeProperty: (name: string) => void };
   vars: Map<string, string>;
 };
 
@@ -47,7 +47,7 @@ function fakeRoot(): FakeRoot {
   const vars = new Map<string, string>();
   return {
     dataset: {},
-    style: { setProperty: (name: string, value: string) => vars.set(name, value) },
+    style: { setProperty: (name: string, value: string) => vars.set(name, value), removeProperty: (name: string) => vars.delete(name) },
     vars,
   };
 }
@@ -120,6 +120,15 @@ describe("bar page state", () => {
     const absent = fakeRoot();
     receive(absent, barState({}));
     expect(absent.dataset.barNative).toBe("false");
+  });
+
+  it("never recolours an open popup based on the strip's wallpaper sample", () => {
+    const root = fakeRoot();
+    for (const material of ["opaque", "acrylic", "glass"]) {
+      receive(root, barState({ material, theme: "light", popupTheme: "dark", native: true, glassLight: true }));
+      expect(root.dataset.theme).toBe("light");
+      expect(root.dataset.popupTheme).toBe("dark");
+    }
   });
 
   it("sets the height in device-independent pixels", () => {
@@ -299,6 +308,33 @@ describe("GPUI's popup-only companion", () => {
     for (const bad of ["bar-update", "search", "#bar-cc", "menu|quit", "toString"]) expect(toggle(bad)).toBe(false);
     expect(open).toHaveBeenCalledTimes(ids.length);
     expect(close).toHaveBeenCalledTimes(ids.length);
+  });
+});
+
+describe("AppBar dropdown interaction", () => {
+  const bar = (globalThis as unknown as {NexBar: {
+    menuFocusIndex(key: string, current: number, count: number): number;
+    statusValue(value: unknown): { brightness: number | null };
+  }}).NexBar;
+
+  it("navigates menu commands without selecting one or taking over dialog keys", () => {
+    expect(bar.menuFocusIndex("ArrowDown", 2, 3)).toBe(0);
+    expect(bar.menuFocusIndex("ArrowUp", 0, 3)).toBe(2);
+    expect(bar.menuFocusIndex("ArrowDown", -1, 3)).toBe(0);
+    expect(bar.menuFocusIndex("Home", 1, 3)).toBe(0);
+    expect(bar.menuFocusIndex("End", 1, 3)).toBe(2);
+    for (const key of ["Enter", "Tab", " ", "Escape"]) {
+      expect(bar.menuFocusIndex(key, 0, 3)).toBe(-1);
+    }
+    expect(bar.menuFocusIndex("End", 1, 0)).toBe(-1);
+  });
+
+  it("distinguishes an actual zero brightness from an unsupported display", () => {
+    for (const invalid of [null, undefined, false, "", -1, 101]) {
+      expect(bar.statusValue({ brightness: invalid }).brightness).toBeNull();
+    }
+    expect(bar.statusValue({brightness: 0}).brightness).toBe(0);
+    expect(bar.statusValue({brightness: 62}).brightness).toBe(62);
   });
 });
 

@@ -104,6 +104,7 @@
     if (!raw || typeof raw !== "object") return null;
     return {
       theme: THEMES.has(raw.theme) ? raw.theme : null,
+      popupTheme: THEMES.has(raw.popupTheme) ? raw.popupTheme : null,
       material: MATERIALS.has(raw.material) ? raw.material : null,
       surface: colour(raw.surface),
       foreground: colour(raw.foreground),
@@ -177,7 +178,7 @@
     }
 
     let brightness = null;
-    const brightnessRaw = Number(raw.brightness);
+    const brightnessRaw = raw.brightness;
     if (Number.isFinite(brightnessRaw) && brightnessRaw >= 0 && brightnessRaw <= 100) {
       brightness = Math.round(brightnessRaw);
     }
@@ -310,7 +311,8 @@
   function applyDockAutoHide(root, on) {
     const button = find(root, "#bar-dock-autohide");
     if (!button) return false;
-    button.dataset.on = on ? "true" : "false";
+    button.dataset.on = String(on);
+    button.setAttribute("aria-pressed", String(on));
     const label = find(root, "#bar-dock-autohide-state");
     if (label) label.textContent = on ? "On" : "Off";
     return true;
@@ -422,23 +424,35 @@
     if (popup.dataset.barMenu === key) return false;
     popup.dataset.barMenu = key;
     const open = !popup.hidden;
-    popup.replaceChildren();
+    const rows = popup.querySelector("#bar-menu-rows");
+    if (!rows) return false;
+    const focused = rows.ownerDocument.activeElement;
+    const restoreId = open && rows.contains(focused) ? focused.dataset.barMenuRow : null;
+    const fragment = rows.ownerDocument.createDocumentFragment();
+    let restore = null;
     for (const row of list) {
       if (row.separator) {
         const rule = document.createElement("div");
         rule.className = "bar-menu-separator";
         rule.setAttribute("role", "separator");
-        popup.appendChild(rule);
+        fragment.appendChild(rule);
       }
       const item = document.createElement("button");
       item.type = "button";
       item.className = "bar-menu-item";
       item.dataset.barMenuRow = row.id;
-      item.setAttribute("role", "menuitem");
+      if (row.id === "game-mode") {
+        item.setAttribute("role", "menuitemcheckbox");
+        item.setAttribute("aria-checked", String(row.checked));
+      } else item.setAttribute("role", "menuitem");
+      item.tabIndex = -1;
+      if (row.id === restoreId) restore = item;
       if (row.checked) item.dataset.checked = "true";
       item.textContent = row.label;
-      popup.appendChild(item);
+      fragment.appendChild(item);
     }
+    rows.replaceChildren(fragment);
+    if (restoreId) (restore || rows.querySelector("button"))?.focus({ preventScroll: true });
     popup.hidden = !open;
     // The rows changed under an open popup - game mode's label is the one that
     // moves - so its height did too, and the window's clickable region has to
@@ -450,10 +464,13 @@
     return true;
   }
 
-  /** The host's command for an open popup, measured in DIPs. */
+  /** Measured in 1/64 CSS px: keep fractional layout until the host snaps each edge at its DPI. */
   function popupCommand(rect) {
-    const round = Math.round;
-    return `menuopen|${round(rect.left)},${round(rect.top)},${round(rect.width)},${round(rect.height)}`;
+    return "menulayout|" + popupBoundsKey(rect);
+  }
+
+  function popupBoundsKey(rect) {
+    return [rect.left, rect.top, rect.width, rect.height].map(n => Math.round(n * 64)).join(",");
   }
 
   /**
@@ -505,6 +522,15 @@
     };
   }
 
+  function menuFocusIndex(key, current, count) {
+    if (count < 1) return -1;
+    if (key === "Home") return 0;
+    if (key === "End") return count - 1;
+    if (key === "ArrowDown") return current < 0 ? 0 : (current + 1) % count;
+    if (key === "ArrowUp") return current <= 0 ? count - 1 : current - 1;
+    return -1;
+  }
+
   // GPUI sends the painted leading/trailing edge in ten-thousandths of the
   // strip width, not physical screen pixels or the cursor. This remains correct
   // on a non-primary monitor and if the two presenters have different scaling.
@@ -518,9 +544,7 @@
   }
 
   function startPopups(root) {
-    // One Control Center, opened by any of the status buttons and by its own icon.
-    // A panel per status was three popups that each answered a quarter of the
-    // question, and macOS settled this shape years ago: radios and levels together.
+    // One host-owned popup region; every route shares the same lifecycle.
     const panels = [];
     for (const panel of root.querySelectorAll(".bar-menu")) {
       if (panel.id) panels.push(panel);
@@ -594,7 +618,8 @@
       // panel at its top: a popup that reopened where it was scrolled to is not
       // the same panel the user asked for.
       entry.panel.scrollTop = 0;
-      const first = entry.panel.querySelector("button, input");
+      const first = Array.from(entry.panel.querySelectorAll("button:enabled, input:enabled"))
+        .find(control => control.getClientRects().length);
       if (first && focus) first.focus({ preventScroll: true });
       announce();
     }
@@ -649,7 +674,8 @@
         event.stopPropagation();
         const on = dockAutoHide.dataset.on === "true";
         // Flip now; the host pushes the saved value back.
-        dockAutoHide.dataset.on = on ? "false" : "true";
+        dockAutoHide.dataset.on = String(!on);
+        dockAutoHide.setAttribute("aria-pressed", String(!on));
         const label = root.querySelector("#bar-dock-autohide-state");
         if (label) label.textContent = on ? "Off" : "On";
         send(root, `dockautohide|${on ? 0 : 1}`);
@@ -708,8 +734,10 @@
         // Optimistic: move the mark now, let the next host push be the truth.
         for (const other of list.querySelectorAll("[data-active]")) {
           other.dataset.active = "false";
+          other.setAttribute("aria-pressed", "false");
         }
         row.dataset.active = "true";
+        row.setAttribute("aria-pressed", "true");
         send(root, `setdevice|${row.dataset.deviceId}`);
       });
     }
@@ -845,8 +873,19 @@
       close(false);
     });
     doc.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
-      if (!openPanel()) return;
+      const panel = openPanel();
+      if (!panel) return;
+      if (event.key !== "Escape") {
+        // Never consume slider arrows or move desktop focus for a native mouse open.
+        if (panel.getAttribute("role") !== "menu" || !panel.contains(event.target)
+            || event.ctrlKey || event.metaKey || event.altKey) return;
+        const items = Array.from(panel.querySelectorAll("[data-bar-menu-row]:enabled"));
+        const index = menuFocusIndex(event.key, items.indexOf(event.target), items.length);
+        if (index < 0) return;
+        event.preventDefault();
+        items[index].focus();
+        return;
+      }
       event.preventDefault();
       close(true);
     });
@@ -925,7 +964,8 @@
       row.className = "bar-device-row";
       row.dataset.deviceId = device.id;
       row.dataset.deviceFlow = flow;
-      row.dataset.active = device.active ? "true" : "false";
+      row.dataset.active = String(device.active);
+      row.setAttribute("aria-pressed", String(device.active));
       row.title = device.name;
       const name = document.createElement("span");
       name.className = "bar-device-name";
@@ -1173,6 +1213,7 @@
         // A radio this machine does not have is a dead control, not a dim one:
         // pressing it asked the worker to switch hardware that is not there.
         button.disabled = !radio;
+        button.setAttribute("aria-pressed", String(on));
         button.title = radio ? (radio.name || kind) : `No ${kind} radio on this machine`;
       }
       if (label) label.textContent = on ? "On" : radio ? "Off" : "Not available";
@@ -1197,6 +1238,8 @@
     // Hidden, not disabled, when the display cannot report it: a dead slider invites a
     // drag that does nothing.
     const hasBrightness = typeof status.brightness === "number";
+    const brightnessNote = find(root, "#bar-brightness-unavailable");
+    if (brightnessNote) brightnessNote.hidden = hasBrightness;
     if (brightnessRow) brightnessRow.hidden = !hasBrightness;
     if (brightnessSlider) {
       brightnessSlider.hidden = !hasBrightness;
@@ -1209,7 +1252,8 @@
 
     const dnd = find(root, "#bar-notif-focus");
     if (dnd) {
-      dnd.dataset.on = status.dnd ? "true" : "false";
+      dnd.dataset.on = String(status.dnd);
+      dnd.setAttribute("aria-pressed", String(status.dnd));
       // Named for what the platform actually does. "Focus" would promise schedules and
       // app rules that Windows has no API for.
       dnd.title = status.dnd ? "Notifications are suppressed" : "Suppress notifications";
@@ -1283,6 +1327,7 @@
   function apply(root, next) {
     if (!root || !next) return false;
     if (next.material) root.dataset.barMaterial = next.material;
+    root.dataset.popupTheme = next.popupTheme || next.theme || "dark";
     // Always written, never left stale: a message that omits `native` means the
     // pane is not presenting, and the strip has to go back to its opaque token
     // rather than keep a transparent surface over nothing.
@@ -1570,6 +1615,7 @@
     applyUpdate,
     startPopups,
     nativePopupRouter,
+    menuFocusIndex,
     popupLeft,
     startCalendar,
     calendarGrid,

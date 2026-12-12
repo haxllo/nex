@@ -432,24 +432,62 @@ html[data-bar-native="true"] #bar {
   max-height: calc(var(--bar-menu-room, 300px) - var(--bar-gap));
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: var(--bar-row-y);
-  border-radius: var(--r-lg);
-  background: var(--bg-raised);
-  /* One edge: a real 1 px border with the ringless lift. Drawing the border and
-     `--shadow-pop`'s own 1 px ring put two edges on every corner, which reads as
-     a doubled, slightly diagonal seam. */
+  padding: 8px;
+  border-radius: 12px; /* native popup region uses the same radius */
+  background: var(--popup-base);
+  /* The HWND does not own the desktop beyond this curve. An exterior shadow
+     would end abruptly at its hit region; let WebView2 blend one clean edge. */
   border: 1px solid var(--border-strong);
-  /* The panel is opaque on purpose: the strip's window is transparent below the
-     row, so a translucent panel would show the app beneath it unblurred. */
-  box-shadow: var(--shadow-pop-soft);
   color: var(--text);
   font-size: var(--bar-fs);
   text-align: left;
 }
 
+/* Dropdowns are separate reading surfaces. Do not use the strip's wallpaper
+   sample for content which may sit above a different window underneath. */
+.bar-menu {
+  color-scheme: dark;
+  --popup-base: #22252b;
+  --menu-label: 13px;
+  --menu-detail: 11.5px;
+  --menu-inset: 10px;
+  --menu-row: 30px;
+  --text: #f5f7fa;
+  --text-dim: #d3d9e2;
+  --accent: #b5daff;
+  --on-accent: #13293b;
+  --focus: #b5daff;
+  --popup-positive: #80e6ad;
+  --popup-warning: #ffca73;
+  --popup-negative: #ffacac;
+}
+html[data-popup-theme="light"] .bar-menu {
+  color-scheme: light;
+  --popup-base: #f7f8fa;
+  --text: #111b29;
+  --text-dim: #364151;
+  --accent: #104c81;
+  --on-accent: #fff;
+  --focus: #104c81;
+  --popup-positive: #17633c;
+  --popup-warning: #7a4605;
+  --popup-negative: #962c30;
+}
+.bar-menu {
+  --bar-foreground: var(--text);
+  --bar-fill: color-mix(in srgb, var(--text) 8%, transparent);
+  --bar-fill-hover: color-mix(in srgb, var(--text) 14%, transparent);
+  --bar-hairline: color-mix(in srgb, var(--text) 18%, transparent);
+  --border: var(--bar-hairline);
+  --border-strong: color-mix(in srgb, var(--text) 24%, transparent);
+  --ring: inset 0 0 0 2px var(--focus);
+}
+
 /* The left end's menu hangs under the left end. Every other popup belongs to
    the status cluster and stays right-anchored. */
 .bar-menu-left {
+  width: min(240px, calc(100vw - 16px));
+  min-width: 0;
   left: var(--bar-gap);
   right: auto;
 }
@@ -510,13 +548,14 @@ html[data-bar-native="true"] #bar {
   align-items: center;
   gap: var(--bar-gap);
   box-sizing: border-box;
-  padding: var(--bar-row-y) var(--bar-row-x);
+  min-height: var(--menu-row);
+  padding: 4px var(--menu-inset);
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: var(--bar-fs);
+  font-size: var(--menu-label);
   text-align: left;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out);
@@ -532,14 +571,16 @@ html[data-bar-native="true"] #bar {
   box-shadow: var(--ring);
 }
 
-/* A tick mark, not a filled square: the row already carries its state in words. */
-.bar-menu-item[data-checked="true"]::before {
+/* Trail the state rather than shifting the checked command’s leading edge. */
+.bar-menu-item[data-checked="true"]::after {
   content: "";
   flex: none;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--accent, #4c8dff);
+  margin: 0 2px 3px auto;
+  width: 5px;
+  height: 9px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
 }
 
 .bar-menu-separator {
@@ -558,27 +599,29 @@ html[data-bar-native="true"] #bar {
 .bar-net,
 .bar-notif-panel,
 .bar-vol {
-  width: 288px;
-  padding: 12px;
-  border-radius: 12px;
+  width: min(308px, calc(100vw - 16px));
+  min-width: 0;
 }
 
 .bar-popup-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--bar-gap);
-  margin-bottom: 6px;
+  gap: 12px;
+  padding: 6px var(--menu-inset) 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--bar-hairline);
 }
 
 .bar-popup-title {
-  font-size: 12px;
+  font-size: 15px;
+  line-height: 20px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
 }
 
 .bar-popup-value {
-  font-size: var(--bar-fs-sm);
+  font-size: var(--menu-detail);
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
@@ -610,9 +653,20 @@ html[data-bar-native="true"] #bar {
 /* One rhythm for every block under the first: the rule above owns the space,
    so a section that is hidden takes its spacing with it. */
 .bar-popup-section {
-  margin-top: 10px;
-  padding-top: 10px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--bar-hairline);
+}
+
+.bar-cc > .bar-popup-section > .bar-slider {
+  margin-inline: var(--menu-inset);
+  width: calc(100% - var(--menu-inset) * 2);
+}
+
+.bar-popup-head + .bar-popup-section {
+  border-top: 0;
+  padding-top: 2px;
+  margin-top: 0;
 }
 
 .bar-popup-section[hidden] {
@@ -620,11 +674,9 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-section-title {
-  margin: 0 0 6px;
-  font-size: 10px;
+  margin: 4px var(--menu-inset);
+  font-size: var(--menu-detail);
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--text-dim);
 }
 
@@ -636,18 +688,18 @@ html[data-bar-native="true"] #bar {
   white-space: nowrap;
 }
 
-/* A toggle is a small card, not a row: the icon and the state sit together and
-   the whole card is the target. */
+/* Full-width inline rows. The trailing switch carries the state; the
+   entire panel stays one surface rather than a stack of tinted cards. */
 .bar-cc-toggle {
   display: flex;
   align-items: center;
   width: 100%;
   gap: 8px;
-  min-height: 38px;
-  padding: 6px 9px;
-  border: 1px solid var(--bar-hairline);
+  min-height: 40px;
+  padding: 4px var(--menu-inset);
+  border: 0;
   border-radius: var(--r-md);
-  background: var(--bar-fill);
+  background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
@@ -672,13 +724,6 @@ html[data-bar-native="true"] #bar {
   opacity: 0.8;
 }
 
-/* On is a tint, not a slab of accent: the strip is glass, and a full-saturation
-   card reads as a widget pasted onto it. */
-.bar-cc-toggle[data-on="true"] {
-  background: color-mix(in srgb, var(--accent, #4c8dff) 18%, transparent);
-  border-color: color-mix(in srgb, var(--accent, #4c8dff) 40%, transparent);
-}
-
 .bar-cc-toggle[data-on="true"] svg {
   opacity: 1;
 }
@@ -686,12 +731,12 @@ html[data-bar-native="true"] #bar {
 /* A radio the machine does not have is dimmed and inert: "no Bluetooth" is
    information, and a row that vanishes makes the panel look half-built. */
 .bar-cc-toggle:disabled {
-  opacity: 0.45;
+  color: var(--text-dim);
   cursor: default;
 }
 
 .bar-cc-toggle:disabled:hover {
-  background: var(--bar-fill);
+  background: transparent;
 }
 
 .bar-cc-text {
@@ -703,7 +748,7 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-cc-name {
-  font-size: var(--bar-fs);
+  font-size: var(--menu-label);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -711,8 +756,8 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-cc-state {
-  font-size: 10px;
-  opacity: 0.7;
+  font-size: var(--menu-detail);
+  color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -752,12 +797,14 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-cc-toggle[data-on="true"] .bar-cc-switch::after {
+  background: var(--on-accent);
   transform: translateX(10px);
 }
 
 /* One row per level: the name on the left, the number on the right, the slider
    under both. The number is tabular so it does not shuffle while it is dragged. */
 .bar-cc-row {
+  padding: 0 var(--menu-inset);
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -780,7 +827,7 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-cc-row .bar-cc-state {
-  font-size: 10px;
+  font-size: var(--menu-detail);
 }
 
 /* Focus is a switch row, not a menu item that happens to be clickable: the
@@ -854,8 +901,8 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-panel-note {
-  margin: 0 0 4px;
-  font-size: 10.5px;
+  margin: 6px var(--menu-inset);
+  font-size: var(--menu-detail);
   line-height: 1.4;
   color: var(--text-dim);
 }
@@ -888,8 +935,7 @@ html[data-bar-native="true"] #bar {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 120px;
-  overflow-y: auto;
+
 }
 
 .bar-device-row {
@@ -897,8 +943,8 @@ html[data-bar-native="true"] #bar {
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 26px;
-  padding: 0 8px;
+  min-height: var(--menu-row);
+  padding: 0 var(--menu-inset);
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -933,7 +979,7 @@ html[data-bar-native="true"] #bar {
 .bar-device-name {
   flex: 1;
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--menu-label);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -958,8 +1004,7 @@ html[data-bar-native="true"] #bar {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 108px;
-  overflow-y: auto;
+
 }
 
 .bar-list:empty {
@@ -971,10 +1016,10 @@ html[data-bar-native="true"] #bar {
   align-items: center;
   justify-content: space-between;
   gap: var(--bar-gap);
-  min-height: 24px;
-  padding: 0 8px;
+  min-height: 28px;
+  padding: 0 var(--menu-inset);
   border-radius: 6px;
-  font-size: 11px;
+  font-size: var(--menu-label);
 }
 
 /* No hover fill: these rows are answers, not controls. A hover state is a
@@ -1125,6 +1170,7 @@ html[data-bar-native="true"] #bar {
 /* Mute and level are one control: the button sits on the slider's baseline, so
    the pair reads as "this is the sound, and here is its off switch". */
 .bar-vol-slider-row {
+  padding: 0 var(--menu-inset);
   display: flex;
   align-items: center;
   gap: var(--bar-gap);
@@ -1138,9 +1184,8 @@ html[data-bar-native="true"] #bar {
 .bar-vol-mute {
   position: relative;
   flex: none;
-  width: 20px;
-  height: 20px;
-  opacity: 0.75;
+  width: 26px;
+  height: 26px;
 }
 
 .bar-vol-mute[data-on="true"] {
@@ -1163,8 +1208,7 @@ html[data-bar-native="true"] #bar {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 180px;
-  overflow-y: auto;
+
 }
 
 /* An app row is a header line and a slider: the name and level share the line so
@@ -1173,7 +1217,7 @@ html[data-bar-native="true"] #bar {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 4px 0;
+  padding: 4px var(--menu-inset);
 }
 
 .bar-vol-app-head {
@@ -1223,7 +1267,7 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-cal-title {
-  font-size: 11.5px;
+  font-size: var(--menu-label);
   font-weight: 600;
 }
 
@@ -1231,8 +1275,8 @@ html[data-bar-native="true"] #bar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
   border-radius: var(--r-sm);
@@ -1270,9 +1314,9 @@ html[data-bar-native="true"] #bar {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 23px;
+  height: 26px;
   border-radius: var(--r-sm);
-  font-size: 10.5px;
+  font-size: var(--menu-detail);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1287,6 +1331,7 @@ html[data-bar-native="true"] #bar {
 }
 
 .bar-notif-head {
+  padding: 0 var(--menu-inset);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1321,10 +1366,6 @@ html[data-bar-native="true"] #bar {
 
 /* A toast is a small card: who, when, what, and a dismiss that appears when the
    row is hovered or the button is focused. */
-.bar-notif-list {
-  max-height: 180px;
-}
-
 .bar-notif {
   position: relative;
   display: flex;
@@ -1410,4 +1451,13 @@ html[data-bar-native="true"] #bar {
 .bar-notif-dismiss:focus-visible {
   outline: none;
   box-shadow: var(--ring);
+}
+
+/* Preserve keyboard focus under Windows forced colors. Box-shadow rings
+   alone are suppressed there. Leave the material and clipping rules alone. */
+@media (forced-colors: active) {
+  .bar-menu :is(button, input):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }

@@ -1,5 +1,7 @@
 #[cfg(target_os = "windows")]
 mod dock_inventory;
+#[cfg(any(target_os = "windows", test))]
+mod startup_registration;
 #[cfg(target_os = "windows")]
 use std::cell::RefCell;
 #[cfg(target_os = "windows")]
@@ -163,21 +165,23 @@ pub(crate) fn run_windows_runtime(
         );
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Err(error) = crate::startup::set_enabled(runtime_config.launch_at_startup, &exe) {
-            log_warn(&format!("[nex] startup sync warning: {error}"));
-        }
-    }
-
-    let _single_instance = match acquire_single_instance_guard() {
-        Ok(guard) => guard,
-        Err(error) => return Err(RuntimeError::Overlay(error)),
-    };
-    if _single_instance.is_none() {
+    let skip_startup = std::env::var_os(startup_registration::SKIP_ENV);
+    let Some(_single_instance) = startup_registration::sync_for_owner(
+        acquire_single_instance_guard(),
+        skip_startup.as_deref(),
+        || {
+            if let Ok(exe) = std::env::current_exe()
+                && let Err(error) = crate::startup::set_enabled(runtime_config.launch_at_startup, &exe)
+            {
+                log_warn(&format!("[nex] startup sync warning: {error}"));
+            }
+        },
+    )
+    .map_err(RuntimeError::Overlay)? else {
         let _ = signal_existing_instance_show(&[]);
         log_info("[nex] runtime already active; signaled existing instance");
         return Ok(());
-    }
+    };
 
     let overlay_state = OverlayState::default();
     let overlay = NativeOverlayShell::create().map_err(RuntimeError::Overlay)?;

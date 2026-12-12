@@ -1,7 +1,11 @@
-//! Visual roles only: these values must never change the AppBar reservation,
-//! mouse targets or popup routing. The palette follows the actual surface,
+//! Visual roles only: these values must never change the AppBar reservation
+//! or popup routing. The palette follows the actual surface,
 //! not the Windows light/dark preference (Black and White can override it).
-pub(super) const CONTROL: f32 = 18.;
+pub(super) const CONTROL: f32 = 22.;
+pub(super) const CONTROL_W: f32 = 24.;
+pub(super) const GROUP_RADIUS: f32 = 7.;
+pub(super) const GROUP_TINT: f32 = 0.04;
+pub(super) const CLOCK_DIVIDER: f32 = 0.18;
 pub(super) const GLYPH: f32 = 12.;
 pub(super) const RADIUS: f32 = 6.;
 pub(super) const SEARCH_IDLE: f32 = 0.08;
@@ -111,7 +115,10 @@ mod gpui_bar_appearance_tests {
             for dot in [tones.microphone, tones.camera] {
                 assert!(contrast(dot, bg) >= 3.0);
             }
-            assert!(contrast(blend(ink, bg, tones.off), bg) >= 3.0);
+            let group = blend(ink, bg, GROUP_TINT);
+            assert!(contrast(blend(ink, group, tones.off), group) >= 3.0);
+            assert!(contrast(blend(ink, group, tones.secondary), group) >= 4.5);
+            assert!(contrast(tones.low_battery, group) >= 4.5);
         }
     }
     #[test]

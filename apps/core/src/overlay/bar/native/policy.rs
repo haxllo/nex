@@ -1,5 +1,5 @@
 //! Device-pixel decisions shared by the rendered branch and host-independent tests.
-// Resolved --pad-x / --r-sm from style.css (bar.css supplies fallbacks only).
+// A stable outer inset and equal lanes keep search centered.
 pub(super) const SIDE_INSET: f32 = 16.;
 pub(super) const LANE_GAP: f32 = 6.;
 
@@ -7,13 +7,29 @@ pub(super) const LANE_GAP: f32 = 6.;
 pub(super) struct Layout {
     pub search: f32,
     pub date: bool,
+    pub dense: bool,
 }
 pub(super) fn layout(width: i32, dpi: u32) -> Layout {
-    // CSS @media (max-width: 820px), including exactly 820.
-    let date = i64::from(width) * 96 > 820 * i64::from(dpi.max(96));
-    Layout {
-        search: if date { 220. } else { 85. },
-        date,
+    let units = i64::from(width) * 96;
+    let dpi = i64::from(dpi.max(96));
+    if units <= 820 * dpi {
+        Layout {
+            search: 96.,
+            date: false,
+            dense: true,
+        }
+    } else if units < 1100 * dpi {
+        Layout {
+            search: 148.,
+            date: true,
+            dense: true,
+        }
+    } else {
+        Layout {
+            search: 184.,
+            date: true,
+            dense: false,
+        }
     }
 }
 pub(super) fn handoff(painted: bool, presenter: bool, open_popup: bool) -> bool {
@@ -28,23 +44,25 @@ pub(super) fn status_fits(viewport: f32, search: f32, content: f32) -> bool {
 mod gpui_bar_layout_tests {
     use super::*;
     #[test]
-    fn reference_scales_keep_the_search_and_clock_in_desktop_layout() {
+    fn reference_scales_keep_the_full_desktop_groups() {
         for (width, dpi) in [(1920, 96), (1920, 120), (1920, 144)] {
             assert_eq!(
                 layout(width, dpi),
                 Layout {
-                    search: 220.,
-                    date: true
+                    search: 184.,
+                    date: true,
+                    dense: false
                 }
             );
         }
     }
     #[test]
     fn long_localized_clock_or_update_must_not_hide_a_button() {
-        assert!(status_fits(1280., 220., 450.));
-        assert!(status_fits(824., 220., 280.));
-        assert!(!status_fits(824., 220., 281.));
-        assert!(!status_fits(680., 85., 300.));
+        for (width, search) in [(1280., 184.), (824., 148.), (680., 96.)] {
+            let lane = (width - 2. * (SIDE_INSET + LANE_GAP) - search) * 0.5;
+            assert!(status_fits(width, search, lane));
+            assert!(!status_fits(width, search, lane + 1.));
+        }
     }
     #[test]
     fn narrow_breakpoint_is_in_logical_pixels_and_inclusive() {
@@ -53,17 +71,20 @@ mod gpui_bar_layout_tests {
             assert_eq!(
                 layout(limit, dpi),
                 Layout {
-                    search: 85.,
-                    date: false
+                    search: 96.,
+                    date: false,
+                    dense: true
                 }
             );
             assert_eq!(
                 layout(limit + 1, dpi),
                 Layout {
-                    search: 220.,
-                    date: true
+                    search: 148.,
+                    date: true,
+                    dense: true
                 }
             );
+            assert!(!layout(1100 * dpi as i32 / 96, dpi).dense);
         }
     }
     #[test]

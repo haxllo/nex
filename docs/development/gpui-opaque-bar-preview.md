@@ -29,9 +29,11 @@ a working fallback in the same place is **not** evidence that GPUI rendered.
 
 On the PR branch with Nex stopped, enable the normal desktop bar in settings
 and select Black or White. Keep taskbar replacement off for this check.
+The opt-out below protects the installed startup entry for this test launch.
 
 ```powershell
 cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+$env:NEX_SKIP_STARTUP_SYNC = '1'
 $env:NEX_GPUI_SPIKE_ONLY = '1'
 $env:NEX_GPUI_OPAQUE_BAR = '1'
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
@@ -87,43 +89,41 @@ is needed.
       own strip remains 30/38/45 physical pixels. Taskbar settings stay unchanged.
       If a failure occurs, record the renderer, scale and which transition failed.
 
-## Opaque strip styling (CIQ-389)
+## Native bar design (CIQ-389)
 
-Reference: the shipped `bar.html` with its own CSS, JS and embedded Inter
-font, rendered in Chromium with a synthetic clock/status profile. At a
-1920-physical-pixel width on Black and White, 100/125/150% gave logical
-widths 1920/1536/1280. The 220 × 18 DIP Search control was exactly centered
-at all three scales; at 800 DIP it measured 85 × 18. The small radius and
-outer column gap both resolve to **6 DIP**, not the standalone CSS fallback
-of 8. Each 18 × 18 status target centers 12 × 12 artwork. These are
-WebView reference measurements, not native Windows screenshots.
+The original WebView bar is a feature reference, not the visual target. The
+native strip keeps one 30-DIP row and aligns three zones:
 
-GPUI uses the launcher's bundled Inter and tabular digits on the right;
-turning a minute must not shift the controls. It deliberately uses more
-contrast than the legacy faint styles: small secondary text reaches 4.5:1
-on both opaque surfaces, including Search hover/press. Dimmed status glyphs
-are still interactive and legible; mute has a slash instead of looking like
-a missing endpoint. A low discharging battery changes colour at 20% or
-below; a charging device keeps its neutral label. Privacy indicators are
-orange/green; the update dot is neutral so it cannot read as camera use.
+- **Nex and updates, left.** Versions stay with the update action on wide
+  displays, with a concise update label at lower widths.
+- **Search, center.** A quiet, centered pill grows from 96 to 148 to 184 DIP
+  with more space. The two side lanes stay equal regardless of active devices.
+- **Status and time, right.** Privacy dots are isolated indicators. Network
+  and Bluetooth share a soft group, Sound/Display/Battery share a second group,
+  and a short divider separates the clock. The time is the strongest text on
+  this side; the date recedes and drops on the narrowest layout.
 
-**Windows visual check:** use the PowerShell build/run instructions above;
-confirm the native-presented log before comparing. Record the mode, DPI
-and affected control alongside any unchecked item.
+Targets are 22 DIP high and status icons have 24-DIP-wide buttons. Muted audio,
+unavailable devices, charging, and low discharging battery remain distinct.
+Black and White use the same hierarchy; the contrast tests check the grouped
+surface as well as the Search hover/press fills. No command, AppBar reservation,
+popup route, or material changes. When long locale labels cannot fit, use the
+existing WebView fallback instead of clipping an interactive control.
 
-- [ ] On Black and White at 100%, 125% and 150%: Nex, Search and clock share
-      one visual centre line; characters, icons and corners are not clipped.
-      Search is screen-centred. Hover and hold Search, then move out before
-      release: the fill/outline responds without moving the label or icon.
-- [ ] Hover an available and an offline status control. The target responds
-      right out to its edges; an off device still reads as off. Open Nex,
-      network, Bluetooth, sound, display and clock: each opens its own popup.
-      Click an uncovered part of Notepad below it: the first click works.
-- [ ] If convenient, compare speaker mute/unmute, an already-low laptop, or
-      an already-present update; check the cues described above. Mark unavailable
-      states N/A; do not drain a battery or trigger an update for this test.
-- [ ] At a narrower width, the date drops first and the time remains visible.
-      With a long locale/date or crowded right end, no target is half-painted:
-      the existing WebView fallback is intentional when the lane cannot fit.
-- [ ] Quit; remove the opaque preview flag and restart. The original WebView
-      strip, launcher and Windows work area behave as before.
+**Local acceptance:** use the PowerShell steps above. The startup opt-out is
+not full runtime isolation; see [testing.md](testing.md). Verify the GPUI log first,
+then mark passes at 100%, 125% and 150% for Black and White:
+
+- [ ] Nex and updates read as one left-side area; Search remains exactly
+      centered when the update label, battery, or privacy indicators appear.
+- [ ] Network/Bluetooth read as one group; Sound/Display/Battery as another.
+      The date/time is easy to pick out without using a loud third pill.
+- [ ] Individual buttons have clear hover and pressed states. Group
+      backgrounds, gaps and the clock divider cannot open a popup.
+- [ ] Open each existing popup; it aligns with the strip and does not steal
+      focus. The first click outside reaches a blank editor underneath.
+- [ ] The date drops at narrow widths; no text or hit target is visibly cut.
+      The reserved height is unchanged. Removing the preview flag returns
+      the WebView bar.
+- [ ] Mark unavailable battery, update or privacy states N/A rather than
+      forcing system changes. Note the theme, scale, and control for a failure.

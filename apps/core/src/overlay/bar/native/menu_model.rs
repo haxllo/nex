@@ -9,15 +9,29 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rail {
     Brightness,
+    Output,
+    Input,
+    Session(u8),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     Nex(&'static str),
     DockAutoHide(bool),
+    AudioMute {
+        rail: Rail,
+        was: bool,
+    },
+    Device {
+        flow: crate::audio_mixer::checked::Flow,
+        slot: u8,
+    },
     Level(Rail),
     Windows(Hit),
-    Radio { panel: Hit, on: bool },
+    Radio {
+        panel: Hit,
+        on: bool,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Row {
@@ -30,7 +44,11 @@ pub(super) struct Row {
     pub level: Option<u8>,
 }
 impl Row {
-    fn new(label: impl Into<String>, detail: impl Into<String>, choice: Option<Choice>) -> Self {
+    pub(super) fn new(
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        choice: Option<Choice>,
+    ) -> Self {
         Self {
             label: label.into(),
             detail: detail.into(),
@@ -41,7 +59,7 @@ impl Row {
             level: None,
         }
     }
-    fn heading(s: &str) -> Self {
+    pub(super) fn heading(s: &str) -> Self {
         Self {
             heading: true,
             ..Self::new(s, "", None)
@@ -67,7 +85,7 @@ pub(super) fn unique_radio(machine: &Status, hit: Hit) -> Option<&RadioSwitch> {
     let one = radios.next()?;
     (radios.next().is_none() && one.controllable && !one.device_id.is_empty()).then_some(one)
 }
-fn shown(s: &str) -> String {
+pub(super) fn shown(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(180).collect()
 }
 pub(super) fn capture(hit: Hit, game_mode: bool, machine: &Status) -> Panel {
@@ -79,6 +97,9 @@ pub(super) fn capture_with_settings(
     machine: &Status,
     dock_auto_hide: bool,
 ) -> Panel {
+    if hit == Hit::Sound {
+        return super::sound::panel(machine);
+    }
     if hit == Hit::Display {
         let mut rows = Vec::new();
         if let Some(level) = machine

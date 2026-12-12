@@ -575,7 +575,40 @@ static MIC_PERCENT: std::sync::atomic::AtomicU8 =
 static MIC_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<AudioCmd>> = std::sync::OnceLock::new();
 
+// An audio command can return before the next slow status poll. Refresh just
+// the audio projection on the owner loop, without touching other devices.
+static AUDIO_UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn take_audio_update() -> bool {
+    AUDIO_UPDATED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn apply_checked_audio(action: crate::audio_mixer::checked::Action) {
+    let _ = audio_thread().send(AudioCmd::Checked(action));
+}
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn refresh_audio_cache(machine: &mut Status) {
+    machine.audio = audio();
+    machine.microphone = microphone();
+    machine.app_volumes = app_volumes();
+    machine.output_devices = output_devices();
+    machine.input_devices = input_devices();
+}
+
+fn replace_audio_reading<T: PartialEq>(slot: &std::sync::Mutex<Vec<T>>, value: Vec<T>) -> bool {
+    if let Ok(mut guard) = slot.lock() && *guard != value {
+        *guard = value;
+        true
+    } else {
+        false
+    }
+}
+
 enum AudioCmd {
+    Checked(crate::audio_mixer::checked::Action),
     Set(u8),
     Mute(bool),
     /// The capture endpoint's level and mute.
@@ -665,8 +698,23 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                 // scan keeps its own clock so a drag cannot run it per pixel.
                 let scan_every = Duration::from_secs(2);
                 let mut next_scan = Instant::now();
+                let rescan = std::cell::Cell::new(false);
+                let mut earliest_forced = Instant::now();
+                let levels = || (
+                    AUDIO_PERCENT.load(Ordering::Relaxed), AUDIO_MUTED.load(Ordering::Relaxed),
+                    MIC_PERCENT.load(Ordering::Relaxed), MIC_MUTED.load(Ordering::Relaxed),
+                );
                 let apply = |command: AudioCmd| {
                     let _ = match command {
+                        AudioCmd::Checked(action) => {
+                            let needs_scan = !matches!(&action, crate::audio_mixer::checked::Action::Endpoint { .. });
+                            let result = crate::audio_mixer::checked::apply(action);
+                            if let Err(error) = &result {
+                                crate::logging::warn(&format!("[nex][status] audio action declined: {error}"));
+                            }
+                            if needs_scan { rescan.set(true); }
+                            result
+                        }
                         AudioCmd::Set(percent) => {
                             crate::media::set_volume(percent as f32 / 100.0)
                         }
@@ -697,6 +745,7 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                     while let Ok(command) = rx.try_recv() {
                         apply(command);
                     }
+                    let before = levels();
                     match crate::media::volume_state() {
                         Some((level, muted)) => {
                             AUDIO_PERCENT.store(
@@ -723,24 +772,23 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                     // name per session, which is why it is not on the frame path. Two
                     // seconds is faster than a person switches windows and slower than
                     // the traffic of a machine with twenty sessions open.
-                    if Instant::now() >= next_scan {
-                        next_scan = Instant::now() + scan_every;
-                        let found = crate::audio_mixer::sessions();
-                        if let Ok(mut slot) = mixer_slot().lock() {
-                            *slot = found;
-                        }
-                        if let Ok(mut slot) = devices_slot().lock() {
-                            *slot = crate::audio_mixer::devices();
-                        }
-                        if let Ok(mut slot) = input_devices_slot().lock() {
-                            *slot = crate::audio_mixer::input_devices();
-                        }
+                    let now = Instant::now();
+                    let forced = rescan.get() && now >= earliest_forced;
+                    let mut changed = before != levels();
+                    if forced || now >= next_scan {
+                        next_scan = now + scan_every;
+                        earliest_forced = now + Duration::from_millis(200);
+                        rescan.set(false);
+                        changed |= replace_audio_reading(mixer_slot(), crate::audio_mixer::sessions());
+                        changed |= replace_audio_reading(devices_slot(), crate::audio_mixer::devices());
+                        changed |= replace_audio_reading(input_devices_slot(), crate::audio_mixer::input_devices());
                     }
-
+                    if changed { AUDIO_UPDATED.store(true, Ordering::Release); }
                     // Sleep to the next scan, unless a command arrives first. The
                     // fixed two-second sleep this replaces is why the volume
                     // lagged behind the slider by up to two seconds.
-                    match rx.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
+                    let deadline = if rescan.get() { next_scan.min(earliest_forced) } else { next_scan };
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(command) => apply(command),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

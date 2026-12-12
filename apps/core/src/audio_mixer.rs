@@ -4,12 +4,12 @@
 //! shows under "App volume and device preferences", and the list of render endpoints
 //! with the active one marked.
 //!
-//! **Switching the default output device is not here on purpose.** Windows has no
-//! public API for it - the only route is `IPolicyConfig`, an undocumented interface
-//! that has changed shape between releases and is what third-party mixer apps hook.
-//! Shipping a button that called it would break silently on the next Windows build, so
-//! the panel lists the devices, marks the active one, and hands switching to the page
-//! that owns it. Saying so is better than a control that works until it does not.
+//! Default-device changes reuse the existing Windows policy adapter. Resolve
+//! the current and requested endpoint on the worker, surface failures, and
+//! leave Windows Sound settings available if this OS build refuses a change.
+
+pub(crate) mod checked;
+pub(crate) mod intent;
 
 use windows::core::Interface;
 use windows::Win32::Media::Audio::{
@@ -151,11 +151,13 @@ pub fn sessions() -> Vec<AppVolume> {
                 .ok()
                 .and_then(process_name)
                 .unwrap_or_else(|| "Unknown".to_string());
-            let percent = volume
-                .GetMasterVolume()
-                .map(|level| (level.clamp(0.0, 1.0) * 100.0).round() as u8)
-                .unwrap_or(0);
-            let muted = volume.GetMute().map(|muted| muted.as_bool()).unwrap_or(false);
+            // A session may disappear mid-scan. A failed read is not a
+            // zero-volume, unmuted control that the user can safely act on.
+            let (Ok(level), Ok(mute)) = (volume.GetMasterVolume(), volume.GetMute()) else {
+                continue;
+            };
+            let percent = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let muted = mute.as_bool();
             out.push(AppVolume {
                 id,
                 name,
@@ -172,8 +174,10 @@ pub fn sessions() -> Vec<AppVolume> {
 /// Set one session's level, 0-100, matching by instance identifier.
 pub fn set_session_volume(id: &str, percent: u8) -> Result<(), String> {
     let device = default_render().ok_or("no audio endpoint")?;
-    let level = percent.min(100) as f32 / 100.0;
+    apply_session(&device, id, intent::Change::Level(percent))
+}
 
+fn apply_session(device: &IMMDevice, id: &str, change: intent::Change) -> Result<(), String> {
     // SAFETY: as in `sessions`.
     unsafe {
         let manager: IAudioSessionManager2 = device
@@ -201,15 +205,7 @@ pub fn set_session_volume(id: &str, percent: u8) -> Result<(), String> {
             let volume: ISimpleAudioVolume = control
                 .cast()
                 .map_err(|e| format!("session volume: {e}"))?;
-            // Unmuting on a level change is what every mixer does: dragging a slider on
-            // a muted row and hearing nothing reads as a broken slider.
-            if volume.GetMute().map(|muted| muted.as_bool()).unwrap_or(false) {
-                let _ = volume.SetMute(false, std::ptr::null());
-            }
-            volume
-                .SetMasterVolume(level, std::ptr::null())
-                .map_err(|e| format!("set volume: {e}"))?;
-            return Ok(());
+            return intent::apply(&checked::Session(volume), change);
         }
     }
     // A session can end between the read and the drag: that is not an error worth a

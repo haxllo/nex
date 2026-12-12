@@ -2,13 +2,13 @@
 
 With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
 `NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
-enable Windows taskbar replacement, hide Explorer, or migrate the remaining two popup panels. Without the preview switch, without GPUI, on acrylic/glass, or on an
+enable Windows taskbar replacement, hide Explorer, or migrate the remaining Calendar/Notifications panel. Without the preview switch, without GPUI, on acrylic/glass, or on an
 unusually narrow monitor (<680 logical pixels), the original bar remains. If the two menu runs together cannot fit, Nex also stays on WebView
 rather than hiding a control.
 
 The original AppBar HWND keeps the **single shell reservation** and WebView2
-still supplies Sound and Calendar/Notifications.
-Nex, Network, Bluetooth and Display each use the same bounded native popup window design; none reserves space. Only the open connectivity panel receives its display snapshot. Windows radio IDs stay on the host and out of all renderer state and diagnostics. When native is active that HWND's region is empty when closed; only
+still supplies Calendar/Notifications.
+Nex, Network, Bluetooth, Display and Sound each use the same bounded native popup window design; none reserves space. Only the open connectivity panel receives its display snapshot. Windows radio IDs stay on the host and out of all renderer state and diagnostics. When native is active that HWND's region is empty when closed; only
 the measured popup below the strip becomes hittable. The native strip is a
 separate non-activating tool window, not another reservation. Search and
 Updates use the original host actions. Status is a bounded projection of
@@ -23,6 +23,13 @@ brightness](https://learn.microsoft.com/en-us/windows/win32/api/highlevelmonitor
 a logical HMONITOR is not a substitute. Only an explicit slider commit may
 write; an operation already in the driver may finish. Periodic sampling uses
 the retained physical object, and release/rebind discards pending old work.
+
+Sound uses cached Core Audio readings: master output, microphone, the default
+devices, and a per-session mixer. Levels and mute are independent; the slider
+does not unmute. Device and session IDs stay with the host, which rechecks the
+actual default before applying a command on the audio worker. A disappearing
+device or session cannot redirect a stale gesture to a different one. If
+endpoints are missing, the menu still offers **Open sound settings**.
 
 A replacement starts cloaked. The owner checks its generation, device-pixel
 client size/DPI, a completed content frame, and the remaining popup bridge
@@ -69,6 +76,7 @@ Tick passes; for a failure, give the scale/material and what happened.
 - [ ] At 100%, 125%, 150%, check smooth corners, readable Black/White text, and first/last rows on small work areas. Alternate Nex → Sound → Nex rapidly: only one menu should remain visible. Check that crossing a minute changes the clock with all menus closed.
 - [ ] Click Network and Bluetooth. Each opens below its corresponding icon; its log diagnostic contains `native Network dropdown presented` or `native Bluetooth dropdown presented`. Only one popup appears as you switch directly between them. Known Bluetooth devices are not labeled connected; Network distinguishes Online, Local, and Offline.
 - [ ] Arrow keys navigate enabled actions but skip informational device rows. An absent or ambiguous radio has no toggle. **Open network settings** and **Open Bluetooth settings** open their corresponding Windows Settings pages; no real radio needs to be toggled. Long inventories scroll; the Settings action remains reachable using End. Press Escape or click outside to dismiss.
+- [ ] Open Sound and compare the default output/input and any active app names with Windows Sound settings. With only one device or no input, missing controls are not fake zero readings; the Settings row remains reachable. A slider and its explicit mute action are separate. Opening, scrolling or dismissing the mixer does not change volume, mute, devices or microphone privacy. No hardware changes are required.
 - [ ] Open Display: the native diagnostic names Display. The menu offers Dock auto-hide and Windows Display Settings; with no unambiguous supported physical monitor it says brightness is unavailable. On a supported monitor the slider shows the reported value. Merely opening, navigating past, or dismissing this menu does **not** set brightness. You do not have to change brightness or a dock setting for this test.
 - [ ] Arrow Up/Down select controls; a selected slider supports Left/Right (1 point) and Page Up/Down (10). A drag previews locally, with a single set only on release; Escape cancels. The host rechecks its current physical-monitor receipt. Continuously dragging should not queue hardware operations.
 - [ ] Re-click a toggle or press Escape to dismiss; type again without clicking Notepad: the letters still go into the same document. Open a popup again and click an uncovered part of Notepad below or beside it: that **first click** lands in Notepad. No tall invisible window intercepts the click. (Search is intentionally different: it focuses the launcher.)

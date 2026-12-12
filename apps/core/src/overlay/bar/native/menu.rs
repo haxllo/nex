@@ -73,6 +73,7 @@ pub(super) struct Lease {
     sample_revision: u64,
     pub(super) radio_id: Option<String>,
     pub(super) brightness_token: u64,
+    pub(super) sound: Option<super::sound::Binding>,
     last_dock_auto_hide: bool,
     projected: Panel,
     pub(super) due: Option<Instant>,
@@ -100,7 +101,9 @@ impl Lease {
         } else {
             0
         };
-        if panel != self.projected
+        let sound = (self.hit == Hit::Sound).then(|| super::sound::Binding::new(machine));
+        if sound != self.sound
+            || panel != self.projected
             || radio_id != self.radio_id
             || self.brightness_token != brightness_token
         {
@@ -110,6 +113,7 @@ impl Lease {
                     self.revision = next;
                     self.projected = panel;
                     self.radio_id = radio_id;
+                    self.sound = sound;
                     self.brightness_token = brightness_token;
                 }
                 Err(async_channel::TrySendError::Full(_)) => return Ok(()),
@@ -237,6 +241,7 @@ pub(super) fn request(
             close: tx,
             hit,
             sample_revision: revision,
+            sound: (hit == Hit::Sound).then(|| super::sound::Binding::new(machine)),
             last_dock_auto_hide: dock_auto_hide,
             brightness_token: if hit == Hit::Display {
                 machine.brightness_generation
@@ -318,6 +323,20 @@ impl Menu {
                 .send(Reply::MenuDone(self.lifetime.token, self.revision, choice));
         }
     }
+    fn activate(&mut self, choice: Choice) {
+        if !self.presented || self.done {
+            return;
+        }
+        if matches!(choice, Choice::AudioMute { .. } | Choice::Device { .. }) {
+            let _ = self.events.send(Reply::AudioAction(
+                self.lifetime.token,
+                self.revision,
+                choice,
+            ));
+        } else if !matches!(choice, Choice::Level(_)) {
+            self.finish(Some(choice), true);
+        }
+    }
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.presented || e.keystroke.modifiers.modified() {
             return;
@@ -354,7 +373,7 @@ impl Menu {
                     .and_then(|r| r.choice)
                 {
                     if !matches!(choice, Choice::Level(_)) {
-                        self.finish(Some(choice), true)
+                        self.activate(choice)
                     }
                 }
             }
@@ -417,6 +436,7 @@ impl Render for Menu {
                         "Network" => "[nex][bar] native Network dropdown presented",
                         "Bluetooth" => "[nex][bar] native Bluetooth dropdown presented",
                         "Display" => "[nex][bar] native Display dropdown presented",
+                        "Sound" => "[nex][bar] native Sound dropdown presented",
                         _ => "[nex][bar] native Nex dropdown presented",
                     });
                     let _ = v.events.send(Reply::MenuReady(v.lifetime.token));
@@ -484,7 +504,7 @@ impl Render for Menu {
                                 && v.revision == revision
                                 && v.pressed.take() == Some((revision, choice))
                             {
-                                v.finish(Some(choice), true)
+                                v.activate(choice)
                             }
                         }))
                 })

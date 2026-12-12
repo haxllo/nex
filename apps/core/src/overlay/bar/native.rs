@@ -7,6 +7,7 @@ mod menu_model;
 mod menu_policy;
 mod policy;
 mod render;
+mod sound;
 mod window;
 use super::{BarConfig, BarWindow, PresenterCommand, presenter_command};
 use crate::overlay::ipc::BarAction;
@@ -35,7 +36,7 @@ impl Hit {
     fn native_menu(self) -> bool {
         matches!(
             self,
-            Self::Menu | Self::Network | Self::Bluetooth | Self::Display
+            Self::Menu | Self::Network | Self::Bluetooth | Self::Display | Self::Sound
         )
     }
     fn align_start(self) -> bool {
@@ -43,12 +44,12 @@ impl Hit {
     }
     fn route(self) -> Option<&'static str> {
         Some(match self {
-            Self::Sound => "bar-sound",
             Self::Clock => "bar-clock-button",
             Self::Menu
             | Self::Network
             | Self::Bluetooth
             | Self::Display
+            | Self::Sound
             | Self::Search
             | Self::Update => {
                 return None;
@@ -109,6 +110,7 @@ enum Reply {
     MenuReady(usize),
     SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
+    AudioAction(usize, u64, menu_model::Choice),
     MenuFailed(usize),
     Popup(usize, Hit, Option<PresenterCommand>),
 }
@@ -340,6 +342,45 @@ impl BarWindow {
                             .set(self.hwnd.0 as _, menu.brightness_token, value);
                     }
                 }
+                Reply::SetLevel(t, revision, rail, value) => {
+                    if let Some(lease) = s
+                        .menu
+                        .as_ref()
+                        .filter(|m| m.hit == Hit::Sound && m.token() == t && m.revision == revision)
+                        && let Some(action) = lease.sound.as_ref().and_then(|b| {
+                            b.change(
+                                &self.machine,
+                                rail,
+                                crate::audio_mixer::intent::Change::Level(value),
+                            )
+                        })
+                    {
+                        crate::status::apply_checked_audio(action);
+                    }
+                }
+                Reply::AudioAction(t, revision, choice) => {
+                    if let Some(binding) = s
+                        .menu
+                        .as_ref()
+                        .filter(|m| m.hit == Hit::Sound && m.token() == t && m.revision == revision)
+                        .and_then(|m| m.sound.as_ref())
+                    {
+                        let action = match choice {
+                            menu_model::Choice::AudioMute { rail, was } => binding.change(
+                                &self.machine,
+                                rail,
+                                crate::audio_mixer::intent::Change::Mute { was },
+                            ),
+                            menu_model::Choice::Device { flow, slot } => {
+                                binding.select(&self.machine, flow, slot)
+                            }
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            crate::status::apply_checked_audio(action);
+                        }
+                    }
+                }
                 Reply::MenuDone(t, revision, choice) => {
                     if s.menu.as_ref().is_some_and(|m| m.token() == t) {
                         let Some(lease) = s.menu.take() else { continue };
@@ -366,6 +407,10 @@ impl BarWindow {
                             }
                             Some(menu_model::Choice::Windows(hit)) if lease.hit == hit => match hit
                             {
+                                Hit::Sound => super::dispatch_bar_action(
+                                    &self.actions,
+                                    BarAction::SystemSound,
+                                ),
                                 Hit::Display => {
                                     super::open_system_settings("ms-settings:display", "display")
                                 }
@@ -652,10 +697,16 @@ mod gpui_native_bar_tests {
     #[test]
     fn only_unported_popup_buttons_use_a_page_route() {
         let mut ids = std::collections::HashSet::new();
-        for hit in [Hit::Sound, Hit::Clock] {
+        for hit in [Hit::Clock] {
             assert!(ids.insert(hit.route().unwrap()));
         }
-        for hit in [Hit::Menu, Hit::Network, Hit::Bluetooth, Hit::Display] {
+        for hit in [
+            Hit::Menu,
+            Hit::Network,
+            Hit::Bluetooth,
+            Hit::Display,
+            Hit::Sound,
+        ] {
             assert!(hit.native_menu());
             assert_eq!(hit.route(), None);
         }

@@ -628,6 +628,13 @@ fn run(
             // strip, which is the only place a click can start from - an
             // `evaluate_script` per second for a bar nobody is touching is a cost
             // with no answer at the other end.
+            #[cfg(feature = "gpui-panel")]
+            if shown && crate::status::take_audio_update() {
+                // Do not rescan networking, DDC/CI or the rest of Windows when
+                // only an audio level changes. These reads are worker caches.
+                crate::status::refresh_audio_cache(&mut w.machine);
+                w.machine_revision = w.machine_revision.wrapping_add(1);
+            }
             let brightness_changed = w.brightness.update(w.hwnd.0 as _, shown, geometry_dirty);
             #[cfg(feature = "gpui-panel")]
             w.drive_strip(shown, &config);

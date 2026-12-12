@@ -207,21 +207,31 @@ pub fn foreground_is_fullscreen() -> bool {
     window_is_fullscreen(window)
 }
 
-/// Does this window cover its monitor with no caption frame?
-///
-/// The shell's notification-state probe reports busy and presentation states
-/// for reasons unrelated to the screen, so the window itself decides. Maximised
-/// is not excluded by a flag: a normal maximised window stops at the work area
-/// (below the reserved bar), while a fullscreen one - including a terminal's
-/// F11, which still reports maximised - covers the monitor.
+/// A custom title bar can retain a maximized window's caption and sizing
+/// frame but omit WS_SYSMENU (so it lacks the full WS_OVERLAPPEDWINDOW mask).
+/// During a tray restore it may momentarily cover even the reserved edge.
+/// Do not let that observation remove the very edge it should maximize to.
+/// A true borderless F11 window can also keep WS_MAXIMIZE, but drops the
+/// frame. Geometry alone cannot distinguish it from an unframed restore.
+fn fullscreen_candidate(style: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_CAPTION, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_THICKFRAME, WS_VISIBLE,
+    };
+    let maximized_frame = style & WS_MAXIMIZE != 0
+        && (style & WS_CAPTION == WS_CAPTION || style & WS_THICKFRAME != 0);
+    style & (WS_VISIBLE | WS_MINIMIZE) == WS_VISIBLE
+        && style & WS_OVERLAPPEDWINDOW != WS_OVERLAPPEDWINDOW
+        && !maximized_frame
+}
+
 fn window_is_fullscreen(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowRect, WS_OVERLAPPEDWINDOW};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowRect};
 
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    if style & WS_OVERLAPPEDWINDOW.0 == WS_OVERLAPPEDWINDOW.0 {
+    if !fullscreen_candidate(style) {
         return false;
     }
     let mut rect = RECT::default();
@@ -407,6 +417,26 @@ mod tests {
         assert_eq!(groups[0].windows.len(), 2);
         assert!(groups[0].windows[0].active);
         assert_eq!(groups[1].app, "notepad");
+    }
+
+    #[test]
+    fn maximized_custom_frame_is_not_fullscreen_even_if_the_rect_fills_the_monitor() {
+        use super::fullscreen_candidate;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let maximized = WS_VISIBLE | WS_MAXIMIZE;
+        let custom = maximized | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
+        assert_ne!(custom & WS_OVERLAPPEDWINDOW, WS_OVERLAPPEDWINDOW);
+        assert!(!fullscreen_candidate(custom));
+        assert!(!fullscreen_candidate(maximized | WS_THICKFRAME));
+        assert!(!fullscreen_candidate(maximized | WS_CAPTION));
+        assert!(!fullscreen_candidate(WS_VISIBLE | WS_OVERLAPPEDWINDOW));
+        // F11 may keep WS_MAXIMIZE, or even retain the min/max buttons.
+        assert!(fullscreen_candidate(maximized | WS_POPUP));
+        assert!(fullscreen_candidate(custom & !(WS_CAPTION | WS_THICKFRAME)));
+        assert!(fullscreen_candidate(WS_VISIBLE | WS_POPUP));
+        // An earlier foreign foreground HWND can still exist in the tray.
+        assert!(!fullscreen_candidate(WS_POPUP));
+        assert!(!fullscreen_candidate(WS_POPUP | WS_VISIBLE | WS_MINIMIZE));
     }
 
     #[test]

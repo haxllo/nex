@@ -35,6 +35,16 @@ input and retries with backoff. Fullscreen is a normal release; on return
 Nex asks for a fresh frame without failure backoff. Disabling or quitting
 drops the owner. Only a currently verified visible frame is advertised.
 
+**Tray restores and edge loss.** A maximized window may keep a caption or
+resize frame but omit standard system-menu styles. Monitor coverage alone
+does not make such a window fullscreen. A borderless fullscreen surface
+can still keep its maximized flag. Independently, the visible native owner
+checks that its monitor's work area excludes the actual strip. Two failed
+samples at least 250 ms apart trigger a single reassertion of the existing
+AppBar lease, even if the shell proposal is unchanged. A moved band needs
+a new frame. A persistent overlap releases the reservation and retries
+with backoff; Nex never moves another application's window.
+
 **Shell safety.** A native top bar never authorizes Explorer replacement.
 With no dock preview the taskbar and Nex tray stay available even if a
 legacy hide preference is saved. `NEX_APPBAR_DOCK_PREVIEW=1` remains the
@@ -113,6 +123,15 @@ $env:NEX_SKIP_STARTUP_SYNC = '1'
       Explorer. Check explicit replacement separately using the
       [dock recovery checklist](gpui-migration.md#appbar-and-dock-migration-ciq-365).
       No taskbar setting changes are needed for the normal visual check.
+
+- [ ] Maximize a tray app, close it to the notification area, and reopen it
+      there several times. Compare with ordinary minimize/restore. The
+      title bar should be usable below Nex. On a single display with no
+      other top-edge bars, the work area starts 30/38/45 physical pixels
+      below the monitor top at 100/125/150%. Check true F11 and back, too.
+      If the fault recurs, distinguish `fullscreen; native edge released`
+      from `work area overlaps the native strip` in the AppBar log; report
+      only the relevant event and the work-area offset, not window titles.
 
 ### Native menu contracts
 

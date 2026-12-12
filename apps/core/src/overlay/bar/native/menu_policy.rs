@@ -8,13 +8,20 @@ pub(super) struct Rect {
     pub h: i32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Anchor {
+    Start,
+    Center,
+    End,
+}
+
 pub(super) fn place(
     strip: Rect,
     work: Rect,
     edge: i32,
     dpi: u32,
     height: i32,
-    end: bool,
+    alignment: Anchor,
     width: i32,
 ) -> Option<Rect> {
     if !(0..=10_000).contains(&edge)
@@ -43,7 +50,11 @@ pub(super) fn place(
         return None;
     }
     let anchor = i64::from(strip.x) + (i64::from(strip.w) * i64::from(edge) + 5000) / 10_000;
-    let anchor = if end { anchor - i64::from(w) } else { anchor };
+    let anchor = match alignment {
+        Anchor::Start => anchor,
+        Anchor::Center => i64::from(strip.x) + (i64::from(strip.w) - i64::from(w)) / 2,
+        Anchor::End => anchor - i64::from(w),
+    };
     let x = i32::try_from(anchor).ok()?.clamp(x0, x1.checked_sub(w)?);
     Some(Rect { x, y, w, h })
 }
@@ -78,12 +89,14 @@ mod gpui_menu_policy_tests {
                 w: 1920,
                 h: 640,
             };
-            let first = place(strip, work, 100, dpi, 284, false, 244).unwrap();
+            let first = place(strip, work, 100, dpi, 284, Anchor::Start, 244).unwrap();
+            let clock = place(strip, work, 5010, dpi, 430, Anchor::Center, 350).unwrap();
+            assert!((2 * clock.x + clock.w - (2 * strip.x + strip.w)).abs() <= 1);
             assert_eq!(first.x, -1901);
             assert_eq!(first.y, work.y + (4 * dpi as i32 + 48) / 96);
-            let right = place(strip, work, 8000, dpi, 284, true, 306).unwrap();
+            let right = place(strip, work, 8000, dpi, 284, Anchor::End, 306).unwrap();
             assert_eq!(right.x + right.w, -384);
-            let last = place(strip, work, 10000, dpi, 284, false, 244).unwrap();
+            let last = place(strip, work, 10000, dpi, 284, Anchor::Start, 244).unwrap();
             assert!(last.x + last.w <= -(4 * dpi as i32 + 48) / 96);
             assert!(last.y + last.h <= work.y + work.h);
         }
@@ -102,9 +115,25 @@ mod gpui_menu_policy_tests {
             w: 900,
             h: 180,
         };
-        assert_eq!(place(strip, work, 0, 96, 320, false, 244).unwrap().h, 172);
-        assert!(place(strip, Rect { h: 20, ..work }, 0, 96, 320, false, 244).is_none());
-        assert!(place(strip, work, 10001, 96, 320, false, 244).is_none());
+        assert_eq!(
+            place(strip, work, 0, 96, 320, Anchor::Start, 244)
+                .unwrap()
+                .h,
+            172
+        );
+        assert!(
+            place(
+                strip,
+                Rect { h: 20, ..work },
+                0,
+                96,
+                320,
+                Anchor::Start,
+                244
+            )
+            .is_none()
+        );
+        assert!(place(strip, work, 10001, 96, 320, Anchor::Start, 244).is_none());
     }
     #[test]
     fn keyboard_selects_only_real_rows_wraps_and_skips_separators() {

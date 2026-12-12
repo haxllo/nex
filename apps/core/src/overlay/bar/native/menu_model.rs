@@ -1,6 +1,6 @@
 //! Only the open popup's display projection goes to GPUI. The OS radio ID
 //! stays with the AppBar owner, and no action contains an SSID/device name.
-use super::Hit;
+use super::{Hit, center::Page};
 use crate::{
     overlay::tray,
     status::{RadioSwitch, Status},
@@ -16,6 +16,7 @@ pub(super) enum Rail {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
+    Navigate(Page),
     Nex(&'static str),
     DockAutoHide(bool),
     AudioMute {
@@ -110,6 +111,9 @@ pub(super) fn capture_with_settings(
     machine: &Status,
     dock_auto_hide: bool,
 ) -> Panel {
+    if hit == Hit::Controls {
+        return Page::Home.panel(machine, dock_auto_hide);
+    }
     if hit == Hit::Clock {
         return super::calendar::panel(&crate::status::notifications::policy::View::Checking);
     }
@@ -307,6 +311,16 @@ pub(super) fn capture_with_settings(
     });
     Panel { title, badge, rows }
 }
+/// Content changes may retain the same semantic control. Never transfer
+/// focus across a page, binding change or a new batch of notification slots.
+pub(super) fn next_focus(rows: &[Row], selected: Option<Choice>, reset: bool) -> Option<usize> {
+    let choice = selected?;
+    if reset || matches!(choice, Choice::Dismiss(_) | Choice::ClearShown) {
+        return None;
+    }
+    rows.iter().position(|r| r.choice == Some(choice))
+}
+
 pub(super) fn selectable(rows: &[Row], current: Option<usize>, forward: bool) -> Option<usize> {
     if rows.is_empty() {
         return None;

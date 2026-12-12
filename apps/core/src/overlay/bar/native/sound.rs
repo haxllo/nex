@@ -30,11 +30,18 @@ fn ids<'a>(values: impl Iterator<Item = &'a str> + Clone) -> Vec<Option<String>>
         .map(|id| (valid(id) && !duplicate.contains(id)).then(|| id.to_owned()))
         .collect()
 }
-fn active(list: &[AudioDevice]) -> Option<String> {
+fn active(list: &[AudioDevice]) -> Option<&AudioDevice> {
     let mut active = list.iter().filter(|d| d.active);
-    let id = active.next()?.id.as_str();
+    let device = active.next()?;
+    let id = device.id.as_str();
     (active.next().is_none() && valid(id) && list.iter().filter(|d| d.id == id).count() == 1)
-        .then(|| id.to_owned())
+        .then_some(device)
+}
+
+/// A Windows default endpoint, not necessarily the device a particular app uses.
+pub(super) fn default_name(list: &[AudioDevice]) -> Option<String> {
+    let name = shown(active(list)?.name.trim());
+    (!name.is_empty()).then_some(name)
 }
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Binding {
@@ -47,8 +54,8 @@ pub(super) struct Binding {
 impl Binding {
     pub(super) fn new(s: &Status) -> Self {
         Self {
-            render: active(&s.output_devices),
-            capture: active(&s.input_devices),
+            render: active(&s.output_devices).map(|d| d.id.clone()),
+            capture: active(&s.input_devices).map(|d| d.id.clone()),
             outs: ids(s.output_devices.iter().map(|d| d.id.as_str())),
             ins: ids(s.input_devices.iter().map(|d| d.id.as_str())),
             sessions: ids(s.app_volumes.iter().map(|a| a.id.as_str())),
@@ -133,6 +140,56 @@ fn levels(rows: &mut Vec<Row>, rail: Rail, name: &str, percent: u8, muted: bool)
         Some(Choice::AudioMute { rail, was: muted }),
     ));
 }
+fn device_rows(
+    rows: &mut Vec<Row>,
+    devices: &[AudioDevice],
+    flow: Flow,
+    has_default: bool,
+    bindings: &[Option<String>],
+) {
+    for (i, d) in devices.iter().take(MAX).enumerate() {
+        let can_select = !d.active && has_default && bindings.get(i).is_some_and(Option::is_some);
+        rows.push(Row {
+            checked: has_default && d.active,
+            ..Row::new(
+                shown(&d.name),
+                if has_default && d.active {
+                    "Default"
+                } else {
+                    ""
+                },
+                can_select.then_some(Choice::Device {
+                    flow,
+                    slot: i as u8,
+                }),
+            )
+        });
+    }
+    if devices.len() > MAX {
+        rows.push(Row::new(
+            format!("{} more devices in Sound settings", devices.len() - MAX),
+            "",
+            None,
+        ));
+    }
+}
+
+pub(super) fn output_rows(rows: &mut Vec<Row>, machine: &Status) {
+    let devices = &machine.output_devices;
+    if devices.is_empty() {
+        rows.push(Row::new("No playback devices available", "", None));
+        return;
+    }
+    let bindings = ids(devices.iter().map(|d| d.id.as_str()));
+    device_rows(
+        rows,
+        devices,
+        Flow::Output,
+        active(devices).is_some(),
+        &bindings,
+    );
+}
+
 pub(super) fn panel(s: &Status) -> Panel {
     let b = Binding::new(s);
     let mut rows = Vec::new();
@@ -170,29 +227,13 @@ pub(super) fn panel(s: &Status) -> Panel {
         } else {
             rows.push(Row::new("Level control unavailable", "", None));
         }
-        for (i, d) in devices.iter().take(MAX).enumerate() {
-            let can_select = !d.active
-                && b.selected(flow).is_some()
-                && bindings.get(i).is_some_and(Option::is_some);
-            rows.push(Row {
-                checked: d.active,
-                ..Row::new(
-                    shown(&d.name),
-                    if d.active { "Default" } else { "" },
-                    can_select.then_some(Choice::Device {
-                        flow,
-                        slot: i as u8,
-                    }),
-                )
-            });
-        }
-        if devices.len() > MAX {
-            rows.push(Row::new(
-                format!("{} more devices in Sound settings", devices.len() - MAX),
-                "",
-                None,
-            ));
-        }
+        device_rows(
+            &mut rows,
+            devices,
+            flow,
+            b.selected(flow).is_some(),
+            bindings,
+        );
     }
     rows.push(Row::heading("App mixer"));
     if s.app_volumes.is_empty() {

@@ -3,6 +3,7 @@
 //! to the underlying app. No browser, shell reservation or global key hook here.
 use super::{
     Band, Events, Hit, Reply,
+    center::Page,
     menu_model::{self, Choice, Panel, Rail},
     menu_policy::{self, Rect},
     window as win,
@@ -65,9 +66,20 @@ impl Lifetime {
         win::withdraw(self.hwnd.load(Ordering::Acquire), self.token);
     }
 }
+struct View {
+    // Choice::Device and Rail::Session carry slots, not OS identities.
+    // A fresh slot occupant must require a new keyboard selection.
+    bindings_changed: bool,
+    revision: u64,
+    page: Option<Page>,
+    panel: Panel,
+}
+
 pub(super) struct Lease {
     lifetime: Arc<Lifetime>,
-    close: async_channel::Sender<(u64, Panel)>,
+    close: async_channel::Sender<View>,
+    page: Option<Page>,
+    pending: Option<Page>,
     pub(super) hit: Hit,
     pub(super) revision: u64,
     sample_revision: u64,
@@ -82,6 +94,31 @@ pub(super) struct Lease {
     palette: (u32, bool),
 }
 impl Lease {
+    pub(super) fn root(&self) -> Hit {
+        if self.page.is_some() {
+            Hit::Controls
+        } else {
+            self.hit
+        }
+    }
+
+    pub(super) fn offers(&self, revision: u64, choice: Choice) -> bool {
+        self.due.is_none()
+            && self.pending.is_none()
+            && self.revision == revision
+            && self
+                .projected
+                .rows
+                .iter()
+                .any(|row| row.choice == Some(choice))
+    }
+
+    pub(super) fn navigate(&mut self, revision: u64, dest: Page) {
+        if self.page.is_some() && self.offers(revision, Choice::Navigate(dest)) {
+            self.pending = Some(dest);
+        }
+    }
+
     pub(super) fn refresh(
         &mut self,
         game: bool,
@@ -94,7 +131,12 @@ impl Lease {
                 && let Some(panel) = feed.refresh()
             {
                 let next = self.revision.wrapping_add(1);
-                match self.close.try_send((next, panel)) {
+                match self.close.try_send(View {
+                    bindings_changed: false,
+                    revision: next,
+                    page: None,
+                    panel,
+                }) {
                     Ok(()) => {
                         feed.published();
                         self.revision = next;
@@ -108,27 +150,42 @@ impl Lease {
             return Ok(());
         }
         if self.hit == Hit::Menu
-            || (self.sample_revision == revision
+            || (self.pending.is_none()
+                && self.sample_revision == revision
                 && (self.hit != Hit::Display || self.last_dock_auto_hide == dock_auto_hide))
         {
             return Ok(());
         }
-        let panel = menu_model::capture_with_settings(self.hit, game, machine, dock_auto_hide);
-        let radio_id = menu_model::unique_radio(machine, self.hit).map(|r| r.device_id.clone());
-        let brightness_token = if self.hit == Hit::Display {
+        // Keep one HWND, focus owner and return target. Commit the new domain
+        // and its bindings together only after the view update was accepted.
+        let page = self.pending.or(self.page);
+        let hit = page.map_or(self.hit, Page::source);
+        let panel = match page {
+            Some(p) => p.panel(machine, dock_auto_hide),
+            None => menu_model::capture_with_settings(hit, game, machine, dock_auto_hide),
+        };
+        let radio_id = menu_model::unique_radio(machine, hit).map(|r| r.device_id.clone());
+        let brightness_token = if hit == Hit::Display {
             machine.brightness_generation
         } else {
             0
         };
-        let sound = (self.hit == Hit::Sound).then(|| super::sound::Binding::new(machine));
-        if sound != self.sound
-            || panel != self.projected
+        let sound = (hit == Hit::Sound).then(|| super::sound::Binding::new(machine));
+        let bindings_changed = sound != self.sound
             || radio_id != self.radio_id
-            || self.brightness_token != brightness_token
-        {
+            || self.brightness_token != brightness_token;
+        if page != self.page || panel != self.projected || bindings_changed {
             let next = self.revision.wrapping_add(1);
-            match self.close.try_send((next, panel.clone())) {
+            match self.close.try_send(View {
+                bindings_changed,
+                revision: next,
+                page,
+                panel: panel.clone(),
+            }) {
                 Ok(()) => {
+                    self.page = page;
+                    self.hit = hit;
+                    self.pending = None;
                     self.revision = next;
                     self.projected = panel;
                     self.radio_id = radio_id;
@@ -179,7 +236,8 @@ impl Drop for Lease {
 pub(super) struct Request {
     calendar: bool,
     lifetime: Arc<Lifetime>,
-    close: async_channel::Receiver<(u64, Panel)>,
+    close: async_channel::Receiver<View>,
+    page: Option<Page>,
     band: Band,
     panel: Panel,
     surface: u32,
@@ -217,7 +275,19 @@ pub(super) fn request(
         }
     }
     let work = info.rcWork;
-    let panel = menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide);
+    let page = (hit == Hit::Controls).then_some(Page::Home);
+    let mut panel = menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide);
+    if model.control_center
+        && hit == Hit::Menu
+        && model.update.is_some()
+        && let Some(row) = panel
+            .rows
+            .iter_mut()
+            .find(|row| row.choice == Some(Choice::Nex("updates")))
+    {
+        row.label = "Update available".into();
+        row.detail = model.update.clone().unwrap_or_default();
+    }
     let rows = &panel.rows;
     // Insets + header + rows, including section rules. If the work area is short
     // the list scrolls; the metric is never fed into ABM_SETPOS.
@@ -241,17 +311,26 @@ pub(super) fn request(
         },
         edge,
         strip.dpi,
-        if hit == Hit::Clock {
+        if hit == Hit::Controls {
+            254
+        } else if hit == Hit::Clock {
             430
         } else if hit == Hit::Menu {
             height
         } else {
             height.clamp(160, 354)
         },
-        !hit.align_start(),
+        if model.control_center && hit == Hit::Clock {
+            menu_policy::Anchor::Center
+        } else if hit.align_start() {
+            menu_policy::Anchor::Start
+        } else {
+            menu_policy::Anchor::End
+        },
         match hit {
             Hit::Menu => 244,
             Hit::Clock => 350,
+            Hit::Controls => 308,
             _ => 306,
         },
     )?;
@@ -265,6 +344,8 @@ pub(super) fn request(
         Lease {
             lifetime: lifetime.clone(),
             close: tx,
+            page,
+            pending: None,
             hit,
             sample_revision: revision,
             calendar: (hit == Hit::Clock).then(Default::default),
@@ -286,6 +367,7 @@ pub(super) fn request(
             calendar: hit == Hit::Clock,
             lifetime,
             close: rx,
+            page,
             band: Band {
                 x: r.x,
                 y: r.y,
@@ -304,6 +386,7 @@ pub(super) fn request(
 }
 
 struct Menu {
+    page: Option<Page>,
     calendar: Option<super::calendar::Calendar>,
     confirming: bool,
     calendar_labels: Option<super::calendar::Labels>,
@@ -329,6 +412,8 @@ struct Menu {
 
 #[path = "menu_calendar.rs"]
 mod calendar_ui;
+#[path = "menu_center.rs"]
+mod center_ui;
 #[path = "menu_slider.rs"]
 mod slider;
 impl Menu {
@@ -360,7 +445,11 @@ impl Menu {
         if !self.presented || self.done {
             return;
         }
-        if matches!(choice, Choice::Dismiss(_) | Choice::ClearShown) {
+        if let Choice::Navigate(page) = choice {
+            let _ = self
+                .events
+                .send(Reply::Navigate(self.lifetime.token, self.revision, page));
+        } else if matches!(choice, Choice::Dismiss(_) | Choice::ClearShown) {
             if choice == Choice::ClearShown && !self.confirming {
                 self.confirming = true;
                 cx.notify();
@@ -425,6 +514,9 @@ impl Menu {
             }
         }
         match key {
+            "backspace" if self.page.is_some_and(|page| page != Page::Home) => {
+                self.activate(Choice::Navigate(Page::Home), cx);
+            }
             "up" | "down" => {
                 self.selected = menu_model::selectable(
                     &self.panel.rows,
@@ -450,7 +542,10 @@ impl Menu {
             "escape" => self.finish(None, true),
             _ => return,
         }
-        if let Some(i) = self.selected {
+        if let Some(i) = self
+            .selected
+            .and_then(|index| index.checked_sub(self.page.map_or(0, Page::header_len)))
+        {
             self.scroll
                 .scroll_to_item(i + usize::from(self.calendar.is_some()))
         }
@@ -504,6 +599,7 @@ impl Render for Menu {
                     }
                     v.presented = true;
                     crate::logging::info(match v.panel.title {
+                        "Controls" => "[nex][bar] native Control Center presented",
                         "Network" => "[nex][bar] native Network dropdown presented",
                         "Bluetooth" => "[nex][bar] native Bluetooth dropdown presented",
                         "Display" => "[nex][bar] native Display dropdown presented",
@@ -539,7 +635,17 @@ impl Render for Menu {
                 list = list.child(self.month_grid(cal, labels, cx));
             }
         }
-        for (i, r) in self.panel.rows.iter().enumerate() {
+        for (i, r) in self
+            .panel
+            .rows
+            .iter()
+            .enumerate()
+            .skip(self.page.map_or(0, Page::header_len))
+        {
+            if let Some(page) = self.page.filter(|page| page.overview()) {
+                list = list.child(self.center_row(page, i, r, cx));
+                continue;
+            }
             if let Some(choice @ (Choice::Dismiss(_) | Choice::ClearShown)) = r.choice {
                 list = list.child(self.notification_row(i, r, choice, cx));
                 continue;
@@ -664,7 +770,9 @@ impl Render for Menu {
             .text_color(ink)
             .font_family(LauncherType::FAMILY)
             .text_size(px(13.))
-            .child(
+            .child(if let Some(page) = self.page {
+                self.center_header(page, cx)
+            } else {
                 div()
                     .h(px(25.))
                     .flex_none()
@@ -683,8 +791,8 @@ impl Render for Menu {
                                 .bg(rgb(if self.light { 0xe9eaed } else { 0x35373c }))
                                 .child(self.panel.badge),
                         )
-                    }),
-            )
+                    })
+            })
             .child(list)
     }
 }
@@ -718,6 +826,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 })
                 .detach();
                 Menu {
+                    page: req.page,
                     calendar: req
                         .calendar
                         .then(|| super::calendar::Calendar::new(super::calendar::today())),
@@ -787,7 +896,13 @@ pub(super) fn open(req: Request, cx: &mut App) {
     win::sync_client_size(hwnd, r);
     win::finish_paint(hwnd);
     cx.spawn(async move |cx| {
-        while let Ok((revision, panel)) = req.close.recv().await {
+        while let Ok(View {
+            bindings_changed,
+            revision,
+            page,
+            panel,
+        }) = req.close.recv().await
+        {
             if handle
                 .update(cx, |v, _, cx| {
                     let selected = v
@@ -798,13 +913,15 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     v.confirming = false;
                     v.drag = None;
                     v.last_set = None;
-                    // An index is not an identity. Never carry focus to a
-                    // replacement notification at the same visual slot.
-                    v.selected = selected
-                        .filter(|c| !matches!(c, Choice::Dismiss(_) | Choice::ClearShown))
-                        .and_then(|choice| {
-                            panel.rows.iter().position(|r| r.choice == Some(choice))
-                        });
+                    v.selected = menu_model::next_focus(
+                        &panel.rows,
+                        selected,
+                        bindings_changed || v.page != page,
+                    );
+                    if v.page != page {
+                        v.scroll = ScrollHandle::new();
+                    }
+                    v.page = page;
                     v.panel = panel;
                     v.revision = revision;
                     cx.notify();
@@ -852,5 +969,122 @@ mod gpui_native_menu_tests {
                 .iter()
                 .any(|r| r.checked && r.choice == Some(Choice::Nex("game-mode")))
         );
+    }
+}
+
+#[cfg(test)]
+mod gpui_controls_lease_tests {
+    use super::{Arc, AtomicBool, AtomicIsize, Choice, Hit, Instant, Lease, Lifetime, Page, Rail};
+
+    fn fixture(machine: &crate::status::Status) -> (Lease, async_channel::Receiver<super::View>) {
+        let (tx, rx) = async_channel::bounded(1);
+        let lease = Lease {
+            lifetime: Arc::new(Lifetime {
+                token: 17,
+                live: AtomicBool::new(true),
+                hwnd: AtomicIsize::new(0),
+            }),
+            close: tx,
+            hit: Hit::Controls,
+            page: Some(Page::Home),
+            pending: None,
+            revision: 0,
+            sample_revision: 1,
+            radio_id: None,
+            brightness_token: 0,
+            sound: None,
+            calendar: None,
+            last_dock_auto_hide: false,
+            projected: Page::Home.panel(machine, false),
+            due: Some(Instant::now()),
+            previous: None,
+            palette: (0, false),
+        };
+        (lease, rx)
+    }
+    #[test]
+    fn unplugging_an_output_does_not_move_keyboard_focus_to_the_next_device() {
+        use crate::{
+            audio_mixer::{AudioDevice, checked::Flow},
+            status::Status,
+        };
+        let device = |name: &str, active| AudioDevice {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            active,
+        };
+        let mut machine = Status {
+            output_devices: vec![
+                device("Speakers", true),
+                device("Headphones", false),
+                device("Monitor", false),
+            ],
+            ..Default::default()
+        };
+        let (mut lease, rx) = fixture(&machine);
+        lease.due = None;
+        lease.navigate(0, Page::Outputs);
+        lease.refresh(false, false, &machine, 1).unwrap();
+        let choice = Choice::Device {
+            flow: Flow::Output,
+            slot: 1,
+        };
+        let selected = Some(choice);
+        let first = rx.try_recv().unwrap();
+        let find = |view: &super::View| {
+            view.panel
+                .rows
+                .iter()
+                .find(|r| r.choice == selected)
+                .unwrap()
+                .label
+                .clone()
+        };
+        assert_eq!(find(&first), "Headphones");
+        machine.output_devices.remove(1);
+        lease.refresh(false, false, &machine, 2).unwrap();
+        let next = rx.try_recv().unwrap();
+        assert_eq!(find(&next), "Monitor");
+        assert!(lease.offers(next.revision, choice));
+        assert!(!lease.offers(first.revision, choice));
+        assert_eq!(
+            super::menu_model::next_focus(&next.panel.rows, selected, next.bindings_changed),
+            None
+        );
+    }
+
+    #[test]
+    fn navigation_requires_a_live_offered_route_and_rebinds_one_lease_atomically() {
+        let machine = crate::status::Status::default();
+        let (mut lease, rx) = fixture(&machine);
+        lease.navigate(0, Page::Mixer);
+        assert_eq!(lease.pending, None);
+        lease.due = None;
+        lease.navigate(0, Page::Home);
+        lease.navigate(8, Page::Mixer);
+        assert_eq!(lease.pending, None);
+        lease.navigate(0, Page::Outputs);
+        lease.navigate(0, Page::Network);
+        lease.refresh(false, false, &machine, 1).unwrap();
+        assert_eq!((lease.root(), lease.hit), (Hit::Controls, Hit::Sound));
+        assert!(lease.sound.is_some());
+        assert!(!lease.offers(1, Choice::Level(Rail::Output)));
+        // A full render queue cannot install new bindings behind old pixels.
+        lease.navigate(1, Page::Display);
+        lease.refresh(false, false, &machine, 1).unwrap();
+        assert_eq!(lease.page, Some(Page::Outputs));
+        assert!(lease.sound.is_some());
+        let view = rx.try_recv().unwrap();
+        assert_eq!((view.revision, view.page), (1, Some(Page::Outputs)));
+        lease.refresh(false, false, &machine, 1).unwrap();
+        assert_eq!(lease.token(), 17);
+        assert_eq!(lease.page, Some(Page::Display));
+        assert!(lease.sound.is_none());
+        assert!(rx.try_recv().unwrap().bindings_changed);
+        lease.navigate(1, Page::Mixer);
+        lease.navigate(2, Page::Network);
+        assert_eq!(lease.pending, None);
+        assert!(!lease.offers(1, Choice::DockAutoHide(true)));
+        assert!(lease.offers(2, Choice::DockAutoHide(true)));
     }
 }

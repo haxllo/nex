@@ -27,6 +27,27 @@ GPUI-only prerequisite the normal bar is retained, but explicit native
 intent still disarms taskbar replacement. To leave the mode, unset
 `NEX_GPUI_NATIVE_BAR` and restart. No persistent setting is changed.
 
+### Control Center (page-free mode only)
+
+There are four strip targets. **Nex** owns the existing update action and
+shows a dot when an update is available. **Search** opens the launcher.
+The centered **clock** opens Calendar. The **speaker, connection, optional
+battery and sliders** are one target opening Controls. Compact layouts
+shorten Search and drop the date before sacrificing the time. A live mic
+gets a privacy symbol; with enough room and an unambiguous endpoint, the
+speaker also names the current Windows default. This is not a claim that
+a call is active or that any particular app uses that device.
+
+Controls replaces its content inside one anchored popup. Network and
+Bluetooth in the header open detail pages; they do not toggle the radios.
+Sound expands available playback devices. Only choosing an alternative
+requests a switch. Mixer and microphone opens the full audio panel, and
+Display keeps the brightness, dock and settings controls. Backspace
+returns to Controls, Escape dismisses, and Up/Down, Home/End and Enter
+include the pinned header in keyboard order. A changed device, session,
+radio or monitor binding clears selection instead of handing keyboard
+focus to a replacement at the same slot. No device ID goes to the painter.
+
 ### Page-free check (Windows PowerShell)
 
 Stop Nex normally and enable Desktop bar. Keep taskbar replacement off and
@@ -46,9 +67,16 @@ $env:NEX_GPUI_NATIVE_BAR = '1'
 - [ ] In this launch only, find `[nex][bar] page-free GPUI strip presented`.
       No `[nex][bar] page seeded`, `page initialized` or `strip pane ready`.
       One reserve (30/38/45 pixels at 100/125/150%). Explorer and tray remain.
-- [ ] With a blank editor, open all six dropdowns. One at a time, aligned
-      to their button. Escape returns typing and the first outside click lands.
-      Do not change devices, dismiss notifications or grant permissions.
+- [ ] With a blank editor, open Nex, Search and the centered calendar.
+      The clock stays centered when the Controls summary changes.
+- [ ] Click anywhere in the right-hand status group. Confirm the diagnostic
+      `[nex][bar] native Control Center presented`. Expand/collapse Sound.
+      Open Mixer and microphone, Display, Network and Bluetooth. Backspace
+      returns to Controls in the same anchored popup. No radio, device,
+      notification or permission changes are needed for this check.
+- [ ] Navigate with arrows, Home and End. Escape returns typing to the
+      editor and the first outside click lands. Re-clicking the status group
+      when a detail is open closes the popup; no focus-stealing second window.
 - [ ] White/Black and, optionally, Glass/Acrylic all keep native menus, not
       the old bar. Optical materials are deliberately not being tested.
 - [ ] Fullscreen and exit twice. Each time the bar disappears and returns

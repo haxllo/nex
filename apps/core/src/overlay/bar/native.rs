@@ -4,6 +4,7 @@ mod lifetime;
 mod owner;
 pub(super) use owner::run_page_free;
 mod calendar;
+mod center;
 mod clock;
 mod level_policy;
 mod menu;
@@ -28,6 +29,7 @@ use window::Band;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Menu,
+    Controls,
     Search,
     Update,
     Network,
@@ -41,6 +43,7 @@ impl Hit {
         matches!(
             self,
             Self::Menu
+                | Self::Controls
                 | Self::Network
                 | Self::Bluetooth
                 | Self::Display
@@ -72,9 +75,16 @@ struct Model {
     muted: bool,
     battery: Option<crate::status::Battery>,
     privacy: crate::status::Privacy,
+    control_center: bool,
+    mic_output: Option<String>,
 }
 impl Model {
-    fn capture(config: &BarConfig, machine: &crate::status::Status, clock: Clock) -> Self {
+    fn capture(
+        config: &BarConfig,
+        machine: &crate::status::Status,
+        clock: Clock,
+        control_center: bool,
+    ) -> Self {
         let colour = super::bar_colour(config);
         let light_surface = super::surface_is_light(colour);
         Self {
@@ -93,6 +103,8 @@ impl Model {
             muted: machine.audio.is_some_and(|a| a.muted),
             battery: machine.battery,
             privacy: machine.privacy,
+            control_center,
+            mic_output: center::mic_output(machine),
         }
     }
 }
@@ -103,6 +115,7 @@ enum Reply {
     Hit(Hit, i32, Option<menu::Foreground>),
     Pong(Instant),
     MenuReady(usize),
+    Navigate(usize, u64, center::Page),
     SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
     AudioAction(usize, u64, menu_model::Choice),
@@ -272,7 +285,7 @@ impl BarWindow {
             let (control, rx) = async_channel::bounded(6);
             let alive = Arc::new(AtomicBool::new(true));
             let (clock, next_clock) = clock::read(now);
-            let model = Model::capture(config, &self.machine, clock.clone());
+            let model = Model::capture(config, &self.machine, clock.clone(), self.page.is_none());
             let sender = Events {
                 tx,
                 hwnd: self.hwnd.0 as _,
@@ -326,9 +339,19 @@ impl BarWindow {
                         menu.due = None;
                     }
                 }
+                Reply::Navigate(token, revision, dest) => {
+                    if let Some(menu) = s.menu.as_mut().filter(|m| m.token() == token) {
+                        menu.navigate(revision, dest);
+                    }
+                }
                 Reply::SetLevel(token, revision, menu_model::Rail::Brightness, value) => {
                     if let Some(menu) = s.menu.as_ref().filter(|m| {
-                        m.token() == token && m.revision == revision && m.hit == Hit::Display
+                        m.token() == token
+                            && m.hit == Hit::Display
+                            && m.offers(
+                                revision,
+                                menu_model::Choice::Level(menu_model::Rail::Brightness),
+                            )
                     }) && menu.brightness_token == self.machine.brightness_generation
                         && self.machine.brightness.is_some()
                     {
@@ -337,18 +360,17 @@ impl BarWindow {
                     }
                 }
                 Reply::SetLevel(t, revision, rail, value) => {
-                    if let Some(lease) = s
-                        .menu
-                        .as_ref()
-                        .filter(|m| m.hit == Hit::Sound && m.token() == t && m.revision == revision)
-                        && let Some(action) = lease.sound.as_ref().and_then(|b| {
-                            b.change(
-                                &self.machine,
-                                rail,
-                                crate::audio_mixer::intent::Change::Level(value),
-                            )
-                        })
-                    {
+                    if let Some(lease) = s.menu.as_ref().filter(|m| {
+                        m.hit == Hit::Sound
+                            && m.token() == t
+                            && m.offers(revision, menu_model::Choice::Level(rail))
+                    }) && let Some(action) = lease.sound.as_ref().and_then(|b| {
+                        b.change(
+                            &self.machine,
+                            rail,
+                            crate::audio_mixer::intent::Change::Level(value),
+                        )
+                    }) {
                         crate::status::apply_checked_audio(action);
                     }
                 }
@@ -367,7 +389,9 @@ impl BarWindow {
                     if let Some(binding) = s
                         .menu
                         .as_ref()
-                        .filter(|m| m.hit == Hit::Sound && m.token() == t && m.revision == revision)
+                        .filter(|m| {
+                            m.hit == Hit::Sound && m.token() == t && m.offers(revision, choice)
+                        })
                         .and_then(|m| m.sound.as_ref())
                     {
                         let action = match choice {
@@ -393,6 +417,11 @@ impl BarWindow {
                         // URI; it should not swallow a click while access loads.
                         let settings = lease.hit == Hit::Clock
                             && choice == Some(menu_model::Choice::Windows(Hit::Clock));
+                        if lease.root() == Hit::Controls
+                            && choice.is_some_and(|c| !lease.offers(revision, c))
+                        {
+                            continue;
+                        }
                         if lease.revision != revision && !settings {
                             continue;
                         }
@@ -490,7 +519,7 @@ impl BarWindow {
         if now >= s.next_clock {
             (s.clock, s.next_clock) = clock::read(now);
         }
-        let mut model = Model::capture(config, &self.machine, s.clock.clone());
+        let mut model = Model::capture(config, &self.machine, s.clock.clone(), self.page.is_none());
         if s.menu
             .as_ref()
             .is_some_and(|menu| menu.changed(&model, config.game_mode))
@@ -508,7 +537,7 @@ impl BarWindow {
                 self.machine_revision,
             )?;
         }
-        model.open = s.menu.as_ref().map(|m| m.hit);
+        model.open = s.menu.as_ref().map(menu::Lease::root);
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
                 return Err("native renderer could not accept the view state");
@@ -539,7 +568,7 @@ impl BarWindow {
         for (hit, edge, foreground) in hits {
             let session = self.strip.session.as_mut().unwrap();
             let (previous_hit, foreground) = if let Some(menu) = session.menu.take() {
-                let previous = (Some(menu.hit), menu.return_target());
+                let previous = (Some(menu.root()), menu.return_target());
                 menu.close_from_strip();
                 previous
             } else {

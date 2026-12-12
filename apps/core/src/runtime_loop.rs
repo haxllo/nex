@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+mod all_apps;
+#[cfg(target_os = "windows")]
 mod dock_inventory;
 #[cfg(any(target_os = "windows", test))]
 mod startup_registration;
@@ -543,6 +545,7 @@ fn seeded_quick_launch_items(
         current_results: Vec::new(),
         current_rows: Vec::new(),
         current_rows_source: QueryRevision::default(),
+        library: all_apps::Library::default(),
         bar_update: None,
         last_tray_visible: None,
         dock: Default::default(),
@@ -853,6 +856,7 @@ struct RuntimeWorker {
     current_rows: Vec<crate::overlay::OverlayRow>,
     // Carried through derived views and asynchronous favicon/expansion refreshes.
     current_rows_source: QueryRevision,
+    library: all_apps::Library,
     /// The tray visibility last sent, so a config reload or the bar appearing is
     /// noticed once instead of on every tick.
     last_tray_visible: Option<bool>,
@@ -1353,6 +1357,9 @@ impl RuntimeWorker {
     /// Load Quick Launch items from in-memory config (no disk read).
     /// Used after pin/unpin to avoid race with config reloader.
     fn load_quick_launch_items_from_config(&mut self) {
+        if let Some(page) = self.overlay.app_library() {
+            self.render_app_page(page.index);
+        }
         let max_items = self.runtime_config.quick_launch.max_items as usize;
         // Use the in-memory pinned list (already updated)
         let pinned = pins_that_still_resolve(&self.runtime_config.quick_launch.pinned);
@@ -1505,6 +1512,7 @@ impl RuntimeWorker {
 
     /// Show Quick Launch items in idle state if available.
     fn show_idle_or_quick_launch(&mut self) {
+        if self.overlay.app_library().is_some() { return; }
         if self.runtime_config.view_mode.shows_idle_feed()
             && !self.quick_launch_items.is_empty()
         {
@@ -2285,7 +2293,9 @@ impl RuntimeWorker {
             self.last_cache_generation = cache_generation;
             self.search_session.clear();
             self.search_worker.clear_session();
-            if self.overlay.is_visible() {
+            if self.overlay.app_library().is_some() {
+                self.request_app_library();
+            } else if self.overlay.is_visible() {
                 let active_query = self.overlay.query_text();
                 if !active_query.trim().is_empty() {
                     log_info(&format!(
@@ -2386,7 +2396,7 @@ impl RuntimeWorker {
                     "[nex::debug] Hotkey: shim_visible={} overlay_state_before={} overlay_state_after={}",
                     overlay_visible, state_before, state_after,
                 ));
-                if self.overlay.query_text().trim().starts_with('=') {
+                if self.overlay.app_library().is_none() && self.overlay.query_text().trim().starts_with('=') {
                     let query = self.overlay.query_text();
                     if let Some(expr) = query.trim().strip_prefix('=') {
                         let expr = expr.trim();
@@ -2542,7 +2552,18 @@ impl RuntimeWorker {
                 }
                 crate::overlay::hotkey::finish_bare_win_press();
             }
+            OverlayEvent::OpenAppLibrary => self.open_app_library(),
+            OverlayEvent::AppLibraryReady => self.app_library_ready(),
+            OverlayEvent::AppLibraryPage { revision, forward } => {
+                if let Some(next) = self.overlay.adjacent_app_page(revision, forward) {
+                    self.render_app_page(next);
+                }
+            }
             OverlayEvent::ExternalShow => {
+                if self.overlay.app_library().is_some() {
+                    self.overlay.focus_search_input();
+                    return;
+                }
                 // The scheduled check runs every 5 hours, so a release published
                 // just after one waited nearly the whole cycle before the Update
                 // button appeared - which is the complaint: the button should be
@@ -3201,6 +3222,12 @@ impl RuntimeWorker {
                 self.dismiss_overlay();
             }
             OverlayEvent::QueryChanged(query) => {
+                if self.overlay.app_library().is_some() {
+                    if self.overlay.query_revision_for(&query).is_some() {
+                        self.render_app_page(0);
+                    }
+                    return;
+                }
                 let trimmed = query.trim();
                 if trimmed.is_empty() {
                     // An already superseded idle event must not reset a live search.
@@ -3245,7 +3272,7 @@ impl RuntimeWorker {
                 // A search queued for the command which opened clipboard
                 // history must not overwrite it. A later edit owns a new
                 // generation even if its final text is the same command.
-                if self.overlay.clipboard_owns_current_query() {
+                if self.overlay.app_library().is_some() || self.overlay.clipboard_owns_current_query() {
                     let _ = self.search_worker.try_recv();
                     return;
                 }
@@ -3307,6 +3334,14 @@ impl RuntimeWorker {
                     }
                     _ => (self.overlay.selected_index(), self.overlay.query_text(), None),
                 };
+                if self.overlay.app_library().is_some() {
+                    if let Some(index) = gpui_target.filter(|row| row.role == OverlayRowRole::Item)
+                        .and_then(|row| row.result_index)
+                    {
+                        self.launch_library_app(index);
+                    }
+                    return;
+                }
                 if let Some(path) = gpui_target.as_ref().and_then(|row| row.quick_launch_path.as_deref()) {
                     self.launch_quick_launch_item(path);
                     return;
@@ -3781,7 +3816,9 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::LaunchQuickLaunch(path) => {
-                self.launch_quick_launch_item(&path);
+                if self.overlay.app_library().is_none() {
+                    self.launch_quick_launch_item(&path);
+                }
             }
             OverlayEvent::SetGpuiResultPin { rows_revision, row_index, query, target, pinned } => {
                 // No selection change. Recheck the displayed identity on the

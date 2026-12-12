@@ -374,6 +374,7 @@ pub(crate) struct SearchInput {
     completion: Option<String>,
     placeholder: SharedString,
     boxed: bool,
+    literal_query: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -399,6 +400,7 @@ impl SearchInput {
             completion: None,
             placeholder: placeholder.to_string().into(),
             boxed: false,
+            literal_query: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -505,7 +507,15 @@ impl SearchInput {
         &self.content
     }
 
+    pub(crate) fn set_literal_query(&mut self, literal: bool, cx: &mut Context<Self>) {
+        if self.literal_query != literal {
+            self.literal_query = literal;
+            cx.notify();
+        }
+    }
+
     fn display_start(&self) -> usize {
+        if self.literal_query { return 0; }
         command_display_start(&self.content, self.boxed, self.marked_range.as_ref())
     }
 

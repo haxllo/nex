@@ -26,6 +26,7 @@ function harness(typed = "RE") {
     input,
     document: { activeElement: input },
     inCommandMode: true,
+    appLibrary: null as object | null,
     searchComposing: false,
     completion: "Restart",
     completionQuery: "@" + typed,
@@ -69,6 +70,18 @@ describe("WebView launcher completion", () => {
     globals.searchComposing = false;
     globals.input.selectionStart = 0;
     expect(currentCommandSuffix()).toBe("");
+    expect(globals.post).not.toHaveBeenCalled();
+  });
+
+  it("keeps command markers literal while filtering the app library", () => {
+    const { globals, commandEntry } = harness("");
+    globals.inCommandMode = false;
+    globals.appLibrary = { index: 0, pages: 1, total: 3 };
+    for (const key of ["@", ">"]) {
+      const event = { key, preventDefault: vi.fn() };
+      commandEntry(event);
+      expect(event.preventDefault).not.toHaveBeenCalled();
+    }
     expect(globals.post).not.toHaveBeenCalled();
   });
 

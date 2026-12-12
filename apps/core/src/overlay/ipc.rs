@@ -423,6 +423,12 @@ pub(crate) enum OverlayMessage {
     DockFrame(DockFramePayload),
     #[serde(rename = "dockRecoveryAlive")]
     DockRecoveryAlive(DockEpochPayload),
+    #[serde(rename = "dockAllApps")]
+    DockAllApps(DockEpochPayload),
+    #[serde(rename = "appsNext")]
+    AppsNext(IndexPayload),
+    #[serde(rename = "appsPrevious")]
+    AppsPrevious(IndexPayload),
     #[serde(rename = "dockRestoreTaskbar")]
     DockRestoreTaskbar(DockEpochPayload),
     #[serde(rename = "dockActivate")]
@@ -564,6 +570,9 @@ pub(crate) fn parse_overlay(body: &str) -> Result<OverlayMessage, IpcReject> {
         "resize",
         "dockFrame",
         "dockRecoveryAlive",
+        "dockAllApps",
+        "appsNext",
+        "appsPrevious",
         "dockRestoreTaskbar",
         "dockActivate",
         "dockMinimize",
@@ -1135,7 +1144,7 @@ mod tests {
             r#"{"t":"dockFrame","v":{"epoch":0,"w":320,"h":60}}"#] {
             assert!(parse_overlay(outdated).is_err());
         }
-        for verb in ["dockRecoveryAlive", "dockRestoreTaskbar"] {
+        for verb in ["dockRecoveryAlive", "dockRestoreTaskbar", "dockAllApps"] {
             assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":0}}"#)).is_err());
             assert!(parse_overlay(&format!(r#"{{"t":"{verb}","v":8}}"#)).is_ok());
         }

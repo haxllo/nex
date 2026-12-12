@@ -116,8 +116,11 @@ the menus or status icons. The single 30-DIP reservation is unchanged.
 
 - **Left:** the Nex mark and word open the system menu; Search opens the
   existing launcher; Sound opens the mixer; Display opens brightness and
-  dock controls. Sound's glyph reports mute without opening the mixer.
-  A real available update adds its own action. No fake File/Edit menus imply
+  dock controls. Each named action uses the same plain 13-DIP title; the brand
+  is the only left-side glyph. Confirmed mute appears as secondary “Muted”
+  text on the Sound button. A real update adds “Update” with an optional
+  version in the same secondary style. These details are never separate
+  buttons. No fake File/Edit menus imply
   control of another application.
 - **Right:** privacy indicators, network and Bluetooth, battery when present,
   then date and time. Battery combines a level meter with a percentage and a
@@ -142,7 +145,8 @@ the menus or status icons. The single 30-DIP reservation is unchanged.
 not full runtime isolation; see [testing.md](testing.md). Confirm the GPUI log first.
 
 - [ ] At 100/125/150%, switch White and Black. At rest there is no Search
-      pill or status tray background. Menu titles, date, icons and offline
+      pill or status tray background. Named commands use text without leading
+      icons; system state uses the right-side glyphs and clock. Menu titles, date, icons and offline
       state are readable without hovering. The clock is visually distinct.
 - [ ] From a blank editor open Sound, then Display: each opens under the
       **left edge of its own title**, not at the old right-hand control. The

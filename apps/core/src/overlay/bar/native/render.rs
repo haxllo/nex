@@ -234,6 +234,49 @@ impl Strip {
         )
     }
 }
+/// Named actions are always text; the optional second string communicates
+/// state, never a second command or click target.
+struct MenuTitle<'a> {
+    id: &'static str,
+    hit: Hit,
+    label: &'static str,
+    detail: Option<&'a str>,
+}
+
+fn menu_titles(
+    muted: bool,
+    update: Option<&str>,
+    show_version: bool,
+) -> impl Iterator<Item = MenuTitle<'_>> {
+    [
+        MenuTitle {
+            id: "bar-search",
+            hit: Hit::Search,
+            label: "Search",
+            detail: None,
+        },
+        MenuTitle {
+            id: "bar-sound",
+            hit: Hit::Sound,
+            label: "Sound",
+            detail: muted.then_some("Muted"),
+        },
+        MenuTitle {
+            id: "bar-cc",
+            hit: Hit::Display,
+            label: "Display",
+            detail: None,
+        },
+    ]
+    .into_iter()
+    .chain(update.map(move |version| MenuTitle {
+        id: "bar-update",
+        hit: Hit::Update,
+        label: "Update",
+        detail: show_version.then_some(version),
+    }))
+}
+
 impl Render for Strip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // Like the native dock, acknowledge only on a subsequent platform
@@ -281,57 +324,31 @@ impl Render for Strip {
             .gap(px(7.))
             .child(glyph("brand.svg", 16., fg))
             .child(div().font_weight(FontWeight::BOLD).child("Nex"));
-        let menu = |id, hit, label| {
-            self.button(id, hit)
-                .px(px(8.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(label)
-        };
-        let sound_icon = if m.muted {
-            "bar-muted.svg"
-        } else {
-            "bar-sound.svg"
-        };
         let mut left = div()
             .flex()
             .flex_none()
             .items_center()
             .whitespace_nowrap()
-            .child(brand)
-            .child(menu("bar-search", Hit::Search, "Search"))
-            .child(
-                self.button("bar-sound", Hit::Sound)
-                    .px(px(8.))
-                    .gap(px(5.))
-                    .child(glyph(
-                        sound_icon,
-                        GLYPH,
-                        alpha(
-                            fg,
-                            StatusInk::from_state(m.audio_on, m.muted).opacity(tones),
-                        ),
-                    ))
-                    .child("Sound"),
-            )
-            .child(menu("bar-cc", Hit::Display, "Display"));
-        if let Some(version) = &m.update {
-            let mut update = self
-                .button("bar-update", Hit::Update)
+            .child(brand);
+        for menu in menu_titles(m.muted, m.update.as_deref(), layout.version) {
+            let title = self
+                .button(menu.id, menu.hit)
                 .px(px(8.))
                 .gap(px(5.))
-                .text_size(px(12.))
-                .child(glyph("command-update.svg", 13., fg))
-                .child("Update");
-            if layout.version {
-                update = update.child(
-                    div()
-                        .max_w(px(80.))
-                        .truncate()
-                        .text_color(alpha(fg, tones.secondary))
-                        .child(version.clone()),
-                );
-            }
-            left = left.child(update);
+                .font_weight(FontWeight::MEDIUM)
+                .child(menu.label)
+                .when_some(menu.detail, |button, detail| {
+                    button.child(
+                        div()
+                            .max_w(px(80.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(alpha(fg, tones.secondary))
+                            .child(detail.to_owned()),
+                    )
+                });
+            left = left.child(title);
         }
         let mut right = div()
             .relative()
@@ -367,13 +384,13 @@ impl Render for Strip {
                 } else {
                     "bar-wifi.svg"
                 },
-                StatusInk::from_state(m.network, false),
+                StatusInk::from_connected(m.network),
             ))
             .child(self.icon(
                 "bar-bluetooth",
                 Hit::Bluetooth,
                 "bar-bluetooth.svg",
-                StatusInk::from_state(m.bluetooth, false),
+                StatusInk::from_connected(m.bluetooth),
             ));
         if let Some(b) = m.battery {
             let ink = tones
@@ -466,5 +483,36 @@ impl Render for Strip {
             .child(left)
             .child(div().flex_1().min_w_0())
             .child(right)
+    }
+}
+
+#[cfg(test)]
+mod gpui_menu_title_tests {
+    use super::{Hit, menu_titles};
+
+    #[test]
+    fn state_changes_details_not_menu_names_or_routes() {
+        for muted in [false, true] {
+            for update in [None, Some("4.2")] {
+                for wide in [false, true] {
+                    let rows: Vec<_> = menu_titles(muted, update, wide)
+                        .map(|menu| (menu.hit, menu.label, menu.detail))
+                        .collect();
+                    assert_eq!(
+                        &rows[..3],
+                        &[
+                            (Hit::Search, "Search", None),
+                            (Hit::Sound, "Sound", muted.then_some("Muted")),
+                            (Hit::Display, "Display", None),
+                        ]
+                    );
+                    assert_eq!(
+                        rows.get(3).copied(),
+                        update.map(|v| (Hit::Update, "Update", wide.then_some(v)))
+                    );
+                    assert_eq!(rows.len(), if update.is_some() { 4 } else { 3 });
+                }
+            }
+        }
     }
 }

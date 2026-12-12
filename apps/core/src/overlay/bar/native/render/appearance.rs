@@ -47,23 +47,15 @@ impl Tones {
 pub(super) enum StatusInk {
     On,
     Off,
-    Muted,
 }
 impl StatusInk {
-    pub(super) fn from_state(on: bool, muted: bool) -> Self {
-        if muted {
-            Self::Muted
-        } else if on {
-            Self::On
-        } else {
-            Self::Off
-        }
+    pub(super) fn from_connected(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
     }
     pub(super) fn opacity(self, tones: Tones) -> f32 {
         match self {
             Self::On => 1.00,
             Self::Off => tones.off,
-            Self::Muted => 0.92,
         }
     }
     pub(super) fn hover(self) -> f32 {
@@ -104,12 +96,7 @@ mod gpui_bar_appearance_tests {
             let ink = base_ink(light);
             let tones = Tones::new(light);
             for fill in [0., HOVER, PRESSED].map(|a| blend(ink, bg, a)) {
-                for opacity in [
-                    tones.secondary,
-                    tones.off,
-                    StatusInk::Muted.opacity(tones),
-                    1.,
-                ] {
+                for opacity in [tones.secondary, tones.off, StatusInk::Off.hover(), 1.] {
                     assert!(contrast(blend(ink, fill, opacity), fill) >= 4.5);
                 }
                 // Dominant menu labels on White should read as ink, not disabled copy.
@@ -122,13 +109,13 @@ mod gpui_bar_appearance_tests {
         }
     }
     #[test]
-    fn muted_is_not_missing_and_a_charging_laptop_is_not_a_low_battery_warning() {
+    fn disconnected_is_distinct_and_charging_is_not_a_low_battery_warning() {
         for light in [true, false] {
             let tones = Tones::new(light);
-            let muted = StatusInk::from_state(false, true);
-            let absent = StatusInk::from_state(false, false);
-            assert!(muted.opacity(tones) > absent.opacity(tones));
-            assert!(muted.hover() > absent.hover());
+            let connected = StatusInk::from_connected(true);
+            let absent = StatusInk::from_connected(false);
+            assert!(connected.opacity(tones) > absent.opacity(tones));
+            assert!(connected.hover() > absent.hover());
             for percent in [0, 19, 20, 21, 100] {
                 assert_eq!(
                     tones.battery_warning(percent, false).is_some(),

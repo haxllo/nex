@@ -15,7 +15,7 @@ use std::{
 };
 use window::Band;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Menu,
     Search,
@@ -59,7 +59,6 @@ struct Model {
     wired: bool,
     network: bool,
     bluetooth: bool,
-    audio_on: bool,
     muted: bool,
     battery: Option<crate::status::Battery>,
     privacy: crate::status::Privacy,
@@ -81,7 +80,6 @@ impl Model {
                 .any(|n| n.kind == "ethernet" && n.connected),
             network: machine.network,
             bluetooth: machine.bluetooth,
-            audio_on: machine.audio.is_some_and(|a| !a.muted),
             muted: machine.audio.is_some_and(|a| a.muted),
             battery: machine.battery,
             privacy: machine.privacy,

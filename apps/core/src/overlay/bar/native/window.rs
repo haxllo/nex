@@ -2,7 +2,7 @@
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+        Dwm::{DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute},
         Gdi::ClientToScreen,
     },
     UI::{
@@ -164,6 +164,23 @@ fn client_band(h: HWND) -> Option<Band> {
             h: r.bottom,
             dpi: GetDpiForWindow(h),
         })
+    }
+}
+
+/// With no page, the shell owner is exactly the strip, never a popup-sized HWND.
+pub(super) fn exact_host(hwnd: HWND) -> Option<Band> {
+    from_host(hwnd).filter(|band| client_band(hwnd) == Some(*band))
+}
+pub(super) fn revealed(hwnd: isize) -> bool {
+    let mut cloaked = 1u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd as _,
+            DWMWA_CLOAKED as _,
+            (&mut cloaked as *mut u32).cast(),
+            4,
+        ) >= 0
+            && cloaked == 0
     }
 }
 

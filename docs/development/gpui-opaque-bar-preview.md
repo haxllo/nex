@@ -1,4 +1,63 @@
-# Native opaque top-bar preview (CIQ-365)
+# Native AppBar and opaque preview (CIQ-402 / CIQ-365)
+
+## Page-free host (opt-in)
+
+A GPUI build with `NEX_GPUI_SPIKE_ONLY=1` and `NEX_GPUI_NATIVE_BAR=1`
+uses a Win32 reservation owner and the GPUI strip and popups. This wins
+over the older opaque preview. **No AppBar WebView or backing glass pane
+is created.** Other surfaces can still use WebView2. Black and White use
+their normal colors. Acrylic and Glass intentionally keep solid native
+chrome in the current system theme rather than restoring the old bar.
+This is not an optical-materials change.
+
+The edge HWND has an empty input region, no popup room and no page.
+Preparing the GPUI window does not reserve desktop space. After the
+correctly sized frame, the owner acquires one shell edge and checks the
+committed physical band again before uncloaking. If the Shell moved it,
+Nex releases the edge and requests a new frame at the corrected position.
+A missing bridge, rejected reservation, unusable layout, viewport loss,
+stale renderer heartbeat or failed popup releases the edge, revokes
+input and retries with backoff. Fullscreen is a normal release; on return
+Nex asks for a fresh frame without failure backoff. Disabling or quitting
+drops the owner. Only a currently verified visible frame is advertised.
+
+Explorer and the tray stay available. `NEX_APPBAR_DOCK_PREVIEW=replace`
+is incompatible with this mode and ignored with a warning. Without the
+GPUI-only prerequisite the normal bar is retained, but explicit native
+intent still disarms taskbar replacement. To leave the mode, unset
+`NEX_GPUI_NATIVE_BAR` and restart. No persistent setting is changed.
+
+### Page-free check (Windows PowerShell)
+
+Stop Nex normally and enable Desktop bar. Keep taskbar replacement off and
+use an account without private notifications. In a fresh PowerShell:
+
+```powershell
+$env:CARGO_TARGET_DIR = 'G:\nex-target'
+$env:CARGO_BUILD_JOBS = '1'
+cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+if ($LASTEXITCODE) { throw 'Build failed' }
+$env:NEX_SKIP_STARTUP_SYNC = '1'
+$env:NEX_GPUI_SPIKE_ONLY = '1'
+$env:NEX_GPUI_NATIVE_BAR = '1'
+& (Join-Path $env:CARGO_TARGET_DIR 'release\NexUIProcess.exe') --foreground
+```
+
+- [ ] In this launch only, find `[nex][bar] page-free GPUI strip presented`.
+      No `[nex][bar] page seeded`, `page initialized` or `strip pane ready`.
+      One reserve (30/38/45 pixels at 100/125/150%). Explorer and tray remain.
+- [ ] With a blank editor, open all six dropdowns. One at a time, aligned
+      to their button. Escape returns typing and the first outside click lands.
+      Do not change devices, dismiss notifications or grant permissions.
+- [ ] White/Black and, optionally, Glass/Acrylic all keep native menus, not
+      the old bar. Optical materials are deliberately not being tested.
+- [ ] Fullscreen and exit twice. Each time the bar disappears and returns
+      once. A normal maximized window stays below the strip. Disable/re-enable,
+      then quit normally: no invisible click target, gap or extra reservation.
+
+## Older mixed preview (separate opt-in)
+
+Leave `NEX_GPUI_NATIVE_BAR` unset for this comparison.
 
 With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
 `NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
@@ -10,8 +69,8 @@ together cannot fit, Nex stays on WebView rather than hiding a control.
 The original AppBar HWND keeps the **single shell reservation**. All six
 dropdowns (Nex, Network, Bluetooth, Display, Sound and Calendar) now use
 bounded native windows; none reserves space. In this intermediate stack
-the original WebView is still constructed and health-checked for fallback,
-but GPUI no longer sends any popup-open request into JavaScript. The native
+the original WebView is still constructed for fallback, but no GPUI popup
+request or health check depends on JavaScript. The native
 strip is a separate non-activating tool window. Search and Updates use the
 original host actions. Windows device identities stay on the host. The Rust
 owner samples short date and time together at the local minute boundary.
@@ -53,7 +112,7 @@ device or session cannot redirect a stale gesture to a different one. If
 endpoints are missing, the menu still offers **Open sound settings**.
 
 A replacement starts cloaked. The owner checks its generation, device-pixel
-client size/DPI, a completed content frame, and the retained fallback presenter
+client size/DPI, a completed content frame, and a closed fallback menu
 before switching. Failure, timeout, fullscreen, disable, display/scale changes
 and launcher loss cannot make a late frame replace the fallback. Existing
 popup actions remain host-authoritative. Look for the diagnostic

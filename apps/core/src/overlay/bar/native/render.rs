@@ -132,7 +132,15 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                     }
                     Control::OpenMenu(_) => unreachable!("handled outside window update"),
                     Control::Ping => {
-                        let _ = p.events.send(Reply::Pong);
+                        if v.first.get() == FirstFrame::Reported
+                            && (!viewport_matches(w, v.band)
+                                || !win::owned(v.hwnd, v.token)
+                                || !win::placed(v.hwnd, v.band))
+                        {
+                            let _ = p.events.send(Reply::LostViewport);
+                            return None;
+                        }
+                        let _ = p.events.send(Reply::Pong(std::time::Instant::now()));
                         if v.first.get() != FirstFrame::Reported {
                             // A cloaked window need not receive display ticks just
                             // because the view was invalidated.
@@ -315,7 +323,10 @@ impl Render for Strip {
                     && win::owned(hwnd, token)
                     && win::placed(hwnd, band)
                 {
-                    if events.send(Reply::Frame(hwnd)).is_ok() {
+                    if events
+                        .send(Reply::Frame(hwnd, std::time::Instant::now()))
+                        .is_ok()
+                    {
                         first.set(FirstFrame::Reported);
                     }
                 } else {

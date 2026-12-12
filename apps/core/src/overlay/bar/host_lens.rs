@@ -298,6 +298,9 @@ impl Controller {
         self.retry = None;
         self.capability = None;
     }
+    pub fn failed(&self) -> bool {
+        self.retry.is_some() && !self.ready()
+    }
     pub fn ready(&self) -> bool {
         self.pane.as_ref().is_some_and(|p| p.pending.is_none())
     }

@@ -43,6 +43,35 @@ pub(super) fn mode(config: &BarConfig) -> Option<StripMaterial> {
         mode
     }
 }
+/// Material and renderer readiness are separate. A refused opt-in lens must
+/// not route an otherwise healthy GPUI strip back to the prototype renderer.
+pub(super) fn strip_mode(
+    config: &BarConfig,
+    lens_ready: bool,
+    lens_failed: bool,
+) -> Option<StripMaterial> {
+    let requested = resolve(flags(), config.background, config.theme);
+    let refraction = crate::overlay::refraction::configured_enabled();
+    glass_presenter(
+        requested,
+        refraction && lens_ready,
+        lens_failed || !refraction,
+    )
+}
+
+fn glass_presenter(
+    requested: Option<StripMaterial>,
+    lens_ready: bool,
+    lens_failed: bool,
+) -> Option<StripMaterial> {
+    match requested {
+        Some(StripMaterial::LiquidGlass) if lens_ready => requested,
+        Some(StripMaterial::LiquidGlass) if lens_failed => Some(StripMaterial::Opaque),
+        Some(StripMaterial::LiquidGlass) => None, // allow an in-flight clean commit
+        _ => requested,
+    }
+}
+
 fn resolve(f: Flags, background: PanelBackground, theme: Theme) -> Option<StripMaterial> {
     match background {
         PanelBackground::Black | PanelBackground::White if f.opaque => Some(StripMaterial::Opaque),
@@ -57,6 +86,22 @@ fn resolve(f: Flags, background: PanelBackground, theme: Theme) -> Option<StripM
 #[cfg(test)]
 mod gpui_bar_material_tests {
     use super::*;
+    #[test]
+    fn gpui_glass_failure_keeps_the_native_strip_solid() {
+        use StripMaterial::*;
+        assert_eq!(glass_presenter(Some(LiquidGlass), false, false), None);
+        assert_eq!(
+            glass_presenter(Some(LiquidGlass), false, true),
+            Some(Opaque)
+        );
+        assert_eq!(
+            glass_presenter(Some(LiquidGlass), true, true),
+            Some(LiquidGlass)
+        );
+        for requested in [None, Some(Opaque), Some(SystemAcrylic { dark: false })] {
+            assert_eq!(glass_presenter(requested, false, true), requested);
+        }
+    }
     #[test]
     fn each_opt_in_selects_only_its_saved_material() {
         for opaque in [false, true] {

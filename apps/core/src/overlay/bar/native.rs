@@ -261,9 +261,8 @@ impl BarWindow {
             return;
         }
         let start = START.get();
-        let material = material::mode(config);
         let material =
-            material.filter(|m| *m != StripMaterial::LiquidGlass || self.host_lens.ready());
+            material::strip_mode(config, self.host_lens.ready(), self.host_lens.failed());
         let band = if shown && material.is_some() {
             window::from_host(self.hwnd.0 as _)
         } else {
@@ -548,7 +547,11 @@ impl BarWindow {
             }
             if opaque {
                 crate::logging::info(
-                    "[nex][bar] native opaque strip presented; WebView serves popups only",
+                    if config.background == crate::config::PanelBackground::Glass {
+                        "[nex][bar] native solid Glass fallback presented; WebView serves popups only"
+                    } else {
+                        "[nex][bar] native opaque strip presented; WebView serves popups only"
+                    },
                 );
             }
         }

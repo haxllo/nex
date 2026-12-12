@@ -2,7 +2,7 @@
 //! exactly one typed request leaves the popup on release. Only focused rows
 //! interpret Left/Right or Page Up/Down, never underlying application keys.
 use super::super::level_policy;
-use super::{Menu, Rail, Reply};
+use super::{Menu, Rail, Reply, rhythm};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Instant};
 fn position(bounds: Bounds<Pixels>, x: Pixels) -> Option<u8> {
@@ -79,20 +79,29 @@ impl Menu {
             .flex_none()
             .flex()
             .flex_col()
-            .h(px(54.))
-            .px(px(8.))
-            .rounded(px(5.))
+            .h(px(rhythm::SLIDER))
+            .border(px(rhythm::STROKE))
+            .border_color(transparent_black())
+            .px(px(rhythm::TARGET_PAD))
+            .rounded(px(rhythm::RADIUS))
             .when(self.selected == Some(index), |s| {
-                s.bg(rgb(if self.light { 0xe6e8eb } else { 0x34363b }))
+                s.bg(self.hover_fill()).border_color(self.focus_ink())
             })
             .child(
                 div()
                     .flex()
-                    .h(px(26.))
+                    // Keep the rail's measured position unchanged under the stroke.
+                    .h(px(26. - rhythm::STROKE))
                     .items_center()
-                    .justify_between()
-                    .child(label.to_owned())
-                    .child(div().text_size(px(12.)).child(format!("{value}%"))),
+                    .gap(px(rhythm::GAP))
+                    .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(self.secondary())
+                            .child(format!("{value}%")),
+                    ),
             )
             .child(
                 div()

@@ -30,6 +30,7 @@ getrandom = "0.3"
 [target.'cfg(windows)'.dependencies]
 webview2-com-sys = "0.38.2"
 windows-core = "0.61"
+windows-future = "0.2"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
@@ -49,7 +50,6 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Ole",
   "Win32_System_Pipes",
   "Win32_System_ProcessStatus",
-  "Win32_System_Performance",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_SystemInformation",
   "Win32_System_Registry",
@@ -87,7 +87,7 @@ async-channel = { version = "2.5", optional = true }
 gpui = { version = "0.2.2", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
-windows = { version = "0.61", features = ["Media_Control", "Storage_Streams", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Devices_Radios", "Devices_Enumeration", "Win32_Devices_FunctionDiscovery", "Win32_System_WinRT", "Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel", "Win32_Graphics_Dwm"] }
+windows = { version = "0.61", features = ["Graphics_Effects", "UI_Composition_Desktop", "System", "Win32_System_WinRT_Composition", "Win32_System_WinRT_Graphics_Direct2D", "Media_Control", "Storage_Streams", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Devices_Radios", "Devices_Enumeration", "Win32_Devices_FunctionDiscovery", "Win32_System_WinRT", "Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel", "Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 tempfile = "3.12.0"

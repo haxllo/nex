@@ -37,9 +37,10 @@ pub(super) fn geometry(
 }
 
 #[cfg(windows)]
-pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region) -> bool {
+pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region, radius: i32) -> bool {
     use windows::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetWindowRgn,
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_ERROR, RGN_OR,
+        SetWindowRgn,
     };
     let BoxPx(l, t, rgt, b) = r.strip;
     unsafe {
@@ -48,7 +49,9 @@ pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region) -> bool
             return false;
         }
         if let Some(BoxPx(l, t, r, b)) = r.popup {
-            let pane = CreateRectRgn(l, t, r, b);
+            // GDI takes ellipse diameters; CSS uses a 12-DIP radius.
+            let d = (radius * 2).clamp(1, (r - l).min(b - t));
+            let pane = CreateRoundRectRgn(l, t, r, b, d, d);
             if pane.0.is_null() {
                 let _ = DeleteObject(strip.into());
                 return false;
@@ -128,7 +131,11 @@ mod tests {
                 (true, None, false, false),
                 (true, Some(BoxPx(100, 30, 240, 180)), false, true),
             ] {
-                assert!(install(h, geometry(800, 450, 30, native, pane).unwrap()));
+                assert!(install(
+                    h,
+                    geometry(800, 450, 30, native, pane).unwrap(),
+                    12
+                ));
                 let read = CreateRectRgn(0, 0, 0, 0);
                 assert_ne!(GetWindowRgn(h, read), RGN_ERROR);
                 for (x, y, expected) in [
@@ -136,6 +143,8 @@ mod tests {
                     (160, 80, popup_hit),
                     (10, 80, false),
                     (160, 190, false),
+                    (100, 30, false), // clear rounded corner leaves underlying app clickable
+                    (112, 32, popup_hit),
                 ] {
                     assert_eq!(PtInRegion(read, x, y).as_bool(), expected);
                 }

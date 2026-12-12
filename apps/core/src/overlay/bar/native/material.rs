@@ -36,7 +36,8 @@ pub(super) fn enabled() -> bool {
 }
 pub(super) fn mode(config: &BarConfig) -> Option<StripMaterial> {
     let mode = resolve(flags(), config.background, config.theme);
-    if mode == Some(StripMaterial::LiquidGlass) && !crate::overlay::refraction::enabled() {
+    if mode == Some(StripMaterial::LiquidGlass) && !crate::overlay::refraction::configured_enabled()
+    {
         None
     } else {
         mode

@@ -27,8 +27,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "gpui-panel")]
-pub(in crate::overlay) mod native_lens;
 use crate::overlay::glass_ps;
 use crate::overlay::host::UiCommand;
 use tao::event_loop::EventLoopProxy;
@@ -124,8 +122,12 @@ pub(crate) fn set_capture_exclusion(hwnd: isize, exclude: bool) -> bool {
 
 /// Refraction is on by default; an explicit zero keeps the Acrylic fallback.
 pub fn enabled() -> bool {
-    !glass_failed()
-        && std::env::var("NEX_REFRACT_LAB")
+    !glass_failed() && configured_enabled()
+}
+/// The capture-free AppBar honors the explicit opt-out without depending on
+/// the launcher's unrelated DXGI device health.
+pub(super) fn configured_enabled() -> bool {
+    std::env::var("NEX_REFRACT_LAB")
             .map(|value| {
                 !matches!(
                     value.trim().to_ascii_lowercase().as_str(),
@@ -1456,7 +1458,7 @@ struct Presenter {
 }
 
 impl Presenter {
-    fn create(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32, topmost: bool) -> Result<Self, String> {
+    fn create(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
         let factory: IDXGIFactory2 =
             unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
                 .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
@@ -1484,7 +1486,7 @@ impl Presenter {
             .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
         let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
             .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
-        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, topmost) }
+        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
             .map_err(|e| format!("composition target failed: {e:?}"))?;
         let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
             .map_err(|e| format!("composition visual failed: {e:?}"))?;
@@ -1871,7 +1873,7 @@ impl Engine {
         let built_luid = gpu.adapter_luid;
         let feature_level = gpu.feature_level;
 
-        let presenter = Presenter::create(&device, hwnd, buf_w, buf_h, true)?;
+        let presenter = Presenter::create(&device, hwnd, buf_w, buf_h)?;
         // The adapter is named because it is the thing a later `DuplicateOutput`
         // refusal is measured against: without it, a log from a user's machine
         // cannot say which GPU the glass was built on when the output went away.
@@ -3586,10 +3588,6 @@ struct Capture {
     origin_y: i32,
     monitor: HMONITOR,
     protected_logged: bool,
-    #[cfg(feature = "gpui-panel")]
-    unrotated: bool,
-    #[cfg(feature = "gpui-panel")]
-    stamp: native_lens::FrameStamp,
 }
 
 /// Damped show response with a small overshoot and a finite deadline.
@@ -3787,8 +3785,6 @@ fn refresh_mirror(cap: &mut Capture, context: &ID3D11DeviceContext, wait_ms: u32
         Ok(()) => {}
         Err(_) => return false,
     }
-    #[cfg(feature = "gpui-panel")]
-    cap.stamp.acquire(info.LastPresentTime);
     let copied = (|| -> Result<(), String> {
         let texture: ID3D11Texture2D = resource
             .as_ref()
@@ -3796,8 +3792,6 @@ fn refresh_mirror(cap: &mut Capture, context: &ID3D11DeviceContext, wait_ms: u32
             .cast()
             .map_err(|e| format!("frame QI texture failed: {e:?}"))?;
         unsafe { context.CopySubresourceRegion(&cap.mirror, 0, 0, 0, 0, &texture, 0, None) };
-        #[cfg(feature = "gpui-panel")]
-        cap.stamp.copied();
         Ok(())
     })()
     .is_ok();
@@ -3859,8 +3853,6 @@ fn worker_main(
     // shared device. Both exist only while the bar does.
     let mut bar_window: Option<bar_plane::WorkerPane> = None;
     let mut bar_engine: Option<Engine> = None;
-    #[cfg(feature = "gpui-panel")]
-    let mut native_lens = native_lens::Worker::default();
     // Whether the bar's glass has been un-cloaked. `GlassWindow::create` starts
     // cloaked so a hidden window never composes an empty surface; the panel is
     // un-cloaked by the host's reveal handshake, but the bar has no host window
@@ -3994,8 +3986,6 @@ fn worker_main(
         // Keep the glass windows answering hover/click on the thread that owns
         // them, even before the first frame or while the pane is rebuilding.
         pump_thread_messages();
-        #[cfg(feature = "gpui-panel")]
-        native_lens.poll();
         loop {
             let cfg = match pending_cfgs.pop() {
                 Some(cfg) => cfg,
@@ -4195,8 +4185,6 @@ fn worker_main(
         // Set from inside the capture-ensure block, where `engine` is borrowed,
         // so the drop happens here at the top of the next pass instead.
         if expire_engine {
-            #[cfg(feature = "gpui-panel")]
-            native_lens.reset();
             expire_engine = false;
             engine = None;
             // The device is dropped with the last surface built over it, so the
@@ -4418,8 +4406,6 @@ fn worker_main(
             Some(c) => c.monitor != monitor_now,
         };
         if need_capture {
-            #[cfg(feature = "gpui-panel")]
-            native_lens.reset();
             capture = None;
             match Capture::start(&eng.device, monitor_now) {
                 Ok(c) => {
@@ -4639,8 +4625,6 @@ fn worker_main(
                 }
             Err(e) => {
                 crate::logging::warn(&format!("[nex][refract] acquire failed: {e:?} — restarting capture"));
-                #[cfg(feature = "gpui-panel")]
-                native_lens.reset();
                 capture = None;
                 recovery_frames = 0;
                 recovery_since = None;
@@ -4649,15 +4633,6 @@ fn worker_main(
             }
         };
         if !acquired {
-            // No new desktop pixels is normal on a static screen. Refresh the lease
-            // only after a successful session poll, never on a lost capture.
-            #[cfg(feature = "gpui-panel")]
-            {
-                if native_lens.needs_first(cap.stamp.mirror) && let Some(gpu) = gpu.as_ref() {
-                    native_lens.frame(gpu, cap, &cap.mirror, cap.stamp.mirror);
-                }
-                native_lens.static_poll();
-            }
             continue;
         }
         last_desktop_frame = Some(Instant::now());
@@ -4672,21 +4647,7 @@ fn worker_main(
         }
         // FPS cap: skip upload/draw but always release. No sleep: the next
         // pass blocks on the next desktop frame, so this costs one acquire.
-        let capped = Instant::now().duration_since(last_present) < Duration::from_millis(frame_cap_ms);
-        // A full post-fence update can be followed exclusively by pointer frames
-        // on a static desktop. Never drop the only eligible first frame just
-        // because the launcher's independent present clock is capped.
-        #[cfg(feature = "gpui-panel")]
-        {
-            cap.stamp.acquire(info.LastPresentTime);
-            if native_lens.requested() && (!capped || native_lens.needs_first(cap.stamp.pixels))
-                && let Some(gpu) = gpu.as_ref() {
-                if let Some(texture) = resource.as_ref().and_then(|r| r.cast().ok()) {
-                    native_lens.frame(gpu, cap, &texture, cap.stamp.pixels);
-                } else { native_lens.reset(); }
-            }
-        }
-        if capped {
+        if Instant::now().duration_since(last_present) < Duration::from_millis(frame_cap_ms) {
             let _ = unsafe { cap.duplication.ReleaseFrame() };
             continue;
         }
@@ -4724,8 +4685,6 @@ fn worker_main(
                     &cap.mirror, 0, 0, 0, 0, &tex, 0, None,
                 );
             }
-            #[cfg(feature = "gpui-panel")]
-            cap.stamp.copied();
             let t0 = Instant::now();
             eng.copy_crop(&tex, bx, by, bw, bh, dx, dy)?;
             let us = t0.elapsed().as_micros() as u64;
@@ -4925,8 +4884,6 @@ fn worker_main(
                 }
             }
             Err(error) => {
-                #[cfg(feature = "gpui-panel")]
-                native_lens.reset();
                 let _ = unsafe { cap.duplication.ReleaseFrame() };
                 n_fail += 1;
                 crate::logging::warn(&format!("[nex][refract] frame failed: {error}"));
@@ -5053,10 +5010,6 @@ impl Capture {
             origin_y: mi.rcMonitor.top,
             monitor,
             protected_logged: false,
-            #[cfg(feature = "gpui-panel")]
-            stamp: Default::default(),
-            #[cfg(feature = "gpui-panel")]
-            unrotated: mode.Rotation == windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY,
         })
     }
 }

@@ -20,6 +20,7 @@ pub(crate) struct BarPresentation<'a> {
     pub(crate) palette: BarTheme,
     pub(crate) menu_room: i32,
     pub(crate) native: bool,
+    pub(crate) popup_acrylic: bool,
     pub(crate) glass_light: bool,
     pub(crate) glass_ink: u8,
     pub(crate) status: &'a Status,
@@ -39,6 +40,7 @@ impl<'a> BarPresentation<'a> {
         Self {
             palette: bar_theme(config),
             menu_room: BAR_MENU_AREA_DIP,
+            popup_acrylic: false,
             native,
             glass_light: native && light,
             glass_ink: if native { ink } else { 0 },
@@ -60,7 +62,10 @@ impl<'a> BarPresentation<'a> {
 
     pub(crate) fn capture(config: &'a BarConfig, status: &'a Status, native: bool) -> Self {
         use crate::overlay::refraction::{bar_glass_ink, bar_glass_light};
-        let (light, ink) = if native {
+        let (light, ink) = if native && config.background == crate::config::PanelBackground::Glass {
+            // Theme wash is on the compositor underlay, not measured from the DXGI mirror.
+            (config.theme == crate::overlay::model::Theme::Light, 100)
+        } else if native {
             (bar_glass_light(), bar_glass_ink())
         } else {
             (false, 0)
@@ -99,6 +104,8 @@ mod tests {
         .unwrap();
         assert_eq!(update, json!({"t":"barState", "v":seed}));
         assert_eq!(seed["theme"], "light");
+        assert_eq!(seed["popupTheme"], "dark");
+        assert_eq!(seed["popupAcrylic"], false);
         assert_eq!(seed["material"], "opaque");
         assert_eq!(seed["surface"], "#121212");
         assert_eq!(seed["foreground"], "#c8c8c8");
@@ -118,6 +125,39 @@ mod tests {
                 "appVolumes":[],"outputDevices":[],"inputDevices":[]
             })
         );
+    }
+
+    #[test]
+    fn popup_palette_tracks_its_saved_surface_not_the_strip_sample() {
+        for config_theme in [Theme::Light, Theme::Dark] {
+            for background in [
+                PanelBackground::Black,
+                PanelBackground::White,
+                PanelBackground::Acrylic,
+                PanelBackground::Glass,
+            ] {
+                let want = match background {
+                    PanelBackground::Black => "dark",
+                    PanelBackground::White => "light",
+                    _ if config_theme == Theme::Light => "light",
+                    _ => "dark",
+                };
+                let cfg = BarConfig {
+                    background,
+                    theme: config_theme,
+                    ..config()
+                };
+                for wallpaper_light in [true, false] {
+                    let status = Status::default();
+                    let model = BarPresentation::new(&cfg, &status, true, wallpaper_light, 80);
+                    assert_eq!(model.palette.popup_theme, want);
+                    assert!(
+                        !model.popup_acrylic,
+                        "a live strip cannot confer popup DWM readiness"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -24,7 +24,6 @@ impl Gate {
         true
     }
 
-    #[cfg(any(test, feature = "gpui-panel"))]
     fn request(&mut self, token: usize) -> bool {
         if token == 0 || self.park.is_some() {
             return false;
@@ -33,12 +32,10 @@ impl Gate {
         true
     }
 
-    #[cfg(any(test, feature = "gpui-panel"))]
     fn ready(&self, token: usize) -> bool {
         self.park == Some(token) && !self.worker
     }
 
-    #[cfg(any(test, feature = "gpui-panel"))]
     fn release(&mut self, token: usize) {
         if self.park == Some(token) {
             self.park = None;
@@ -54,9 +51,7 @@ fn gate() -> MutexGuard<'static, Gate> {
     STATE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-#[cfg(feature = "gpui-panel")]
 pub(in crate::overlay) struct Park(usize);
-#[cfg(feature = "gpui-panel")]
 impl Park {
     pub(in crate::overlay) fn request(token: usize) -> Option<Self> {
         let mut g = gate();
@@ -70,7 +65,6 @@ impl Park {
         gate().ready(self.0)
     }
 }
-#[cfg(feature = "gpui-panel")]
 impl Drop for Park {
     fn drop(&mut self) {
         let mut g = gate();

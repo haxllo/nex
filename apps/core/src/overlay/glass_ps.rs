@@ -410,21 +410,6 @@ impl GlassPs {
         })
     }
 
-    /// Reduce only the already-cropped material to its contrast sample; never
-    /// map the display or the strip on the CPU. Shares the frost downsampler.
-    #[cfg(feature = "gpui-panel")]
-    pub(super) fn sample_grid(
-        &self, source: &ID3D11ShaderResourceView, target: &ID3D11RenderTargetView,
-        strip: (u32, u32), grid: (u32, u32),
-    ) {
-        let cb = Cb {
-            pass: [1. / strip.0 as f32, 1. / strip.1 as f32, grid.0 as f32, grid.1 as f32],
-            ..Cb::default()
-        };
-        unsafe { self.pass(&self.ps_down, target, grid.0, grid.1, source, &cb); }
-        self.unbind();
-    }
-
     /// Draw the material into `target` (the composition swap chain's buffer).
     ///
     /// `source` is the panel's crop of the live desktop, already on the GPU at

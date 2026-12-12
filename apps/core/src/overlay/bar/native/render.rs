@@ -72,15 +72,12 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             if !p.alive.load(Ordering::Acquire) || !win::prepare(hwnd, p.token, p.band) {
                 return false;
             }
-            if let super::StripMaterial::SystemAcrylic { dark } = p.material
-                && !win::prepare_acrylic(hwnd, dark)
-            {
+            if p.material == super::StripMaterial::LiquidGlass && !win::gpui_alpha(hwnd) {
                 let _ = p.events.send(Reply::BackdropUnavailable);
                 return false;
             }
-            if p.material == super::StripMaterial::LiquidGlass
-                && (!win::lens_allowed(hwnd)
-                    || !crate::overlay::refraction::native_lens::exclude_content(hwnd))
+            if let super::StripMaterial::SystemAcrylic { dark } = p.material
+                && !win::prepare_acrylic(hwnd, dark)
             {
                 let _ = p.events.send(Reply::BackdropUnavailable);
                 return false;

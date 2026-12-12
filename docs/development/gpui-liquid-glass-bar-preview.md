@@ -80,3 +80,25 @@ and whether the duplicate was a Nex glyph or part of the background.
 Windows references: [host backdrop](https://learn.microsoft.com/en-us/uwp/api/windows.ui.composition.compositor.createhostbackdropbrush),
 [Win32 window attribute](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute),
 [composition effects](https://learn.microsoft.com/en-us/windows/apps/develop/composition/composition-effects).
+
+### AppBar dropdown interaction and reading order
+
+These six panels share one visual language across White, Black, Acrylic and
+Glass: a title and optional value, left-aligned commands and labels, trailing
+state, and quiet group dividers. The popup owns vertical scrolling so a long
+device or notification list cannot trap the wheel above the next section.
+The Glass receipt and forced-colors fallback remain authoritative.
+
+Nex is a command menu; arrow keys, Home and End move its focus without
+activating a command. Its game-mode row keeps focus when the host updates
+its checked state. The other five panels are dialogs; ranges keep their
+native arrow keys. A native strip mouse open must not grab desktop focus.
+The Display panel shows an unavailable explanation instead of a 0% slider
+when Windows returns no brightness reading.
+
+For a **synthetic Chromium check** without starting Nex, set
+`PLAYWRIGHT_MODULE` to a local install of `playwright-core` or `playwright`,
+and run `node tests/smoke/appbar-popups.cjs`. It launches installed Edge by
+default; set `CHROMIUM_PATH` for a different Chromium executable. The check
+opens the actual page against synthetic host state; it cannot test the Windows
+compositor, OS hit regions, or desktop focus.

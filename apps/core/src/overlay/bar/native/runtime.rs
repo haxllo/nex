@@ -8,6 +8,7 @@ use gpui::{
     App, Application, Bounds, Context, Render, Window, WindowBounds, WindowKind, WindowOptions,
     div, prelude::*, px, size,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 static BRIDGE: Bridge<Prepare> = Bridge::new();
 
@@ -48,6 +49,105 @@ impl Render for LoopAnchor {
     }
 }
 
+// On Windows, GPUI defers the requested placement when show=false, and
+// handle_display_change_msg calls ShowWindow(SW_SHOWNORMAL) even for
+// hidden windows if their monitor disappears. Only the lifetime anchor
+// must ignore that restoration. The real strip still receives all events.
+mod anchor {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+
+    unsafe extern "system" fn hidden(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_DISPLAYCHANGE | WM_NCCALCSIZE => 0,
+            _ => unsafe { DefSubclassProc(hwnd, msg, w, l) },
+        }
+    }
+
+    pub(super) fn pin(hwnd: HWND) -> bool {
+        unsafe {
+            if SetWindowSubclass(hwnd, Some(hidden), 0x4e4241, 0) == 0 {
+                return false;
+            }
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP as isize);
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let required = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | required);
+            // Apply the tiny backing size now, not on first activation
+            // (which will never come). Never request focus or visibility.
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & required == required
+                && SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    1,
+                    1,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
+                ) != 0
+                && IsWindowVisible(hwnd) == 0
+        }
+    }
+
+    #[test]
+    fn gpui_display_disconnect_cannot_reach_the_anchors_restore_handler() {
+        // Stand in for GPUI's ShowWindow path with a marker, never an actual
+        // show or physical display change. No registration or shell lease.
+        unsafe extern "system" fn restore(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            if msg == WM_DISPLAYCHANGE {
+                return 42;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                600,
+                400,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_ne!(SetWindowSubclass(hwnd, Some(restore), 0x4e4242, 0), 0);
+            assert_eq!(SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0), 42);
+            assert!(pin(hwnd));
+            assert_eq!(SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0), 0);
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+            assert_ne!(GetClientRect(hwnd, &mut bounds), 0);
+            assert_eq!((bounds.right, bounds.bottom), (1, 1));
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
 fn start_dedicated() -> Sender<Prepare> {
     let (tx, rx) = async_channel::bounded(1);
     let result = std::thread::Builder::new()
@@ -82,7 +182,19 @@ fn start_dedicated() -> Sender<Prepare> {
                         },
                         |_, cx| cx.new(|_| LoopAnchor),
                     );
-                    if anchor.is_err() {
+                    let pinned = anchor.is_ok_and(|handle| {
+                        handle
+                            .update(cx, |_, window, _| {
+                                window
+                                    .window_handle()
+                                    .is_ok_and(|handle| match handle.as_raw() {
+                                        RawWindowHandle::Win32(h) => anchor::pin(h.hwnd.get() as _),
+                                        _ => false,
+                                    })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !pinned {
                         crate::logging::warn("[nex][bar] GPUI lifetime window unavailable");
                         cx.quit();
                         return;

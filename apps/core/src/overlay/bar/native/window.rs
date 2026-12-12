@@ -49,7 +49,7 @@ unsafe extern "system" fn no_activate(
     w: WPARAM,
     l: LPARAM,
     _: usize,
-    _: usize,
+    interactive: usize,
 ) -> LRESULT {
     // The AppBar is a fixed edge strip, not a normal titleless GPUI window.
     // GPUI adds its own non-client insets even after the style is WS_POPUP.
@@ -60,7 +60,7 @@ unsafe extern "system" fn no_activate(
     if msg == WM_NCHITTEST {
         return HTCLIENT as isize;
     }
-    if msg == WM_MOUSEACTIVATE {
+    if msg == WM_MOUSEACTIVATE && interactive == 0 {
         MA_NOACTIVATE as isize
     } else {
         if msg == WM_NCDESTROY {
@@ -79,6 +79,14 @@ pub(super) fn cloak(hwnd: isize, on: bool) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd as _, DWMWA_CLOAK as _, &value as *const _ as _, 4) >= 0 }
 }
 pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> Result<(), String> {
+    prepare_surface(hwnd, token, b, false)
+}
+
+pub(super) fn prepare_popup(hwnd: isize, token: usize, band: Band) -> Result<(), String> {
+    prepare_surface(hwnd, token, band, true)
+}
+
+fn prepare_surface(hwnd: isize, token: usize, b: Band, interactive: bool) -> Result<(), String> {
     unsafe {
         let h = hwnd as HWND;
         if SetPropW(h, PROP.as_ptr(), token as _) == 0 {
@@ -97,19 +105,19 @@ pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> Result<(), String> 
             return Err(format!("borderless style rejected: 0x{actual_style:08x}"));
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let required = WS_EX_TOOLWINDOW | if interactive { 0 } else { WS_EX_NOACTIVATE };
+        let forbidden = WS_EX_APPWINDOW | if interactive { WS_EX_NOACTIVATE } else { 0 };
         SetWindowLongPtrW(
             h,
             GWL_EXSTYLE,
-            (ex & !(WS_EX_APPWINDOW as isize)) | ((WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize),
+            (ex & !(forbidden as isize)) | required as isize,
         );
         let actual_ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        if actual_ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize
-            != (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize
-            || actual_ex & WS_EX_APPWINDOW as isize != 0
+        if actual_ex & required as isize != required as isize || actual_ex & forbidden as isize != 0
         {
             return Err("nonactivating tool-window styles rejected".into());
         }
-        if !install_subclass(h) {
+        if !install_subclass(h, interactive) {
             return Err("could not install borderless, nonactivating window handler".into());
         }
         if SetWindowPos(
@@ -138,8 +146,8 @@ pub(super) fn prepare(hwnd: isize, token: usize, b: Band) -> Result<(), String> 
     }
 }
 
-fn install_subclass(hwnd: HWND) -> bool {
-    unsafe { SetWindowSubclass(hwnd, Some(no_activate), 0x4e4252, 0) != 0 }
+fn install_subclass(hwnd: HWND, interactive: bool) -> bool {
+    unsafe { SetWindowSubclass(hwnd, Some(no_activate), 0x4e4252, interactive as usize) != 0 }
 }
 
 fn client_band(h: HWND) -> Option<Band> {
@@ -267,7 +275,7 @@ mod tests {
                     ..b
                 })
             );
-            assert!(install_subclass(h));
+            assert!(install_subclass(h, false));
             assert_eq!(position(), Some(b));
             assert_eq!(IsWindowVisible(h), 0);
         }

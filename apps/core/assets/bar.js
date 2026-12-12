@@ -1521,13 +1521,6 @@
       dateStyle: "full",
       timeStyle: "short",
     });
-    // Format on demand too: a popup-only WebView may throttle its DOM timer.
-    if (typeof window !== "undefined") {
-      window.__NEX_BAR_CLOCK__ = () => {
-        const at = new Date();
-        return [formatDate.format(at), format.format(at)];
-      };
-    }
     let timer = null;
 
     function tick() {

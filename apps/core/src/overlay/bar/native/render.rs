@@ -39,7 +39,7 @@ enum FirstFrame {
     Reported,
 }
 
-fn viewport_matches(window: &Window, band: win::Band) -> bool {
+pub(super) fn viewport_matches(window: &Window, band: win::Band) -> bool {
     let viewport = window.viewport_size();
     let scale = window.scale_factor();
     let pixels = |n: Pixels| (f32::from(n) * scale).round() as i32;
@@ -117,12 +117,20 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             if !p.alive.load(Ordering::Acquire) {
                 break;
             }
+            let msg = match msg {
+                Control::OpenMenu(request) => {
+                    let _ = cx.update(|cx| super::menu::open(request, cx));
+                    continue;
+                }
+                other => other,
+            };
             let Ok(redraw) = handle.update(cx, |v, w, cx| {
                 match msg {
                     Control::Model(m) => {
                         v.model = m;
                         cx.notify();
                     }
+                    Control::OpenMenu(_) => unreachable!("handled outside window update"),
                     Control::Ping => {
                         let _ = p.events.send(Reply::Pong);
                         if v.first.get() != FirstFrame::Reported {
@@ -196,10 +204,16 @@ impl Strip {
             .active(move |s| s.bg(alpha(ink, PRESSED)))
             .on_click(move |_, _, _| {
                 if live.load(Ordering::Acquire) {
-                    let _ = tx.send(Reply::Hit(hit, edge.get()));
+                    let _ = tx.send(Reply::Hit(
+                        hit,
+                        edge.get(),
+                        (hit == Hit::Menu)
+                            .then(super::menu::Foreground::current)
+                            .flatten(),
+                    ));
                 }
             });
-        if hit.route().is_none() {
+        if hit != Hit::Menu && hit.route().is_none() {
             return button;
         }
         button.child(

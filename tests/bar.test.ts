@@ -345,6 +345,33 @@ describe("GPUI's popup-only companion", () => {
   });
 });
 
+describe("AppBar dropdown interaction", () => {
+  const bar = (globalThis as unknown as {NexBar: {
+    menuFocusIndex(key: string, current: number, count: number): number;
+    statusValue(value: unknown): { brightness: number | null };
+  }}).NexBar;
+
+  it("navigates menu commands without selecting one or taking over dialog keys", () => {
+    expect(bar.menuFocusIndex("ArrowDown", 2, 3)).toBe(0);
+    expect(bar.menuFocusIndex("ArrowUp", 0, 3)).toBe(2);
+    expect(bar.menuFocusIndex("ArrowDown", -1, 3)).toBe(0);
+    expect(bar.menuFocusIndex("Home", 1, 3)).toBe(0);
+    expect(bar.menuFocusIndex("End", 1, 3)).toBe(2);
+    for (const key of ["Enter", "Tab", " ", "Escape"]) {
+      expect(bar.menuFocusIndex(key, 0, 3)).toBe(-1);
+    }
+    expect(bar.menuFocusIndex("End", 1, 0)).toBe(-1);
+  });
+
+  it("distinguishes an actual zero brightness from an unsupported display", () => {
+    for (const invalid of [null, undefined, false, "", -1, 101]) {
+      expect(bar.statusValue({ brightness: invalid }).brightness).toBeNull();
+    }
+    expect(bar.statusValue({brightness: 0}).brightness).toBe(0);
+    expect(bar.statusValue({brightness: 62}).brightness).toBe(62);
+  });
+});
+
 describe("menu bar popup placement", () => {
   const {popupLeft} = (globalThis as unknown as { NexBar: {
     popupLeft(anchor: unknown, panel: number, viewport: number): number | null

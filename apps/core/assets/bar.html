@@ -30,7 +30,10 @@
             <path fill="currentColor" d="M3 6.2 8 11l5-4.8-1.2-1.2L8 8.6 4.2 5 3 6.2Z"/>
           </svg>
         </button>
-        <div id="bar-menu-popup" class="bar-menu bar-menu-left" role="menu" aria-label="Nex menu" hidden></div>
+        <div id="bar-menu-popup" class="bar-menu bar-menu-left" role="menu" aria-label="Nex menu" hidden>
+          <div class="bar-popup-head" aria-hidden="true"><span class="bar-popup-title">Nex</span></div>
+          <div id="bar-menu-rows" role="presentation"></div>
+        </div>
       </div>
       <div id="bar-center" class="bar-section" data-bar-region="search">
         <!-- The search entry point: the strip's reason to exist. It is a real
@@ -115,7 +118,7 @@
         <div id="bar-notifications-popup" class="bar-menu bar-notif-panel" role="dialog"
              aria-label="Notifications and calendar" hidden>
           <div class="bar-popup-head">
-            <span class="bar-popup-title">Notifications</span>
+            <span class="bar-popup-title">Calendar &amp; notifications</span>
           </div>
 
           <div class="bar-calendar" id="bar-calendar">
@@ -143,7 +146,7 @@
               <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
                 <path fill="currentColor" d="M9.9 1.6a6.5 6.5 0 1 0 4.5 11.1 6.7 6.7 0 0 1-4.5-11.1Z"/>
               </svg>
-              <span class="bar-menu-label">Focus</span>
+              <span class="bar-menu-label">Do not disturb</span>
               <span class="bar-cc-pill" id="bar-notif-focus-state">Off</span>
             </button>
           </section>
@@ -162,12 +165,15 @@
              is: the levels for the speakers and the microphone, the endpoints each
              comes out of, and every app that is making noise. -->
         <div id="bar-volume-popup" class="bar-menu bar-vol" role="dialog"
-             aria-label="Volume" hidden>
+             aria-label="Sound" hidden>
           <div class="bar-popup-head">
             <span class="bar-popup-title">Sound</span>
-            <span class="bar-popup-value" id="bar-vol-master-value">--</span>
           </div>
 
+          <div class="bar-cc-row">
+            <span class="bar-section-title">Output volume</span>
+            <span class="bar-cc-state" id="bar-vol-master-value">--</span>
+          </div>
           <div class="bar-vol-slider-row">
             <button id="bar-vol-mute" class="bar-icon bar-vol-mute" type="button"
                     title="Mute" aria-label="Mute" aria-pressed="false">
@@ -270,6 +276,7 @@
               <span class="bar-cc-name">Brightness</span>
               <span class="bar-cc-state" id="bar-cc-brightness-value">--</span>
             </div>
+            <p class="bar-panel-note" id="bar-brightness-unavailable" hidden>Brightness control is unavailable for this display.</p>
             <input id="bar-cc-brightness" class="bar-slider" type="range" min="0" max="100" step="1"
                    value="50" aria-label="Brightness">
           </section>

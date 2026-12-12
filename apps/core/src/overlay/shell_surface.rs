@@ -15,16 +15,16 @@ impl ShellMode {
     #[cfg(target_os = "windows")]
     pub(crate) fn detect() -> Self {
         let preview = std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok();
-        #[cfg(feature = "gpui-panel")]
-        let native = super::gpui_host::requested_only();
-        #[cfg(not(feature = "gpui-panel"))]
-        let native = false;
+        // A GPUI AppBar can now run without the GPUI launcher. Its heartbeat
+        // must never satisfy the legacy (unleased) Explorer takeover gate.
+        // An explicit, recovery-verified WebView dock remains independent.
+        let native = cfg!(feature = "gpui-panel");
         let page_free = super::bar::page_free_flag();
         if page_free && !native {
-            crate::logging::warn("[nex][bar] NEX_GPUI_NATIVE_BAR requires a GPUI build and NEX_GPUI_SPIKE_ONLY=1; retaining the normal bar and Windows taskbar");
+            crate::logging::warn("[nex][bar] NEX_GPUI_NATIVE_BAR requires a GPUI build; retaining the normal bar and Windows taskbar");
         }
         if page_free && preview.as_deref() == Some("replace") {
-            crate::logging::warn("[nex][bar] native-only AppBar is incompatible with dock replacement; keeping Explorer taskbar and Nex tray");
+            crate::logging::warn("[nex][bar] conflicting old preview flags; keeping Explorer taskbar and Nex tray");
         }
         Self::from_preview(native, page_free, preview.as_deref())
     }
@@ -310,6 +310,28 @@ mod tests {
         assert!(d.accept_frame(next));
         d.recovery_button = false;
         assert!(!d.accepts_recovery(next, true));
+    }
+
+    #[test]
+    fn gpui_default_bar_never_authorizes_explorer_changes_or_selects_a_dock() {
+        let default = ShellMode::from_preview(true, false, None);
+        let comparison = ShellMode::from_preview(true, false, Some("1"));
+        let replacement = ShellMode::from_preview(true, false, Some("replace"));
+        for enabled in [true, false] {
+            for healthy in [true, false] {
+                for saved in [true, false] {
+                    for mode in [default, comparison, replacement] {
+                        assert!(mode.keep_tray());
+                        assert!(!mode.replace_taskbar(saved, enabled, healthy));
+                    }
+                }
+                assert!(!default.dock_enabled(false, healthy));
+                assert!(comparison.dock_enabled(false, healthy));
+                assert!(replacement.dock_enabled(false, healthy));
+            }
+        }
+        assert!(!default.dock_replacement() && !comparison.dock_replacement());
+        assert!(replacement.dock_replacement());
     }
 
     #[test]

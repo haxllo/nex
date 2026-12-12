@@ -3,7 +3,7 @@ pub(super) mod appearance;
 mod center;
 use super::{Control, Events, Hit, Model, Prepare, Reply, window as win};
 use crate::overlay::{gpui_chrome::glyph, gpui_theme::LauncherType};
-use appearance::{CONTROL, CONTROL_W, GLYPH, HOVER, PRESSED, RADIUS, StatusInk, Tones};
+use appearance::{CONTROL, HOVER, PRESSED, RADIUS, Tones};
 use gpui::{prelude::*, *};
 use raw_window_handle::HasWindowHandle;
 use std::{
@@ -31,7 +31,6 @@ struct Strip {
     events: Events,
     first: Rc<Cell<FirstFrame>>,
     resynced: bool,
-    overflowed: Rc<Cell<bool>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FirstFrame {
@@ -80,11 +79,10 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                 events: p.events.clone(),
                 first: Rc::new(Cell::new(FirstFrame::Waiting)),
                 resynced: false,
-                overflowed: Rc::new(Cell::new(false)),
             })
         },
     ) else {
-        crate::logging::warn("[nex][bar] GPUI preview could not create its native window");
+        crate::logging::warn("[nex][bar] GPUI could not create its native window");
         return;
     };
     let prepared = handle
@@ -100,7 +98,7 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             }
             if let Err(reason) = win::prepare(hwnd, p.token, p.band) {
                 crate::logging::warn(&format!(
-                    "[nex][bar] GPUI preview could not prepare the exact native band: {reason}"
+                    "[nex][bar] GPUI could not prepare the exact native band: {reason}"
                 ));
                 return false;
             }
@@ -194,7 +192,7 @@ impl Strip {
         let ink = rgb(self.model.ink);
         // Mouse positions jitter across a wide menu title. Measure the actual
         // button edge instead, including on keyboard clicks. Normalizing it to
-        // the viewport keeps popup placement independent of the WebView scale.
+        // the viewport keeps popup placement independent of the monitor scale.
         let edge = Rc::new(Cell::new(0_i32));
         let painted = edge.clone();
         let button = div()
@@ -242,64 +240,7 @@ impl Strip {
             .inset_0(),
         )
     }
-    fn icon(
-        &self,
-        id: &'static str,
-        hit: Hit,
-        path: &'static str,
-        state: StatusInk,
-    ) -> impl IntoElement {
-        let ink = rgb(self.model.ink);
-        let tones = Tones::new(self.model.light_surface);
-        self.button(id, hit).w(px(CONTROL_W)).child(
-            glyph(path, GLYPH, alpha(ink, state.opacity(tones)))
-                .group_hover(id, move |s| s.text_color(alpha(ink, state.hover()))),
-        )
-    }
 }
-/// Named actions are always text; the optional second string communicates
-/// state, never a second command or click target.
-struct MenuTitle<'a> {
-    id: &'static str,
-    hit: Hit,
-    label: &'static str,
-    detail: Option<&'a str>,
-}
-
-fn menu_titles(
-    muted: bool,
-    update: Option<&str>,
-    show_version: bool,
-) -> impl Iterator<Item = MenuTitle<'_>> {
-    [
-        MenuTitle {
-            id: "bar-search",
-            hit: Hit::Search,
-            label: "Search",
-            detail: None,
-        },
-        MenuTitle {
-            id: "bar-sound",
-            hit: Hit::Sound,
-            label: "Sound",
-            detail: muted.then_some("Muted"),
-        },
-        MenuTitle {
-            id: "bar-cc",
-            hit: Hit::Display,
-            label: "Display",
-            detail: None,
-        },
-    ]
-    .into_iter()
-    .chain(update.map(move |version| MenuTitle {
-        id: "bar-update",
-        hit: Hit::Update,
-        label: "Update",
-        detail: show_version.then_some(version),
-    }))
-}
-
 impl Render for Strip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // Like the native dock, acknowledge only on a subsequent platform
@@ -337,211 +278,6 @@ impl Render for Strip {
             window.request_animation_frame();
             win::finish_paint(self.hwnd);
         }
-        if self.model.control_center {
-            return self.center_strip();
-        }
-        let m = &self.model;
-        let fg = rgb(m.ink);
-        let tones = Tones::new(m.light_surface);
-        let layout = super::policy::layout(self.band.w, self.band.dpi);
-        let edge = alpha(fg, 0.13);
-        // Menus are real Nex commands, not fake File/Edit menus pretending
-        // to control the foreground app. Only the hover/press is a surface.
-        let brand = self
-            .button("bar-menu", Hit::Menu)
-            .px(px(8.))
-            .gap(px(7.))
-            .child(glyph("brand.svg", 16., fg))
-            .child(div().font_weight(FontWeight::BOLD).child("Nex"));
-        let mut left = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .whitespace_nowrap()
-            .child(brand);
-        for menu in menu_titles(m.muted, m.update.as_deref(), layout.version) {
-            let title = self
-                .button(menu.id, menu.hit)
-                .px(px(8.))
-                .gap(px(5.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(menu.label)
-                .when_some(menu.detail, |button, detail| {
-                    button.child(
-                        div()
-                            .max_w(px(80.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(alpha(fg, tones.secondary))
-                            .child(detail.to_owned()),
-                    )
-                });
-            left = left.child(title);
-        }
-        let mut right = div()
-            .relative()
-            .flex_none()
-            .font(STATUS_FONT.clone())
-            .whitespace_nowrap()
-            .flex()
-            .items_center()
-            .gap(px(2.));
-        if m.privacy.microphone || m.privacy.camera {
-            let mut privacy = div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px(px(2.));
-            for (active, tint) in [
-                (m.privacy.microphone, tones.microphone),
-                (m.privacy.camera, tones.camera),
-            ] {
-                if active {
-                    privacy = privacy.child(div().size(px(5.)).rounded_full().bg(rgb(tint)));
-                }
-            }
-            right = right.child(privacy);
-        }
-        right = right
-            .child(self.icon(
-                "bar-network",
-                Hit::Network,
-                if m.wired {
-                    "bar-wired.svg"
-                } else {
-                    "bar-wifi.svg"
-                },
-                StatusInk::from_connected(m.network),
-            ))
-            .child(self.icon(
-                "bar-bluetooth",
-                Hit::Bluetooth,
-                "bar-bluetooth.svg",
-                StatusInk::from_connected(m.bluetooth),
-            ));
-        if let Some(b) = m.battery {
-            let ink = tones
-                .battery_warning(b.percent, b.charging)
-                .map(rgb)
-                .unwrap_or(fg);
-            let meter = div()
-                .flex()
-                .items_center()
-                .w(px(18.))
-                .h(px(9.))
-                .border_1()
-                .border_color(alpha(ink, 0.75))
-                .rounded(px(2.))
-                .p(px(1.))
-                .child(
-                    div()
-                        .h_full()
-                        .w(px(14. * f32::from(b.percent.min(100)) / 100.))
-                        .rounded(px(1.))
-                        .bg(ink),
-                );
-            let battery = div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .px(px(6.))
-                .child(meter)
-                .child(div().w(px(2.)).h(px(4.)).bg(alpha(ink, 0.75)))
-                .when(b.charging, |el| {
-                    el.child(glyph("command-generic.svg", 11., ink))
-                })
-                .child(
-                    div()
-                        .pl(px(4.))
-                        .text_size(px(12.))
-                        .text_color(ink)
-                        .child(format!("{}%", b.percent)),
-                );
-            right = right.child(battery);
-        }
-        let mut clock = self.button("bar-clock", Hit::Clock).px(px(8.)).gap(px(8.));
-        if layout.date {
-            clock = clock.child(
-                div()
-                    .text_color(alpha(fg, tones.secondary))
-                    .child(m.clock.date.clone()),
-            );
-        }
-        right = right.child(
-            clock.child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(m.clock.time.clone()),
-            ),
-        );
-        let overflowed = self.overflowed.clone();
-        let fault = self.events.clone();
-        right = right.child(
-            canvas(
-                |_, _, _| (),
-                move |b, _, window, _| {
-                    if !super::policy::row_fits(
-                        f32::from(window.viewport_size().width),
-                        f32::from(b.right()),
-                    ) && !overflowed.replace(true)
-                    {
-                        let _ = fault.send(Reply::UnsupportedLayout);
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
-        div()
-            .relative()
-            .flex()
-            .size_full()
-            .items_center()
-            .px(px(super::policy::SIDE_INSET))
-            .gap(px(4.))
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(edge)
-            .font_family(LauncherType::FAMILY)
-            .text_size(px(13.))
-            .line_height(px(17.))
-            .text_color(fg)
-            .bg(rgb(m.surface))
-            .child(left)
-            .child(div().flex_1().min_w_0())
-            .child(right)
-    }
-}
-
-#[cfg(test)]
-mod gpui_menu_title_tests {
-    use super::{Hit, menu_titles};
-
-    #[test]
-    fn state_changes_details_not_menu_names_or_routes() {
-        for muted in [false, true] {
-            for update in [None, Some("4.2")] {
-                for wide in [false, true] {
-                    let rows: Vec<_> = menu_titles(muted, update, wide)
-                        .map(|menu| (menu.hit, menu.label, menu.detail))
-                        .collect();
-                    assert_eq!(
-                        &rows[..3],
-                        &[
-                            (Hit::Search, "Search", None),
-                            (Hit::Sound, "Sound", muted.then_some("Muted")),
-                            (Hit::Display, "Display", None),
-                        ]
-                    );
-                    assert_eq!(
-                        rows.get(3).copied(),
-                        update.map(|v| (Hit::Update, "Update", wide.then_some(v)))
-                    );
-                    assert_eq!(rows.len(), if update.is_some() { 4 } else { 3 });
-                }
-            }
-        }
+        self.center_strip()
     }
 }

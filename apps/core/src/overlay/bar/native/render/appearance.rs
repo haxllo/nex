@@ -2,8 +2,6 @@
 //! or popup routing. The palette follows the actual surface,
 //! not the Windows light/dark preference (Black and White can override it).
 pub(super) const CONTROL: f32 = 24.;
-pub(super) const CONTROL_W: f32 = 28.;
-pub(super) const GLYPH: f32 = 15.;
 pub(super) const RADIUS: f32 = 4.;
 pub(super) const HOVER: f32 = 0.075;
 pub(super) const PRESSED: f32 = 0.12;
@@ -12,7 +10,6 @@ pub(in super::super) fn base_ink(light: bool) -> u32 {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Tones {
-    pub secondary: f32,
     pub off: f32,
     pub low_battery: u32,
     pub microphone: u32,
@@ -22,7 +19,6 @@ impl Tones {
     pub(super) fn new(light: bool) -> Self {
         if light {
             Self {
-                secondary: 0.86,
                 off: 0.74,
                 low_battery: 0xa83d18,
                 microphone: 0x9c4a00,
@@ -30,7 +26,6 @@ impl Tones {
             }
         } else {
             Self {
-                secondary: 0.81,
                 off: 0.68,
                 low_battery: 0xff8a65,
                 microphone: 0xff9f0a,
@@ -40,27 +35,6 @@ impl Tones {
     }
     pub(super) fn battery_warning(self, percent: u8, charging: bool) -> Option<u32> {
         (percent <= 20 && !charging).then_some(self.low_battery)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum StatusInk {
-    On,
-    Off,
-}
-impl StatusInk {
-    pub(super) fn from_connected(on: bool) -> Self {
-        if on { Self::On } else { Self::Off }
-    }
-    pub(super) fn opacity(self, tones: Tones) -> f32 {
-        match self {
-            Self::On => 1.00,
-            Self::Off => tones.off,
-        }
-    }
-    pub(super) fn hover(self) -> f32 {
-        // Keep offline distinguishable even while the pointer is over it.
-        if matches!(self, Self::Off) { 0.82 } else { 1.0 }
     }
 }
 
@@ -96,7 +70,7 @@ mod gpui_bar_appearance_tests {
             let ink = base_ink(light);
             let tones = Tones::new(light);
             for fill in [0., HOVER, PRESSED].map(|a| blend(ink, bg, a)) {
-                for opacity in [tones.secondary, tones.off, StatusInk::Off.hover(), 1.] {
+                for opacity in [tones.off, 1.] {
                     assert!(contrast(blend(ink, fill, opacity), fill) >= 4.5);
                 }
                 // Dominant menu labels on White should read as ink, not disabled copy.
@@ -112,10 +86,7 @@ mod gpui_bar_appearance_tests {
     fn disconnected_is_distinct_and_charging_is_not_a_low_battery_warning() {
         for light in [true, false] {
             let tones = Tones::new(light);
-            let connected = StatusInk::from_connected(true);
-            let absent = StatusInk::from_connected(false);
-            assert!(connected.opacity(tones) > absent.opacity(tones));
-            assert!(connected.hover() > absent.hover());
+            assert!(tones.off < 1.0);
             for percent in [0, 19, 20, 21, 100] {
                 assert_eq!(
                     tones.battery_warning(percent, false).is_some(),

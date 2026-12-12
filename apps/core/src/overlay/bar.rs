@@ -315,6 +315,8 @@ pub struct BarTheme {
     pub material: &'static str,
     /// `dark` or `light` - the token set around the strip.
     pub theme: &'static str,
+    #[serde(rename = "popupTheme")]
+    pub popup_theme: &'static str,
     /// CSS colour for `--bar-surface`.
     pub surface: String,
     /// CSS colour for `--bar-foreground`, chosen against `surface`.
@@ -366,6 +368,7 @@ pub fn bar_theme(config: &BarConfig) -> BarTheme {
             T::Light => "light",
             _ => "dark",
         },
+        popup_theme: if light { "light" } else { "dark" },
         surface: css_hex(colour),
         // The panel's own text tokens: --text on dark, --text on light.
         foreground: if light { "#373737" } else { "#c8c8c8" }.to_string(),
@@ -567,6 +570,11 @@ fn run(
             // Page creation can take long enough for a fullscreen app to
             // arrive between the initial probe and the first reservation.
             let wanted = wanted && (shown || !crate::window_list::foreground_is_fullscreen());
+            let opaque = matches!(config.background, crate::config::PanelBackground::White | crate::config::PanelBackground::Black);
+            if w.opaque_popup != opaque {
+                w.opaque_popup = opaque;
+                if w.menu_rect.is_some() { w.apply_region(); }
+            }
             let geometry_dirty = DISPLAY_DIRTY.swap(false, Ordering::AcqRel);
             let shell_dirty = reservation::take_callback();
             let position = if wanted && shown && (restyle || geometry_dirty) {
@@ -806,6 +814,28 @@ fn read_bar_status() -> crate::status::Status {
     status
 }
 
+/// Only this presenter understands fractional CSS layout. Keep actions and the
+/// legacy whole-DIP popup command on the existing shared IPC parser.
+#[derive(Clone, Debug)]
+enum PresenterCommand {
+    Popup(region::LayoutRect),
+    PopupClosed,
+    Action(crate::overlay::ipc::BarAction),
+}
+fn presenter_command(name: &str) -> Option<PresenterCommand> {
+    if let Some(raw) = name.strip_prefix("menulayout|") {
+        return region::LayoutRect::parse(raw).map(PresenterCommand::Popup);
+    }
+    use crate::overlay::ipc::BarCommand;
+    Some(match crate::overlay::ipc::parse_bar_command(name)? {
+        BarCommand::Popup(rect) => PresenterCommand::Popup(region::LayoutRect {
+            x: rect.x * 64, y: rect.y * 64, width: rect.width * 64, height: rect.height * 64,
+        }),
+        BarCommand::PopupClosed => PresenterCommand::PopupClosed,
+        BarCommand::Action(action) => PresenterCommand::Action(action),
+    })
+}
+
 /// Worker-owned bar window.
 struct BarWindow {
     hwnd: HWND,
@@ -828,10 +858,10 @@ struct BarWindow {
     page: Option<WebView>,
     /// The runtime's event channel: what a bar action becomes.
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
-    /// Where the open popup is, in device-independent pixels, or `None` when it is
-    /// closed. The page measures it; the host only converts it to device pixels for
-    /// the region, because only the page knows how tall its rows came out.
-    menu_rect: Option<crate::overlay::ipc::RectDips>,
+    /// WebView layout units. Snap endpoints once, not position and size independently.
+    menu_rect: Option<region::LayoutRect>,
+    /// Translucent materials are painted by Windows, not just by WebView2.
+    opaque_popup: bool,
     /// Whether an `evaluate_script` asking the page for its command is still in
     /// flight. The callback answers on the page's clock; without this the loop
     /// started a new evaluation every 50 ms and let them pile up.
@@ -844,7 +874,7 @@ struct BarWindow {
     /// `HOVER_POLL_MS` while the pointer is on the strip, which is faster than a
     /// person can see. A list rather than one slot because one click can produce
     /// two: closing a menu and running its row are separate commands.
-    pending: std::sync::Arc<std::sync::Mutex<Vec<crate::overlay::ipc::BarCommand>>>,
+    pending: std::sync::Arc<std::sync::Mutex<Vec<PresenterCommand>>>,
 }
 
 /// The bar's own HWND, wearing the handle trait `wry` asks for.
@@ -942,6 +972,7 @@ impl BarWindow {
             page: None,
             actions,
             menu_rect: None,
+            opaque_popup: false,
             pending_read: std::sync::Arc::new(AtomicBool::new(false)),
             pending: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         };
@@ -1051,16 +1082,15 @@ impl BarWindow {
 
     /// Is the cursor outside both the strip and the open popup?
     ///
-    /// The popup rectangle is in page DIPs; the window origin and DPI turn it
-    /// into screen pixels. Anything else - another app, the desktop, the empty
-    /// popup room - is outside and closes the popup.
+    /// Use the installed pixel region, not a separately scaled bounding box.
+    /// A press in a clear corner belongs to the app below and dismisses the menu.
     fn cursor_outside_popup(&self) -> bool {
         use windows::Win32::Foundation::{POINT, RECT};
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-        let Some(popup) = self.menu_rect else {
+        if self.menu_rect.is_none() {
             return false;
-        };
+        }
         let mut point = POINT::default();
         if unsafe { GetCursorPos(&mut point) }.is_err() {
             return false;
@@ -1074,19 +1104,14 @@ impl BarWindow {
             return false;
         }
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) }.max(96) as i32;
-        let scale = |value: i32| (value * dpi + 48) / 96;
         let strip_h = bar_height_px(dpi as u32);
         let in_strip = point.x >= window.left
             && point.x < window.right
             && point.y >= window.top
             && point.y < window.top + strip_h;
-        let left = window.left + scale(popup.x);
-        let top = window.top + scale(popup.y);
-        let in_popup = point.x >= left
-            && point.x < left + scale(popup.width)
-            && point.y >= top
-            && point.y < top + scale(popup.height);
-        !in_strip && !in_popup
+        // Match the actual HWND region, including its clear rounded cutouts.
+        // Keep the native strip excluded from outside-dismiss even in popup-only mode.
+        !in_strip && region::contains(self.hwnd, point.x - window.left, point.y - window.top) == Some(false)
     }
 
     /// Ask the page to close its open popup through its own close path.
@@ -1151,7 +1176,7 @@ impl BarWindow {
                 if name.is_empty() {
                     continue;
                 }
-                if let Some(command) = crate::overlay::ipc::parse_bar_command(name) {
+                if let Some(command) = presenter_command(name) {
                     commands.push(command);
                 }
             }
@@ -1182,15 +1207,15 @@ impl BarWindow {
             .unwrap_or_default();
         for command in commands {
             match command {
-                crate::overlay::ipc::BarCommand::Popup(rect) => {
+                PresenterCommand::Popup(rect) => {
                     crate::logging::info(&format!(
-                        "[nex][bar] popup {}x{} at {},{}",
+                        "[nex][bar] popup layout {}x{} at {},{} (1/64 DIP)",
                         rect.width, rect.height, rect.x, rect.y
                     ));
                     self.menu_rect = Some(rect);
                     self.apply_region();
                 }
-                crate::overlay::ipc::BarCommand::PopupClosed => {
+                PresenterCommand::PopupClosed => {
                     crate::logging::info("[nex][bar] popup closed");
                     self.menu_rect = None;
                     self.apply_region();
@@ -1199,14 +1224,14 @@ impl BarWindow {
                 // machine's state moving, so it is applied here and the strip is
                 // repainted from a fresh read rather than from what the page guesses the
                 // new level is.
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Volume(percent)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::Volume(percent)) => {
                     // No push: the page is already showing the value under the
                     // user's hand, and a full state read here (network, radios,
                     // devices, mixer) is what made the strip stutter while the
                     // slider moved. The ten-second poll corrects it.
                     crate::status::set_volume(percent);
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Radio {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::Radio {
                     kind,
                     on,
                 }) => {
@@ -1215,14 +1240,14 @@ impl BarWindow {
                     crate::logging::info(&format!("[nex][bar] radio {kind} -> {on}"));
                     crate::status::set_radio(&kind, on);
                 }
-                crate::overlay::ipc::BarCommand::Action(
+                PresenterCommand::Action(
                     crate::overlay::ipc::BarAction::Brightness(percent),
                 ) => {
                     // Off this thread: a monitor round trip can block for
                     // seconds, and this thread is the strip's WebView.
                     request_brightness(percent);
                 }
-                crate::overlay::ipc::BarCommand::Action(
+                PresenterCommand::Action(
                     crate::overlay::ipc::BarAction::AppVolume { id, percent },
                 ) => {
                     // Applied on the worker that owns the COM apartment. The page
@@ -1230,36 +1255,36 @@ impl BarWindow {
                     crate::status::set_app_volume(&id, percent);
                     crate::logging::info(&format!("[nex][bar] app volume {percent}%"));
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Dnd(on)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::Dnd(on)) => {
                     if let Err(error) = crate::status::set_dnd(on) {
                         crate::logging::warn(&format!("[nex][bar] do not disturb: {error}"));
                     }
                     refresh_status = true;
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::Mute(muted)) => {
                     // The page flips its own icon on the click; the endpoint is
                     // the worker's to change.
                     crate::status::set_muted(muted);
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::MicVolume(percent)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::MicVolume(percent)) => {
                     crate::status::set_mic_volume(percent);
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::MicMute(muted)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::MicMute(muted)) => {
                     crate::status::set_mic_muted(muted);
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::SetDevice(id)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::SetDevice(id)) => {
                     // Applied on the audio worker, which owns the COM apartment.
                     // The page marks the row active at once; a refusal is logged
                     // there and the next state push puts the mark back.
                     crate::status::set_default_device(&id);
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::DismissNotification(id)) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::DismissNotification(id)) => {
                     crate::status::dismiss_notification(id);
                 }
-                crate::overlay::ipc::BarCommand::Action(crate::overlay::ipc::BarAction::ClearNotifications) => {
+                PresenterCommand::Action(crate::overlay::ipc::BarAction::ClearNotifications) => {
                     crate::status::clear_notifications();
                 }
-                crate::overlay::ipc::BarCommand::Action(action) => dispatch_bar_action(&self.actions, action),
+                PresenterCommand::Action(action) => dispatch_bar_action(&self.actions, action),
             }
         }
         refresh_status
@@ -1352,8 +1377,8 @@ impl BarWindow {
 
     /// Make only the strip - and the popup, while it is open - clickable.
     ///
-    /// A window region is a hit-test, not a paint: the page still lays out its full
-    /// height, and the shell routes a click to whatever is under the region's
+    /// The region clips both input and paint. The page lays out its full height;
+    /// the shell routes a click to whatever is under the region's
     /// complement. That is what keeps a menu from eating the title bar of the app
     /// beneath it, and it is the same mechanism that trimmed the glass pane's shadow
     /// band.
@@ -1372,15 +1397,10 @@ impl BarWindow {
         }
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
         let strip_h = bar_height_px(dpi as u32);
-        let scale = |value: i32| (value * dpi + 48) / 96;
-
-        let popup = self.menu_rect.map(|p| {
-            let x = scale(p.x);
-            let y = scale(p.y);
-            region::BoxPx(x, y, x.saturating_add(scale(p.width)), y.saturating_add(scale(p.height)))
-        });
+        let face = self.menu_rect.map(|p| region::PopupFace::from_layout(p.x, p.y, p.width, p.height, dpi as u32));
+        let popup = face.map(|f| f.bounds(self.opaque_popup));
         region::geometry(client.right, client.bottom, strip_h, self.popup_only, popup)
-            .is_some_and(|shape| region::install(self.hwnd, shape))
+            .is_some_and(|shape| region::install_presenter(self.hwnd, shape, face.filter(|_| self.opaque_popup)))
     }
 
     /// Show the strip, and say whether it really is on screen.

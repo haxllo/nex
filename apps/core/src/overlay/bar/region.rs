@@ -36,10 +36,114 @@ pub(super) fn geometry(
     Some(Region { strip, popup })
 }
 
+/// 1/64-DIP geometry from the popup page only; other AppBar IPC stays in DIPs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LayoutRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+impl LayoutRect {
+    pub fn parse(raw: &str) -> Option<Self> {
+        const MAX: i32 = 16384 * 64;
+        let mut parts = raw.split(',');
+        let mut next = || parts.next()?.parse::<i32>().ok();
+        let rect = Self {
+            x: next()?,
+            y: next()?,
+            width: next()?,
+            height: next()?,
+        };
+        (parts.next().is_none()
+            && (-MAX..=MAX).contains(&rect.x)
+            && (-MAX..=MAX).contains(&rect.y)
+            && (1..=MAX).contains(&rect.width)
+            && (1..=MAX).contains(&rect.height))
+        .then_some(rect)
+    }
+}
+
+/// Fractional physical edges and radius of the CSS border box. Pre-rounding
+/// logical pixels (or snapping top/width separately) clips the final ink at
+/// fractional scaling, e.g. a 38-DIP edge at 125% starts at 47.5 physical px.
+#[derive(Clone, Copy)]
+pub(super) struct PopupFace {
+    l: f64,
+    t: f64,
+    r: f64,
+    b: f64,
+    radius: f64,
+}
+impl PopupFace {
+    pub(super) fn from_layout(x: i32, y: i32, w: i32, h: i32, dpi: u32) -> Self {
+        let scale = f64::from(dpi) / (96. * 64.);
+        let edge = |n| f64::from(n) * scale;
+        Self {
+            l: edge(x),
+            t: edge(y),
+            r: edge(x + w),
+            b: edge(y + h),
+            radius: edge((12 * 64).min(w / 2).min(h / 2)),
+        }
+    }
+    pub(super) fn bounds(self, ink: bool) -> BoxPx {
+        let Self { l, t, r, b, .. } = self;
+        if ink {
+            BoxPx(l.floor() as _, t.floor() as _, r.ceil() as _, b.ceil() as _)
+        } else {
+            BoxPx(
+                l.round() as _,
+                t.round() as _,
+                r.round() as _,
+                b.round() as _,
+            )
+        }
+    }
+    /// WebView2 supplies alpha; GDI must not discard pixels partially inside
+    /// the curve. For each corner row find its closest approach to the circle
+    /// center, emitting exactly the pixels with a positive geometric overlap.
+    /// An offscreen popup is intersected, not reshaped. Its center is one band.
+    fn ink_bands(self, clip: BoxPx, mut emit: impl FnMut(BoxPx)) {
+        let Self { l, t, r, b, radius } = self;
+        let mut y = clip.1;
+        while y < clip.3 {
+            let dy = (t + radius - f64::from(y + 1))
+                .max(f64::from(y) - (b - radius))
+                .max(0.);
+            let inset = radius - (radius * radius - dy * dy).max(0.).sqrt();
+            let left = ((l + inset).floor() as i32).max(clip.0);
+            let right = ((r - inset).ceil() as i32).min(clip.2);
+            let end = if dy == 0. {
+                ((b - radius).floor() as i32 + 1).clamp(y + 1, clip.3)
+            } else {
+                y + 1
+            };
+            if right > left {
+                emit(BoxPx(left, y, right, end));
+            }
+            y = end;
+        }
+    }
+}
+
+/// 12-DIP border radius, rounded once for the native outline.
+pub(super) fn corner_px(dpi: u32) -> i32 {
+    ((12 * u64::from(dpi) + 48) / 96) as i32
+}
+
 #[cfg(windows)]
 pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region) -> bool {
+    install_presenter(hwnd, r, None)
+}
+#[cfg(windows)]
+pub(super) fn install_presenter(
+    hwnd: windows::Win32::Foundation::HWND,
+    r: Region,
+    coverage: Option<PopupFace>,
+) -> bool {
     use windows::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetWindowRgn,
+        CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
     };
     let BoxPx(l, t, rgt, b) = r.strip;
     unsafe {
@@ -48,14 +152,27 @@ pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region) -> bool
             return false;
         }
         if let Some(BoxPx(l, t, r, b)) = r.popup {
-            let pane = CreateRectRgn(l, t, r, b);
+            let pane = if coverage.is_some() {
+                CreateRectRgn(0, 0, 0, 0)
+            } else {
+                CreateRectRgn(l, t, r, b)
+            };
             if pane.0.is_null() {
                 let _ = DeleteObject(strip.into());
                 return false;
             }
-            let merged = CombineRgn(Some(strip), Some(strip), Some(pane), RGN_OR);
+            let mut ok = true;
+            if let Some(face) = coverage {
+                face.ink_bands(BoxPx(l, t, r, b), |BoxPx(l, t, r, b)| {
+                    ok = ok
+                        && SetRectRgn(pane, l, t, r, b).as_bool()
+                        && CombineRgn(Some(strip), Some(strip), Some(pane), RGN_OR) != RGN_ERROR;
+                });
+            } else {
+                ok = CombineRgn(Some(strip), Some(strip), Some(pane), RGN_OR) != RGN_ERROR;
+            }
             let _ = DeleteObject(pane.into());
-            if merged == RGN_ERROR {
+            if !ok {
                 let _ = DeleteObject(strip.into());
                 return false;
             }
@@ -66,6 +183,22 @@ pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region) -> bool
             return false;
         }
         true
+    }
+}
+/// Called on the first fresh mouse press only, not in the pointer polling loop.
+#[cfg(windows)]
+pub(super) fn contains(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i32) -> Option<bool> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
+    };
+    unsafe {
+        let read = CreateRectRgn(0, 0, 0, 0);
+        if read.0.is_null() {
+            return None;
+        }
+        let hit = (GetWindowRgn(hwnd, read) != RGN_ERROR).then(|| PtInRegion(read, x, y).as_bool());
+        let _ = DeleteObject(read.into());
+        hit
     }
 }
 #[cfg(test)]
@@ -95,6 +228,61 @@ mod tests {
         assert!(geometry(800, 450, 30, true, Some(BoxPx(20, 0, 40, 30))).is_none());
         assert!(geometry(800, 28, 30, true, None).is_none());
     }
+    #[test]
+    fn gpui_layout_receipt_rejects_invalid_or_extra_fields() {
+        assert_eq!(
+            LayoutRect::parse("512,2432,15360,5680").unwrap().height,
+            5680
+        );
+        for raw in [
+            "1,2,3",
+            "1,2,3,4,5",
+            "1,2,3,0",
+            "1,2,-4,8",
+            "-2147483648,2,3,4",
+            "1,2147483647,3,4",
+            "1,2,3.2,4",
+        ] {
+            assert_eq!(LayoutRect::parse(raw), None);
+        }
+    }
+    #[test]
+    fn gpui_opaque_mask_retains_partial_ink_and_excludes_clear_corners() {
+        for dpi in [96, 120, 144] {
+            // Deliberately fractional on both axes, and clipped on one side.
+            let face =
+                PopupFace::from_layout(12 * 64 + 32, 38 * 64, 40 * 64 + 13, 35 * 64 + 37, dpi);
+            let BoxPx(l, t, r, b) = face.bounds(true);
+            if dpi == 120 {
+                assert_eq!((t, face.bounds(false).1), (47, 48));
+            }
+            for clip in [BoxPx(l, t, r, b), BoxPx(l + 4, t + 1, r - 2, b)] {
+                let mut bands = Vec::new();
+                face.ink_bands(clip, |span| bands.push(span));
+                for y in t - 1..=b {
+                    for x in l - 1..=r {
+                        let dx = (face.l + face.radius - f64::from(x + 1))
+                            .max(f64::from(x) - (face.r - face.radius))
+                            .max(0.);
+                        let dy = (face.t + face.radius - f64::from(y + 1))
+                            .max(f64::from(y) - (face.b - face.radius))
+                            .max(0.);
+                        let wanted = x >= clip.0
+                            && y >= clip.1
+                            && x < clip.2
+                            && y < clip.3
+                            && dx * dx + dy * dy < face.radius * face.radius;
+                        let count = bands
+                            .iter()
+                            .filter(|BoxPx(l, t, r, b)| *l <= x && x < *r && *t <= y && y < *b)
+                            .count();
+                        assert_eq!(count, usize::from(wanted), "DPI {dpi}, ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn gpui_synthetic_hwnd_has_exactly_the_requested_input_region() {
@@ -140,6 +328,26 @@ mod tests {
                     assert_eq!(PtInRegion(read, x, y).as_bool(), expected);
                 }
                 let _ = DeleteObject(read.into());
+            }
+            // Read back the real HRGN with the same function that classifies a
+            // fresh outside press. A partially painted edge is inside; transparent
+            // corner tips and the surrounding desktop stay outside at all scales.
+            for dpi in [96, 120, 144] {
+                let face = PopupFace::from_layout(10 * 64, 38 * 64, 240 * 64, 120 * 64, dpi);
+                let bounds = face.bounds(true);
+                let shape = geometry(800, 450, 30, true, Some(bounds)).unwrap();
+                assert!(install_presenter(h, shape, Some(face)));
+                let BoxPx(l, t, r, b) = bounds;
+                for (x, y, hit) in [
+                    (l, t, false),
+                    (r - 1, b - 1, false),
+                    (l - 1, t + 20, false),
+                    (l + corner_px(dpi), t, true),
+                    (l + 20, b - 1, true),
+                    (r, t + 20, false),
+                ] {
+                    assert_eq!(contains(h, x, y), Some(hit));
+                }
             }
             let _ = DestroyWindow(h);
         }

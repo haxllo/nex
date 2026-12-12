@@ -162,3 +162,19 @@ not full runtime isolation; see [testing.md](testing.md). Confirm the GPUI log f
       only reservation. With the preview flag removed, retained WebView
       menus open at their own original positions. Report theme, scale,
       menu and observed result for any failure.
+
+## Opaque dropdown review
+
+The six AppBar dropdowns use one reading order, with consistent headers,
+grouped controls and a single scroll surface. Their color follows the saved
+surface, not the strip's wallpaper sample. An unavailable brightness value
+does not produce a pretend 0% slider.
+
+Preserve fractional popup bounds through the physical window-region calculation
+on White and Black so WebView2 can blend the curved edge. The real installed
+region decides whether a corner click is outside. No new Acrylic or Glass
+presenter is enabled by this change; the legacy fallback rectangles remain.
+
+In Windows, start on White at 125%, open Nex and Calendar over a dark editor,
+and verify both the edge and the first transparent-corner click. Spot-check
+100% and 150% and another dropdown with a slider.

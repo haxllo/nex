@@ -17,7 +17,7 @@ use std::{
 };
 use window::Band;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Menu,
     Search,
@@ -29,6 +29,9 @@ enum Hit {
     Clock,
 }
 impl Hit {
+    fn align_start(self) -> bool {
+        matches!(self, Self::Menu | Self::Sound | Self::Display)
+    }
     fn route(self) -> Option<&'static str> {
         Some(match self {
             Self::Menu => "bar-menu",
@@ -52,12 +55,12 @@ struct Model {
     surface: u32,
     ink: u32,
     light_surface: bool,
+    open: Option<Hit>,
     update: Option<String>,
     clock: Clock,
     wired: bool,
     network: bool,
     bluetooth: bool,
-    audio_on: bool,
     muted: bool,
     battery: Option<crate::status::Battery>,
     privacy: crate::status::Privacy,
@@ -69,7 +72,8 @@ impl Model {
         Self {
             surface: ((colour & 255) << 16) | (colour & 0xff00) | ((colour >> 16) & 255),
             light_surface,
-            ink: if light_surface { 0x373737 } else { 0xc8c8c8 },
+            open: None,
+            ink: render::appearance::base_ink(light_surface),
             update: config.update.clone().filter(|s| !s.trim().is_empty()),
             clock,
             wired: machine
@@ -78,7 +82,6 @@ impl Model {
                 .any(|n| n.kind == "ethernet" && n.connected),
             network: machine.network,
             bluetooth: machine.bluetooth,
-            audio_on: machine.audio.is_some_and(|a| !a.muted),
             muted: machine.audio.is_some_and(|a| a.muted),
             battery: machine.battery,
             privacy: machine.privacy,
@@ -90,10 +93,10 @@ enum Reply {
     BackdropUnavailable,
     BackdropFrame(isize),
     Frame(isize),
-    Hit(Hit),
+    Hit(Hit, i32),
     Pong,
     Page(Option<Clock>),
-    Popup(Option<BarCommand>),
+    Popup(Hit, Option<BarCommand>),
 }
 enum Control {
     Model(Model),
@@ -154,6 +157,7 @@ struct Session {
     next_ping: Instant,
     next_page: Instant,
     popup_due: Option<Instant>,
+    last_popup: Option<Hit>,
     last_ui: Instant,
     last_page: Instant,
     started: Instant,
@@ -179,6 +183,7 @@ pub(super) struct Controller {
     retry: Option<Instant>,
     // State belongs to the clipped popup presenter, never the GPUI strip HWND.
     popup_backdrop: Option<PopupBackdrop>,
+    last_gate: Option<&'static str>,
 }
 impl BarWindow {
     /// DWM covers the complete client area, so only arm it while the existing
@@ -204,7 +209,11 @@ impl BarWindow {
             // Also undo a partial installation (frame extended but no backdrop).
             window::clear_popup_acrylic(h);
         }
-        self.strip.popup_backdrop = Some(PopupBackdrop { dark, verified: active, next_probe: now + Duration::from_secs(2) });
+        self.strip.popup_backdrop = Some(PopupBackdrop {
+            dark,
+            verified: active,
+            next_probe: now + Duration::from_secs(2),
+        });
         if active && !previous.is_some_and(|p| p.dark == dark && p.verified) {
             crate::logging::info("[nex][bar] system acrylic on clipped popup presenter");
         }
@@ -221,7 +230,10 @@ impl BarWindow {
         false
     }
     pub(super) fn lens_controls(&self) -> Option<windows::Win32::Foundation::HWND> {
-        self.strip.session.as_ref().filter(|s| s.material == StripMaterial::LiquidGlass && window::owned(s.hwnd,s.token))
+        self.strip
+            .session
+            .as_ref()
+            .filter(|s| s.material == StripMaterial::LiquidGlass && window::owned(s.hwnd, s.token))
             .map(|s| windows::Win32::Foundation::HWND(s.hwnd as _))
     }
     pub(super) fn stop_strip(&mut self) {
@@ -248,13 +260,35 @@ impl BarWindow {
         if !material::enabled() {
             return;
         }
-        let Some(start) = START.get() else { return };
+        let start = START.get();
         let material = material::mode(config);
-        let material = material.filter(|m| *m != StripMaterial::LiquidGlass || self.host_lens.ready());
-        let band =
-            (shown && material.is_some() && crate::overlay::gpui_host::owner_hwnd().is_some())
-                .then(|| window::from_host(self.hwnd.0 as _))
-                .flatten();
+        let material =
+            material.filter(|m| *m != StripMaterial::LiquidGlass || self.host_lens.ready());
+        let band = if shown && material.is_some() {
+            window::from_host(self.hwnd.0 as _)
+        } else {
+            None
+        };
+        let gate = if !shown {
+            None
+        } else if material.is_none() {
+            Some("selected material does not have an enabled native preview")
+        } else if crate::overlay::gpui_host::owner_hwnd().is_none() {
+            Some("native GPUI launcher window is unavailable")
+        } else if start.is_none() {
+            Some("GPUI AppBar bridge was not installed")
+        } else if band.is_none() {
+            Some("invalid or unsupported shell band geometry")
+        } else {
+            None
+        };
+        if gate != self.strip.last_gate {
+            self.strip.last_gate = gate;
+            if let Some(reason) = gate {
+                crate::logging::warn(&format!("[nex][bar] GPUI preview unavailable: {reason}"));
+            }
+        }
+        let band = if gate.is_none() { band } else { None };
         if self
             .strip
             .session
@@ -263,7 +297,7 @@ impl BarWindow {
         {
             self.stop_strip();
         }
-        let (Some(band), Some(material)) = (band, material) else {
+        let (Some(start), Some(band), Some(material)) = (start, band, material) else {
             return;
         };
         let now = Instant::now();
@@ -291,6 +325,7 @@ impl BarWindow {
                 control: rx,
             };
             if start.try_send(prep).is_err() {
+                crate::logging::warn("[nex][bar] GPUI preview fallback: prepare queue unavailable");
                 self.strip.retry = Some(now + Duration::from_secs(20));
                 return;
             }
@@ -311,38 +346,44 @@ impl BarWindow {
                 next_ping: now,
                 next_page: now,
                 popup_due: None,
+                last_popup: None,
                 last_ui: now,
                 last_page: now,
                 started: now,
                 probe_pending: false,
             });
         }
-        if !self.poll_strip(config, now) {
+        if let Err(reason) = self.poll_strip(config, now) {
+            crate::logging::warn(&format!("[nex][bar] GPUI preview fallback: {reason}"));
             self.stop_strip();
             self.strip.retry = Some(now + Duration::from_secs(20));
         }
     }
-    fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> bool {
+    fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> Result<(), &'static str> {
         let clean_lens = self.host_lens.ready();
         let can_handoff = !self.popup_only && !self.pointer_on_strip();
-        let Some(s) = self.strip.session.as_mut() else {
-            return false;
-        };
-        if s.material == StripMaterial::LiquidGlass && !clean_lens { return false; }
+        let s = self.strip.session.as_mut().ok_or("session missing")?;
+        if s.material == StripMaterial::LiquidGlass && !clean_lens {
+            return Err("clean compositor lens is unavailable");
+        }
         let mut hits = Vec::new();
         let mut popups = Vec::new();
         while let Ok(reply) = s.events.try_recv() {
             match reply {
-                Reply::UnsupportedLayout => return false,
+                Reply::UnsupportedLayout => return Err("native controls do not fit in the band"),
                 Reply::BackdropUnavailable => {
                     crate::logging::info(
-                        "[nex][bar] native acrylic unavailable; retaining WebView",
+                        "[nex][bar] native material unavailable; retaining WebView",
                     );
-                    return false;
+                    return Err(
+                        "material frame was unavailable or did not match its native window",
+                    );
                 }
                 Reply::BackdropFrame(h) => {
                     if !s.backdrop_sent || h != s.hwnd || !window::owned(h, s.token) {
-                        return false;
+                        return Err(
+                            "material frame was unavailable or did not match its native window",
+                        );
                     }
                     s.park_started = None;
                     s.last_ui = now;
@@ -365,39 +406,56 @@ impl BarWindow {
                 Reply::Page(None) => {
                     s.probe_pending = false;
                     if self.popup_only {
-                        return false;
+                        return Err("popup presenter stopped returning a valid clock");
                     }
                 }
-                Reply::Hit(hit) if self.popup_only => hits.push(hit),
-                Reply::Hit(_) => {}
-                Reply::Popup(Some(cmd)) if self.popup_only => {
+                Reply::Hit(hit, edge) if self.popup_only => hits.push((hit, edge)),
+                Reply::Hit(_, _) => {}
+                Reply::Popup(hit, Some(cmd)) if self.popup_only => {
                     s.popup_due = None;
+                    s.last_popup = matches!(cmd, BarCommand::Popup(_)).then_some(hit);
                     popups.push(cmd)
                 }
-                Reply::Popup(None) => return false,
-                Reply::Popup(_) => {}
+                Reply::Popup(_, None) => return Err("popup presenter returned no valid rectangle"),
+                Reply::Popup(_, _) => {}
             }
         }
-        if s.control.is_closed()
-            || now.duration_since(s.last_ui) > Duration::from_secs(9)
-            || now.duration_since(s.last_page) > Duration::from_secs(30)
-            || s.popup_due.is_some_and(|at| now >= at)
-            || s.park_started
-                .is_some_and(|t| now.duration_since(t) > Duration::from_secs(4))
-            || (!self.popup_only && now.duration_since(s.started) > Duration::from_secs(12))
+        if s.park_started
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(4))
         {
-            return false;
+            return Err("native acrylic backdrop did not complete handoff");
+        }
+        if s.control.is_closed() {
+            return Err("native window or its control channel closed before handoff");
+        }
+        if now.duration_since(s.last_ui) > Duration::from_secs(9) {
+            return Err("native renderer did not answer its heartbeat");
+        }
+        if now.duration_since(s.last_page) > Duration::from_secs(30) {
+            return Err("WebView presenter heartbeat expired");
+        }
+        if s.popup_due.is_some_and(|at| now >= at) {
+            return Err("popup presenter did not acknowledge the click");
+        }
+        if !self.popup_only && now.duration_since(s.started) > Duration::from_secs(12) {
+            return Err(if s.clock.time.is_empty() {
+                "handoff timed out waiting for popup presenter clock"
+            } else if s.hwnd == 0 {
+                "handoff timed out waiting for first correctly sized native frame"
+            } else {
+                "handoff timed out waiting for an idle strip"
+            });
         }
         if now >= s.next_ping {
             if let StripMaterial::SystemAcrylic { dark } = s.material
                 && s.hwnd != 0
                 && (!window::owned(s.hwnd, s.token) || !window::acrylic_active(s.hwnd, dark))
             {
-                return false;
+                return Err("native acrylic backdrop handoff unavailable");
             }
             s.next_ping = now + Duration::from_secs(2);
             if s.control.try_send(Control::Ping).is_err() {
-                return false;
+                return Err("native renderer heartbeat could not be queued");
             }
         }
         if now >= s.next_page && !s.probe_pending {
@@ -431,19 +489,22 @@ impl BarWindow {
                 })
                 .is_err()
             }) {
-                return false;
+                return Err("could not send the clock probe to the popup presenter");
             }
             s.probe_pending = true;
         }
-        let model = Model::capture(config, &self.machine, s.clock.clone());
+        let mut model = Model::capture(config, &self.machine, s.clock.clone());
+        // Escape, an outside click or a panel command can dismiss without
+        // clicking the strip again. The applied host region is authoritative.
+        model.open = self.menu_rect.as_ref().and(s.last_popup);
         if s.model != model {
             if s.control.try_send(Control::Model(model.clone())).is_err() {
-                return false;
+                return Err("native renderer could not accept the view state");
             }
             s.model = model;
         }
         if s.hwnd != 0 && (!window::owned(s.hwnd, s.token) || !window::placed(s.hwnd, s.band)) {
-            return false;
+            return Err("native window no longer owns the exact shell band");
         }
         if can_handoff
             && policy::handoff(
@@ -454,27 +515,33 @@ impl BarWindow {
         {
             if let StripMaterial::SystemAcrylic { dark } = s.material {
                 if !window::acrylic_active(s.hwnd, dark) {
-                    return false;
+                    return Err("native acrylic backdrop handoff unavailable");
                 }
                 // Handoff starts on a fully painted opaque GPUI frame. The
                 // retained browser and legacy worker never leave an empty bar
                 // underneath the transition.
                 let Some(park) = crate::overlay::refraction::bar_plane::Park::request(s.token)
                 else {
-                    return false;
+                    return Err("native acrylic backdrop handoff unavailable");
                 };
                 s.park = Some(park);
                 s.park_started = Some(now);
             }
             let hwnd = s.hwnd;
             if s.material == StripMaterial::LiquidGlass
-                && !self.host_lens.order_for(self.hwnd, Some(windows::Win32::Foundation::HWND(hwnd as _))) {
-                return false;
+                && !self
+                    .host_lens
+                    .order_for(self.hwnd, Some(windows::Win32::Foundation::HWND(hwnd as _)))
+            {
+                return Err("material could not complete its native handoff");
             }
             let opaque = s.material == StripMaterial::Opaque;
             self.popup_only = true;
-            if !self.apply_region() || !window::cloak(hwnd, false) {
-                return false;
+            if !self.apply_region() {
+                return Err("could not clip WebView to its popup region");
+            }
+            if !window::cloak(hwnd, false) {
+                return Err("DWM could not reveal the native window");
             }
             if let Some(page) = &self.page {
                 let _ = page.evaluate_script("document.documentElement.dataset.popupOnly='true'");
@@ -489,9 +556,11 @@ impl BarWindow {
             && self.popup_only
             && !s.backdrop_sent
         {
-            if (s.material == StripMaterial::LiquidGlass && clean_lens) || s.park.as_ref().is_some_and(|park| park.ready()) {
+            if (s.material == StripMaterial::LiquidGlass && clean_lens)
+                || s.park.as_ref().is_some_and(|park| park.ready())
+            {
                 if s.control.try_send(Control::ShowBackdrop).is_err() {
-                    return false;
+                    return Err("native acrylic backdrop handoff unavailable");
                 }
                 s.backdrop_sent = true;
             }
@@ -501,14 +570,15 @@ impl BarWindow {
         {
             queue.extend(popups)
         }
-        for hit in hits {
+        for (hit, edge) in hits {
             if let Some(route) = hit.route() {
                 let session = self.strip.session.as_mut().unwrap();
                 session.popup_due = Some(now + Duration::from_secs(3));
                 let reply = session.sender.clone();
                 // route is a Rust enum's fixed identifier, never external input.
+                let start = hit.align_start();
                 let js = format!(
-                    "(()=>{{if(!window.__NEX_BAR_TOGGLE_POPUP__?.('{route}'))return null;const rect=window.__NEX_BAR_POPUP__;window.__NEX_BAR_POPUP__='';return rect}})()"
+                    "(()=>{{if(!window.__NEX_BAR_TOGGLE_POPUP__?.('{route}',{{ edge: {edge}, start: {start} }}))return null;const rect=window.__NEX_BAR_POPUP__;window.__NEX_BAR_POPUP__='';return rect}})()"
                 );
                 if self.page.as_ref().is_none_or(|page| {
                     page.evaluate_script_with_callback(&js, move |v| {
@@ -518,11 +588,11 @@ impl BarWindow {
                             .filter(|c| {
                                 matches!(c, BarCommand::Popup(_) | BarCommand::PopupClosed)
                             });
-                        let _ = reply.send(Reply::Popup(cmd));
+                        let _ = reply.send(Reply::Popup(hit, cmd));
                     })
                     .is_err()
                 }) {
-                    return false;
+                    return Err("could not send the popup command to the presenter");
                 }
             } else {
                 self.dismiss_popup();
@@ -533,7 +603,7 @@ impl BarWindow {
                 }
             }
         }
-        true
+        Ok(())
     }
 }
 pub(in crate::overlay) fn install(cx: &mut gpui::App) {
@@ -544,6 +614,7 @@ pub(in crate::overlay) fn install(cx: &mut gpui::App) {
     if START.set(tx).is_err() {
         return;
     }
+    crate::logging::info("[nex][bar] GPUI opaque preview bridge installed");
     cx.spawn(async move |cx| {
         while let Ok(p) = rx.recv().await {
             let _ = cx.update(|cx| render::start(p, cx));
@@ -560,7 +631,7 @@ mod gpui_native_bar_tests {
         let (tx, rx) = mpsc::channel();
         let alive = Arc::new(AtomicBool::new(false));
         let late = Events { tx, hwnd: 0, alive };
-        assert!(late.send(Reply::Hit(Hit::Search)).is_err());
+        assert!(late.send(Reply::Hit(Hit::Search, 40)).is_err());
         assert!(late.send(Reply::Frame(99)).is_err());
         assert!(rx.try_recv().is_err());
     }

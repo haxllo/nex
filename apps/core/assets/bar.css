@@ -485,7 +485,13 @@ html[data-popup-acrylic="true"][data-bar-material="acrylic"] .bar-menu {
      keeps small type legible even above a white/dark window. */
   background: color-mix(in srgb, var(--popup-base) 76%, transparent);
 }
+/* Only this open panel has a receipt for its own committed, pre-content lens.
+   The compositor supplies the readable wash; do not fake Acrylic with CSS. */
+html[data-bar-material="glass"][data-bar-native="true"] .bar-menu[data-popup-glass] {
+  background: transparent;
+}
 @media (forced-colors: active) {
+  html[data-bar-material="glass"][data-bar-native="true"] .bar-menu[data-popup-glass],
   html[data-popup-acrylic][data-bar-material] .bar-menu {
     background: Canvas;
     color: CanvasText;

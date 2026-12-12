@@ -105,6 +105,10 @@
     return {
       theme: THEMES.has(raw.theme) ? raw.theme : null,
       popupTheme: THEMES.has(raw.popupTheme) ? raw.popupTheme : null,
+      popupGlassKey: raw.material === "glass" && raw.native === true &&
+        Array.isArray(raw.popupGlassRect) && raw.popupGlassRect.length === 4 &&
+        raw.popupGlassRect.every(n => Number.isInteger(n) && n >= 0 && n <= 16384) &&
+        raw.popupGlassRect[2] > 0 && raw.popupGlassRect[3] > 0 ? raw.popupGlassRect.join(",") : "",
       popupAcrylic: raw.popupAcrylic === true && raw.material === "acrylic",
       material: MATERIALS.has(raw.material) ? raw.material : null,
       surface: colour(raw.surface),
@@ -454,8 +458,22 @@
 
   /** The host's command for an open popup, measured in DIPs. */
   function popupCommand(rect) {
-    const round = Math.round;
-    return `menuopen|${round(rect.left)},${round(rect.top)},${round(rect.width)},${round(rect.height)}`;
+    return "menuopen|" + popupBoundsKey(rect);
+  }
+
+  function popupBoundsKey(rect) {
+    return [rect.left, rect.top, rect.width, rect.height].map(Math.round).join(",");
+  }
+
+  function applyPopupGlass(root, receipt) {
+    if (typeof root.querySelectorAll !== "function") return;
+    for (const panel of root.querySelectorAll(".bar-menu")) {
+      if (receipt && !panel.hidden && receipt === popupBoundsKey(panel.getBoundingClientRect())) {
+        panel.dataset.popupGlass = receipt;
+      } else {
+        delete panel.dataset.popupGlass;
+      }
+    }
   }
 
   /**
@@ -561,12 +579,14 @@
       }
       const rect = open.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
+      if (open.dataset.popupGlass !== popupBoundsKey(rect)) delete open.dataset.popupGlass;
       parkPopup(popupCommand(rect));
     }
 
     function close(focusToggle) {
       const open = openPanel();
       if (!open) return;
+      delete open.dataset.popupGlass;
       open.hidden = true;
       nativeAnchor = null;
       open.style.removeProperty("left");
@@ -584,6 +604,7 @@
     function openEntry(entry, focus = true, anchor = null) {
       nativeAnchor = anchor;
       for (const panel of panels) {
+        delete panel.dataset.popupGlass;
         if (panel !== entry.panel) panel.hidden = true;
         panel.style.removeProperty("left");
         panel.style.removeProperty("right");
@@ -1321,6 +1342,9 @@
     applyMenu(root, next.menu);
     applyUpdate(root, next.update);
     applyDockAutoHide(root, next.dockAutoHide);
+    // Rendering can change a menu's bounds. Never apply a delayed receipt
+    // measured against a different size, DPI generation or closed panel.
+    applyPopupGlass(root, next.popupGlassKey);
     return true;
   }
 

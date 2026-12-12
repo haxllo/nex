@@ -667,11 +667,17 @@ fn run(
             let popup_changed = w.sync_popup_backdrop(shown && !w.region_failed.get(), &config);
             #[cfg(not(feature = "gpui-panel"))]
             let popup_changed = false;
+            let shape = (shown && glass_selected && !w.region_failed.get())
+                .then(|| w.installed_popup.get()).flatten();
+            let receipt = w.host_lens.sync_popup(shape).then(|| w.menu_rect)
+                .flatten().map(|p| [p.x, p.y, p.width, p.height]);
+            let glass_popup_changed = w.popup_glass_rect != receipt;
+            w.popup_glass_rect = receipt;
             let brightness_changed = BRIGHTNESS_DIRTY.swap(false, Ordering::Relaxed);
             let native = if glass_selected { w.host_lens.ready() } else { glass_native(&config) };
             let pane_changed = last_native != Some(native);
             match w.refresh.next(
-                Instant::now(), shown, presentation_changed || pane_changed || popup_changed,
+                Instant::now(), shown, presentation_changed || pane_changed || popup_changed || glass_popup_changed,
                 controls_changed || brightness_changed, STATUS_POLL,
             ) {
                 refresh::Update::SampleAndPresent => {
@@ -830,6 +836,8 @@ struct BarWindow {
     #[cfg(feature = "gpui-panel")]
     strip: native::Controller,
     host_lens: host_lens::Controller,
+    installed_popup: std::cell::Cell<Option<(region::BoxPx, u32)>>,
+    popup_glass_rect: Option<[i32; 4]>,
     popup_only: bool,
     region_failed: std::cell::Cell<bool>,
     machine: crate::status::Status,
@@ -955,6 +963,8 @@ impl BarWindow {
             #[cfg(feature = "gpui-panel")]
             strip: Default::default(),
             host_lens: Default::default(),
+            installed_popup: Default::default(),
+            popup_glass_rect: None,
             popup_only: false,
             region_failed: Default::default(),
             machine: read_bar_status(),
@@ -1298,7 +1308,7 @@ impl BarWindow {
             let popup_acrylic = false;
             let message = BarMessage {
                 t: "barState",
-                v: BarPresentation { popup_acrylic, ..BarPresentation::capture(config, machine, native) },
+                v: BarPresentation { popup_acrylic, popup_glass_rect: self.popup_glass_rect, ..BarPresentation::capture(config, machine, native) },
             };
             let Ok(json) = serde_json::to_string(&message) else {
                 crate::logging::warn("[nex][bar] could not encode bar state");
@@ -1382,6 +1392,7 @@ impl BarWindow {
     /// beneath it, and it is the same mechanism that trimmed the glass pane's shadow
     /// band.
     fn apply_region(&self) -> bool {
+        self.installed_popup.set(None);
         let applied = self.install_region();
         self.region_failed.set(!applied);
         applied
@@ -1404,7 +1415,11 @@ impl BarWindow {
             region::BoxPx(x, y, x.saturating_add(scale(p.width)), y.saturating_add(scale(p.height)))
         });
         region::geometry(client.right, client.bottom, strip_h, self.popup_only, popup)
-            .is_some_and(|shape| region::install(self.hwnd, shape, scale(12)))
+            .is_some_and(|shape| {
+                if !region::install(self.hwnd, shape, region::corner_px(dpi as u32)) { return false; }
+                self.installed_popup.set(region::exact_popup(popup, shape, strip_h).map(|px| (px, dpi as u32)));
+                true
+            })
     }
 
     /// Show the strip, and say whether it really is on screen.
@@ -1433,6 +1448,7 @@ impl BarWindow {
     /// leaves a fullscreen app with a top edge it cannot draw on.
     fn release(&mut self) {
         self.host_lens.clear();
+        self.popup_glass_rect = None;
         #[cfg(feature = "gpui-panel")]
         self.stop_strip();
         unsafe {

@@ -22,8 +22,12 @@ revealed only after the legacy pane has retired, DWM accepts the backdrop,
 the effect graph is ready, and the compositor commit completes. If unavailable
 (high contrast, disabled transparency/refraction, unsupported compositor or
 target), the bar uses its solid themed surface. It does not resume feeding
-its own controls to the old lens. Glass dropdowns currently use their themed
-surface, not this strip lens; Acrylic dropdowns use the separate Acrylic path.
+its own controls to the old lens. CIQ-397 extends this treatment to an open
+Glass dropdown on its own fitted, rounded surface, behind the original controls.
+The four outside edges refract; its center is unshifted. Registration of the
+strip does not authorize the page to clear a menu: the exact dropdown bounds
+and a separate committed material are required. Until then the menu stays
+solid. Acrylic dropdowns use the separate Acrylic path.
 
 ## Local verification (Windows PowerShell)
 
@@ -55,6 +59,10 @@ runtime; use a disposable account/VM if full isolation is needed.
   no full-height shift, frozen frame, black rectangle, or reflection of Search,
   time, or hover highlights. Press Escape in the test pattern window to close.
 - [ ] With the pattern moving, alternately open menu, clock and device dropdowns.
+  Use `./scripts/windows/show-appbar-lens-pattern.ps1 -Popups` to extend stripes
+  below the bar. Expect `compositor lens committed below rounded popup`.
+  The four rims bend moving stripes, not menu labels, and the center stays in
+  place. Close/switch before a commit: no transparent flash or left-behind pane.
   Only one set of controls remains visible; check popup anchoring, Escape,
   outside clicks and the top edge of the app below. Repeat in Light and Dark.
 - [ ] Repeat at 100/125/150% (30/38/45 px); enter/leave fullscreen and disable/

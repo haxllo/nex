@@ -36,6 +36,22 @@ pub(super) fn geometry(
     Some(Region { strip, popup })
 }
 
+/// Optical and clickable corners must resolve to identical physical pixels.
+pub(super) fn corner_px(dpi: u32) -> i32 {
+    ((12 * u64::from(dpi) + 48) / 96) as i32
+}
+
+/// A clamped WebView region remains a valid hit surface, but making an
+/// unverified or larger rectangle transparent could expose desktop or stale ink.
+pub(super) fn exact_popup(
+    requested: Option<BoxPx>,
+    installed: Region,
+    strip_h: i32,
+) -> Option<BoxPx> {
+    requested
+        .filter(|px| Some(*px) == installed.popup && px.1 >= strip_h && px.1 < px.3 && px.0 < px.2)
+}
+
 #[cfg(windows)]
 pub(super) fn install(hwnd: windows::Win32::Foundation::HWND, r: Region, radius: i32) -> bool {
     use windows::Win32::Graphics::Gdi::{
@@ -98,6 +114,24 @@ mod tests {
         assert!(geometry(800, 450, 30, true, Some(BoxPx(20, 0, 40, 30))).is_none());
         assert!(geometry(800, 28, 30, true, None).is_none());
     }
+    #[test]
+    fn gpui_popup_lens_receipts_require_the_entire_visible_rectangle_at_each_scale() {
+        for (dpi, bar, radius) in [(96, 30, 12), (120, 38, 15), (144, 45, 18)] {
+            assert_eq!(corner_px(dpi), radius);
+            for native in [true, false] {
+                for (rect, exact) in [
+                    (Some(BoxPx(40, bar + 4, 200, 320)), true),
+                    (Some(BoxPx(40, bar - 1, 200, 320)), false),
+                    (Some(BoxPx(40, bar, 801, 320)), false),
+                    (Some(BoxPx(0, bar, 200, 451)), false),
+                    (None, false),
+                ] {
+                    let shape = geometry(800, 450, bar, native, rect).unwrap();
+                    assert_eq!(exact_popup(rect, shape, bar).is_some(), exact);
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     #[test]
     fn gpui_synthetic_hwnd_has_exactly_the_requested_input_region() {
@@ -147,6 +181,31 @@ mod tests {
                     (112, 32, popup_hit),
                 ] {
                     assert_eq!(PtInRegion(read, x, y).as_bool(), expected);
+                }
+                let _ = DeleteObject(read.into());
+            }
+            // The separate passive material HWND receives the same rounded
+            // outline, but no strip or invisible canvas beyond the menu.
+            for dpi in [96, 120, 144] {
+                let radius = corner_px(dpi);
+                let width = 260 * dpi as i32 / 96;
+                let height = 140 * dpi as i32 / 96;
+                let shape = Region {
+                    strip: BoxPx(0, 0, 0, 0),
+                    popup: Some(BoxPx(0, 0, width, height)),
+                };
+                assert!(install(h, shape, radius));
+                let read = CreateRectRgn(0, 0, 0, 0);
+                assert_ne!(GetWindowRgn(h, read), RGN_ERROR);
+                for (x, y, inside) in [
+                    (0, 0, false),
+                    (width - 1, 0, false),
+                    (width, height / 2, false),
+                    (width / 2, height, false),
+                    (radius, 2, true),
+                    (width / 2, height / 2, true),
+                ] {
+                    assert_eq!(PtInRegion(read, x, y).as_bool(), inside);
                 }
                 let _ = DeleteObject(read.into());
             }

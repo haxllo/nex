@@ -2,7 +2,7 @@
 //! the strip itself never activates, and pixels outside the menu still belong
 //! to the underlying app. No browser, shell reservation or global key hook here.
 use super::{
-    Band, Events, Hit, Reply,
+    Band, BarConfig, Events, Hit, Reply,
     center::Page,
     menu_model::{self, Choice, Panel, Rail},
     menu_policy::{self, Rect},
@@ -22,6 +22,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow},
 };
+
+#[path = "menu_contour.rs"]
+mod contour;
+use contour::Contour;
 
 // Keep the identity of the foreground window that received input immediately
 // before the strip click. Never resume a recycled HWND or steal focus on blur.
@@ -91,7 +95,7 @@ pub(super) struct Lease {
     projected: Panel,
     pub(super) due: Option<Instant>,
     previous: Option<Foreground>,
-    palette: (u32, bool),
+    palette: (u32, bool, Contour),
 }
 impl Lease {
     pub(super) fn root(&self) -> Hit {
@@ -206,8 +210,15 @@ impl Lease {
         self.previous
     }
 
-    pub(super) fn changed(&self, model: &super::Model, game_mode: bool) -> bool {
-        self.palette != (model.surface, game_mode)
+    pub(super) fn changed(&self, model: &super::Model, config: &BarConfig) -> bool {
+        // Glass and Acrylic can share the same neutral paint. Never keep the
+        // previous HWND's contour in that case.
+        self.palette
+            != (
+                model.surface,
+                config.game_mode,
+                Contour::requested(config.background),
+            )
     }
     pub(super) fn close_from_strip(self) {
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
@@ -235,6 +246,7 @@ impl Drop for Lease {
 
 pub(super) struct Request {
     calendar: bool,
+    contour: Contour,
     lifetime: Arc<Lifetime>,
     close: async_channel::Receiver<View>,
     page: Option<Page>,
@@ -253,8 +265,7 @@ pub(super) fn request(
     edge: i32,
     model: &super::Model,
     previous: Option<Foreground>,
-    game_mode: bool,
-    dock_auto_hide: bool,
+    config: &BarConfig,
     hit: Hit,
     machine: &crate::status::Status,
     revision: u64,
@@ -275,6 +286,9 @@ pub(super) fn request(
         }
     }
     let work = info.rcWork;
+    let contour = Contour::requested(config.background);
+    let game_mode = config.game_mode;
+    let dock_auto_hide = config.dock_auto_hide;
     let page = (hit == Hit::Controls).then_some(Page::Home);
     let mut panel = menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide);
     if hit == Hit::Menu
@@ -353,10 +367,11 @@ pub(super) fn request(
             projected: panel.clone(),
             due: Some(now + Duration::from_secs(3)),
             previous,
-            palette: (model.surface, game_mode),
+            palette: (model.surface, game_mode, contour),
         },
         Request {
             calendar: hit == Hit::Clock,
+            contour,
             lifetime,
             close: rx,
             page,
@@ -378,6 +393,7 @@ pub(super) fn request(
 }
 
 struct Menu {
+    contour: Contour,
     page: Option<Page>,
     calendar: Option<super::calendar::Calendar>,
     confirming: bool,
@@ -832,6 +848,9 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .bg(rgb(self.surface))
+            .when(self.contour == Contour::Glass, |s| {
+                s.rounded(px(contour::RADIUS))
+            })
             .text_color(ink)
             .font_family(LauncherType::FAMILY)
             .text_size(px(13.))
@@ -871,6 +890,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 })
                 .detach();
                 Menu {
+                    contour: Contour::System,
                     page: req.page,
                     calendar: req
                         .calendar
@@ -915,19 +935,10 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 win::withdraw(hwnd, v.lifetime.token);
                 return None;
             }
-            // Give the actual top-level popup its own DWM-antialiased outline,
-            // rather than intersecting a rounded WebView with a one-bit GDI region.
-            use windows_sys::Win32::Graphics::Dwm::{
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
-            };
-            unsafe {
-                DwmSetWindowAttribute(
-                    hwnd as _,
-                    DWMWA_WINDOW_CORNER_PREFERENCE as _,
-                    &DWMWCP_ROUND as *const _ as _,
-                    4,
-                )
-            };
+            v.contour = req.contour.install(hwnd, r);
+            if v.contour == Contour::Glass {
+                w.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            }
             cx.notify();
             Some(hwnd)
         })
@@ -1043,7 +1054,7 @@ mod gpui_controls_lease_tests {
             projected: Page::Home.panel(machine, false),
             due: Some(Instant::now()),
             previous: None,
-            palette: (0, false),
+            palette: (0, false, super::Contour::System),
         };
         (lease, rx)
     }

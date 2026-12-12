@@ -1,5 +1,6 @@
 //! GPUI painter and input only. Popup commands and machine actions stay with the owner.
 pub(super) mod appearance;
+mod center;
 use super::{Control, Events, Hit, Model, Prepare, Reply, window as win};
 use crate::overlay::{gpui_chrome::glyph, gpui_theme::LauncherType};
 use appearance::{CONTROL, CONTROL_W, GLYPH, HOVER, PRESSED, RADIUS, StatusInk, Tones};
@@ -335,6 +336,9 @@ impl Render for Strip {
             });
             window.request_animation_frame();
             win::finish_paint(self.hwnd);
+        }
+        if self.model.control_center {
+            return self.center_strip();
         }
         let m = &self.model;
         let fg = rgb(m.ink);

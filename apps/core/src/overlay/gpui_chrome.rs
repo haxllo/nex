@@ -11,7 +11,7 @@ const GLYPHS: &[(&str, &str)] = &[
     ("bar-bluetooth.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M6.2 1.3v4.5L3.6 3.9 2.5 5l3.4 3-3.4 3 1.1 1.1 2.6-1.9v4.5L12 9.8 8.9 8 12 6.2 6.2 1.3Zm1.6 2.6 1.4 1-1.4 1.3V3.9Zm0 5 1.4 1.3-1.4 1V8.9Z"/></svg>"#),
     ("bar-display.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M2 4.6h5.1a2.2 2.2 0 0 0 4.2 0H14v1.3h-2.7a3.5 3.5 0 0 1-6.6 0H2V4.6Zm2.7 5.5H2v1.3h2.7a3.5 3.5 0 0 0 6.6 0H14V10.1h-2.7a2.2 2.2 0 0 0-4.2 0 2.2 2.2 0 0 0-2.4 0Z"/></svg>"#),
     ("bar-sound.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/><path fill="white" d="M11.2 5.2a1 1 0 0 0-.1 1.4 2.6 2.6 0 0 1 0 3.2 1 1 0 0 0 .1 1.4 1 1 0 0 0 1.4-.1 4.6 4.6 0 0 0 0-6 1 1 0 0 0-1.4.1Z"/></svg>"#),
-    ("bar-muted.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/></svg>"#),
+    ("bar-muted.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/><path d="m2 14 12-12" stroke="white" stroke-width="1.5" stroke-linecap="round"/></svg>"#),
     (
         "search.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>"#,

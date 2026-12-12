@@ -48,7 +48,8 @@ before replacing the renderers:
 2. **Opaque native UI.** Port the top bar and dock in separate PRs. Keep Win32
    placement, shell/work-area polling and window actions with the host. Expose
    typed status, running-window identities and actions to GPUI without giving
-   the view authority over Win32 actions. Preserve WebView fallback.
+   the view authority over Win32 actions. The [native AppBar](gpui-opaque-bar-preview.md)
+   has no runtime WebView fallback; the dock keeps its recovery path.
 3. **Materials.** Acrylic first after the native window lifecycle checks pass;
    liquid glass is a separate effort. Existing materials on the legacy renderer
    are not replaced by this integration. Tray overflow and multiple native bars
@@ -57,7 +58,9 @@ before replacing the renderers:
 Choose an opaque appearance and start a new process with
 `NEX_APPBAR_DOCK_PREVIEW=1` alongside `NEX_GPUI_SPIKE_ONLY=1`. The dock preview
 works independently of the top bar; enable `bar_enabled` to test the bar as
-well. Both shell surfaces **still use WebView2**. With auto-hide off the dock
+well. A GPUI build uses the native AppBar with or without launcher flags.
+The comparison dock still uses WebView2 unless the native dock preview is
+explicitly requested. With auto-hide off the dock
 sits above its monitor's work-area edge and displays an empty state if no apps
 are running. With auto-hide on, move the pointer to the work-area edge on the
 dock's monitor. A failed dock WebView start gets two delayed retries; hiding
@@ -65,7 +68,8 @@ or entering fullscreen cancels them. The Windows taskbar and Nex tray icon stay 
 preview also works without GPUI for fallback comparison. A GPUI-only launch
 without the preview will not replace the taskbar or show the legacy dock,
 even with a saved taskbar replacement setting. The legacy opt-in taskbar
-replacement remains available only outside those two modes.
+replacement remains available only in a feature-off build outside the
+preview modes. No native AppBar can grant Explorer takeover by itself.
 
 Windows checklist: Win opens focused search from the dock; Escape or outside
 click returns to the previous dock state; a maximized app leaves space for

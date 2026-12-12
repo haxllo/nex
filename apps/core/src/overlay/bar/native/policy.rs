@@ -1,23 +1,8 @@
 //! Responsive decisions use the AppBar's real DPI, not the primary display.
 pub(super) const SIDE_INSET: f32 = 10.;
 
-#[derive(Debug, PartialEq)]
-pub(super) struct Layout {
-    pub date: bool,
-    pub version: bool,
-}
-pub(super) fn layout(width: i32, dpi: u32) -> Layout {
-    let units = i64::from(width) * 96;
-    let dpi = i64::from(dpi.max(96));
-    Layout {
-        date: units > 820 * dpi,
-        version: units >= 1100 * dpi,
-    }
-}
-/// The two nonshrinking runs share all available space. Inspect the last run's
-/// actual far edge (including locale/font metrics), not an assumed half-width.
-pub(super) fn row_fits(viewport: f32, trailing_edge: f32) -> bool {
-    trailing_edge <= viewport - SIDE_INSET + 0.5
+pub(super) fn supported_width(pixels: i32, dpi: u32) -> bool {
+    dpi >= 96 && i64::from(pixels) * 96 >= 680 * i64::from(dpi)
 }
 
 pub(super) const TIME_CAP: i32 = 110;
@@ -48,12 +33,15 @@ pub(super) fn center_layout(width: i32, dpi: u32) -> CenterLayout {
 mod gpui_bar_layout_tests {
     use super::*;
     #[test]
-    fn topbar_does_not_waste_half_the_screen_on_an_empty_search_lane() {
-        assert!(row_fits(680., 663.));
-        assert!(!row_fits(680., 688.));
-        assert!(row_fits(1280., 1270.25));
-        assert!(!row_fits(1280., 1271.));
+    fn unsupported_shell_bands_reserve_nothing_instead_of_clipping_controls() {
+        for dpi in [96, 120, 144, 192] {
+            let edge = 680 * dpi / 96;
+            assert!(supported_width(edge, dpi as u32));
+            assert!(!supported_width(edge - 1, dpi as u32));
+        }
+        assert!(!supported_width(1920, 0));
     }
+
     #[test]
     fn control_center_side_lanes_never_displace_the_clock() {
         for dpi in [96, 120, 144, 192] {
@@ -77,25 +65,6 @@ mod gpui_bar_layout_tests {
             let desktop = center_layout(1280 * dpi / 96, dpi as u32);
             assert!(
                 desktop.date && desktop.long_search && desktop.mic_label && desktop.output_label
-            );
-        }
-    }
-
-    #[test]
-    fn remove_only_optional_text_at_actual_monitor_dpi() {
-        for dpi in [96, 120, 144] {
-            let bound = 820 * dpi / 96;
-            assert!(!layout(bound as i32, dpi).date);
-            assert!(layout(bound as i32 + 1, dpi).date);
-            let wide = 1100 * dpi / 96;
-            assert!(!layout(wide as i32 - 1, dpi).version);
-            assert!(layout(wide as i32, dpi).version);
-            assert_eq!(
-                layout(1920, dpi),
-                Layout {
-                    date: true,
-                    version: true
-                }
             );
         }
     }

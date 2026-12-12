@@ -307,11 +307,12 @@ pub(crate) const STYLE_CSS: &str = include_str!("../../assets/style.css");
 const APP_JS: &str = include_str!("../../assets/app.js");
 const MEDIA_CLOCK_JS: &str = include_str!("../../assets/media_clock.js");
 
-/// The bar's page. The window owns the reserved edge; this is the strip's
-/// pixels, served by the same environment as the panel so there is one
-/// `nexasset://` registration and one palette.
+// The AppBar page is absent from GPUI binaries, not just hidden at runtime.
+#[cfg(not(feature = "gpui-panel"))]
 const BAR_HTML: &str = include_str!("../../assets/bar.html");
+#[cfg(not(feature = "gpui-panel"))]
 const BAR_CSS: &str = include_str!("../../assets/bar.css");
+#[cfg(not(feature = "gpui-panel"))]
 const BAR_JS: &str = include_str!("../../assets/bar.js");
 
 /// Opaque WebView surfaces. Must equal `--bg-opaque` in style.css (dark and
@@ -3203,6 +3204,7 @@ pub(crate) fn serve_asset(
     // Which of the bar's own files the page asked for, and whether it came back
     // for the script. A strip that never loads `bar.js` is a page that cannot
     // drop its surface, and the request is the only place that shows.
+    #[cfg(not(feature = "gpui-panel"))]
     if path.starts_with("/bar") {
         crate::logging::info(&format!("[nex][asset] {path}"));
     }
@@ -3230,8 +3232,11 @@ pub(crate) fn serve_asset(
         // the page name, not a second registration. Sharing the environment is
         // what keeps environment creation off the bar thread (it is not
         // concurrency-safe across threads sharing a user-data folder).
+        #[cfg(not(feature = "gpui-panel"))]
         "/bar.html" => ("text/html", BAR_HTML.as_bytes().into()),
+        #[cfg(not(feature = "gpui-panel"))]
         "/bar.css" => ("text/css", BAR_CSS.as_bytes().into()),
+        #[cfg(not(feature = "gpui-panel"))]
         "/bar.js" => ("text/javascript", BAR_JS.as_bytes().into()),
         _ => return not_found(),
     };
@@ -5951,5 +5956,21 @@ mod launcher_height_tests {
         assert_eq!(launcher_height_budget(-40, -800, 1.25), 586.0);
         assert_eq!(launcher_height_budget(450, 450, 2.0), INITIAL_HEIGHT);
         assert_eq!(launcher_height_budget(450, 250, f64::NAN), MAX_HEIGHT);
+    }
+}
+
+#[cfg(test)]
+mod appbar_assets {
+    #[test]
+    fn gpui_build_has_no_appbar_page_or_styles_but_keeps_other_webviews() {
+        for path in ["bar.html", "bar.js", "bar.css", "index.html", "app.js", "settings.html"] {
+            let request = wry::http::Request::builder()
+                .uri(format!("nexasset://localhost/{path}"))
+                .body(Vec::new())
+                .unwrap();
+            let response = super::serve_asset(request, false);
+            let absent = cfg!(feature = "gpui-panel") && path.starts_with("bar.");
+            assert_eq!(response.status().as_u16(), if absent { 404 } else { 200 }, "{path}");
+        }
     }
 }

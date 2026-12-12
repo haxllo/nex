@@ -277,8 +277,7 @@ pub(super) fn request(
     let work = info.rcWork;
     let page = (hit == Hit::Controls).then_some(Page::Home);
     let mut panel = menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide);
-    if model.control_center
-        && hit == Hit::Menu
+    if hit == Hit::Menu
         && model.update.is_some()
         && let Some(row) = panel
             .rows
@@ -313,7 +312,7 @@ pub(super) fn request(
         } else {
             height.clamp(160, 354)
         },
-        if model.control_center && hit == Hit::Clock {
+        if hit == Hit::Clock {
             menu_policy::Anchor::Center
         } else if hit.align_start() {
             menu_policy::Anchor::Start

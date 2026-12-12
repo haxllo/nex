@@ -21,27 +21,6 @@ pub(super) struct Band {
     pub dpi: u32,
 }
 
-pub(super) fn from_host(hwnd: HWND) -> Option<Band> {
-    unsafe {
-        let mut r = RECT::default();
-        let mut p = POINT::default();
-        let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 || ClientToScreen(hwnd, &mut p) == 0 || GetClientRect(hwnd, &mut r) == 0 {
-            return None;
-        }
-        let b = Band {
-            x: p.x,
-            y: p.y,
-            w: r.right,
-            h: super::super::bar_height_px(dpi),
-            dpi,
-        };
-        // Rather than overlap status and search on unusually narrow work areas,
-        // keep the fully responsive fallback there.
-        (b.w >= (680_i64 * dpi as i64 / 96) as i32 && r.bottom >= b.h).then_some(b)
-    }
-}
-
 const PROP: &[u16] = &[78, 101, 120, 66, 97, 114, 71, 101, 110, 0]; // NexBarGen
 unsafe extern "system" fn no_activate(
     hwnd: HWND,
@@ -169,7 +148,10 @@ fn client_band(h: HWND) -> Option<Band> {
 
 /// With no page, the shell owner is exactly the strip, never a popup-sized HWND.
 pub(super) fn exact_host(hwnd: HWND) -> Option<Band> {
-    from_host(hwnd).filter(|band| client_band(hwnd) == Some(*band))
+    let band = client_band(hwnd)?;
+    (super::policy::supported_width(band.w, band.dpi)
+        && band.h == super::super::bar_height_px(band.dpi))
+    .then_some(band)
 }
 pub(super) fn revealed(hwnd: isize) -> bool {
     let mut cloaked = 1u32;

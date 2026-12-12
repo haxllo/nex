@@ -28,9 +28,28 @@ struct Strip {
     token: usize,
     alive: Arc<AtomicBool>,
     events: Events,
-    first: Rc<Cell<bool>>,
+    first: Rc<Cell<FirstFrame>>,
+    resynced: bool,
     overflowed: Rc<Cell<bool>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstFrame {
+    Waiting,
+    Drawing,
+    Reported,
+}
+
+fn viewport_matches(window: &Window, band: win::Band) -> bool {
+    let viewport = window.viewport_size();
+    let scale = window.scale_factor();
+    let pixels = |n: Pixels| (f32::from(n) * scale).round() as i32;
+    (
+        pixels(viewport.width),
+        pixels(viewport.height),
+        (scale * 96.).round() as u32,
+    ) == (band.w, band.h, band.dpi)
+}
+
 pub(super) fn start(p: Prepare, cx: &mut App) {
     if !p.alive.load(Ordering::Acquire) {
         return;
@@ -58,7 +77,8 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                 model: p.model,
                 alive: p.alive.clone(),
                 events: p.events.clone(),
-                first: Rc::new(Cell::new(false)),
+                first: Rc::new(Cell::new(FirstFrame::Waiting)),
+                resynced: false,
                 overflowed: Rc::new(Cell::new(false)),
             })
         },
@@ -97,19 +117,49 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             if !p.alive.load(Ordering::Acquire) {
                 break;
             }
-            if handle
-                .update(cx, |v, _, cx| match msg {
+            let Ok(redraw) = handle.update(cx, |v, w, cx| {
+                match msg {
                     Control::Model(m) => {
                         v.model = m;
                         cx.notify();
                     }
                     Control::Ping => {
                         let _ = p.events.send(Reply::Pong);
+                        if v.first.get() != FirstFrame::Reported {
+                            // A cloaked window need not receive display ticks just
+                            // because the view was invalidated.
+                            w.refresh();
+                        }
                     }
-                })
-                .is_err()
-            {
+                }
+                if v.first.get() == FirstFrame::Reported
+                    || v.model.clock.time.is_empty()
+                    || !win::owned(v.hwnd, v.token)
+                    || !win::placed(v.hwnd, v.band)
+                {
+                    return None;
+                }
+                let sync = !viewport_matches(w, v.band) && !v.resynced;
+                if sync {
+                    v.resynced = true;
+                    crate::logging::info(&format!(
+                        "[nex][bar] syncing first GPUI viewport {:?} at {}× scale to {:?}",
+                        w.viewport_size(),
+                        w.scale_factor(),
+                        v.band,
+                    ));
+                }
+                Some((v.hwnd, v.band, sync))
+            }) else {
                 break;
+            };
+            if let Some((hwnd, band, sync)) = redraw {
+                // Queue outside the GPUI update. The size message, if needed,
+                // refreshes GPUI's cached client dimensions before WM_PAINT.
+                if sync {
+                    win::sync_client_size(hwnd, band);
+                }
+                win::finish_paint(hwnd);
             }
         }
         let _ = handle.update(cx, |_, w, _| w.remove_window());
@@ -185,7 +235,39 @@ impl Strip {
     }
 }
 impl Render for Strip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Like the native dock, acknowledge only on a subsequent platform
+        // frame. Startup may be cloaked, so explicitly queue that next turn.
+        if self.first.get() == FirstFrame::Waiting
+            && self.alive.load(Ordering::Acquire)
+            && !self.model.clock.time.is_empty()
+            && viewport_matches(window, self.band)
+            && win::owned(self.hwnd, self.token)
+            && win::placed(self.hwnd, self.band)
+        {
+            self.first.set(FirstFrame::Drawing);
+            let first = self.first.clone();
+            let alive = self.alive.clone();
+            let events = self.events.clone();
+            let (hwnd, token, band) = (self.hwnd, self.token, self.band);
+            window.on_next_frame(move |window, _| {
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                if viewport_matches(window, band)
+                    && win::owned(hwnd, token)
+                    && win::placed(hwnd, band)
+                {
+                    if events.send(Reply::Frame(hwnd)).is_ok() {
+                        first.set(FirstFrame::Reported);
+                    }
+                } else {
+                    first.set(FirstFrame::Waiting);
+                }
+            });
+            window.request_animation_frame();
+            win::finish_paint(self.hwnd);
+        }
         let m = &self.model;
         let fg = rgb(m.ink);
         let tones = Tones::new(m.light_surface);
@@ -366,13 +448,6 @@ impl Render for Strip {
             .absolute()
             .inset_0(),
         );
-        let first = self.first.clone();
-        let events = self.events.clone();
-        let alive = self.alive.clone();
-        let band = self.band;
-        let hwnd = self.hwnd;
-        let token = self.token;
-        let valid = hwnd != 0 && !m.clock.time.is_empty();
         div()
             .relative()
             .flex()
@@ -391,36 +466,5 @@ impl Render for Strip {
             .child(left)
             .child(div().flex_1().min_w_0())
             .child(right)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, _| {
-                        if !valid || first.get() || !alive.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let dimension =
-                            |n: Pixels| (f32::from(n) * w.scale_factor()).round() as i32;
-                        let viewport = w.viewport_size();
-                        if bounds.size.height <= px(0.)
-                            || dimension(viewport.width) != band.w
-                            || dimension(viewport.height) != band.h
-                        {
-                            return;
-                        }
-                        first.set(true);
-                        win::finish_paint(hwnd);
-                        w.on_next_frame(move |_, _| {
-                            if alive.load(Ordering::Acquire)
-                                && win::owned(hwnd, token)
-                                && win::placed(hwnd, band)
-                            {
-                                let _ = events.send(Reply::Frame(hwnd));
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
     }
 }

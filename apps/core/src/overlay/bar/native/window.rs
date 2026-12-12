@@ -170,7 +170,18 @@ pub(super) fn withdraw(hwnd: isize, token: usize) {
     }
 }
 
-/// One follow-up presentation callback even when DWM treats the cloaked window as occluded.
+/// Synchronize GPUI's cached size after the non-client style changed. Native
+/// geometry is the authority; never pass proposed or unvalidated dimensions.
+pub(super) fn sync_client_size(hwnd: isize, b: Band) {
+    if placed(hwnd, b)
+        && let (Ok(w), Ok(h)) = (u16::try_from(b.w), u16::try_from(b.h))
+    {
+        let size = (u32::from(w) | (u32::from(h) << 16)) as isize;
+        unsafe { PostMessageW(hwnd as _, WM_SIZE, SIZE_RESTORED as usize, size) };
+    }
+}
+
+/// Request an explicit platform paint turn even while DWM cloaks the strip.
 pub(super) fn finish_paint(hwnd: isize) {
     unsafe {
         PostMessageW(hwnd as _, WM_PAINT, 0, 0);

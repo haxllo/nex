@@ -33,6 +33,11 @@ The preview overrides GPUI's titleless non-client insets for this window only, a
 the native dock does. The full 30-DIP window is client area. It must still match
 the reserved client rectangle and DPI exactly before reveal; placement failures
 report both requested and observed client bounds.
+Before handoff, the owner schedules a paint after applying the first valid clock
+model; heartbeat retries ask for a paint only while its first frame is missing.
+If GPUI still has a stale size, it is synchronized once from the measured native
+client rectangle. The first frame is acknowledged on a subsequent platform
+turn only if its viewport, DPI, window identity and native geometry still match.
 
 ## Local verification (Windows PowerShell)
 

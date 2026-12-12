@@ -498,13 +498,25 @@
       .map((entry) => [entry.toggle.id, entry]));
     // Partial markup is not a working popup presenter. Leave the old strip up.
     if (routes.size !== ids.length) return undefined;
-    return (id) => {
+    return (id, anchor) => {
       const entry = routes.get(id);
       if (!entry) return false;
-      if (entry.panel.hidden) openEntry(entry);
+      if (entry.panel.hidden) openEntry(entry, anchor);
       else close(false);
       return true;
     };
+  }
+
+  // GPUI sends the painted leading/trailing edge in ten-thousandths of the
+  // strip width, not physical screen pixels or the cursor. This remains correct
+  // on a non-primary monitor and if the two presenters have different scaling.
+  function popupLeft(anchor, panelWidth, viewportWidth) {
+    if (!anchor || !Number.isInteger(anchor.edge) || anchor.edge < 0 || anchor.edge > 10000 ||
+        typeof anchor.start !== "boolean" || !(panelWidth > 0) || !(viewportWidth > 0)) return null;
+    const edge = viewportWidth * anchor.edge / 10000;
+    const inset = Math.min(8, Math.max(0, (viewportWidth - panelWidth) / 2));
+    return Math.round(Math.max(inset, Math.min(edge - (anchor.start ? 0 : panelWidth),
+      viewportWidth - panelWidth - inset)));
   }
 
   function startPopups(root) {
@@ -522,6 +534,7 @@
     }
     if (!panels.length || !toggles.length) return null;
 
+    let nativeAnchor = null;
     function openPanel() {
       return panels.find((panel) => !panel.hidden) || null;
     }
@@ -539,6 +552,13 @@
         parkPopup("menuclosed");
         return;
       }
+      if (nativeAnchor) {
+        const left = popupLeft(nativeAnchor, open.offsetWidth, root.documentElement.clientWidth);
+        if (left !== null) {
+          open.style.left = left + "px";
+          open.style.right = "auto";
+        }
+      }
       const rect = open.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       parkPopup(popupCommand(rect));
@@ -548,6 +568,9 @@
       const open = openPanel();
       if (!open) return;
       open.hidden = true;
+      nativeAnchor = null;
+      open.style.removeProperty("left");
+      open.style.removeProperty("right");
       for (const entry of toggles) {
         if (entry.panel === open) entry.toggle.setAttribute("aria-expanded", "false");
       }
@@ -558,9 +581,12 @@
       }
     }
 
-    function openEntry(entry, focus = true) {
+    function openEntry(entry, focus = true, anchor = null) {
+      nativeAnchor = anchor;
       for (const panel of panels) {
         if (panel !== entry.panel) panel.hidden = true;
+        panel.style.removeProperty("left");
+        panel.style.removeProperty("right");
       }
       for (const other of toggles) {
         other.toggle.setAttribute("aria-expanded", other.panel === entry.panel ? "true" : "false");
@@ -836,7 +862,7 @@
       // Only these six strip buttons may invoke the retained popup presenter.
       // No arbitrary selector, page click or system action crosses this boundary.
       // A native mouse click must not move desktop focus into a WebView child.
-      window.__NEX_BAR_TOGGLE_POPUP__ = nativePopupRouter(toggles, entry => openEntry(entry, false), close);
+      window.__NEX_BAR_TOGGLE_POPUP__ = nativePopupRouter(toggles, (entry, anchor) => openEntry(entry, false, anchor), close);
 
     }
 
@@ -1550,6 +1576,7 @@
     applyUpdate,
     startPopups,
     nativePopupRouter,
+    popupLeft,
     startCalendar,
     calendarGrid,
     renderControlCenter,

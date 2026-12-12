@@ -104,6 +104,8 @@
     if (!raw || typeof raw !== "object") return null;
     return {
       theme: THEMES.has(raw.theme) ? raw.theme : null,
+      popupTheme: THEMES.has(raw.popupTheme) ? raw.popupTheme : null,
+      popupAcrylic: raw.popupAcrylic === true && raw.material === "acrylic",
       material: MATERIALS.has(raw.material) ? raw.material : null,
       surface: colour(raw.surface),
       foreground: colour(raw.foreground),
@@ -1282,6 +1284,10 @@
   /** Apply a state to an element, usually document.documentElement. */
   function apply(root, next) {
     if (!root || !next) return false;
+    // Never inherit the strip's sampled ink. The host resolves explicit
+    // Black/White ahead of the saved light/dark palette for every menu.
+    root.dataset.popupTheme = next.popupTheme || next.theme || "dark";
+    root.dataset.popupAcrylic = next.popupAcrylic ? "true" : "false";
     if (next.material) root.dataset.barMaterial = next.material;
     // Always written, never left stale: a message that omits `native` means the
     // pane is not presenting, and the strip has to go back to its opaque token

@@ -22,6 +22,7 @@ static STATUS_FONT: LazyLock<Font> = LazyLock::new(|| Font {
 });
 
 struct Strip {
+    backdrop: bool,
     model: Model,
     band: win::Band,
     hwnd: isize,
@@ -63,6 +64,9 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: WindowKind::PopUp,
+            // GPUI's Blurred appearance installs a best-effort, unchecked
+            // legacy accent policy. Use our checked system backdrop instead.
+            window_background: WindowBackgroundAppearance::Opaque,
             focus: false,
             show: false,
             is_resizable: false,
@@ -71,6 +75,7 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         },
         |_, cx| {
             cx.new(|_| Strip {
+                backdrop: false,
                 band: p.band,
                 token: p.token,
                 hwnd: 0,
@@ -103,6 +108,12 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                 ));
                 return false;
             }
+            if let super::StripMaterial::SystemAcrylic { dark } = p.material
+                && !win::prepare_acrylic(hwnd, dark)
+            {
+                let _ = p.events.send(Reply::BackdropUnavailable);
+                return false;
+            }
             v.hwnd = hwnd;
             cx.notify();
             true
@@ -123,6 +134,12 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                         v.model = m;
                         cx.notify();
                     }
+                    Control::ShowBackdrop if p.material.transparent() && !v.backdrop => {
+                        v.backdrop = true;
+                        v.first.set(FirstFrame::Waiting);
+                        cx.notify();
+                    }
+                    Control::ShowBackdrop => {}
                     Control::Ping => {
                         let _ = p.events.send(Reply::Pong);
                         if v.first.get() != FirstFrame::Reported {
@@ -293,6 +310,7 @@ impl Render for Strip {
             let alive = self.alive.clone();
             let events = self.events.clone();
             let (hwnd, token, band) = (self.hwnd, self.token, self.band);
+            let backdrop = self.backdrop;
             window.on_next_frame(move |window, _| {
                 if !alive.load(Ordering::Acquire) {
                     return;
@@ -301,7 +319,14 @@ impl Render for Strip {
                     && win::owned(hwnd, token)
                     && win::placed(hwnd, band)
                 {
-                    if events.send(Reply::Frame(hwnd)).is_ok() {
+                    if events
+                        .send(if backdrop {
+                            Reply::BackdropFrame(hwnd)
+                        } else {
+                            Reply::Frame(hwnd)
+                        })
+                        .is_ok()
+                    {
                         first.set(FirstFrame::Reported);
                     }
                 } else {
@@ -479,7 +504,7 @@ impl Render for Strip {
             .text_size(px(13.))
             .line_height(px(17.))
             .text_color(fg)
-            .bg(rgb(m.surface))
+            .when(!self.backdrop, |s| s.bg(rgb(m.surface)))
             .child(left)
             .child(div().flex_1().min_w_0())
             .child(right)

@@ -20,6 +20,8 @@
 
 #![cfg(target_os = "windows")]
 
+pub(super) mod bar_plane;
+
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -3845,7 +3847,7 @@ fn worker_main(
     let mut gpu: Option<Gpu> = None;
     // The bar's surface: its own top-level glass window and its own engine over the
     // shared device. Both exist only while the bar does.
-    let mut bar_window: Option<GlassWindow> = None;
+    let mut bar_window: Option<bar_plane::WorkerPane> = None;
     let mut bar_engine: Option<Engine> = None;
     // Whether the bar's glass has been un-cloaked. `GlassWindow::create` starts
     // cloaked so a hidden window never composes an empty surface; the panel is
@@ -4071,6 +4073,16 @@ fn worker_main(
                     }
                 }
             }
+        }
+        // Parking must be serviced even with idle desktop duplication, a lost
+        // device or a hidden launcher. Reset the owner key so fallback rebuilds
+        // its own pane after the native session relinquishes the reservation.
+        if bar_plane::requested() {
+            bar_engine = None;
+            bar_window = None;
+            bar_revealed = false;
+            last_bar_sys = 0;
+            set_bar_glass_live(false);
         }
         if main_sys == 0 {
             std::thread::sleep(Duration::from_millis(50));
@@ -4467,7 +4479,7 @@ fn worker_main(
         // never reaches the worker is a lens nobody can build, and the log is how
         // that is told apart from a lens that builds and does not paint.
         let bar_sys = BAR_SYS.load(Ordering::SeqCst);
-        if bar_sys != last_bar_sys {
+        if bar_sys != last_bar_sys && !bar_plane::requested() {
             last_bar_sys = bar_sys;
             if bar_sys != 0 {
                 crate::logging::info(&format!(
@@ -4497,8 +4509,9 @@ fn worker_main(
                 }
                 .max(1) as u32;
                 if bar_window.is_none() {
-                    match GlassWindow::create(bar_sys, strip_w, strip_h) {
-                        Ok(w) => bar_window = Some(w),
+                    match bar_plane::WorkerPane::create(bar_sys, strip_w, strip_h) {
+                        Ok(Some(w)) => bar_window = Some(w),
+                        Ok(None) => last_bar_sys = 0,
                         Err(error) => {
                             crate::logging::warn(&format!(
                                 "[nex][bar] strip surface failed: {error}"
@@ -4514,7 +4527,7 @@ fn worker_main(
                 //
                 // Buffers cover the shadow margin the glass window was grown by,
                 // the same way the panel's do; the strip itself is the panel size.
-                let bar_glass_hwnd = bar_window.as_ref().map(GlassWindow::hwnd);
+                let bar_glass_hwnd = bar_window.as_ref().map(bar_plane::WorkerPane::hwnd);
                 if bar_engine.is_none() {
                     if let Some(bar_hwnd) = bar_glass_hwnd {
                         let buf_w = strip_w + SHADOW_MARGIN * 2;

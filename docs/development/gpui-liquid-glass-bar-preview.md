@@ -102,3 +102,13 @@ and run `node tests/smoke/appbar-popups.cjs`. It launches installed Edge by
 default; set `CHROMIUM_PATH` for a different Chromium executable. The check
 opens the actual page against synthetic host state; it cannot test the Windows
 compositor, OS hit regions, or desktop focus.
+
+### When Windows rejects the lens
+
+Windows may reject a transformed backdrop brush (for example, `0x80070057:
+Backdrop brushes cannot be transformed`). That is an optical failure, not a
+failure of the GPUI AppBar. With the Glass preview enabled, keep a readable
+solid native strip and the same themed controls after the ordinary verified
+first frame. The log reads `native solid Glass fallback presented; WebView
+serves popups only`. That line does **not** pass the refraction test. Do not
+reuse a desktop capture that contains the foreground just to make Glass show.

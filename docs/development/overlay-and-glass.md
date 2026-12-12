@@ -490,3 +490,12 @@ The center is unshifted; only the top/bottom rims refract, with a theme wash
 behind the controls. The launcher shader is unchanged. Without a verified
 compositor layer the strip stays solid, not a stale desktop crop. See the
 [optical differences and Windows checklist](gpui-liquid-glass-bar-preview.md).
+
+**Dropdowns (CIQ-397):** The existing WebView still owns the controls and
+rounded input region. One passive compositor surface exists only for the
+open popup, beneath both foregrounds and the strip lens. Its center samples
+the pre-window desktop in place; the four edges bend it. The presenter only
+clears a panel after its own committed receipt matches all four layout
+coordinates. A closed menu, clipped/changed rectangle, unavailable effect
+or accessibility fallback keeps its normal solid theme. No full-size page
+backdrop, monitor capture or new AppBar reservation is needed.

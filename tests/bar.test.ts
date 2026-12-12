@@ -146,6 +146,25 @@ describe("bar page state", () => {
     }
   });
 
+  it("only clears the visible Glass panel at its own committed rectangle", () => {
+    const a = {left: 44.4, top: 38.2, width: 241.9, height: 100.3};
+    const panel = {dataset: {} as Record<string,string>, hidden: false, getBoundingClientRect: () => a};
+    const hidden = {...panel, dataset: {} as Record<string,string>, hidden: true};
+    const root = Object.assign(fakeRoot(), {querySelectorAll: (s: string) => s === ".bar-menu" ? [panel,hidden] : []});
+    const value = {material:"glass", native:true, popupGlassRect:[44,38,242,100]};
+    receive(root, barState(value));
+    expect(panel.dataset.popupGlass).toBe("44,38,242,100");
+    expect(hidden.dataset.popupGlass).toBeUndefined();
+    for (const patch of [{native:false},{material:"acrylic"},{popupGlassRect:null},
+      {popupGlassRect:[44,38,242,101]},{popupGlassRect:[44,38,242,"100"]}]) {
+      receive(root, barState({...value, ...patch}));
+      expect(panel.dataset.popupGlass).toBeUndefined();
+    }
+    a.height += 8;
+    receive(root, barState(value));
+    expect(panel.dataset.popupGlass).toBeUndefined();
+  });
+
   it("sets the height in device-independent pixels", () => {
     // bar_height_px(dpi) / dpi: the host already divided, so 30 stays 30 on a
     // 125% monitor rather than becoming 37.5 CSS pixels.

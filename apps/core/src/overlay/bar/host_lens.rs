@@ -83,7 +83,7 @@ impl Drop for Underlay {
 }
 struct Lens {
     target: DesktopWindowTarget,
-    _compositor: Compositor,
+    compositor: Compositor,
     pending: Option<IAsyncAction>,
     factories: Vec<CompositionEffectFactory>,
     started: Instant,
@@ -96,7 +96,10 @@ impl Drop for Lens {
     }
 }
 impl Lens {
-    fn new(owner: HWND, b: Band) -> Result<Self> {
+    fn new(owner: HWND, b: Band, parent_compositor: Option<&Compositor>) -> Result<Self> {
+        // A transient menu shares the strip's compositor and UI dispatcher;
+        // do not construct another compositor or dispatcher on each open.
+        let popup = parent_compositor.is_some();
         let class = w!("NexCompositorStripMaterial");
         let inst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None)? }.into();
         let wc = WNDCLASSW {
@@ -126,6 +129,16 @@ impl Lens {
                 None,
             )?
         });
+        if popup {
+            // Same GDI rounding as the WebView presenter, not the 420-DIP page canvas.
+            let shape = super::region::Region {
+                strip: super::region::BoxPx(0, 0, 0, 0),
+                popup: Some(super::region::BoxPx(0, 0, b.width, b.height)),
+            };
+            if !super::region::install(surface.0, shape, super::region::corner_px(b.dpi)) {
+                return Err(E_FAIL.into());
+            }
+        }
         let on = 1i32;
         unsafe {
             DwmSetWindowAttribute(
@@ -145,7 +158,10 @@ impl Lens {
                 SWP_NOACTIVATE,
             )?;
         }
-        let c = Compositor::new()?;
+        let c = match parent_compositor {
+            Some(c) => c.clone(),
+            None => Compositor::new()?,
+        };
         let target = unsafe {
             c.cast::<ICompositorDesktopInterop>()?
                 .CreateDesktopWindowTarget(surface.0, false)?
@@ -162,15 +178,26 @@ impl Lens {
         center.SetSize(size)?;
         center.SetBrush(&bg)?;
         children.InsertAtTop(&center)?;
-        let mut factories = Vec::with_capacity(6);
-        for s in optics::segments(b.height as _, b.dpi) {
-            let vis = c.CreateSpriteVisual()?;
-            vis.SetSize(size)?;
-            vis.SetClip(&c.CreateInsetClipWithInsets(0., s.top, 0., size.Y - s.bottom)?)?;
-            let (factory, brush) = effect::rim(&c, &bg, s.scale, s.offset)?;
-            vis.SetBrush(&brush)?;
-            factories.push(factory);
-            children.InsertAtTop(&vis)?;
+        let mut factories = Vec::with_capacity(if popup { 12 } else { 6 });
+        for horizontal in [false, true] {
+            if horizontal && !popup {
+                break;
+            }
+            let span = if horizontal { b.width } else { b.height };
+            for s in optics::segments(span as _, b.dpi) {
+                let vis = c.CreateSpriteVisual()?;
+                vis.SetSize(size)?;
+                let clip = if horizontal {
+                    c.CreateInsetClipWithInsets(s.top, 0., size.X - s.bottom, 0.)?
+                } else {
+                    c.CreateInsetClipWithInsets(0., s.top, 0., size.Y - s.bottom)?
+                };
+                vis.SetClip(&clip)?;
+                let (factory, brush) = effect::rim(&c, &bg, horizontal, s.scale, s.offset)?;
+                vis.SetBrush(&brush)?;
+                factories.push(factory);
+                children.InsertAtTop(&vis)?;
+            }
         }
         // Strong enough for either end of a moving wallpaper. Only design tokens,
         // never pixels read back from the user's desktop, decide text/tint.
@@ -197,7 +224,7 @@ impl Lens {
         let pending = Some(c.RequestCommitAsync()?);
         Ok(Self {
             target,
-            _compositor: c,
+            compositor: c,
             factories,
             pending,
             started: Instant::now(),
@@ -252,6 +279,10 @@ impl Lens {
 }
 #[derive(Default)]
 pub(super) struct Controller {
+    // Both planes share the same one AppBar lease. The popup is below the strip
+    // plane, and both planes are below the presenter and native foreground.
+    popup: Option<Lens>,
+    popup_retry: Option<(Band, Instant)>,
     pane: Option<Lens>,
     park: Option<Park>,
     queue: Option<DispatcherQueueController>,
@@ -260,6 +291,8 @@ pub(super) struct Controller {
 }
 impl Controller {
     pub fn clear(&mut self) {
+        self.popup = None;
+        self.popup_retry = None;
         self.pane = None;
         self.park = None;
         self.retry = None;
@@ -267,6 +300,74 @@ impl Controller {
     }
     pub fn ready(&self) -> bool {
         self.pane.as_ref().is_some_and(|p| p.pending.is_none())
+    }
+    /// Only the successfully installed, unclipped popup shape may become Glass.
+    /// Its own HWND receives no input; the existing page continues to own all actions.
+    pub fn sync_popup(&mut self, exact: Option<(super::region::BoxPx, u32)>) -> bool {
+        let target = self
+            .pane
+            .as_ref()
+            .filter(|p| p.pending.is_none())
+            .and_then(|p| {
+                let (super::region::BoxPx(l, t, r, b), dpi) = exact?;
+                let strip = p.band;
+                if dpi != strip.dpi || l < 0 || t < strip.height || r > strip.width {
+                    return None;
+                }
+                let width = r.checked_sub(l).filter(|w| *w > 0)?;
+                let height = b.checked_sub(t).filter(|h| *h > 0)?;
+                let band = Band {
+                    x: strip.x.checked_add(l)?,
+                    y: strip.y.checked_add(t)?,
+                    width,
+                    height,
+                    dpi,
+                    light: strip.light,
+                };
+                Some((p.surface.0, &p.compositor, band))
+            });
+        let Some((anchor, compositor, b)) = target else {
+            self.popup = None;
+            self.popup_retry = None;
+            return false;
+        };
+        if self.popup.as_ref().is_some_and(|p| p.band != b) {
+            self.popup = None;
+        }
+        if self
+            .popup_retry
+            .is_some_and(|(old, t)| old == b && Instant::now() < t)
+        {
+            return false;
+        }
+        let attempt = (|| -> Result<bool> {
+            if self.popup.is_none() {
+                self.popup = Some(Lens::new(anchor, b, Some(compositor))?);
+            }
+            let p = self.popup.as_mut().ok_or(E_FAIL)?;
+            let pending = p.pending.is_some();
+            p.poll(anchor)?;
+            if pending && p.pending.is_none() {
+                crate::logging::info("[nex][bar] compositor lens committed below rounded popup");
+            }
+            Ok(p.pending.is_none())
+        })();
+        match attempt {
+            Ok(ready) => {
+                self.popup_retry = None;
+                ready
+            }
+            Err(e) => {
+                if self.popup_retry.is_none_or(|(old, _)| old != b) {
+                    crate::logging::warn(&format!(
+                        "[nex][bar] popup lens unavailable ({e}); keeping menu solid"
+                    ));
+                }
+                self.popup = None;
+                self.popup_retry = Some((b, Instant::now() + Duration::from_secs(5)));
+                false
+            }
+        }
     }
     pub fn order_for(&mut self, owner: HWND, content: Option<HWND>) -> bool {
         let Some(anchor) = optics::lower(owner, content, |h| {
@@ -331,7 +432,7 @@ impl Controller {
                     };
                     self.queue = Some(unsafe { CreateDispatcherQueueController(options) }?);
                 }
-                self.pane = Some(Lens::new(anchor, b)?);
+                self.pane = Some(Lens::new(anchor, b, None)?);
             }
             let p = self.pane.as_mut().ok_or(E_FAIL)?;
             let was_pending = p.pending.is_some();

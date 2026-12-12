@@ -66,9 +66,18 @@ impl IGraphicsEffectD2D1Interop_Impl for Affine_Impl {
         Err(E_INVALIDARG.into()) // fixed descriptors; no animatable properties.
     }
 }
-fn descriptor(source: IGraphicsEffectSource, scale: f32, offset: f32) -> IGraphicsEffect {
+fn descriptor(
+    source: IGraphicsEffectSource,
+    horizontal: bool,
+    scale: f32,
+    offset: f32,
+) -> IGraphicsEffect {
     Affine {
-        matrix: [1., 0., 0., scale, 0., offset],
+        matrix: if horizontal {
+            [scale, 0., 0., 1., offset, 0.]
+        } else {
+            [1., 0., 0., scale, 0., offset]
+        },
         source,
     }
     .into()
@@ -76,11 +85,13 @@ fn descriptor(source: IGraphicsEffectSource, scale: f32, offset: f32) -> IGraphi
 pub(super) fn rim(
     c: &Compositor,
     bg: &CompositionBackdropBrush,
+    horizontal: bool,
     scale: f32,
     offset: f32,
 ) -> Result<(CompositionEffectFactory, CompositionEffectBrush)> {
     let descriptor = descriptor(
         CompositionEffectSourceParameter::Create(h!("Backdrop"))?.cast()?,
+        horizontal,
         scale,
         offset,
     );
@@ -103,7 +114,7 @@ mod gpui_bar_lens_descriptor_tests {
             unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
             {
                 let input = CompositionEffectSourceParameter::Create(h!("Backdrop")).unwrap();
-                let d = descriptor(input.cast().unwrap(), 1.2, -2.5);
+                let d = descriptor(input.cast().unwrap(), false, 1.2, -2.5);
                 let abi: IGraphicsEffectD2D1Interop = d.cast().unwrap();
                 unsafe {
                     assert_eq!(abi.GetEffectId().unwrap(), CLSID_D2D12DAffineTransform);
@@ -120,6 +131,13 @@ mod gpui_bar_lens_descriptor_tests {
                         .GetSingleArray(&mut values)
                         .unwrap();
                     assert_eq!(&values[..], &[1., 0., 0., 1.2, 0., -2.5]);
+                    let horizontal = descriptor(input.cast().unwrap(), true, 1.2, -2.5);
+                    let abi: IGraphicsEffectD2D1Interop = horizontal.cast().unwrap();
+                    abi.GetProperty(2)
+                        .unwrap()
+                        .GetSingleArray(&mut values)
+                        .unwrap();
+                    assert_eq!(&values[..], &[1.2, 0., 0., 1., -2.5, 0.]);
                 }
             }
             unsafe { RoUninitialize() };

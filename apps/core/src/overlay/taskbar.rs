@@ -34,36 +34,28 @@ pub struct TaskbarGateConfig {
 /// Dropping every sender is an orderly shutdown signal: the worker restores
 /// Explorer before it exits. Thread creation errors are returned so the
 /// runtime can report when the setting is saved but no worker owns it.
-pub fn spawn(
-    initial: TaskbarGateConfig,
-    guarded_dock: bool,
-) -> std::io::Result<(Sender<TaskbarGateConfig>, std::thread::JoinHandle<()>)> {
+pub fn spawn() -> std::io::Result<(Sender<TaskbarGateConfig>, std::thread::JoinHandle<()>)> {
+    // Never arm from a startup setting or a top-bar heartbeat. The lazy,
+    // independent worker only receives a lease from an interactive dock.
     let (tx, rx) = channel();
     let join = std::thread::Builder::new()
         .name("nex-taskbar-gate".into())
-        .spawn(move || {
-            if guarded_dock {
-                lease_worker::forward(rx)
-            } else {
-                run(initial, rx, false)
-            }
-        })?;
+        .spawn(move || lease_worker::forward(rx))?;
     Ok((tx, join))
 }
 
 // Only this worker ever mutates Explorer. For dock replacement it runs in a
 // separate non-elevated process so UI process death closes the control pipe.
 pub(crate) use lease_worker::serve as serve_lease;
-fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>, finite_lease: bool) {
+fn run(rx: Receiver<TaskbarGateConfig>) {
+    let mut config = TaskbarGateConfig { enabled: false };
     // A just-exited UI may still have a worker restoring its shell. Never
     // restore somebody else's marker or let two Nex processes fight Explorer.
     let Some(_owner) = lease_worker::ShellOwner::acquire() else {
         return;
     };
     let mut ownership = ownership::Ownership::new(read_marker());
-    let mut shell = Explorer {
-        primary_only: finite_lease,
-    };
+    let mut shell = Explorer;
     let mut renewed = None;
     let mut retry_after = Instant::now();
 
@@ -92,10 +84,10 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>, finite_le
         // Auto-hide changes Explorer's work area globally. One dock cannot
         // replace a taskbar on every monitor; leave all monitors untouched (or
         // restore all at hot-plug) until per-monitor owners exist.
-        if finite_lease && !super::shell_surface::recent_recovery(renewed, Instant::now()) {
+        if !super::shell_surface::recent_recovery(renewed, Instant::now()) {
             config.enabled = false;
         }
-        let allowed = config.enabled && (!finite_lease || single_monitor());
+        let allowed = config.enabled && single_monitor();
         // A refused shell transition must not continually flip the user's
         // auto-hide setting. Releases (including topology changes) never wait.
         if (!allowed || Instant::now() >= retry_after) && !ownership.reconcile(&mut shell, allowed)
@@ -105,14 +97,19 @@ fn run(mut config: TaskbarGateConfig, rx: Receiver<TaskbarGateConfig>, finite_le
     }
 }
 
-fn single_monitor() -> bool {
+/// Read-only feedback for an open Settings page. Sending a lease is not
+/// evidence that Explorer accepted the request.
+pub(crate) fn primary_hidden() -> bool {
+    let primary = current_primary_taskbar();
+    !primary.is_null() && unsafe { IsWindowVisible(primary) == 0 }
+}
+
+pub(crate) fn single_monitor() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
     unsafe { GetSystemMetrics(SM_CMONITORS) == 1 }
 }
 
-struct Explorer {
-    primary_only: bool,
-}
+struct Explorer;
 impl ownership::Shell for Explorer {
     type Identity = (isize, u32);
     fn primary(&mut self) -> Option<Self::Identity> {
@@ -129,7 +126,7 @@ impl ownership::Shell for Explorer {
     }
     fn visible(&mut self, show: bool) -> bool {
         let windows = taskbar_windows();
-        if !show && self.primary_only {
+        if !show {
             // Also check the actual enumerated handles. A secondary taskbar may
             // have appeared *after* the monitor count at the start of this poll.
             let primary = current_primary_taskbar();

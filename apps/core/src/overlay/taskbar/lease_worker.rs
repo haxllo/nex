@@ -47,7 +47,7 @@ impl Drop for ShellOwner {
 }
 
 pub(super) fn forward(rx: Receiver<TaskbarGateConfig>) {
-    // Merely choosing this preview with the setting off costs no extra
+    // Keeping the dock disabled costs no extra
     // process. An orphaned journal is the exception: recover it immediately.
     let initial = if read_marker().is_some() {
         false
@@ -121,7 +121,7 @@ pub(super) fn forward(rx: Receiver<TaskbarGateConfig>) {
 
 fn recover_orphan() {
     if let Some(_owner) = ShellOwner::acquire() {
-        Ownership::new(read_marker()).reconcile(&mut Explorer { primary_only: true }, false);
+        Ownership::new(read_marker()).reconcile(&mut Explorer, false);
     }
 }
 
@@ -142,6 +142,6 @@ pub(crate) fn serve() {
         })
         .is_ok()
     {
-        run(TaskbarGateConfig { enabled: false }, rx, true);
+        run(rx);
     }
 }

@@ -639,23 +639,14 @@ pub struct Config {
     pub plugins_safe_mode: bool,
     pub game_mode_enabled: bool,
     pub grid_view: bool,
-    /// Keep every Windows taskbar hidden while Nex is running.
-    ///
-    /// This is deliberately independent from `bar_enabled`: a top bar can be
-    /// useful while retaining the Windows taskbar, and hiding Explorer's bar is
-    /// a much stronger, opt-in shell change that also hides it during shell use.
+    /// A separate Desktop > Dock choice. None distinguishes pre-switch
+    /// profiles: the UI owner checks their old gate only in its original mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_enabled: Option<bool>,
+    /// Compatibility input only. A deliberate Dock choice supersedes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub taskbar_gate_enabled: bool,
-    /// Reserve the top edge of the screen for a bar, the way the Windows taskbar
-    /// reserves the bottom one.
-    ///
-    /// Off by default **until the bar has contents**. Phase 1 reserves the edge
-    /// correctly and paints nothing, so switching it on today buys a transparent
-    /// gap at the top of the screen - the reserve is visible, the bar is not. The
-    /// default flips when the bar gets its own WebView page; see the milestone
-    /// "Top bar and dock".
-    ///
-    /// Off hands the edge back: the bar unregisters itself, so maximised windows
-    /// cover the whole display again.
+    /// Reserve the top edge independently of Dock or Explorer replacement.
     pub bar_enabled: bool,
     /// Hide the dock until the pointer reaches the bottom edge.
     ///
@@ -748,6 +739,7 @@ impl Default for Config {
             plugins_safe_mode: true,
             game_mode_enabled: false,
             grid_view: false,
+            dock_enabled: None,
             taskbar_gate_enabled: false,
             bar_enabled: false,
             dock_auto_hide: false,
@@ -1309,12 +1301,16 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str("grid_view = ");
     text.push_str(if cfg.grid_view { "true" } else { "false" });
     text.push('\n');
-    text.push_str(
-        "# Taskbar gate: hide the Windows taskbar completely. The pointer at the bottom\n# edge will not reveal it. Nex restores the previous auto-hide setting when disabled.\n",
-    );
-    text.push_str("taskbar_gate_enabled = ");
-    text.push_str(if cfg.taskbar_gate_enabled { "true" } else { "false" });
-    text.push('\n');
+    if cfg.dock_enabled.is_none() && cfg.taskbar_gate_enabled {
+        // An unrelated template rewrite must not activate a dormant gate.
+        text.push_str("# Legacy taskbar setting. Choose Dock in Settings to replace this key.\n");
+        text.push_str("taskbar_gate_enabled = true\n");
+    } else {
+        text.push_str("# Dock: replace the Windows taskbar only while the dock is ready.\n");
+        text.push_str("dock_enabled = ");
+        text.push_str(if cfg.dock_enabled.unwrap_or(false) { "true" } else { "false" });
+        text.push('\n');
+    }
     text.push_str(
         "# Top bar: reserve the top edge of the screen for a bar. false hands the edge\n# back, so maximised windows cover the whole display again.\n",
     );

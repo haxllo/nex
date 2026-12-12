@@ -58,15 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// so this is a floor rather than a count of device pixels.
 pub const BAR_HEIGHT_DIP: i32 = 30;
 
-/// Whether the strip is on screen, and when its loop last ran.
-///
-/// The taskbar gate may hide Explorer only while this says yes: a bar that is
-/// off, failed to reserve its edge, or hung must not take the taskbar with it.
+/// Track strip and fallback-tray availability. Only the independent Dock
+/// can take a recovery-verified Explorer lease.
 static BAR_SHOWN: AtomicBool = AtomicBool::new(false);
-/// Legacy mode is enabled and has presented at least once. Stays true while the bar
-/// is hidden for a fullscreen app, so the taskbar gate does not mistake that for
-/// the bar being gone. Page-free mode never owns Explorer replacement and
-/// advertises only a verified and currently visible GPUI frame.
 static BAR_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -74,7 +68,7 @@ static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 ///
 /// The loop runs at worst once a second while the bar is hidden, and every
 /// 120 ms while it is shown. Five seconds is far past both and short enough
-/// that a hung strip gives the taskbar back before the user reaches for it.
+/// that an unresponsive strip can fall back to the tray.
 const BAR_HEARTBEAT_STALE_MS: u64 = 5_000;
 
 fn now_ms() -> u64 {
@@ -83,26 +77,13 @@ fn now_ms() -> u64 {
     1 + START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Compatibility only: preserve the old shell opt-out when conflicting
-/// preview flags are inherited. Never used to select the AppBar renderer.
-pub(super) fn page_free_flag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NEX_GPUI_NATIVE_BAR").as_deref() == Ok("1"))
-}
-
-/// Whether the bar is on screen and its loop is answering.
-///
-/// Read by the runtime to decide whether the strip can carry the menu the
-/// taskbar gate would hide. A hung bar answers false after five seconds, so
-/// the gate restores the taskbar instead of leaving the user with neither.
+#[cfg(test)]
 pub fn is_shown() -> bool {
     BAR_SHOWN.load(Ordering::Acquire) && heartbeat_alive()
 }
 
 /// Legacy reports availability even while hidden for a fullscreen app.
-/// Native reports only a currently verified visible frame. The legacy
-/// taskbar gate follows this rather than [`is_shown`]: hiding the bar to get
-/// out of a fullscreen app's way must not bring the Windows taskbar back over it.
+/// Native reports only a currently verified visible frame.
 pub fn is_available() -> bool {
     BAR_AVAILABLE.load(Ordering::Acquire) && heartbeat_alive()
 }

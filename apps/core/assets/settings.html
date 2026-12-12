@@ -483,6 +483,9 @@
   .toggle input:checked + .slider::after { background: var(--knob-on); }
   .toggle:hover input:checked + .slider { opacity: 0.9; }
   .toggle input:checked + .slider::after { transform: translateX(14px); }
+  .dock-option { padding-left: 32px; }
+  .dock-option:has(input:disabled) .name { color: var(--fg-muted); }
+  .toggle:has(input:disabled) { cursor: default; opacity: 0.5; }
   .toggle input:focus-visible + .slider { box-shadow: 0 0 0 2px var(--ring); }
 
   /* ── Hotkey chip ── */
@@ -839,7 +842,7 @@
       <div class="page active" id="page-general">
         <header class="page-header">
           <h1 class="page-title">General</h1>
-          <p class="page-desc">Startup, shortcut and how the launcher looks.</p>
+          <p class="page-desc">Startup, shortcuts, desktop and launcher appearance.</p>
         </header>
         <div class="group">
           <div class="group-label">System</div>
@@ -864,6 +867,41 @@
           </div>
         </div>
         <div class="group">
+          <div class="group-label">Desktop</div>
+          <div class="group-rows">
+            <div class="row">
+              <div class="row-label">
+                <label class="name" for="barEnabled">AppBar</label>
+                <span class="hint" id="barHint">Keep the clock and controls at the top of your screen.</span>
+              </div>
+              <label class="toggle row-control">
+                <input type="checkbox" id="barEnabled" aria-describedby="barHint"/>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="row">
+              <div class="row-label">
+                <label class="name" for="dockEnabled">Dock</label>
+                <span class="hint" id="dockHint" aria-live="polite">Replace the Windows taskbar when the dock is ready. One display only.</span>
+              </div>
+              <label class="toggle row-control">
+                <input type="checkbox" id="dockEnabled" aria-describedby="dockHint"/>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="row dock-option">
+              <div class="row-label">
+                <label class="name" for="dockAutoHide">Auto-hide Dock</label>
+                <span class="hint" id="dockAutoHint">Move to the bottom edge to reveal it.</span>
+              </div>
+              <label class="toggle row-control">
+                <input type="checkbox" id="dockAutoHide" aria-describedby="dockAutoHint" disabled/>
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="group">
           <div class="group-label">Display</div>
           <div class="group-rows">
             <div class="row">
@@ -872,26 +910,6 @@
               </div>
               <label class="toggle row-control">
                 <input type="checkbox" id="gridView"/>
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div class="row">
-              <div class="row-label">
-                <span class="name">Hide Windows taskbar</span>
-                <span class="hint">In dock replacement mode, hide it while the dock is ready. Use the dock’s Restore Windows taskbar button to switch back.</span>
-              </div>
-              <label class="toggle row-control">
-                <input type="checkbox" id="taskbarGateEnabled"/>
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div class="row">
-              <div class="row-label">
-                <span class="name">Dock auto-hide</span>
-                <span class="hint">Show the dock only when the pointer reaches the bottom edge.</span>
-              </div>
-              <label class="toggle row-control">
-                <input type="checkbox" id="dockAutoHide"/>
                 <span class="slider"></span>
               </label>
             </div>

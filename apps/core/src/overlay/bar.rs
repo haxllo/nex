@@ -18,6 +18,10 @@
 //! the same contract as the panel (`docs/development/overlay-and-glass.md`: rendering
 //! is HTML in a WebView). The window owns the edge; the page owns the pixels.
 //!
+//! In the opt-in page-free path only the edge HWND is created here. The GPUI
+//! owner prepares and verifies its own strip before this HWND registers. It
+//! never builds a page, publishes a backing pane or asks JavaScript for health.
+//!
 //! ## Fullscreen
 //!
 //! A bar that keeps its reserved strip while a game runs fullscreen either pushes
@@ -94,9 +98,10 @@ pub const BAR_MENU_AREA_DIP: i32 = 420;
 /// The taskbar gate may hide Explorer only while this says yes: a bar that is
 /// off, failed to reserve its edge, or hung must not take the taskbar with it.
 static BAR_SHOWN: AtomicBool = AtomicBool::new(false);
-/// The bar is enabled and has presented at least once. Stays true while the bar
+/// Legacy mode is enabled and has presented at least once. Stays true while the bar
 /// is hidden for a fullscreen app, so the taskbar gate does not mistake that for
-/// the bar being gone.
+/// the bar being gone. Page-free mode never owns Explorer replacement and
+/// advertises only a verified and currently visible GPUI frame.
 static BAR_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -108,10 +113,16 @@ static BAR_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 const BAR_HEARTBEAT_STALE_MS: u64 = 5_000;
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+    // A system-clock change must not extend the lifetime of a stalled bar.
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    1 + START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Latch intent even if the current binary cannot start GPUI. Incompatible
+/// taskbar replacement must fail open rather than activating a saved setting.
+pub(super) fn page_free_flag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEX_GPUI_NATIVE_BAR").as_deref() == Ok("1"))
 }
 
 /// Whether the bar is on screen and its loop is answering.
@@ -120,7 +131,7 @@ fn now_ms() -> u64 {
 /// taskbar gate would hide. A hung bar answers false after five seconds, so
 /// the gate restores the taskbar instead of leaving the user with neither.
 pub fn is_shown() -> bool {
-    BAR_SHOWN.load(Ordering::Relaxed) && heartbeat_alive()
+    BAR_SHOWN.load(Ordering::Acquire) && heartbeat_alive()
 }
 
 /// Whether the bar is enabled and its loop is answering, even while hidden for
@@ -129,11 +140,11 @@ pub fn is_shown() -> bool {
 /// The taskbar gate follows this rather than [`is_shown`]: hiding the bar to get
 /// out of a fullscreen app's way must not bring the Windows taskbar back over it.
 pub fn is_available() -> bool {
-    BAR_AVAILABLE.load(Ordering::Relaxed) && heartbeat_alive()
+    BAR_AVAILABLE.load(Ordering::Acquire) && heartbeat_alive()
 }
 
 fn heartbeat_alive() -> bool {
-    let beat = BAR_HEARTBEAT_MS.load(Ordering::Relaxed);
+    let beat = BAR_HEARTBEAT_MS.load(Ordering::Acquire);
     beat != 0 && now_ms().saturating_sub(beat) < BAR_HEARTBEAT_STALE_MS
 }
 
@@ -467,6 +478,10 @@ fn run(
     rx: Receiver<BarConfig>,
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
 ) {
+    #[cfg(feature = "gpui-panel")]
+    if native::page_free_requested() {
+        return native::run_page_free(initial, rx, actions);
+    }
     let mut config = initial;
     let mut window: Option<BarWindow> = None;
     let mut pointer_on_strip = false;
@@ -638,7 +653,7 @@ fn run(
             let brightness_changed = w.brightness.update(w.hwnd.0 as _, shown, geometry_dirty);
             #[cfg(feature = "gpui-panel")]
             w.drive_strip(shown, &config);
-            pointer_on_strip = shown && !w.popup_only && w.pointer_on_strip();
+            pointer_on_strip = shown && !w.native_live && w.pointer_on_strip();
             // Read while the pointer is on the strip - the only place a click can
             // start from - and while a popup is open, because the menu hangs below
             // the strip and choosing a row happens outside it.
@@ -656,7 +671,7 @@ fn run(
             if menu_open && pointer_down && !mouse_down && w.cursor_outside_popup() {
                 w.dismiss_popup();
             }
-            let escape_down = menu_open && w.popup_only && unsafe {
+            let escape_down = menu_open && w.native_live && unsafe {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
                 GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000 != 0
             };
@@ -668,7 +683,7 @@ fn run(
             }
             let controls_changed = w.drain_page_command();
 
-            let page_menu = menu_open && !w.popup_only;
+            let page_menu = menu_open && !w.native_live;
             let notifications_changed = crate::status::notifications::update_page(page_menu, &mut w.machine);
             let radios_changed = crate::status::take_radio_update();
             let native = glass_native(&config);
@@ -714,7 +729,7 @@ fn run(
 
         // A failed or hidden strip cannot have a visible backing pane.
         crate::overlay::refraction::set_bar_glass_shown(
-            shown && !window.as_ref().is_some_and(|w| w.popup_only),
+            shown && !window.as_ref().is_some_and(|w| w.native_live),
         );
 
         // Wait for the next poll, but keep pumping the thread's message queue
@@ -811,7 +826,7 @@ struct BarWindow {
     hwnd: HWND,
     #[cfg(feature = "gpui-panel")]
     strip: native::Controller,
-    popup_only: bool,
+    native_live: bool,
     region_failed: std::cell::Cell<bool>,
     machine: crate::status::Status,
     brightness: brightness::Worker,
@@ -878,6 +893,18 @@ impl BarWindow {
         config: &BarConfig,
         actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
     ) -> Result<Self, String> {
+        let mut window = Self::create_owner(actions)?;
+        // A browser startup failure must never reserve usable desktop space.
+        window.apply_position()?;
+        window.build_page(config)?;
+        Ok(window)
+    }
+
+    /// A message target and reservation owner only. No renderer or shell
+    /// registration is created here. Both modes use this same ownership path.
+    fn create_owner(
+        actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
+    ) -> Result<Self, String> {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -933,12 +960,12 @@ impl BarWindow {
             .map_err(|e| format!("CreateWindowExW(NexBar) failed: {e:?}"))?
         };
 
-        let mut window = Self {
+        Ok(Self {
             hwnd,
             edge: reservation::AppBarReservation::new(hwnd),
             #[cfg(feature = "gpui-panel")]
             strip: Default::default(),
-            popup_only: false,
+            native_live: false,
             region_failed: Default::default(),
             machine: crate::status::read_with_brightness(None, 0),
             brightness: brightness::Worker::new(),
@@ -951,11 +978,7 @@ impl BarWindow {
             opaque_popup: false,
             pending_read: std::sync::Arc::new(AtomicBool::new(false)),
             pending: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        };
-        // A browser startup failure must never reserve usable desktop space.
-        window.apply_position()?;
-        window.build_page(config)?;
-        Ok(window)
+        })
     }
 
     /// Build the page inside the window, and seed it with the strip's palette.
@@ -1375,7 +1398,7 @@ impl BarWindow {
         let strip_h = bar_height_px(dpi as u32);
         let face = self.menu_rect.map(|p| region::PopupFace::from_layout(p.x, p.y, p.width, p.height, dpi as u32));
         let popup = face.map(|f| f.bounds(self.opaque_popup));
-        region::geometry(client.right, client.bottom, strip_h, self.popup_only, popup)
+        region::geometry(client.right, client.bottom, strip_h, self.native_live, popup)
             .is_some_and(|shape| region::install_presenter(self.hwnd, shape, face.filter(|_| self.opaque_popup)))
     }
 

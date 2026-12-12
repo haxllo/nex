@@ -14,16 +14,26 @@ pub(crate) enum ShellMode {
 impl ShellMode {
     #[cfg(target_os = "windows")]
     pub(crate) fn detect() -> Self {
-        let preview = std::env::var("NEX_APPBAR_DOCK_PREVIEW");
-        if preview.as_deref() == Ok("replace") {
+        let preview = std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok();
+        #[cfg(feature = "gpui-panel")]
+        let native = super::gpui_host::requested_only();
+        #[cfg(not(feature = "gpui-panel"))]
+        let native = false;
+        let page_free = super::bar::page_free_flag();
+        if page_free && !native {
+            crate::logging::warn("[nex][bar] NEX_GPUI_NATIVE_BAR requires a GPUI build and NEX_GPUI_SPIKE_ONLY=1; retaining the normal bar and Windows taskbar");
+        }
+        if page_free && preview.as_deref() == Some("replace") {
+            crate::logging::warn("[nex][bar] native-only AppBar is incompatible with dock replacement; keeping Explorer taskbar and Nex tray");
+        }
+        Self::from_preview(native, page_free, preview.as_deref())
+    }
+
+    fn from_preview(native: bool, page_free: bool, preview: Option<&str>) -> Self {
+        if preview == Some("replace") && !page_free {
             return Self::ReplaceDock;
         }
-        let dock_preview = matches!(preview.as_deref(), Ok("1" | "true"));
-        #[cfg(feature = "gpui-panel")]
-        let native_requested = super::gpui_host::requested_only();
-        #[cfg(not(feature = "gpui-panel"))]
-        let native_requested = false;
-        Self::from_flags(native_requested, dock_preview)
+        Self::from_flags(native || page_free, matches!(preview, Some("1" | "true")))
     }
 
     fn from_flags(native_requested: bool, dock_preview: bool) -> Self {
@@ -300,6 +310,21 @@ mod tests {
         assert!(d.accept_frame(next));
         d.recovery_button = false;
         assert!(!d.accepts_recovery(next, true));
+    }
+
+    #[test]
+    fn gpui_page_free_host_never_takes_the_taskbar_even_with_conflicting_replace() {
+        for preview in [None, Some("replace"), Some("1"), Some("true")] {
+            let mode = ShellMode::from_preview(true, true, preview);
+            let unsupported = ShellMode::from_preview(false, true, preview);
+            assert!(!unsupported.dock_replacement() && !unsupported.replace_taskbar(true, true, true));
+            assert!(!mode.dock_replacement() && mode.keep_tray());
+            for active in [false, true] {
+                assert!(!mode.replace_taskbar(true, true, active));
+                assert_eq!(mode.dock_enabled(false, active), matches!(preview, Some("1" | "true")));
+            }
+        }
+        assert!(ShellMode::from_preview(true, false, Some("replace")).dock_replacement());
     }
 
     #[test]

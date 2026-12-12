@@ -14,9 +14,6 @@ pub(super) fn layout(width: i32, dpi: u32) -> Layout {
         version: units >= 1100 * dpi,
     }
 }
-pub(super) fn handoff(painted: bool, presenter: bool, open_popup: bool) -> bool {
-    painted && presenter && !open_popup
-}
 /// The two nonshrinking runs share all available space. Inspect the last run's
 /// actual far edge (including locale/font metrics), not an assumed half-width.
 pub(super) fn row_fits(viewport: f32, trailing_edge: f32) -> bool {
@@ -49,19 +46,6 @@ mod gpui_bar_layout_tests {
                     version: true
                 }
             );
-        }
-    }
-    #[test]
-    fn handoff_requires_both_presenters_and_no_open_popup() {
-        for painted in [false, true] {
-            for presenter in [false, true] {
-                for open in [false, true] {
-                    assert_eq!(
-                        handoff(painted, presenter, open),
-                        painted && presenter && !open
-                    );
-                }
-            }
         }
     }
 }

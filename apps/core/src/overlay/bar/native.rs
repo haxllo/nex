@@ -1,5 +1,8 @@
 //! Opt-in opaque renderer. BarWindow remains the only AppBar owner throughout.
-//! The fallback keeps painting until *both* the GPUI strip and popup presenter answer.
+//! Six GPUI dropdowns share this bridge. Only the mixed preview owns a fallback page.
+mod lifetime;
+mod owner;
+pub(super) use owner::run_page_free;
 mod calendar;
 mod clock;
 mod level_policy;
@@ -95,10 +98,10 @@ impl Model {
 }
 enum Reply {
     UnsupportedLayout,
-    Frame(isize),
+    LostViewport,
+    Frame(isize, Instant),
     Hit(Hit, i32, Option<menu::Foreground>),
-    Pong,
-    Presenter(bool),
+    Pong(Instant),
     MenuReady(usize),
     SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
@@ -147,6 +150,9 @@ struct Prepare {
 }
 static START: OnceLock<async_channel::Sender<Prepare>> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
+pub(in crate::overlay) fn page_free_requested() -> bool {
+    super::page_free_flag() && crate::overlay::gpui_host::requested_only()
+}
 fn opted_in() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("NEX_GPUI_OPAQUE_BAR").as_deref() == Ok("1"))
@@ -162,14 +168,10 @@ struct Session {
     model: Model,
     clock: Clock,
     next_ping: Instant,
-    next_page: Instant,
     next_clock: Instant,
-    presenter_ready: bool,
     menu: Option<menu::Lease>,
     last_ui: Instant,
-    last_page: Instant,
     started: Instant,
-    probe_pending: bool,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -186,12 +188,12 @@ pub(super) struct Controller {
 }
 impl BarWindow {
     pub(super) fn stop_strip(&mut self) {
-        let was_live = self.popup_only;
+        let was_live = self.native_live;
         // Revoke the click generation and cloak native *before* returning the edge
         // to the WebView. Never briefly expose two independently live input owners.
         self.strip.session.take();
-        self.popup_only = false;
-        if was_live {
+        self.native_live = false;
+        if was_live && self.page.is_some() {
             if let Some(page) = self.page.as_ref() {
                 // Already queued evaluations run first, then the old session is
                 // closed and its parked clicks are discarded, not replayed on fallback.
@@ -246,10 +248,26 @@ impl BarWindow {
             return;
         };
         let now = Instant::now();
+        if self.strip.session.is_none()
+            && (self.menu_rect.is_some() || self.strip.retry.is_some_and(|t| now < t))
+        {
+            return;
+        }
+        if let Err(reason) = self.advance_strip(config, now, band, start) {
+            crate::logging::warn(&format!("[nex][bar] GPUI preview fallback: {reason}"));
+            self.stop_strip();
+            self.strip.retry = Some(now + Duration::from_secs(20));
+        }
+    }
+
+    fn advance_strip(
+        &mut self,
+        config: &BarConfig,
+        now: Instant,
+        band: Band,
+        start: &async_channel::Sender<Prepare>,
+    ) -> Result<(), &'static str> {
         if self.strip.session.is_none() {
-            if self.menu_rect.is_some() || self.strip.retry.is_some_and(|t| now < t) {
-                return;
-            }
             let (tx, events) = mpsc::channel();
             let (control, rx) = async_channel::bounded(6);
             let alive = Arc::new(AtomicBool::new(true));
@@ -270,9 +288,7 @@ impl BarWindow {
                 control: rx,
             };
             if start.try_send(prep).is_err() {
-                crate::logging::warn("[nex][bar] GPUI preview fallback: prepare queue unavailable");
-                self.strip.retry = Some(now + Duration::from_secs(20));
-                return;
+                return Err("prepare queue unavailable");
             }
             self.strip.session = Some(Session {
                 token,
@@ -285,33 +301,26 @@ impl BarWindow {
                 model,
                 clock,
                 next_clock,
-                presenter_ready: false,
                 next_ping: now,
-                next_page: now,
                 menu: None,
                 last_ui: now,
-                last_page: now,
                 started: now,
-                probe_pending: false,
             });
         }
-        if let Err(reason) = self.poll_strip(config, now) {
-            crate::logging::warn(&format!("[nex][bar] GPUI preview fallback: {reason}"));
-            self.stop_strip();
-            self.strip.retry = Some(now + Duration::from_secs(20));
-        }
+        self.poll_strip(config, now)
     }
     fn poll_strip(&mut self, config: &BarConfig, now: Instant) -> Result<(), &'static str> {
         let s = self.strip.session.as_mut().ok_or("session missing")?;
         let mut hits = Vec::new();
         while let Ok(reply) = s.events.try_recv() {
             match reply {
+                Reply::LostViewport => return Err("native renderer lost the client band"),
                 Reply::UnsupportedLayout => return Err("native controls do not fit in the band"),
-                Reply::Frame(h) => {
+                Reply::Frame(h, painted) => {
                     s.hwnd = h;
-                    s.last_ui = now
+                    s.last_ui = painted
                 }
-                Reply::Pong => s.last_ui = now,
+                Reply::Pong(stamp) => s.last_ui = stamp,
                 Reply::MenuReady(t) => {
                     if let Some(menu) = s.menu.as_mut().filter(|m| m.token() == t) {
                         menu.due = None;
@@ -448,27 +457,15 @@ impl BarWindow {
                         return Err("native dropdown could not prepare a usable window");
                     }
                 }
-                Reply::Presenter(ready) => {
-                    s.probe_pending = false;
-                    s.presenter_ready = ready;
-                    if ready {
-                        s.last_page = now;
-                    } else if self.popup_only {
-                        return Err("popup presenter stopped answering");
-                    }
-                }
-                Reply::Hit(hit, edge, fg) if self.popup_only => hits.push((hit, edge, fg)),
+                Reply::Hit(hit, edge, fg) if self.native_live => hits.push((hit, edge, fg)),
                 Reply::Hit(..) => {}
             }
         }
         if s.control.is_closed() {
             return Err("native window or its control channel closed before handoff");
         }
-        if now.duration_since(s.last_ui) > Duration::from_secs(9) {
+        if now.saturating_duration_since(s.last_ui) >= lifetime::HEARTBEAT {
             return Err("native renderer did not answer its heartbeat");
-        }
-        if now.duration_since(s.last_page) > Duration::from_secs(30) {
-            return Err("WebView presenter heartbeat expired");
         }
         if s.menu
             .as_ref()
@@ -477,10 +474,8 @@ impl BarWindow {
         {
             return Err("native dropdown failed to present a correctly sized frame");
         }
-        if !self.popup_only && now.duration_since(s.started) > Duration::from_secs(12) {
-            return Err(if !s.presenter_ready {
-                "handoff timed out waiting for popup presenter"
-            } else if s.hwnd == 0 {
+        if !self.native_live && now.duration_since(s.started) > Duration::from_secs(12) {
+            return Err(if s.hwnd == 0 {
                 "handoff timed out waiting for first correctly sized native frame"
             } else {
                 "handoff timed out waiting for an idle strip"
@@ -491,22 +486,6 @@ impl BarWindow {
             if s.control.try_send(Control::Ping).is_err() {
                 return Err("native renderer heartbeat could not be queued");
             }
-        }
-        if now >= s.next_page && !s.probe_pending {
-            s.next_page = now + Duration::from_secs(if s.presenter_ready { 18 } else { 1 });
-            let reply = s.sender.clone();
-            // This tests only the page-hosted popup handlers.
-            // Neither the strip clock nor a paint receipt depends on DOM timers.
-            const JS: &str = "typeof window.__NEX_BAR_TOGGLE_POPUP__ === 'function'";
-            if self.page.as_ref().is_none_or(|page| {
-                page.evaluate_script_with_callback(JS, move |v| {
-                    let _ = reply.send(Reply::Presenter(v == "true"));
-                })
-                .is_err()
-            }) {
-                return Err("could not probe the popup presenter");
-            }
-            s.probe_pending = true;
         }
         if now >= s.next_clock {
             (s.clock, s.next_clock) = clock::read(now);
@@ -520,8 +499,7 @@ impl BarWindow {
                 old.close_from_strip();
             }
         }
-        // Escape, an outside click or a panel command can dismiss without
-        // clicking the strip again. The applied host region is authoritative.
+        // A popup can close independently through Escape, focus or a command.
         if let Some(menu) = s.menu.as_mut() {
             menu.refresh(
                 config.game_mode,
@@ -540,12 +518,16 @@ impl BarWindow {
         if s.hwnd != 0 && (!window::owned(s.hwnd, s.token) || !window::placed(s.hwnd, s.band)) {
             return Err("native window no longer owns the exact shell band");
         }
-        if !self.popup_only
-            && policy::handoff(s.hwnd != 0, s.presenter_ready, self.menu_rect.is_some())
+        // Only the mixed preview switches from a visible legacy surface.
+        // The page-free path verifies the Shell's final band before revealing.
+        if self.page.is_some()
+            && !self.native_live
+            && s.hwnd != 0
+            && self.menu_rect.is_none()
             && !self.pointer_on_strip()
         {
             let hwnd = self.strip.session.as_ref().unwrap().hwnd;
-            self.popup_only = true;
+            self.native_live = true;
             if !self.apply_region() {
                 return Err("could not clip WebView to its popup region");
             }
@@ -567,17 +549,19 @@ impl BarWindow {
                 if previous_hit == Some(hit) {
                     continue;
                 }
-                // Closing the page synchronously in its JS queue precedes all later
-                // page opens. The Win32 presenter is clipped back immediately, so
-                // it cannot steal input from the independent native menu.
-                self.dismiss_popup();
-                // Results from a read that started under the prior presenter
-                // must not reinstall its click region over this native popup.
-                self.pending = Default::default();
-                self.pending_read = Default::default();
-                self.menu_rect = None;
-                if !self.apply_region() {
-                    return Err("could not withdraw previous popup");
+                if self.page.is_some() {
+                    // Closing the page synchronously in its JS queue precedes all later
+                    // page opens. The Win32 presenter is clipped back immediately, so
+                    // it cannot steal input from the independent native menu.
+                    self.dismiss_popup();
+                    // Results from a read that started under the prior presenter
+                    // must not reinstall its click region over this native popup.
+                    self.pending = Default::default();
+                    self.pending_read = Default::default();
+                    self.menu_rect = None;
+                    if !self.apply_region() {
+                        return Err("could not withdraw previous popup");
+                    }
                 }
                 let session = self.strip.session.as_mut().unwrap();
                 let token = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -604,7 +588,9 @@ impl BarWindow {
                 session.menu = Some(lease);
                 continue;
             }
-            self.dismiss_popup();
+            if self.page.is_some() {
+                self.dismiss_popup();
+            }
             if hit == Hit::Search {
                 super::dispatch_bar_action(&self.actions, BarAction::Search)
             } else if hit == Hit::Update
@@ -617,14 +603,18 @@ impl BarWindow {
     }
 }
 pub(in crate::overlay) fn install(cx: &mut gpui::App) {
-    if !opted_in() {
+    if !opted_in() && !page_free_requested() {
         return;
     }
     let (tx, rx) = async_channel::bounded::<Prepare>(1);
     if START.set(tx).is_err() {
         return;
     }
-    crate::logging::info("[nex][bar] GPUI opaque preview bridge installed");
+    crate::logging::info(if page_free_requested() {
+        "[nex][bar] page-free GPUI AppBar bridge installed"
+    } else {
+        "[nex][bar] GPUI opaque preview bridge installed"
+    });
     cx.spawn(async move |cx| {
         while let Ok(p) = rx.recv().await {
             let _ = cx.update(|cx| render::start(p, cx));
@@ -642,7 +632,7 @@ mod gpui_native_bar_tests {
         let alive = Arc::new(AtomicBool::new(false));
         let late = Events { tx, hwnd: 0, alive };
         assert!(late.send(Reply::Hit(Hit::Search, 40, None)).is_err());
-        assert!(late.send(Reply::Frame(99)).is_err());
+        assert!(late.send(Reply::Frame(99, Instant::now())).is_err());
         assert!(rx.try_recv().is_err());
     }
     #[test]

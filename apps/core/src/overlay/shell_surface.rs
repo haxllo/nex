@@ -3,71 +3,180 @@
 
 use std::time::{Duration, Instant};
 
+/// The old taskbar gate could be saved but inactive in a GPUI preview
+/// or with no top bar. Remember eligibility at launch, not the live AppBar
+/// setting: turning AppBar on later must never implicitly opt in to Dock.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ShellMode {
-    Legacy,
-    /// Explicit replacement, separate from the safe comparison preview.
-    ReplaceDock,
-    KeepTaskbar { dock_preview: bool },
+pub(crate) struct ShellMode {
+    pub(crate) comparison: bool,
+    legacy_eligible: bool,
+    pub(crate) keep_tray: bool,
 }
 
 impl ShellMode {
     #[cfg(target_os = "windows")]
-    pub(crate) fn detect() -> Self {
+    pub(crate) fn detect(bar_enabled: bool) -> Self {
         let preview = std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok();
-        // A GPUI AppBar can now run without the GPUI launcher. Its heartbeat
-        // must never satisfy the legacy (unleased) Explorer takeover gate.
-        // An explicit, recovery-verified WebView dock remains independent.
-        let native = cfg!(feature = "gpui-panel");
-        let page_free = super::bar::page_free_flag();
-        if page_free && !native {
-            crate::logging::warn("[nex][bar] NEX_GPUI_NATIVE_BAR requires a GPUI build; retaining the normal bar and Windows taskbar");
-        }
-        if page_free && preview.as_deref() == Some("replace") {
-            crate::logging::warn("[nex][bar] conflicting old preview flags; keeping Explorer taskbar and Nex tray");
-        }
-        Self::from_preview(native, page_free, preview.as_deref())
+        Self::from_startup(
+            bar_enabled,
+            cfg!(feature = "gpui-panel"),
+            std::env::var("NEX_GPUI_NATIVE_BAR").as_deref() == Ok("1"),
+            preview.as_deref(),
+        )
     }
 
-    fn from_preview(native: bool, page_free: bool, preview: Option<&str>) -> Self {
-        if preview == Some("replace") && !page_free {
-            return Self::ReplaceDock;
-        }
-        Self::from_flags(native || page_free, matches!(preview, Some("1" | "true")))
-    }
-
-    fn from_flags(native_requested: bool, dock_preview: bool) -> Self {
-        // Latch the requested mode for the run. Losing the GPUI renderer must
-        // not unexpectedly let a saved taskbar-replacement setting take over.
-        if native_requested || dock_preview {
-            Self::KeepTaskbar { dock_preview }
-        } else {
-            Self::Legacy
+    pub(crate) fn from_startup(
+        bar: bool,
+        gpui: bool,
+        old_native: bool,
+        preview: Option<&str>,
+    ) -> Self {
+        let comparison = matches!(preview, Some("1" | "true"));
+        Self {
+            comparison,
+            legacy_eligible: !comparison
+                && !old_native
+                && (preview == Some("replace") || (!gpui && bar)),
+            keep_tray: comparison || gpui || old_native || preview == Some("replace"),
         }
     }
 
-    pub(crate) fn replace_taskbar(
+    pub(crate) fn requested(self, explicit: Option<bool>, old_gate: bool) -> bool {
+        explicit.unwrap_or(old_gate && self.legacy_eligible)
+    }
+
+    /// A comparison remains a non-owning renderer, even with a saved opt-in.
+    /// A supported layout is checked again by the lease worker on every poll.
+    pub(crate) fn plan(
         self,
-        setting: bool,
-        bar_enabled: bool,
-        bar_available: bool,
+        enabled: bool,
+        worker: bool,
+        single_monitor: impl FnOnce() -> bool,
+    ) -> DockPlan {
+        if self.comparison {
+            DockPlan::Compare
+        } else if !enabled {
+            DockPlan::Off
+        } else if !worker {
+            DockPlan::Unavailable
+        } else if !single_monitor() {
+            DockPlan::Unsupported
+        } else {
+            DockPlan::Replace
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DockPlan {
+    Off,
+    Compare,
+    Unsupported,
+    Unavailable,
+    Replace,
+}
+
+impl DockPlan {
+    pub(crate) fn enabled(self) -> bool {
+        matches!(self, Self::Compare | Self::Replace)
+    }
+    pub(crate) fn recovery(self) -> bool {
+        self == Self::Replace
+    }
+    pub(crate) fn lease(
+        self,
+        shown: bool,
+        launcher_open: bool,
+        fresh: impl FnOnce() -> bool,
     ) -> bool {
-        matches!(self, Self::Legacy) && setting && bar_enabled && bar_available
+        self.recovery() && shown && !launcher_open && fresh()
+    }
+}
+
+/// Only the storage and the HWND owners are platform-specific. Use the same
+/// transition on a successful Settings save and on regular 250 ms ticks.
+pub(crate) trait DockHost {
+    fn configure_recovery(&self, on: bool) -> bool;
+    fn show(&self, on: bool) -> bool;
+    fn fullscreen(&self) -> bool;
+    fn launcher_open(&self) -> bool;
+    fn near_edge(&self, revealed: bool) -> bool;
+    fn recovery_fresh(&self) -> bool;
+    fn send_lease(&mut self, on: bool) -> bool;
+}
+
+#[derive(Default)]
+pub(crate) struct DockSession {
+    peek: DockPeek,
+    recovery: bool,
+    shown: Option<bool>,
+    pulse: Option<Instant>,
+}
+
+impl DockSession {
+    pub(crate) fn shown(&self) -> bool {
+        self.shown == Some(true)
     }
 
-    pub(crate) fn dock_replacement(self) -> bool {
-        matches!(self, Self::ReplaceDock)
+    pub(crate) fn reset_peek(&mut self) {
+        self.peek = DockPeek::default();
     }
 
-    pub(crate) fn keep_tray(self) -> bool {
-        !matches!(self, Self::Legacy)
+    pub(crate) fn release(&mut self, host: &mut impl DockHost) {
+        if self.pulse.take().is_some() {
+            host.send_lease(false);
+        }
     }
 
-    pub(crate) fn dock_enabled(self, replacement: bool, bar_shown: bool) -> bool {
-        match self {
-            Self::ReplaceDock => true,
-            Self::KeepTaskbar { dock_preview } => dock_preview,
-            Self::Legacy => replacement && bar_shown,
+    /// Never arm a lease from a setting, an old frame, or a successful
+    /// enqueue alone. Release *before* we hide or disarm the dock.
+    pub(crate) fn sync(
+        &mut self,
+        plan: DockPlan,
+        auto_hide: bool,
+        now: Instant,
+        host: &mut impl DockHost,
+    ) -> &'static str {
+        if plan.recovery() && !self.recovery {
+            self.recovery = host.configure_recovery(true);
+        }
+        let fullscreen = plan.enabled() && host.fullscreen();
+        let launcher = host.launcher_open();
+        let show = self.peek.update(
+            now,
+            plan.enabled() && !fullscreen && self.recovery == plan.recovery(),
+            auto_hide,
+            launcher,
+            |revealed| host.near_edge(revealed),
+        );
+        let ready = plan.lease(show && self.shown(), launcher, || host.recovery_fresh());
+        if !ready {
+            self.release(host);
+        } else if self
+            .pulse
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
+            if !host.send_lease(true) {
+                self.pulse = None;
+                send_dock_mode(&mut self.shown, false, |on| host.show(on));
+                return "unavailable";
+            }
+            self.pulse = Some(now);
+        }
+        send_dock_mode(&mut self.shown, show, |on| host.show(on));
+        if !plan.recovery() && self.recovery && !self.shown() && host.configure_recovery(false) {
+            self.recovery = false;
+        }
+        match plan {
+            DockPlan::Off => "off",
+            DockPlan::Compare => "comparison",
+            DockPlan::Unsupported => "monitors",
+            DockPlan::Unavailable => "unavailable",
+            DockPlan::Replace if !self.recovery || self.shown() != show => "unavailable",
+            DockPlan::Replace if launcher || fullscreen => "paused",
+            DockPlan::Replace if !show => "edge",
+            DockPlan::Replace if !ready => "waiting",
+            DockPlan::Replace => "leased",
         }
     }
 }
@@ -79,9 +188,10 @@ pub(crate) fn over_shown_dock(
     visible_bounds: impl FnOnce() -> Option<[i32; 4]>,
     (x, y): (i32, i32),
 ) -> bool {
-    revealed && visible_bounds().is_some_and(|[left, top, right, bottom]| {
-        left <= x && x < right && top <= y && y < bottom
-    })
+    revealed
+        && visible_bounds().is_some_and(|[left, top, right, bottom]| {
+            left <= x && x < right && top <= y && y < bottom
+        })
 }
 
 const HIDE_DWELL: Duration = Duration::from_millis(250);
@@ -249,7 +359,11 @@ mod tests {
         assert!(!over_shown_dock(true, || Some(tall), (-450, 421)));
         assert!(!over_shown_dock(true, || Some(tall), (-550, 760)));
         assert!(!over_shown_dock(true, || None, (-550, 421))); // cloaked / missing HWND
-        assert!(!over_shown_dock(false, || panic!("hidden bounds must not be read"), (-550, 421)));
+        assert!(!over_shown_dock(
+            false,
+            || panic!("hidden bounds must not be read"),
+            (-550, 421)
+        ));
     }
 
     #[test]
@@ -313,90 +427,58 @@ mod tests {
     }
 
     #[test]
-    fn gpui_default_bar_never_authorizes_explorer_changes_or_selects_a_dock() {
-        let default = ShellMode::from_preview(true, false, None);
-        let comparison = ShellMode::from_preview(true, false, Some("1"));
-        let replacement = ShellMode::from_preview(true, false, Some("replace"));
-        for enabled in [true, false] {
-            for healthy in [true, false] {
-                for saved in [true, false] {
-                    for mode in [default, comparison, replacement] {
-                        assert!(mode.keep_tray());
-                        assert!(!mode.replace_taskbar(saved, enabled, healthy));
+    fn desktop_switches_are_independent_in_both_builds() {
+        for gpui in [false, true] {
+            for bar in [false, true] {
+                for old_flag in [false, true] {
+                    let mode = ShellMode::from_startup(bar, gpui, old_flag, None);
+                    assert!(!mode.requested(None, false));
+                    for dock in [false, true] {
+                        let requested = mode.requested(Some(dock), true);
+                        let plan = mode.plan(requested, true, || true);
+                        assert_eq!(plan.enabled(), dock);
+                        assert_eq!(plan.recovery(), dock);
+                        assert!(!plan.lease(true, false, || false)); // no painted Restore
+                        assert!(!plan.lease(false, false, || true)); // hidden or fullscreen
+                        assert!(!plan.lease(true, true, || true)); // launcher
+                        assert_eq!(plan.lease(true, false, || true), dock);
+                        assert!(!mode.plan(requested, true, || false).enabled());
+                        assert!(!mode.plan(requested, false, || true).enabled());
                     }
                 }
-                assert!(!default.dock_enabled(false, healthy));
-                assert!(comparison.dock_enabled(false, healthy));
-                assert!(replacement.dock_enabled(false, healthy));
-            }
-        }
-        assert!(!default.dock_replacement() && !comparison.dock_replacement());
-        assert!(replacement.dock_replacement());
-    }
-
-    #[test]
-    fn gpui_page_free_host_never_takes_the_taskbar_even_with_conflicting_replace() {
-        for preview in [None, Some("replace"), Some("1"), Some("true")] {
-            let mode = ShellMode::from_preview(true, true, preview);
-            let unsupported = ShellMode::from_preview(false, true, preview);
-            assert!(!unsupported.dock_replacement() && !unsupported.replace_taskbar(true, true, true));
-            assert!(!mode.dock_replacement() && mode.keep_tray());
-            for active in [false, true] {
-                assert!(!mode.replace_taskbar(true, true, active));
-                assert_eq!(mode.dock_enabled(false, active), matches!(preview, Some("1" | "true")));
-            }
-        }
-        assert!(ShellMode::from_preview(true, false, Some("replace")).dock_replacement());
-    }
-
-    #[test]
-    fn replacement_does_not_depend_on_a_bar_or_hide_explorer_on_startup() {
-        let mode = ShellMode::ReplaceDock;
-        assert!(mode.dock_replacement());
-        assert!(mode.keep_tray());
-        assert!(mode.dock_enabled(false, false));
-        assert!(!mode.replace_taskbar(true, true, true)); // legacy startup gate
-        assert!(!ShellMode::from_flags(true, true).dock_replacement());
-    }
-
-    #[test]
-    fn native_and_preview_modes_never_replace_the_taskbar() {
-        for (native, preview) in [(true, false), (true, true), (false, true)] {
-            let mode = ShellMode::from_flags(native, preview);
-            assert!(mode.keep_tray());
-            for available in [false, true] {
-                assert!(!mode.replace_taskbar(true, true, available));
-            }
-            for shown in [false, true] {
-                assert_eq!(mode.dock_enabled(false, shown), preview);
             }
         }
     }
 
     #[test]
-    fn legacy_gate_preserves_fullscreen_behavior_but_never_leans_on_a_failed_bar() {
-        let mode = ShellMode::from_flags(false, false);
-        assert!(!mode.keep_tray());
-        assert!(!mode.replace_taskbar(false, true, true));
-        assert!(!mode.replace_taskbar(true, false, true));
-        assert!(!mode.replace_taskbar(true, true, false));
-        let active = mode.replace_taskbar(true, true, true);
-        assert!(active);
-        assert!(mode.dock_enabled(active, true));
-        assert!(!mode.dock_enabled(active, false)); // legacy bar must be shown
-        assert!(!mode.dock_enabled(false, true)); // merely showing a bar doesn't enable the dock
+    fn dormant_legacy_gates_do_not_turn_into_new_dock_requests() {
+        let normal = ShellMode::from_startup(false, false, false, None);
+        assert_eq!(
+            normal.plan(false, true, || panic!("no monitor poll while off")),
+            DockPlan::Off
+        );
+        assert!(!normal.requested(None, true));
+        assert!(ShellMode::from_startup(true, false, false, None).requested(None, true));
+        assert!(!ShellMode::from_startup(true, true, false, None).requested(None, true));
+        assert!(!ShellMode::from_startup(true, false, true, Some("replace")).requested(None, true));
+        let explicit = ShellMode::from_startup(false, true, false, Some("replace"));
+        assert!(explicit.requested(None, true));
+        assert!(!explicit.requested(Some(false), true)); // restored, even with the old flag
     }
 
     #[test]
-    fn dock_preview_alone_reveals_without_bar_and_yields_to_fullscreen() {
-        let mode = ShellMode::from_flags(true, true);
-        let mut peek = DockPeek::default();
-        // A disabled, starting or failed AppBar must not strand the dock.
-        let enabled = mode.dock_enabled(false, false);
-        let t = Instant::now();
-        assert!(peek.update(t, enabled, false, false, |_| unreachable!()));
-        let fullscreen = true;
-        assert!(!peek.update(t, enabled && !fullscreen, false, false, |_| unreachable!()));
+    fn comparison_preview_cannot_acquire_explorer() {
+        for preview in ["1", "true"] {
+            let mode = ShellMode::from_startup(true, true, false, Some(preview));
+            for saved in [false, true] {
+                let plan = mode.plan(saved, true, || {
+                    panic!("comparison must not query the shell")
+                });
+                assert_eq!(plan, DockPlan::Compare);
+                assert!(mode.keep_tray);
+                assert!(!plan.lease(true, false, || panic!("not a recovery dock")));
+            }
+        }
     }
 
     #[test]

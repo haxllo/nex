@@ -1,6 +1,7 @@
 const FIELDS = [
   ["gridView", "checked"],
-  ["taskbarGateEnabled", "checked"],
+  ["barEnabled", "checked"],
+  ["dockEnabled", "checked"],
   ["dockAutoHide", "checked"],
   ["showFiles", "checked"],
   ["showFolders", "checked"],
@@ -335,6 +336,38 @@ function applyPanelTheme(panel) {
     panel === "white" ? "light" : panel === "black" ? "dark" : systemTheme;
 }
 
+// The saved choice and Explorer's actual state are different. A blocked
+// replacement must never be reported as active just because Save succeeded.
+const DOCK_HINTS = {
+  off: "Replace the Windows taskbar when the dock is ready. One display only.",
+  comparison: "Preview keeps the taskbar. Restart without the comparison flag to use Dock.",
+  monitors: "Dock paused. Connect only one display to replace the taskbar.",
+  unavailable: "Dock unavailable. Windows keeps the taskbar. Try restarting Nex.",
+  paused: "Dock paused while the launcher or a full-screen app is open.",
+  edge: "Move to the bottom edge to show Dock and replace the taskbar.",
+  waiting: "Waiting for Dock’s Restore button. Windows keeps the taskbar for now.",
+  pending: "Dock is ready, but Windows hasn’t hidden the taskbar.",
+  leased: "Windows taskbar hidden. Use Restore on the dock to bring it back.",
+};
+
+function syncDockControls() {
+  const settings = window.currentSettings;
+  if (!settings) return;
+  const dock = document.getElementById("dockEnabled");
+  const preview = settings.dockStatus === "comparison";
+  dock.disabled = preview;
+  // Keep the auto-hide choice across an off/on round trip.
+  document.getElementById("dockAutoHide").disabled = !dock.checked && !preview;
+  let hint = DOCK_HINTS[settings.dockStatus] || DOCK_HINTS.off;
+  if (!preview && dock.checked !== settings.dockEnabled) {
+    hint = dock.checked
+      ? "Save changes to replace the Windows taskbar on a single display."
+      : "Save changes to turn off Dock and restore the Windows taskbar.";
+  }
+  document.getElementById("dockHint").textContent = hint;
+}
+document.getElementById("dockEnabled").addEventListener("change", syncDockControls);
+
 window.applySettings = function (s) {
   systemTheme = s.theme || "dark";
   applyPanelTheme(s.panelBackground);
@@ -357,6 +390,7 @@ window.applySettings = function (s) {
       }
     } else el.value = s[id];
   }
+  syncDockControls();
   window.discoveryRoots = Array.isArray(s.discoveryRoots) ? s.discoveryRoots.slice() : [];
   renderDiscoveryRoots();
   document.getElementById("rootsIndexNote")?.classList.add("hidden");
@@ -421,6 +455,12 @@ function save(closeAfterSave = false) {
       cfg[id] = hidden ? hidden.value : el.value;
     } else cfg[id] = el.value.trim();
   }
+  // The dock's recovery button or the AppBar may have changed a setting
+  // while this window was open. An unrelated save must not undo that.
+  for (const id of ["barEnabled", "dockEnabled", "dockAutoHide"]) {
+    if (cfg[id] === window.currentSettings[id] ||
+        (id === "dockEnabled" && document.getElementById(id).disabled)) delete cfg[id];
+  }
   cfg.hotkey = window.pendingHotkey || window.currentSettings.hotkey;
   cfg.discoveryRoots = window.discoveryRoots.slice();
   const previousRoots = new Set((window.currentSettings?.discoveryRoots || []).map(rootKey));
@@ -436,6 +476,32 @@ function save(closeAfterSave = false) {
 }
 
 window.saveResult = function (r) {
+  if (r.dockStatus) {
+    if (window.currentSettings) {
+      window.currentSettings.dockStatus = r.dockStatus;
+      syncDockControls();
+    }
+    return;
+  }
+  if (r.dockRestored) {
+    // Keep any other unsaved edits (including the auto-hide preference).
+    if (!window.currentSettings || !window.settingsBaseline) return;
+    document.getElementById("dockEnabled").checked = false;
+    window.currentSettings.dockEnabled = false;
+    window.currentSettings.dockStatus = "off";
+    if (r.persisted === false) {
+      const status = document.getElementById("status");
+      status.classList.remove("ok");
+      status.classList.add("error");
+      status.querySelector(".status-text").textContent = "Dock off for this session only. Save changes to keep it off.";
+    }
+    const baseline = JSON.parse(window.settingsBaseline);
+    baseline.dockEnabled = false;
+    window.settingsBaseline = JSON.stringify(baseline);
+    syncDockControls();
+    refreshDirty();
+    return;
+  }
   const el = document.getElementById("status");
   el.classList.remove("error", "ok");
   if (r.saved) {
@@ -466,6 +532,7 @@ window.saveResult = function (r) {
       el.querySelector(".status-text").textContent = "Saved";
     }
     window.currentSettings = { ...window.currentSettings, ...readSettingsForBaseline() };
+    syncDockControls();
     applyPanelTheme(window.currentSettings.panelBackground);
     window.settingsBaseline = settingsState();
     window.settingsDirty = false;

@@ -275,6 +275,36 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             && client.bottom - client.top == h
     }
 }
+/// Use the physical display rectangle rather than the changing work area:
+/// Explorer hiding/reappearing intentionally moves the dock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DisplayStamp {
+    raw: isize,
+    monitor: isize,
+    bounds: [i32; 4],
+    dpi: u32,
+}
+
+pub(super) fn display_stamp(raw: isize) -> Option<DisplayStamp> {
+    use windows_sys::Win32::{Graphics::Gdi::MONITOR_DEFAULTTONULL, UI::HiDpi::GetDpiForWindow};
+    unsafe {
+        if raw == 0 || IsWindow(raw as _) == 0 {
+            return None;
+        }
+        let monitor = MonitorFromWindow(raw as _, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        let dpi = GetDpiForWindow(raw as _);
+        if dpi == 0 || monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some(DisplayStamp { raw, monitor: monitor as isize, bounds: [r.left, r.top, r.right, r.bottom], dpi })
+    }
+}
+
 pub(super) fn revealable(raw: isize) -> bool {
     let mut rc = RECT::default();
     raw != 0

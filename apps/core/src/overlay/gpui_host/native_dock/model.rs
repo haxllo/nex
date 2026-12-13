@@ -179,13 +179,26 @@ impl<T: PartialEq> Press<T> {
     }
 }
 
-/// `replace` is owned solely by the verified WebView recovery renderer.
+/// The legacy comparison flag never grants Explorer ownership.
 pub(super) fn opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
     native_launcher && dock == Some("1") && matches!(shell, Some("1" | "true"))
 }
+pub(super) fn replace_opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
+    native_launcher && dock == Some("1") && !matches!(shell, Some("1" | "true"))
+}
+
 #[cfg(test)]
 mod opt_in_tests {
     use super::*;
+    #[test]
+    fn replacement_requires_a_separate_flag_and_never_overrides_comparison() {
+        assert!(!replace_opt_in(true, None, None));
+        assert!(!replace_opt_in(false, Some("1"), None));
+        assert!(!replace_opt_in(true, Some("1"), Some("1")));
+        assert!(!replace_opt_in(true, Some("1"), Some("true")));
+        assert!(replace_opt_in(true, Some("1"), None));
+    }
+
     #[test]
     fn default_legacy_and_replacement_never_use_the_native_dock() {
         for mode in [None, Some("0"), Some("replace"), Some("anything")] {

@@ -815,6 +815,12 @@ impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
     fn recovery_fresh(&self) -> bool {
         crate::overlay::host::dock_recovery_fresh()
     }
+    fn native_owner(&self, now: Instant) -> crate::overlay::shell_surface::recovery::Access {
+        self.overlay.native_dock_replacement_health(now)
+    }
+    fn native_painted(&self) -> bool {
+        crate::overlay::host::native_dock_replacement_painted()
+    }
     fn escape_route(&self) -> crate::overlay::shell_surface::recovery::Access {
         self.route
     }
@@ -1208,6 +1214,14 @@ impl RuntimeWorker {
             self.taskbar.is_some(),
             crate::overlay::taskbar::single_monitor,
         );
+        use crate::overlay::shell_surface::DockPlan;
+        let plan = if plan == DockPlan::Replace
+            && crate::overlay::host::native_dock_replacement_requested()
+        {
+            DockPlan::ReplaceNative
+        } else {
+            plan
+        };
         let tray_visible = self.shell_mode.keep_tray
             || requested
             || crate::overlay::tray::tray_should_show(

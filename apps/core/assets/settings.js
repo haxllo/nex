@@ -347,6 +347,7 @@ const DOCK_HINTS = {
   recoveryLost: "Recovery unavailable. Windows keeps the taskbar.",
   checking: "Checking the independent Restore shortcut…",
   waiting: "Waiting for Dock’s Restore button. Windows keeps the taskbar for now.",
+  waitingNative: "Waiting for the native Dock. Windows keeps the taskbar for now.",
   pending: "Dock is ready, but Windows hasn’t hidden the taskbar.",
   leased: "Windows taskbar hidden, even when Dock auto-hides or you search.",
 };

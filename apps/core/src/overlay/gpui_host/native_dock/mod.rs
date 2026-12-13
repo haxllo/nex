@@ -1,6 +1,6 @@
 //! Optional opaque running-app strip on the launcher's existing GPUI loop.
 //! Preparation is invisible. Only the Tao coordinator can reveal a painted
-//! presentation. Explorer recovery is deliberately *not* implemented here.
+//! presentation. The runtime owns Explorer and its independent recovery route.
 mod hwnd;
 mod model;
 pub(crate) use model::current_turn;
@@ -9,6 +9,8 @@ mod view;
 use super::{IconCache, SharedState, ThemeMode};
 use crate::dock_snapshot::{DockAction, DockSnapshot, DockTarget};
 use crate::overlay::host::UiCommand;
+use crate::overlay::shell_surface::recovery::{Access, Challenge, Guard};
+use std::time::Instant;
 use gpui::{
     App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, prelude::*, px, size,
@@ -120,9 +122,78 @@ fn bridge() -> &'static Bridge {
         }
     })
 }
-fn requested() -> bool {
+/// Replacement is a third, explicitly selected mode. Comparison must
+/// remain non-owning even if both switches are present.
+pub(crate) fn replacement_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        model::replace_opt_in(
+            super::requested_only(),
+            std::env::var("NEX_GPUI_NATIVE_DOCK_REPLACE").ok().as_deref(),
+            std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
+        )
+    })
+}
+
+#[derive(Default)]
+struct LeaseProbe {
+    guard: Guard,
+    pending: Mutex<Option<Challenge>>,
+    presented: Mutex<Option<hwnd::DisplayStamp>>,
+}
+
+fn lease_probe() -> &'static LeaseProbe {
+    static PROBE: OnceLock<LeaseProbe> = OnceLock::new();
+    PROBE.get_or_init(LeaseProbe::default)
+}
+
+pub(crate) fn reset_replacement() {
+    let probe = lease_probe();
+    let mut pending = probe.pending.lock().unwrap_or_else(|p| p.into_inner());
+    probe.guard.challenge(false, Instant::now());
+    *pending = None;
+    *probe.presented.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+pub(crate) fn replacement_health(state: &SharedState, now: Instant) -> Access {
+    if !replacement_requested() || !candidate(state) {
+        return Access::Lost;
+    }
+    let probe = lease_probe();
+    // Losing the verified window, its display, or its DPI must fail open,
+    // even while the strip is parked and cannot report visible frames.
+    {
+        let Ok(stamp) = probe.presented.lock() else { return Access::Lost };
+        if stamp.is_some() && *stamp != hwnd::display_stamp(HWND_NATIVE.load(Ordering::Acquire)) {
+            return Access::Lost;
+        }
+    }
+    if let Ok(mut pending) = probe.pending.lock()
+        && let Some(challenge) = probe.guard.challenge(true, now)
+    {
+        *pending = Some(challenge);
+        let _ = bridge().tx.try_send(());
+    }
+    probe.guard.access(now)
+}
+
+pub(crate) fn replacement_painted() -> bool {
+    can_dispatch(DESIRED.load(Ordering::Acquire))
+        && lease_probe().presented.lock().is_ok_and(|stamp| stamp.is_some())
+}
+
+/// Consumed on the GPUI owner, never by the coordinator or worker.
+fn answer_replacement_probe() {
+    let probe = lease_probe();
+    let challenge = probe.pending.lock().ok().and_then(|mut p| p.take());
+    if let Some(challenge) = challenge {
+        probe.guard.answer(challenge, Access::Ready);
+    }
+}
+
+fn requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    replacement_requested() || *ON.get_or_init(|| {
         model::opt_in(
             super::requested_only(),
             std::env::var("NEX_GPUI_NATIVE_DOCK").ok().as_deref(),
@@ -220,6 +291,14 @@ pub(crate) fn reveal(epoch: u32) -> bool {
         return false;
     }
     if hwnd::cloak(raw, false) && crate::overlay::probe::cloaked(raw as _) == 0 {
+        if replacement_requested() {
+            let Some(stamp) = hwnd::display_stamp(raw) else {
+                GRANTED.store(0, Ordering::Release);
+                hwnd::conceal(raw);
+                return false;
+            };
+            *lease_probe().presented.lock().unwrap_or_else(|p| p.into_inner()) = Some(stamp);
+        }
         GRANTED.store(epoch, Ordering::Release);
         true
     } else {
@@ -329,6 +408,9 @@ pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
     cx.spawn(async move |cx| {
         let mut window = None;
         while rx.recv().await.is_ok() {
+            if replacement_requested() {
+                answer_replacement_probe();
+            }
             let frame = bridge()
                 .value
                 .lock()

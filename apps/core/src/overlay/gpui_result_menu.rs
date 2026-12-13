@@ -139,8 +139,7 @@ impl PanelSpike {
         };
         match key {
             "escape" | "tab" => {
-                self.consumed_surface_key =
-                    Some(if key == "escape" { "escape" } else { "tab" });
+                self.consumed_surface_key = Some(if key == "escape" { "escape" } else { "tab" });
                 self.result_menu = None;
             }
             "up" | "down" => {
@@ -198,17 +197,6 @@ impl PanelSpike {
             .min((f32::from(viewport.height) - 2.0 * EDGE).max(1.0));
         let x = menu_origin(menu.anchor.x.into(), viewport.width.into(), width);
         let y = menu_origin(menu.anchor.y.into(), viewport.height.into(), height);
-        // Sibling hitboxes: dismiss on release, not press, so an outside
-        // click can't fall through to and activate an underlying result.
-        let mut backdrop = div().absolute().inset_0().occlude();
-        backdrop.interactivity().on_any_mouse_up(cx.listener(
-            |this, _: &MouseUpEvent, window, cx| {
-                this.result_menu = None;
-                cx.stop_propagation();
-                window.prevent_default();
-                cx.notify();
-            },
-        ));
         let popup = div()
             .id("search-result-menu")
             .absolute()
@@ -220,6 +208,13 @@ impl PanelSpike {
             .flex_col()
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
+            // Capture only outside presses. No full-panel backdrop: the
+            // original hit and focus continue to the clicked control.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.result_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .occlude()
             .p(px(PAD))
             .rounded(theme.r_lg)
@@ -256,14 +251,7 @@ impl PanelSpike {
                             }))
                     }),
             );
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(backdrop)
-                .child(popup)
-                .into_any_element(),
-        )
+        Some(popup.into_any_element())
     }
 }
 

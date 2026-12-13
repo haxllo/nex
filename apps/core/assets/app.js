@@ -246,9 +246,6 @@
   const FOCUS_BLOCKED = "input, button, textarea, select, .row, [role='button'], #context-menu, #media-progress, .power-panel, .power-confirm";
   panel.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
-    if (!contextMenu.classList.contains("hidden") && !e.target.closest("#context-menu")) {
-      hideContextMenu();
-    }
     if (e.target.closest(FOCUS_BLOCKED) || e.target.isContentEditable) return;
     e.preventDefault();
     input.focus();
@@ -1812,14 +1809,14 @@
     showContextMenu(e.clientX, e.clientY, row, target);
   }, true);
 
-  // Dismiss before a row or footer control can handle the same click.
-  document.addEventListener("click", (e) => {
+  // Dismiss during capture, but leave the original press/click and focus
+  // behavior to the outside control. Click also covers keyboard activation.
+  function dismissContextMenuOutside(e) {
     if (!ctxTarget || contextMenu.contains(e.target)) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
     hideContextMenu();
-    input.focus();
-  }, true);
+  }
+  document.addEventListener("pointerdown", dismissContextMenuOutside, true);
+  document.addEventListener("click", dismissContextMenuOutside, true);
 
   function showContextMenu(x, y, row, target) {
     const el = contextMenu;

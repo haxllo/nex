@@ -375,16 +375,10 @@ impl PanelSpike {
         let painted = session.painted.clone();
         let measured_height = session.height.clone();
         let state = self.state.clone();
-        div()
+        self.panel_root()
             .relative()
             .flex()
             .flex_col()
-            .size_full()
-            .overflow_hidden()
-            .rounded(t.radius)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.panel_surface)
             .text_color(t.text)
             .font_family(LauncherType::FAMILY)
             .capture_key_down(cx.listener(Self::notes_key))

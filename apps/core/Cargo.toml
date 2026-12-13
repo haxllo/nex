@@ -96,4 +96,4 @@ tempfile = "3.12.0"
 default = []
 # GPUI migration spike (#528): opens a GPUI panel window beside the WebView2
 # overlay. Off by default so normal builds do not compile GPUI.
-gpui-panel = ["dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation"]
+gpui-panel = ["windows-sys/Win32_UI_Accessibility", "dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation"]

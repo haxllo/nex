@@ -5,6 +5,7 @@
 //! in GPUI-only mode. Tao continues to dispatch raw input and auxiliary windows.
 
 pub(super) mod native_dock;
+mod owned_contour;
 mod owned_focus;
 mod owned_geometry;
 mod owned_window;
@@ -103,6 +104,23 @@ impl Drop for OwnerGuard {
 pub(super) fn owner_hwnd() -> Option<isize> {
     let hwnd = SPIKE_HWND.load(Ordering::Acquire);
     (only_mode() && hwnd != 0).then_some(hwnd)
+}
+
+/// Consult the installed input region only on a press in the owner's frame.
+/// No region (system corners/materials) retains the existing rectangle policy.
+pub(super) fn inside_region(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
+    };
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return true;
+        }
+        let inside = GetWindowRgn(hwnd, region) == RGN_ERROR || PtInRegion(region, x, y) != 0;
+        DeleteObject(region);
+        inside
+    }
 }
 
 const VISIBLE_MIRROR_TICK: Duration = Duration::from_millis(16);
@@ -805,6 +823,10 @@ struct PanelSpike {
 }
 
 impl PanelSpike {
+    fn panel_root(&self) -> gpui::Div {
+        owned_window::panel(self.theme)
+    }
+
     fn new(
         theme: Theme,
         comparison_theme: Option<ThemeMode>,
@@ -906,6 +928,7 @@ impl PanelSpike {
             power_snapshot,
             rows_key,
             row_snapshot,
+            opaque,
             query,
             completion,
             placeholder_hint,
@@ -941,6 +964,7 @@ impl PanelSpike {
                 only_mode().then(|| state.power_snapshot()).flatten(),
                 rows_key,
                 row_snapshot,
+                state.panel_background.is_opaque(),
                 state.query.clone(),
                 state.completion().map(str::to_owned),
                 state.placeholder_hint.clone(),
@@ -958,6 +982,9 @@ impl PanelSpike {
         self.host_visible = visible;
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
+        if only_mode() {
+            owned_window::request_opaque(opaque);
+        }
         if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
         }
@@ -1072,6 +1099,10 @@ impl PanelSpike {
     // These sources can change without any ShimState write. Preserve their
     // original cadence without polling/cloning host text, pins or rows.
     fn maintain_frame(&mut self, cx: &mut Context<Self>) {
+        // A posted placement can switch frame ownership without changing size.
+        if owned_window::edge_changed() {
+            cx.notify();
+        }
         if self.notes_open() && self.search.read(cx).is_composing() {
             self.close_notes(cx);
         }
@@ -2391,13 +2422,8 @@ impl Render for PanelSpike {
             }
             self.pointer_probe = None;
             self.probe_on_render = false;
-            return div()
-                .size_full()
-                .overflow_hidden()
-                .rounded(theme.radius)
-                .bg(theme.panel_surface)
-                .border_1()
-                .border_color(theme.border)
+            return self
+                .panel_root()
                 .text_color(theme.text)
                 .font_family(LauncherType::FAMILY)
                 .capture_key_down(cx.listener(Self::capture_result_key))
@@ -2410,15 +2436,9 @@ impl Render for PanelSpike {
             self.results_bar.update(cx, |bar, _| bar.reset());
         }
         let header = self.render_search_row(true, window, cx);
-        div()
+        self.panel_root()
             .flex()
             .flex_col()
-            .size_full()
-            .overflow_hidden()
-            .rounded(theme.radius)
-            .border_1()
-            .bg(theme.panel_surface)
-            .border_color(theme.border)
             .text_color(theme.text)
             .font_family(LauncherType::FAMILY)
             .capture_key_down(cx.listener(Self::capture_result_key))

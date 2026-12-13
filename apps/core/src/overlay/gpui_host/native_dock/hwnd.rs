@@ -124,7 +124,7 @@ pub(super) fn configure(raw: isize) -> bool {
 }
 /// HTTRANSPARENT only routes reliably between HWNDs on the same input
 /// thread. Exclude the wide popup’s empty *side bands* from the HWND itself
-/// so clicks there go straight to other applications. Keep the rectangular
+/// and the transparent gap so clicks go straight to other applications. Keep the rectangular
 /// outer mask outside GPUI's antialiased corners, not a jagged rounded GDI mask.
 fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
@@ -134,14 +134,13 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
     if previous == Some(area) {
         return true;
     }
-    let wide = area.width > area.strip_width && area.height > area.strip_height;
-    let previously_wide =
-        previous.is_some_and(|p| p.width > p.strip_width && p.height > p.strip_height);
+    let has_picker = area.height > area.strip_height;
+    let had_picker = previous.is_some_and(|p| p.height > p.strip_height);
     unsafe {
-        if wide {
+        if has_picker {
             let top = area.height - area.strip_height;
             let x = (area.width - area.strip_width) / 2;
-            let region = CreateRectRgn(0, 0, area.width, top);
+            let region = CreateRectRgn(0, 0, area.width, area.picker_bottom());
             if region.is_null() {
                 return false;
             }
@@ -155,7 +154,7 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
                 DeleteObject(region);
                 return false;
             }
-        } else if previously_wide && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
+        } else if had_picker && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
             return false;
         }
     }
@@ -196,6 +195,7 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             strip_width: (strip_w * scale).round() as i32,
             strip_height: (strip_h * scale).round() as i32,
             radius: (super::model::RADIUS * scale).round() as i32,
+            picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
         };
         let x = r.left + (work_w - w) / 2;
         let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);

@@ -88,9 +88,13 @@ The comparison preview (`=1`) deliberately does not hide Explorer. To test
 **dock replacement** instead, start in a disposable single-monitor profile
 without preview flags. In **Settings → General → Desktop**, enable **Dock**,
 leave **Auto-hide Dock** off, and save. Test with AppBar off and on.
-A current painted, hit-testable recovery button at the left of the dock (even
-when there are no apps) is required. A timed-out size request is not proof of
-readiness. The dock button restores Explorer and turns off the setting.
+A visible Dock requires a current, painted, hit-testable Restore button
+(even with no apps). Size timeout alone is never readiness. Every replacement
+also requires the tray owner to register **Ctrl+Alt+Shift+F11** and acknowledge
+the current session. The tray itself is inaccessible inside a hidden taskbar:
+the registered shortcut works independently of the menu and launcher. It and
+the Restore actions disable Dock. A collision, missed heartbeat or a failed
+visible renderer cannot authorise hiding Explorer.
 
 One non-elevated child opens an anonymous lifetime pipe on first takeover;
 it changes only Explorer's taskbar windows and auto-hide preference after
@@ -98,9 +102,10 @@ saving the original preference. No installed service, elevated helper, or
 permanent Explorer setting is needed. Disconnect/normal exit restores; a dead
 page or stalled UI loses its lease. If the entire Nex process tree is forcibly
 killed, the next launch restores the durable journal before any reacquisition.
-A launcher/fullscreen/auto-hidden dock intentionally yields Explorer until
-the *next* dock presentation is ready, not a promise of seamless hiding while
-the launcher is open. Multi-monitor setups fail open because Windows auto-hide
+A launcher, full-screen app or auto-hidden Dock keeps the lease while the
+independent route and existing UI watchdog remain healthy. A returning Dock
+gets a bounded first-paint grace period, not an indefinite exception. A new
+session cannot reuse stale receipts. Multi-monitor setups fail open because Windows auto-hide
 is global and Nex has only one dock. An additional monitor restores all
 taskbars. Turn **Dock** off and save to leave replacement mode.
 
@@ -110,7 +115,9 @@ The opt-in, opaque GPUI comparison and the recovery-capable WebView Dock are
 separate. The GPUI comparison has a fixed **All apps** rail and a horizontally
 scrollable track for running groups. A wider marker identifies the foreground
 group; dots mark other running groups. The window picker adds readable titles
-and separate close controls without moving the bottom strip.
+and separate close controls without moving the bottom strip. An 8-DIP gap
+passes input through to the desktop; a short dismissal grace lets the pointer
+cross it. Right-click keeps that group selected while passing other icons.
 
 The native strip is 56 DIP (56/70/84 physical pixels at 100/125/150%), while
 the picker and remaining app track are capped to the actual monitor work area.

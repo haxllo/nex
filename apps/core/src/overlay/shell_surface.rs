@@ -1,6 +1,9 @@
 //! Shell policy shared by the current host and later native bar/dock views.
 //! Actual shell reservations and window visibility stay with their HWND owners.
 
+#[path = "shell_surface/recovery.rs"]
+pub(crate) mod recovery;
+use recovery::{Access, PresentationHealth};
 use std::time::{Duration, Instant};
 
 /// The old taskbar gate could be saved but inactive in a GPUI preview
@@ -83,14 +86,6 @@ impl DockPlan {
     pub(crate) fn recovery(self) -> bool {
         self == Self::Replace
     }
-    pub(crate) fn lease(
-        self,
-        shown: bool,
-        launcher_open: bool,
-        fresh: impl FnOnce() -> bool,
-    ) -> bool {
-        self.recovery() && shown && !launcher_open && fresh()
-    }
 }
 
 /// Only the storage and the HWND owners are platform-specific. Use the same
@@ -102,6 +97,7 @@ pub(crate) trait DockHost {
     fn launcher_open(&self) -> bool;
     fn near_edge(&self, revealed: bool) -> bool;
     fn recovery_fresh(&self) -> bool;
+    fn escape_route(&self) -> Access;
     fn send_lease(&mut self, on: bool) -> bool;
 }
 
@@ -111,6 +107,7 @@ pub(crate) struct DockSession {
     recovery: bool,
     shown: Option<bool>,
     pulse: Option<Instant>,
+    health: PresentationHealth,
 }
 
 impl DockSession {
@@ -128,8 +125,12 @@ impl DockSession {
         }
     }
 
-    /// Never arm a lease from a setting, an old frame, or a successful
-    /// enqueue alone. Release *before* we hide or disarm the dock.
+    pub(crate) fn transition(&mut self) {
+        self.health.transition();
+    }
+
+    /// Desktop lifetime is independent from presentation lifetime, but a
+    /// responsive Restore route is mandatory in every state.
     pub(crate) fn sync(
         &mut self,
         plan: DockPlan,
@@ -140,16 +141,30 @@ impl DockSession {
         if plan.recovery() && !self.recovery {
             self.recovery = host.configure_recovery(true);
         }
-        let fullscreen = plan.enabled() && host.fullscreen();
+        let route = host.escape_route();
+        let active = plan.enabled() && (!plan.recovery() || route == Access::Ready);
+        let fullscreen = active && host.fullscreen();
         let launcher = host.launcher_open();
         let show = self.peek.update(
             now,
-            plan.enabled() && !fullscreen && self.recovery == plan.recovery(),
+            active && !fullscreen && self.recovery == plan.recovery(),
             auto_hide,
             launcher,
             |revealed| host.near_edge(revealed),
         );
-        let ready = plan.lease(show && self.shown(), launcher, || host.recovery_fresh());
+        let hidden = launcher || fullscreen || (auto_hide && !show);
+        if !plan.recovery() {
+            self.health = PresentationHealth::default();
+        }
+        let ready = plan.recovery()
+            && self.recovery
+            && route == Access::Ready
+            && self.health.allows(
+                now,
+                hidden,
+                show && self.shown() && host.recovery_fresh(),
+                self.pulse.is_some(),
+            );
         if !ready {
             self.release(host);
         } else if self
@@ -164,6 +179,9 @@ impl DockSession {
             self.pulse = Some(now);
         }
         send_dock_mode(&mut self.shown, show, |on| host.show(on));
+        if self.shown() != show {
+            self.release(host);
+        }
         if !plan.recovery() && self.recovery && !self.shown() && host.configure_recovery(false) {
             self.recovery = false;
         }
@@ -173,8 +191,9 @@ impl DockSession {
             DockPlan::Unsupported => "monitors",
             DockPlan::Unavailable => "unavailable",
             DockPlan::Replace if !self.recovery || self.shown() != show => "unavailable",
-            DockPlan::Replace if launcher || fullscreen => "paused",
-            DockPlan::Replace if !show => "edge",
+            DockPlan::Replace if route == Access::Conflict => "conflict",
+            DockPlan::Replace if route == Access::Lost => "recoveryLost",
+            DockPlan::Replace if route == Access::Waiting => "checking",
             DockPlan::Replace if !ready => "waiting",
             DockPlan::Replace => "leased",
         }
@@ -349,6 +368,158 @@ impl DockPeek {
 mod tests {
     use super::*;
 
+    struct Desktop {
+        launcher: bool,
+        fullscreen: bool,
+        edge: bool,
+        clickable: bool,
+        route: Access,
+        changes: Vec<bool>,
+    }
+
+    impl Default for Desktop {
+        fn default() -> Self {
+            Self {
+                launcher: false,
+                fullscreen: false,
+                edge: false,
+                clickable: false,
+                route: Access::Ready,
+                changes: Vec::new(),
+            }
+        }
+    }
+
+    impl DockHost for Desktop {
+        fn configure_recovery(&self, _: bool) -> bool {
+            true
+        }
+        fn show(&self, _: bool) -> bool {
+            true
+        }
+        fn launcher_open(&self) -> bool {
+            self.launcher
+        }
+        fn fullscreen(&self) -> bool {
+            self.fullscreen
+        }
+        fn near_edge(&self, _: bool) -> bool {
+            self.edge
+        }
+        fn recovery_fresh(&self) -> bool {
+            self.clickable
+        }
+        fn escape_route(&self) -> Access {
+            self.route
+        }
+        fn send_lease(&mut self, on: bool) -> bool {
+            self.changes.push(on);
+            true
+        }
+    }
+
+    #[test]
+    fn auto_hide_launcher_and_fullscreen_never_release_a_healthy_lease() {
+        let mut session = DockSession::default();
+        let mut host = Desktop::default();
+        let t = Instant::now();
+        for second in 0..35 {
+            let at = t + Duration::from_secs(second);
+            // Start auto-hidden. Open the launcher, reveal Dock after
+            // dismissal, go fullscreen, then return and hide it again.
+            host.launcher = (6..12).contains(&second);
+            host.fullscreen = (18..25).contains(&second);
+            host.edge = (12..29).contains(&second);
+            host.clickable = (14..18).contains(&second) || (27..31).contains(&second);
+            assert_eq!(
+                session.sync(DockPlan::Replace, true, at, &mut host),
+                "leased"
+            );
+            if host.fullscreen || host.launcher || second < 6 {
+                assert!(!session.shown());
+            }
+        }
+        assert_eq!(host.changes, vec![true; 35]);
+        // A real Restore must not depend on a visible dock.
+        assert!(!session.shown());
+        assert_eq!(
+            session.sync(DockPlan::Off, true, t + Duration::from_secs(35), &mut host),
+            "off"
+        );
+        assert!(host.changes.ends_with(&[true, false]));
+    }
+
+    #[test]
+    fn off_or_lost_recovery_releases_even_with_launcher_open() {
+        for interrupted in [
+            DockPlan::Replace,
+            DockPlan::Off,
+            DockPlan::Unavailable,
+            DockPlan::Unsupported,
+        ] {
+            let mut session = DockSession::default();
+            let mut host = Desktop {
+                launcher: true,
+                ..Default::default()
+            };
+            let t = Instant::now();
+            assert_eq!(
+                session.sync(DockPlan::Replace, true, t, &mut host),
+                "leased"
+            );
+            if interrupted == DockPlan::Replace {
+                host.route = Access::Lost;
+            }
+            session.sync(interrupted, true, t, &mut host);
+            assert_eq!(host.changes, [true, false]);
+        }
+    }
+
+    #[test]
+    fn shortcut_is_mandatory_even_if_a_dock_frame_was_verified() {
+        let mut session = DockSession::default();
+        let mut host = Desktop {
+            clickable: true,
+            route: Access::Waiting,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        for route in [Access::Waiting, Access::Conflict, Access::Lost] {
+            host.route = route;
+            session.sync(DockPlan::Replace, false, t, &mut host);
+            assert!(host.changes.is_empty());
+        }
+        host.route = Access::Ready;
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        host.route = Access::Conflict;
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        assert_eq!(host.changes, [true, false]);
+    }
+
+    #[test]
+    fn fresh_visible_dock_after_launcher_requires_a_new_paint_within_the_deadline() {
+        let mut session = DockSession::default();
+        let mut host = Desktop::default();
+        let t = Instant::now();
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        host.clickable = true;
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        host.launcher = true;
+        host.clickable = false;
+        session.transition();
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        host.launcher = false;
+        session.sync(DockPlan::Replace, false, t, &mut host);
+        assert_eq!(host.changes, [true]);
+        session.sync(DockPlan::Replace, false, t + RECOVERY_TTL, &mut host);
+        assert_eq!(host.changes, [true, false]);
+        // Auto-hide after a hung renderer must not reacquire the taskbar.
+        session.sync(DockPlan::Replace, true, t + 2 * RECOVERY_TTL, &mut host);
+        session.sync(DockPlan::Replace, true, t + 3 * RECOVERY_TTL, &mut host);
+        assert_eq!(host.changes, [true, false]);
+    }
+
     #[test]
     fn short_and_tall_visible_docks_keep_the_pointer_without_inflating_the_reveal_zone() {
         let short = [-650, 700, -450, 760];
@@ -438,10 +609,6 @@ mod tests {
                         let plan = mode.plan(requested, true, || true);
                         assert_eq!(plan.enabled(), dock);
                         assert_eq!(plan.recovery(), dock);
-                        assert!(!plan.lease(true, false, || false)); // no painted Restore
-                        assert!(!plan.lease(false, false, || true)); // hidden or fullscreen
-                        assert!(!plan.lease(true, true, || true)); // launcher
-                        assert_eq!(plan.lease(true, false, || true), dock);
                         assert!(!mode.plan(requested, true, || false).enabled());
                         assert!(!mode.plan(requested, false, || true).enabled());
                     }
@@ -476,7 +643,7 @@ mod tests {
                 });
                 assert_eq!(plan, DockPlan::Compare);
                 assert!(mode.keep_tray);
-                assert!(!plan.lease(true, false, || panic!("not a recovery dock")));
+                assert!(!plan.recovery());
             }
         }
     }

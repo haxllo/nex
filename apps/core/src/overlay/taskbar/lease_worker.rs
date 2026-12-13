@@ -46,7 +46,15 @@ impl Drop for ShellOwner {
     }
 }
 
-pub(super) fn forward(rx: Receiver<TaskbarGateConfig>) {
+pub(super) fn forward(
+    rx: Receiver<TaskbarGateConfig>,
+    guard: super::super::shell_surface::recovery::Guard,
+) {
+    let healthy = || {
+        guard.access(std::time::Instant::now())
+            == super::super::shell_surface::recovery::Access::Ready
+            && super::super::probe::ui_responsive()
+    };
     // Keeping the dock disabled costs no extra
     // process. An orphaned journal is the exception: recover it immediately.
     let initial = if read_marker().is_some() {
@@ -79,14 +87,14 @@ pub(super) fn forward(rx: Receiver<TaskbarGateConfig>) {
         }
     };
     if let Some(mut pipe) = child.stdin.take() {
-        if initial && super::super::host::dock_recovery_fresh() {
+        if initial && healthy() {
             let _ = pipe.write_all(&[1]);
         }
         // Detect a dead worker even if the option has been turned off.
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(config) => {
-                    let on = config.enabled && super::super::host::dock_recovery_fresh();
+                    let on = config.enabled && healthy();
                     if pipe.write_all(&[u8::from(on)]).is_err() {
                         break;
                     }

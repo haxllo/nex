@@ -2,7 +2,8 @@ use super::super::{CachedIcon, IconCache, LauncherType, Theme, ThemeMode, toolti
 use super::{Event, Frame, Proxy, model, send};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
-    AnyElement, Context, Div, MouseButton, SharedString, Stateful, Window, div, img, prelude::*, px,
+    AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
+    prelude::*, px,
 };
 use std::{
     collections::HashMap,
@@ -23,6 +24,8 @@ pub(super) struct Dock {
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
     menu: Option<String>,
+    menu_explicit: bool,
+    leave: Option<Task<()>>,
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
 }
@@ -34,6 +37,8 @@ impl Dock {
             icons: HashMap::new(),
             frame: Frame::default(),
             menu: None,
+            menu_explicit: false,
+            leave: None,
             press: Default::default(),
             announced: None,
         }
@@ -41,12 +46,16 @@ impl Dock {
     pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
         if self.frame.epoch != f.epoch {
             self.menu = None;
+            self.menu_explicit = false;
+            self.leave = None;
             self.press = Default::default();
             self.announced = None;
         }
         let groups = f.snapshot.as_ref().map_or(&[][..], |s| s.groups.as_slice());
         if !groups.iter().any(|g| Some(&g.path) == self.menu.as_ref()) {
             self.menu = None;
+            self.menu_explicit = false;
+            self.leave = None;
         }
         if self.frame.foreground_revision != f.foreground_revision {
             self.announced = None;
@@ -88,10 +97,33 @@ impl Dock {
         }
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.leave = None;
+        if path.is_none() {
+            self.menu_explicit = false;
+        }
         if self.menu != path {
             self.menu = path;
             super::wake_if_open();
             cx.notify();
+        }
+    }
+    fn pointer_over(&mut self, over: bool, cx: &mut Context<Self>) {
+        if over {
+            self.leave = None;
+        } else if self.menu.is_some() && self.leave.is_none() {
+            // A real gap splits the HWND region. Let diagonal travel or a
+            // resize-induced mouse leave settle before dismissing the picker.
+            let epoch = self.frame.epoch;
+            self.leave = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |dock, cx| {
+                    if dock.frame.epoch == epoch {
+                        dock.choose(None, cx);
+                    }
+                });
+            }));
         }
     }
     fn button(
@@ -206,7 +238,7 @@ impl Dock {
             .active(|s| s.bg(t.pressed))
             .when(active, |s| s.bg(t.hover))
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                if *over {
+                if *over && !this.menu_explicit {
                     this.choose((count > 1).then(|| hover_path.clone()), cx)
                 }
             }))
@@ -214,7 +246,12 @@ impl Dock {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
                     if super::granted(this.frame.epoch) {
-                        this.choose(Some(right_path.clone()), cx)
+                        if this.menu_explicit && this.menu.as_ref() == Some(&right_path) {
+                            this.choose(None, cx);
+                        } else {
+                            this.menu_explicit = true;
+                            this.choose(Some(right_path.clone()), cx);
+                        }
                     }
                     cx.stop_propagation();
                 }),
@@ -430,14 +467,15 @@ impl Render for Dock {
             .font_family(LauncherType::FAMILY)
             .text_color(t.text)
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                if !*over {
-                    this.choose(None, cx)
-                }
+                this.pointer_over(*over, cx);
             }));
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             root = root.child(
                 div()
                     .w_full()
+                    .mb(px(
+                        model::PICKER_GAP.min((f32::from(viewport.height) - model::STRIP).max(0.))
+                    ))
                     .flex()
                     .flex_col()
                     .min_h_0()

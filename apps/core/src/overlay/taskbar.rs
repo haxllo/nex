@@ -34,13 +34,15 @@ pub struct TaskbarGateConfig {
 /// Dropping every sender is an orderly shutdown signal: the worker restores
 /// Explorer before it exits. Thread creation errors are returned so the
 /// runtime can report when the setting is saved but no worker owns it.
-pub fn spawn() -> std::io::Result<(Sender<TaskbarGateConfig>, std::thread::JoinHandle<()>)> {
+pub fn spawn(
+    guard: super::shell_surface::recovery::Guard,
+) -> std::io::Result<(Sender<TaskbarGateConfig>, std::thread::JoinHandle<()>)> {
     // Never arm from a startup setting or a top-bar heartbeat. The lazy,
     // independent worker only receives a lease from an interactive dock.
     let (tx, rx) = channel();
     let join = std::thread::Builder::new()
         .name("nex-taskbar-gate".into())
-        .spawn(move || lease_worker::forward(rx))?;
+        .spawn(move || lease_worker::forward(rx, guard))?;
     Ok((tx, join))
 }
 

@@ -12,6 +12,7 @@ pub(super) const EMPTY_WIDTH: f32 = 96.;
 pub(super) const ROW: f32 = 32.;
 pub(super) const HEADER: f32 = 36.;
 pub(super) const PICKER_PADDING: f32 = 12.;
+pub(super) const PICKER_GAP: f32 = 8.;
 const PICKER_MIN: f32 = 256.;
 const MAX_WIDTH: f32 = 960.;
 
@@ -42,7 +43,7 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
     let popup = if rows == 0 {
         0.
     } else {
-        (HEADER + ROW * rows as f32 + PICKER_PADDING + 2.)
+        (HEADER + ROW * rows as f32 + PICKER_PADDING + PICKER_GAP + 2.)
             .min((work_h - STRIP - 12.).max(0.))
             .min(work_h / 2.)
     };
@@ -107,7 +108,7 @@ mod tests {
         assert_eq!(size(100, 0, 1280. / 1.5, 720. / 1.5).0, 1280. / 1.5 - 12.);
         let (w, h) = size(3, 1, 800., 600.);
         assert_eq!(w, 256.);
-        assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + 2.);
+        assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + PICKER_GAP + 2.);
     }
     #[test]
     fn native_dock_release_cannot_cross_target_button_or_presentation() {
@@ -191,8 +192,12 @@ pub(super) struct HitArea {
     pub strip_width: i32,
     pub strip_height: i32,
     pub radius: i32,
+    pub picker_gap: i32,
 }
 impl HitArea {
+    pub fn picker_bottom(self) -> i32 {
+        (self.height - self.strip_height - self.picker_gap).max(0)
+    }
     pub fn contains(self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return false;
@@ -206,7 +211,7 @@ impl HitArea {
                 self.height - strip_top,
             )
         } else {
-            (0, 0, self.width, strip_top)
+            (0, 0, self.width, self.picker_bottom())
         };
         let (x, y) = (x - left, y - top);
         if x < 0 || y < 0 || x >= w || y >= h {
@@ -258,12 +263,17 @@ mod handoff_tests {
             strip_width: 62,
             strip_height: 60,
             radius: 8,
+            picker_gap: 8,
         };
         assert!(hit.contains(6, 48));
         assert!(hit.contains(100, 100));
         assert!(!hit.contains(6, 100));
         assert!(!hit.contains(69, 70));
         assert!(!hit.contains(0, 0));
+        assert!(hit.contains(100, 61));
+        assert!(!hit.contains(100, 62));
+        assert!(!hit.contains(100, 69));
+        assert!(hit.contains(100, 70));
         assert!(!hit.contains(200, 59));
     }
 }

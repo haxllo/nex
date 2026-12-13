@@ -316,7 +316,7 @@ mod tests {
     // Settings decoder, atomic save, launch policy, presentation and lease.
     #[test]
     fn settings_save_starts_and_stops_a_guarded_dock_in_the_same_process() {
-        use crate::overlay::shell_surface::{DockHost, DockPresentation, DockSession, ShellMode};
+        use crate::overlay::shell_surface::{DockHost, DockPresentation, DockRenderer, DockSession, ShellMode};
         use std::cell::RefCell;
         use std::time::{Duration, Instant};
 
@@ -396,7 +396,7 @@ mod tests {
             assert_eq!(live.sync(plan(&on, true), false, t, &mut host), "waiting");
             assert_eq!(*host.calls.borrow(), ["arm", "show"]);
             let epoch = host.view.borrow().current().unwrap();
-            host.view.borrow_mut().accept_frame(epoch);
+            host.view.borrow_mut().accept_frame(DockRenderer::WebView, epoch);
             assert_eq!(live.sync(plan(&on, true), false, t, &mut host), "waiting"); // unclickable
             host.hit = true;
             assert_eq!(live.sync(plan(&on, true), false, t, &mut host), "leased");
@@ -415,11 +415,11 @@ mod tests {
                     .borrow()
                     .ends_with(&["release", "hide", "disarm"])
             );
-            assert!(!host.view.borrow_mut().accept_frame(epoch));
+            assert!(!host.view.borrow_mut().accept_frame(DockRenderer::WebView, epoch));
             assert_eq!(live.sync(plan(&on, false), false, t, &mut host), "monitors");
             assert_eq!(live.sync(plan(&on, true), false, t, &mut host), "waiting");
             let epoch = host.view.borrow().current().unwrap();
-            host.view.borrow_mut().accept_frame(epoch);
+            host.view.borrow_mut().accept_frame(DockRenderer::WebView, epoch);
             live.sync(plan(&on, true), false, t, &mut host);
             host.worker_failed = true;
             let later = t + Duration::from_secs(1);

@@ -125,6 +125,9 @@ also close after 250 ms outside. The close target and glyph stay fixed.
 The native strip is 56 DIP (56/70/84 physical pixels at 100/125/150%), while
 the picker and remaining app track are capped to the actual monitor work area.
 The comparison does not acquire a desktop taskbar lease or replace Explorer.
+Dock paint and input acknowledgements are scoped to both the presenter and
+its current epoch. Native comparison paint cannot authorize WebView taskbar
+recovery; falling back to WebView starts a fresh epoch.
 The preview launcher flags and solid panel requirement still apply.
 
 ## Window ownership (CIQ-357)

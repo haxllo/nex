@@ -4823,7 +4823,7 @@ html.glass-native .chat-history {
   display: flex;
   align-items: center;
   width: max-content;
-  max-width: 1200px;
+  max-width: var(--dock-max-width, 1200px);
   height: 60px;
   margin: 0;
   padding: 8px 10px;
@@ -4969,7 +4969,8 @@ html.glass-native .chat-history {
   background: var(--bg-raised);
   box-shadow: var(--shadow-pop);
   font-size: 11px;
-  max-height: 50vh;
+  /* Never use vh: this very list determines the WebView height. */
+  max-height: var(--dock-max-popup, 240px);
   overflow-y: auto;
 }
 
@@ -4978,6 +4979,10 @@ html.glass-native .chat-history {
 }
 
 .dock-window-app {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 6px 3px;
   font-size: 9px;
   font-weight: 600;
@@ -4988,6 +4993,7 @@ html.glass-native .chat-history {
 
 .dock-window-row {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 2px;
   border-radius: var(--r-sm);

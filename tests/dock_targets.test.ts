@@ -61,7 +61,8 @@ describe("dock actions are captured by window identity", () => {
 
 const layout = source.slice(source.indexOf('  let dockEpoch ='), source.indexOf('  function hideDockWindows()'));
 function layoutFixture() {
-  const dock = { hidden: true, dataset: {}, getBoundingClientRect: () => ({ width: 125.5, height: 60 }) };
+  const style = { setProperty: vi.fn() };
+  const dock = { hidden: true, dataset: {}, style, getBoundingClientRect: () => ({ width: 125.5, height: 60 }) };
   const panel = { hidden: false };
   const dockWindows = { hidden: false, replaceChildren: vi.fn(), getBoundingClientRect: () => ({ height: 96 }) };
   const frames: (() => void)[] = [];
@@ -70,17 +71,44 @@ function layoutFixture() {
     dock, dockWindows, dockRestore: null, post, $: () => panel, cancelAnimationFrame: vi.fn(),
     requestAnimationFrame: (cb: () => void) => frames.push(cb),
   });
-  return { apply, post, frames, panel, dockWindows };
+  return { apply, post, frames, panel, dockWindows, style };
 }
+
+describe("dock monitor bounds", () => {
+  it("never sizes the chooser against the viewport it resizes", () => {
+    const css = readFileSync(new URL("../apps/core/assets/style.css", import.meta.url), "utf8");
+    const strip = css.match(/#dock\s*\{([^}]+)\}/)?.[1];
+    const chooser = css.match(/#dock-windows\s*\{([^}]+)\}/)?.[1];
+    expect(strip).toMatch(/max-width:\s*var\(--dock-max-width/);
+    expect(chooser).toMatch(/max-height:\s*var\(--dock-max-popup/);
+    expect(chooser).not.toMatch(/\dvh\b/);
+    expect(chooser).toMatch(/overflow-y:\s*auto/);
+  });
+
+  it("scrolls a crowded strip with a mouse wheel but leaves horizontal gestures alone", () => {
+    const start = source.indexOf('  dockItems?.addEventListener("wheel"');
+    const dockItems = { scrollWidth: 880, clientWidth: 300, scrollLeft: 0, addEventListener: vi.fn() };
+    runInNewContext(source.slice(start, source.indexOf("  let dockEpoch =", start)), { dockItems });
+    const wheel = dockItems.addEventListener.mock.calls[0][1];
+    const event = { deltaX: 0, deltaY: 100, deltaMode: 0, preventDefault: vi.fn() };
+    wheel(event);
+    wheel({ ...event, deltaX: 120 });
+    wheel({ ...event, ctrlKey: true });
+    dockItems.scrollWidth = 300;
+    wheel(event);
+    expect(dockItems.scrollLeft).toBe(100);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("dock frame ownership", () => {
   it("a late frame from the old presentation cannot expose its chooser or disturb the new frame", () => {
     const { apply, post, frames, panel, dockWindows } = layoutFixture();
-    apply(true, false, 1, false);
+    apply({ dockMode: true, dockEpoch: 1 });
     dockWindows.hidden = false;
-    apply(false, false, null, false);
+    apply({ dockMode: false });
     expect(panel.hidden).toBe(false);
-    apply(true, false, 2, false);
+    apply({ dockMode: true, dockEpoch: 2 });
     expect(dockWindows.hidden).toBe(true);
     frames[0]();
     expect(post).not.toHaveBeenCalled();
@@ -88,13 +116,29 @@ describe("dock frame ownership", () => {
     expect(post).toHaveBeenCalledExactlyOnceWith("dockFrame", { epoch: 2, w: 126, h: 60 });
   });
 
+  it("uses work-area limits before first measurement and reflows a current chooser in place", () => {
+    const { apply, post, style, dockWindows } = layoutFixture();
+    const frame = { dockMode: true, dockEpoch: 5, dockMeasureNow: true };
+    apply({ ...frame, dockMaxWidth: 1200, dockMaxPopup: 360 });
+    expect(style.setProperty).toHaveBeenCalledWith("--dock-max-width", "1200px");
+    expect(style.setProperty).toHaveBeenCalledWith("--dock-max-popup", "360px");
+    expect(style.setProperty.mock.invocationCallOrder[1]).toBeLessThan(post.mock.invocationCallOrder[0]);
+    dockWindows.hidden = false;
+    apply({ ...frame, dockMaxWidth: 841, dockMaxPopup: 240 });
+    expect(style.setProperty).toHaveBeenCalledWith("--dock-max-width", "841px");
+    expect(style.setProperty).toHaveBeenCalledWith("--dock-max-popup", "240px");
+    expect(dockWindows.hidden).toBe(false);
+    expect(dockWindows.replaceChildren).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenLastCalledWith("dockFrame", { epoch: 5, w: 126, h: 156 });
+  });
+
   it("measures a throttled page without an RAF and counts the current chooser's height", () => {
     const { apply, post, frames, dockWindows } = layoutFixture();
-    apply(true, false, 4, false);
+    apply({ dockMode: true, dockEpoch: 4 });
     dockWindows.hidden = false;
-    apply(true, false, 4, true);
+    apply({ dockMode: true, dockEpoch: 4, dockMeasureNow: true });
     expect(post).toHaveBeenCalledExactlyOnceWith("dockFrame", { epoch: 4, w: 126, h: 156 });
-    apply(false, false, null, false);
+    apply({ dockMode: false });
     frames[0]();
     expect(post).toHaveBeenCalledTimes(1);
   });

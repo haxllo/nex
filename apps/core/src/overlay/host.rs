@@ -921,7 +921,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             && let Some(wv) = webview.as_ref() {
                             // Seed even an immediately measured page with the current groups.
                             if let Some(update) = &last_dock { update.post_to(wv); }
-                            post_dock_mode(wv, &dock_presentation, &state);
+                            post_dock_mode(wv, &dock_presentation, &state, &window);
                         }
                         if !native_owner() && state.lock().map(|s| s.visible).unwrap_or(false) {
                             begin_pending_show(&state, &mut show_pending);
@@ -1552,7 +1552,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         native_dock::cancel();
                         dock_presentation.end();
                         if let Some(wv) = webview.as_ref() {
-                            post_dock_mode(wv, &dock_presentation, &state);
+                            post_dock_mode(wv, &dock_presentation, &state, &window);
                         }
                     }
                     #[cfg(feature = "gpui-panel")]
@@ -2067,8 +2067,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         native_dock::wake_if_open();
                         return;
                     }
-                    if dock_presentation.current().is_some() && dock_accepts_pointer(hwnd) {
-                        position_dock_window(&window, hwnd, dock_size.0, dock_size.1);
+                    if let Some(epoch) = dock_presentation.current() {
+                        // The same DIP measurement can require a new HWND and
+                        // WebView size after a DPI change. Never reveal a
+                        // staging window or start another presentation here.
+                        if dock_presentation.accepts_input(epoch) && dock_accepts_pointer(hwnd) {
+                            dock_size = dock_limits(&window).fit(dock_size);
+                            layout_dock(&window, webview.as_ref(), &mut glass_layer, &state, hwnd, dock_size, true);
+                        }
+                        if ready && let Some(wv) = webview.as_ref() {
+                            post_dock_mode(wv, &dock_presentation, &state, &window);
+                        }
                     }
                 }
                 UiCommand::ConfigureDockRecovery(enabled) => {
@@ -2096,7 +2105,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         dock_presentation.recovery_button = false;
                         let _ = event_tx.send(OverlayEvent::RestoreWindowsTaskbar);
                         if let Some(wv) = webview.as_ref() {
-                            post_dock_mode(wv, &dock_presentation, &state);
+                            post_dock_mode(wv, &dock_presentation, &state, &window);
                         }
                     } else {
                         set_dock_recovery(Some(Instant::now()));
@@ -2153,7 +2162,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if native_dock_active() { return; }
                     // Geometry and readiness are one message. The last size is
                     // not even cached for a superseded renderer turn.
-                    let measured = (frame.w.clamp(1., 4096.), frame.h.clamp(DOCK_HEIGHT, MAX_HEIGHT));
+                    if dock_presentation.current() != Some(frame.epoch) { return; }
+                    // A reply may still reflect the previous monitor's budget.
+                    let measured = dock_limits(&window).fit((frame.w, frame.h));
                     if dock_presentation.accepts_input(frame.epoch) && dock_size == measured { return; }
                     if !dock_presentation.accept_frame(frame.epoch) { return; }
                     dock_size = measured;
@@ -2167,7 +2178,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if native_dock_active() { return; }
                     if dock_presentation.timeout(epoch) && ready
                         && let Some(wv) = webview.as_ref() {
-                        post_dock_mode(wv, &dock_presentation, &state);
+                        post_dock_mode(wv, &dock_presentation, &state, &window);
                     }
                 }
                 UiCommand::DockMode { on, retry_generation } => {
@@ -2228,7 +2239,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         native_dock::cancel();
                         dock_presentation.end();
                         if ready && let Some(wv) = webview.as_ref() {
-                            post_dock_mode(wv, &dock_presentation, &state);
+                            post_dock_mode(wv, &dock_presentation, &state, &window);
                         }
                         if !launcher_active && !OVERLAY_VISIBLE.load(Ordering::Acquire) {
                             window.set_visible(false);
@@ -4905,9 +4916,10 @@ fn begin_dock_presentation(
     if !cloaked {
         window.set_visible(false);
     }
-    layout_dock(window, webview, glass, state, hwnd, (previous_width, DOCK_HEIGHT), cloaked);
+    let staging = dock_limits(window).fit((previous_width, DOCK_HEIGHT));
+    layout_dock(window, webview, glass, state, hwnd, staging, cloaked);
     if let Some(wv) = webview {
-        post_dock_mode(wv, dock, state);
+        post_dock_mode(wv, dock, state, window);
     }
     let proxy = proxy.clone();
     std::thread::spawn(move || {
@@ -4920,11 +4932,15 @@ fn post_dock_mode(
     wv: &WebView,
     dock: &super::shell_surface::DockPresentation,
     state: &Arc<SharedState>,
+    window: &Window,
 ) {
     let epoch = dock.current();
+    let limits = dock_limits(window);
     post_json(wv, serde_json::json!({
         "dockMode": epoch.is_some(),
         "dockEpoch": epoch,
+        "dockMaxWidth": limits.width,
+        "dockMaxPopup": limits.popup,
         "dockRecovery": dock.recovery_button && epoch.is_some(),
         "dockMeasureNow": dock.needs_sync_measure(),
         "dockGlass": epoch.is_some() && glass_active(state),
@@ -4987,31 +5003,54 @@ fn layout_dock(
     }
 }
 
+/// Both limits are logical pixels. The page measures its natural content
+/// inside these bounds, never against the viewport it is asking us to resize.
+#[derive(Debug, PartialEq)]
+struct DockLimits {
+    width: f64,
+    popup: f64,
+}
+
+impl DockLimits {
+    fn from_work_area(width_px: i32, height_px: i32, scale: f64) -> Self {
+        if width_px <= 0 || height_px <= 0 || !scale.is_finite() || scale <= 0. {
+            return Self { width: WINDOW_WIDTH, popup: 240. };
+        }
+        let width = f64::from(width_px) / scale;
+        let height = f64::from(height_px) / scale;
+        let margins = 2. * DOCK_MARGIN_DIP;
+        Self {
+            width: (width - margins).floor().clamp(1., 1200.),
+            popup: (height / 2.)
+                .min(height - DOCK_HEIGHT - margins)
+                .floor()
+                .clamp(0., MAX_HEIGHT - DOCK_HEIGHT),
+        }
+    }
+
+    fn fit(&self, (w, h): (f64, f64)) -> (f64, f64) {
+        (w.clamp(1., self.width), h.clamp(DOCK_HEIGHT, DOCK_HEIGHT + self.popup))
+    }
+}
+
+fn dock_work_area(hwnd: HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    monitor_work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn dock_limits(window: &Window) -> DockLimits {
+    let (w, h) = dock_work_area(window.hwnd() as HWND)
+        .map(|r| (r.right - r.left, r.bottom - r.top))
+        .unwrap_or_default();
+    DockLimits::from_work_area(w, h, window.scale_factor())
+}
+
 /// Put the dock at the bottom centre of the monitor under the window.
 fn position_dock_window(window: &Window, hwnd: HWND, w: f64, h: f64) {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    };
-
-    // `hwnd` here is the raw handle the event loop carries; MonitorFromWindow is
-    // the windows-crate binding and wants its own HWND wrapper.
-    let monitor = unsafe {
-        MonitorFromWindow(
-            windows::Win32::Foundation::HWND(hwnd as _),
-            MONITOR_DEFAULTTONEAREST,
-        )
-    };
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return;
-    }
+    let Some(work) = dock_work_area(hwnd) else { return; };
     let scale = window.scale_factor();
     let width = (w * scale).round() as i32;
     let height = (h * scale).round() as i32;
-    let work = info.rcWork;
     let x = work.left + (work.right - work.left - width) / 2;
     let margin = (DOCK_MARGIN_DIP * scale).round() as i32;
     let y = work.bottom - height - margin;
@@ -5456,12 +5495,17 @@ unsafe extern "system" fn instance_signal_subclass(
             let _ = ctx.event_tx.send(OverlayEvent::ExternalQuit);
             return 0;
         }
-        if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+        };
+        if msg == WM_SETTINGCHANGE {
             // Theme or accent changed: the next show re-reads the registry.
             crate::overlay::platform::invalidate_look_cache();
-            if wparam == windows_sys::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA as usize {
-                try_send_ui(&ctx.proxy, UiCommand::DockWorkAreaChanged);
-            }
+        }
+        if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
+            || (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA as usize)
+        {
+            try_send_ui(&ctx.proxy, UiCommand::DockWorkAreaChanged);
         }
         if msg == WM_INPUT {
             // Detect Win key via raw input. Raw input catches the toggle
@@ -5950,6 +5994,31 @@ mod glass_timeout_gate_tests {
     fn nothing_arms_when_transparency_is_off_or_glass_has_failed() {
         assert!(!glass_timeout_may_arm(true, true, false, false));
         assert!(!glass_timeout_may_arm(true, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod dock_size_tests {
+    use super::{DockLimits, MAX_HEIGHT, WINDOW_WIDTH};
+
+    #[test]
+    fn three_groups_and_both_fixed_controls_have_a_stable_logical_size() {
+        for (scale, px) in [(1., (232., 60.)), (1.25, (290., 75.)), (1.5, (348., 90.))] {
+            let limits = DockLimits::from_work_area(1920, 1080, scale);
+            let (w, h) = limits.fit((232., 60.));
+            assert_eq!((w * scale, h * scale), px);
+            assert_eq!(limits.popup, (540. / scale).floor());
+        }
+    }
+
+    #[test]
+    fn old_measurements_fit_the_new_monitor_and_reserve_the_strip() {
+        let narrow = DockLimits::from_work_area(1280, 720, 1.5);
+        assert_eq!(narrow.fit((1200., 600.)), (841., 300.));
+        assert_eq!(narrow.fit((232., 60.)), (232., 60.));
+        assert_eq!(DockLimits::from_work_area(800, 120, 1.).popup, 48.);
+        assert_eq!(DockLimits::from_work_area(3840, 2160, 1.).fit((3000., 1300.)), (1200., MAX_HEIGHT));
+        assert_eq!(DockLimits::from_work_area(0, 0, f64::NAN).width, WINDOW_WIDTH);
     }
 }
 

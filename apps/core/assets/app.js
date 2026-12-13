@@ -4892,12 +4892,24 @@
   const dockWindows = $("dock-windows");
   const dockRestore = $("dock-restore");
   const dockAllApps = $("dock-all-apps");
+  // Keep the end of a crowded strip reachable with a vertical mouse wheel.
+  // The fixed All apps and recovery buttons and the chooser never scroll with it.
+  dockItems?.addEventListener("wheel", e => {
+    if (dockItems.scrollWidth <= dockItems.clientWidth || e.ctrlKey
+        || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+    const unit = e.deltaMode === 1 ? 43 : e.deltaMode === 2 ? dockItems.clientWidth : 1;
+    dockItems.scrollLeft += e.deltaY * unit;
+    e.preventDefault();
+  }, { passive: false });
+
   let dockEpoch = 0;
   let dockSizeRaf = 0;
   let dockRecoveryPaintEpoch = 0;
   let dockKey = "";
 
-  function applyDockMode(on, glass, epoch, measureNow, recovery = false) {
+  function applyDockMode(state) {
+    const { dockMode: on, dockGlass: glass, dockEpoch: epoch, dockMeasureNow: measureNow,
+      dockRecovery: recovery, dockMaxWidth, dockMaxPopup } = state;
     if (!dock) return;
     const next = on && Number.isSafeInteger(epoch) && epoch > 0 ? epoch : 0;
     if (dockEpoch !== next) {
@@ -4914,10 +4926,14 @@
     }
     if (dockRestore) dockRestore.hidden = !dockEpoch || !recovery;
     dock.hidden = !dockEpoch;
-    dock.dataset.glass = glass ? "true" : "false";
+    dock.dataset.glass = glass === true ? "true" : "false";
     const panel = $("panel");
     if (panel) panel.hidden = !!dockEpoch;
     if (!dockEpoch) return;
+    // Apply both limits before even the synchronous, cloaked first frame.
+    // A monitor change within this epoch must preserve the open chooser.
+    dock.style.setProperty("--dock-max-width", Number.isFinite(dockMaxWidth) ? dockMaxWidth + "px" : "");
+    dock.style.setProperty("--dock-max-popup", Number.isFinite(dockMaxPopup) ? dockMaxPopup + "px" : "");
     if (measureNow) reportDockFrame(dockEpoch);
     else sizeDock();
   }
@@ -5173,7 +5189,7 @@
   window.nex = {
     apply(state) {
       if (typeof state.dockMode === "boolean") {
-        applyDockMode(state.dockMode, state.dockGlass === true, state.dockEpoch, state.dockMeasureNow, state.dockRecovery);
+        applyDockMode(state);
         return;
       }
       if (Array.isArray(state.dockGroups)) {

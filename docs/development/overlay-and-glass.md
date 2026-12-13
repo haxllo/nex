@@ -368,6 +368,21 @@ A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
 
+A GPUI launcher does not prove the Dock is native. In replacement mode the
+WebView Dock owns the Restore button; only the opt-in, opaque comparison
+can use the separate GPUI strip. Check the last renderer transition for this
+run: `[dock] WebView dock visible for current presentation` or
+`[gpui] native opaque dock shown after current frame`.
+
+For the WebView Dock (CIQ-417), 320 × 60 DIP is hidden staging, not a target
+width. The visible strip sizes to its controls and running groups. The host
+sends the current work-area limits in DIP before measurement and refreshes
+them on DPI, display or work-area changes. Leave 6 DIP on either side, cap
+the strip at 1200 DIP and the chooser at half the work height, within the
+host height budget. Never derive these limits from the WebView viewport:
+it is deliberately wide for the launcher, and its height is an *output*
+of the chooser measurement.
+
 ## Glass on the bar: one capture, two presenters
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.

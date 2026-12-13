@@ -254,6 +254,14 @@ impl DockBuildRetry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DockRenderer {
+    #[default]
+    WebView,
+    #[cfg(any(feature = "gpui-panel", test))]
+    NativeGpui,
+}
+
 /// A presentation is one continuous turn owning the resting window. A renderer
 /// reply describes *that turn*, not merely the dock being enabled. The current
 /// target snapshot can legitimately stay the same across multiple such turns.
@@ -261,6 +269,7 @@ impl DockBuildRetry {
 pub(crate) struct DockPresentation {
     generation: u32,
     active: bool,
+    renderer: DockRenderer,
     painted: bool,
     needs_sync_measure: bool,
     pub(crate) recovery_button: bool,
@@ -272,6 +281,7 @@ impl DockPresentation {
         // 400ms timer cannot survive 2^32 distinct native handoffs.
         self.generation = self.generation.wrapping_add(1).max(1);
         self.active = true;
+        self.renderer = DockRenderer::WebView;
         self.painted = false;
         self.needs_sync_measure = false;
         self.generation
@@ -285,22 +295,38 @@ impl DockPresentation {
         self.active.then_some(self.generation)
     }
 
-    pub(crate) fn accept_frame(&mut self, epoch: u32) -> bool {
-        if self.current() != Some(epoch) {
+    pub(crate) fn current_for(&self, renderer: DockRenderer) -> Option<u32> {
+        self.current().filter(|_| self.renderer == renderer)
+    }
+
+    #[cfg(any(feature = "gpui-panel", test))]
+    pub(crate) fn select_native(&mut self, epoch: u32) -> bool {
+        if self.current_for(DockRenderer::WebView) != Some(epoch)
+            || self.painted
+            || self.recovery_button
+        {
+            return false;
+        }
+        self.renderer = DockRenderer::NativeGpui;
+        true
+    }
+
+    pub(crate) fn accept_frame(&mut self, renderer: DockRenderer, epoch: u32) -> bool {
+        if self.current_for(renderer) != Some(epoch) {
             return false;
         }
         self.painted = true;
         true
     }
 
-    pub(crate) fn accepts_input(&self, epoch: u32) -> bool {
-        self.painted && self.current() == Some(epoch)
+    pub(crate) fn accepts_input(&self, renderer: DockRenderer, epoch: u32) -> bool {
+        self.painted && self.current_for(renderer) == Some(epoch)
     }
 
     /// A throttled WebView may not run its animation frame while cloaked.
     /// Request a synchronous measurement; never reveal an unconfirmed page.
     pub(crate) fn timeout(&mut self, epoch: u32) -> bool {
-        if self.current() != Some(epoch) || self.painted {
+        if self.current_for(DockRenderer::WebView) != Some(epoch) || self.painted {
             return false;
         }
         self.needs_sync_measure = true;
@@ -321,7 +347,7 @@ pub(crate) fn recent_recovery(last: Option<Instant>, now: Instant) -> bool {
 
 impl DockPresentation {
     pub(crate) fn accepts_recovery(&self, epoch: u32, hit_testable: bool) -> bool {
-        self.recovery_button && hit_testable && self.accepts_input(epoch)
+        self.recovery_button && hit_testable && self.accepts_input(DockRenderer::WebView, epoch)
     }
 }
 
@@ -541,21 +567,48 @@ mod tests {
     fn stale_frames_timers_and_input_cannot_cross_a_dock_launcher_dock_roundtrip() {
         let mut d = DockPresentation::default();
         let a = d.begin();
-        assert!(!d.accepts_input(a));
-        assert!(d.accept_frame(a));
-        assert!(d.accepts_input(a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
+        assert!(d.accept_frame(DockRenderer::WebView, a));
+        assert!(d.accepts_input(DockRenderer::WebView, a));
         d.end();
-        assert!(!d.accept_frame(a));
-        assert!(!d.accepts_input(a));
+        assert!(!d.accept_frame(DockRenderer::WebView, a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
         let b = d.begin();
         assert_ne!(a, b);
         assert!(!d.timeout(a));
-        assert!(!d.accept_frame(a));
-        assert!(!d.accepts_input(a));
-        assert!(!d.accepts_input(b));
-        assert!(d.accept_frame(b));
-        assert!(d.accepts_input(b));
+        assert!(!d.accept_frame(DockRenderer::WebView, a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
+        assert!(!d.accepts_input(DockRenderer::WebView, b));
+        assert!(d.accept_frame(DockRenderer::WebView, b));
+        assert!(d.accepts_input(DockRenderer::WebView, b));
         assert!(!d.timeout(b));
+    }
+
+    #[test]
+    fn native_preview_and_webview_cannot_consume_each_others_paint_or_actions() {
+        let mut d = DockPresentation::default();
+        let native = d.begin();
+        assert!(d.select_native(native));
+        assert_eq!(d.current_for(DockRenderer::WebView), None);
+        assert!(!d.timeout(native));
+        assert!(!d.accept_frame(DockRenderer::WebView, native));
+        assert!(!d.accepts_input(DockRenderer::NativeGpui, native));
+        assert!(d.accept_frame(DockRenderer::NativeGpui, native));
+        assert!(d.accepts_input(DockRenderer::NativeGpui, native));
+        assert!(!d.accepts_input(DockRenderer::WebView, native));
+        // Even a current, painted native preview cannot refresh the existing
+        // WebView taskbar recovery lease.
+        d.recovery_button = true;
+        assert!(!d.accepts_recovery(native, true));
+
+        // Failover uses a completely new presentation and proof.
+        let fallback = d.begin();
+        assert!(!d.select_native(fallback));
+        assert!(!d.accept_frame(DockRenderer::NativeGpui, fallback));
+        assert!(!d.accept_frame(DockRenderer::WebView, native));
+        assert!(!d.accepts_recovery(fallback, true));
+        assert!(d.accept_frame(DockRenderer::WebView, fallback));
+        assert!(d.accepts_recovery(fallback, true));
     }
 
     #[test]
@@ -564,12 +617,12 @@ mod tests {
         let a = d.begin();
         assert!(d.timeout(a));
         assert!(d.needs_sync_measure());
-        assert!(!d.accepts_input(a));
-        assert!(d.accept_frame(a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
+        assert!(d.accept_frame(DockRenderer::WebView, a));
         assert!(!d.needs_sync_measure());
         let b = d.begin(); // a fresh show, even before the old page could hide
         assert!(!d.needs_sync_measure());
-        assert!(!d.accepts_input(b));
+        assert!(!d.accepts_input(DockRenderer::WebView, b));
         d.end(); // fullscreen, disable or launcher takes over
         assert!(!d.timeout(b));
         assert_eq!(d.current(), None);
@@ -581,7 +634,7 @@ mod tests {
         d.recovery_button = true;
         let epoch = d.begin();
         assert!(!d.accepts_recovery(epoch, true));
-        assert!(d.accept_frame(epoch));
+        assert!(d.accept_frame(DockRenderer::WebView, epoch));
         assert!(!d.accepts_recovery(epoch, false));
         assert!(d.accepts_recovery(epoch, true));
         let t = Instant::now();
@@ -591,8 +644,8 @@ mod tests {
         d.end();
         assert!(!d.accepts_recovery(epoch, true));
         let next = d.begin();
-        assert!(!d.accept_frame(epoch));
-        assert!(d.accept_frame(next));
+        assert!(!d.accept_frame(DockRenderer::WebView, epoch));
+        assert!(d.accept_frame(DockRenderer::WebView, next));
         d.recovery_button = false;
         assert!(!d.accepts_recovery(next, true));
     }

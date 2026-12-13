@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::shell_surface::DockRenderer;
+
 /// Debounce window for live resize requests. Only applied to growth
 /// requests — shrink requests bypass debounce to avoid exposing
 /// the acrylic fallback while the native window waits for the timer
@@ -73,6 +75,7 @@ fn native_dock_candidate(state: &SharedState) -> bool {
     #[cfg(not(feature = "gpui-panel"))]
     { let _ = state; false }
 }
+
 fn native_dock_active() -> bool {
     #[cfg(feature = "gpui-panel")]
     { native_dock::active() }
@@ -862,7 +865,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             #[cfg(feature = "gpui-panel")]
             let event = match event {
                 Event::UserEvent(UiCommand::NativeDock(native_dock::Event::Fallback(epoch)))
-                    if native_dock::current_turn(dock_presentation.current(), epoch, dock_mode, launcher_active, state.lock().is_ok_and(|s| !s.visible)) =>
+                    if native_dock::current_turn(dock_presentation.current_for(DockRenderer::NativeGpui), epoch, dock_mode, launcher_active, state.lock().is_ok_and(|s| !s.visible)) =>
                     Event::UserEvent(UiCommand::DockMode { on: true, retry_generation: None }),
                 other => other,
             };
@@ -2081,7 +2084,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::DockAllApps(epoch) => {
-                    if dock_mode && !launcher_active && dock_presentation.accepts_input(epoch)
+                    if dock_mode && !launcher_active && dock_presentation.accepts_input(DockRenderer::WebView, epoch)
                         && dock_accepts_pointer(hwnd) && super::probe::cloaked(hwnd) == 0
                         && state.lock().is_ok_and(|s| !s.visible)
                     {
@@ -2111,7 +2114,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         Event::Fallback(_) => {} // expired before dispatch
                         Event::Library(epoch) => {
                             if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
-                                && dock_presentation.accepts_input(epoch)
+                                && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
                                 && state.lock().is_ok_and(|s| !s.visible)
                             {
                                 let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
@@ -2119,7 +2122,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                         Event::Action(epoch, target, action) => {
                             if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
-                                && dock_presentation.accepts_input(epoch)
+                                && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
                                 && state.lock().is_ok_and(|s| !s.visible)
                                 && let Some(update) = &last_dock {
                                 crate::window_list::apply_dock_action(&update.snapshot, target, action);
@@ -2128,7 +2131,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         Event::Painted(proof) => {
                             let epoch = proof.epoch;
                             if !native_dock::owns(epoch)
-                                || !native_dock::current_turn(dock_presentation.current(), epoch, dock_mode,
+                                || !native_dock::current_turn(dock_presentation.current_for(DockRenderer::NativeGpui), epoch, dock_mode,
                                     launcher_active, state.lock().is_ok_and(|s| !s.visible)) {
                                 return;
                             }
@@ -2140,7 +2143,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 return;
                             }
                             if native_dock::reveal(epoch) {
-                                dock_presentation.accept_frame(epoch);
+                                dock_presentation.accept_frame(DockRenderer::NativeGpui, epoch);
                                 note_dock_renderer(true);
                             } else {
                                 crate::logging::warn("[gpui] native dock could not be unveiled; restoring WebView dock");
@@ -2162,8 +2165,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // Geometry and readiness are one message. The last size is
                     // not even cached for a superseded renderer turn.
                     let measured = (frame.w.clamp(1., 4096.), frame.h.clamp(DOCK_HEIGHT, MAX_HEIGHT));
-                    if dock_presentation.accepts_input(frame.epoch) && dock_size == measured { return; }
-                    if !dock_presentation.accept_frame(frame.epoch) { return; }
+                    if dock_presentation.accepts_input(DockRenderer::WebView, frame.epoch) && dock_size == measured { return; }
+                    if !dock_presentation.accept_frame(DockRenderer::WebView, frame.epoch) { return; }
                     dock_size = measured;
                     layout_dock(&window, webview.as_ref(), &mut glass_layer, &state, hwnd, dock_size, true);
                     let _ = set_overlay_cloaked(hwnd, false);
@@ -2257,7 +2260,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 UiCommand::DockAction(input, action) => {
                     // The same UI thread that received the click owns foreground.
                     // Never act from a hidden dock or an old launcher transition.
-                    if !native_dock_active() && dock_presentation.accepts_input(input.epoch) && dock_accepts_pointer(hwnd)
+                    if !native_dock_active() && dock_presentation.accepts_input(DockRenderer::WebView, input.epoch) && dock_accepts_pointer(hwnd)
                         && state.lock().is_ok_and(|s| !s.visible)
                         && let Some(update) = &last_dock {
                         crate::window_list::apply_dock_action(&update.snapshot, input.target, action);
@@ -4898,7 +4901,11 @@ fn begin_dock_presentation(
     set_dock_recovery(None);
     let epoch = dock.begin();
     #[cfg(feature = "gpui-panel")]
-    if !dock.recovery_button && native_dock::begin(state, hwnd as isize, epoch) {
+    // The owner loop has not dispatched a native frame yet; select its
+    // presenter before any reply can be accepted. Failure falls through.
+    if !dock.recovery_button && native_dock::begin(state, hwnd as isize, epoch)
+        && dock.select_native(epoch)
+    {
         // Cloak/hide synchronously before processing any first-frame event.
         // The fallback retains its view and can be reseeded on recovery.
         let _ = set_overlay_cloaked(hwnd, true);
@@ -4929,7 +4936,7 @@ fn post_dock_mode(
     dock: &super::shell_surface::DockPresentation,
     state: &Arc<SharedState>,
 ) {
-    let epoch = dock.current();
+    let epoch = dock.current_for(DockRenderer::WebView);
     post_json(wv, serde_json::json!({
         "dockMode": epoch.is_some(),
         "dockEpoch": epoch,

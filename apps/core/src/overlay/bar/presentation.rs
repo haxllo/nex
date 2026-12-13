@@ -1,7 +1,10 @@
 //! The renderers consume the same Rust state. Only the WebView adapter needs
 //! to serialise it; neither a renderer nor the fallback should probe Windows.
 
-use super::{BAR_MENU_AREA_DIP, BarConfig, BarTheme, bar_theme};
+use super::{
+    BarConfig,
+    legacy::{BAR_MENU_AREA_DIP, BarTheme, bar_theme},
+};
 use crate::{overlay::tray, status::Status};
 use serde::Serialize;
 
@@ -92,7 +95,7 @@ mod tests {
         let status = Status::default();
         let model = BarPresentation::new(&config, &status, false, true, 77);
         let seed = serde_json::to_value(&model).unwrap();
-        let update = serde_json::to_value(super::super::BarMessage {
+        let update = serde_json::to_value(super::super::legacy::BarMessage {
             t: "barState",
             v: model,
         })

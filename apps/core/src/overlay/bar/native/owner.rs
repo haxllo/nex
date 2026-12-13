@@ -5,9 +5,9 @@ use super::super::{
     STATUS_POLL, VISIBLE_POLL_MS, refresh, region, reservation,
 };
 use super::{
-    BarConfig, BarWindow, START,
+    BarConfig, BarWindow,
     lifetime::{Desktop, Frame, HEARTBEAT, Lifetime, Phase},
-    window,
+    runtime, window,
 };
 use crate::overlay::model::OverlayEvent;
 use std::{
@@ -31,21 +31,11 @@ fn unavailable() {
     BAR_HEARTBEAT_MS.store(0, Ordering::Release);
 }
 
-fn bridge() -> Result<&'static async_channel::Sender<super::Prepare>, &'static str> {
-    if crate::overlay::gpui_host::owner_hwnd().is_none() {
-        return Err("GPUI launcher not ready");
-    }
-    START
-        .get()
-        .filter(|sender| !sender.is_closed())
-        .ok_or("GPUI bridge unavailable")
-}
-
 impl Desktop for Owner {
     fn advance(&mut self) -> Result<Frame, &'static str> {
         // The bar thread can start first. Wait without creating a window
         // or claiming an edge; the lifecycle bounds a missing initial bridge.
-        let start = match bridge() {
+        let start = match runtime::bridge() {
             Err(_) if self.window.is_none() => return Ok(Frame::Waiting),
             result => result?,
         };
@@ -140,7 +130,7 @@ impl Desktop for Owner {
             let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
         }
         if !unsafe { IsWindowVisible(w.hwnd) }.as_bool()
-            || bridge().is_err()
+            || runtime::bridge().is_err()
             || s.control.is_closed()
             || s.last_ui.elapsed() >= HEARTBEAT
             || window::exact_host(w.hwnd.0 as _) != Some(s.band)
@@ -189,10 +179,11 @@ impl Desktop for Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.release(false);
+        runtime::shutdown();
     }
 }
 
-pub(in crate::overlay::bar) fn run_page_free(
+pub(in crate::overlay::bar) fn run(
     config: BarConfig,
     rx: Receiver<BarConfig>,
     actions: crossbeam_channel::Sender<OverlayEvent>,

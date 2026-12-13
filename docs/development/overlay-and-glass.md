@@ -25,6 +25,12 @@ top-level window is what made it visible.
 
 ### The bar
 
+**GPUI builds:** [the native AppBar](gpui-opaque-bar-preview.md) uses a
+single Win32 reservation and a verified GPUI frame. It has no page, page
+transport or backing glass pane; unsupported geometry returns the edge.
+The page, material and legacy taskbar notes below describe the separate
+**feature-off** build, not a fallback or a second live strip.
+
 The bar along the top edge is the same split at a different edge, and it was only
 learned once the hard way. `overlay::bar` registers with `SHAppBarMessage` so the
 shell reserves the strip, and the page at `bar.html` paints what is inside it.

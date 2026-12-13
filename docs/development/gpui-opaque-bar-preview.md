@@ -1,33 +1,49 @@
-# Native AppBar and opaque preview (CIQ-402 / CIQ-365)
+# Native AppBar (CIQ-402 / CIQ-365)
 
-## Page-free host (opt-in)
+## One renderer per build
 
-A GPUI build with `NEX_GPUI_SPIKE_ONLY=1` and `NEX_GPUI_NATIVE_BAR=1`
-uses a Win32 reservation owner and the GPUI strip and popups. This wins
-over the older opaque preview. **No AppBar WebView or backing glass pane
-is created.** Other surfaces can still use WebView2. Black and White use
-their normal colors. Acrylic and Glass intentionally keep solid native
-chrome in the current system theme rather than restoring the old bar.
-This is not an optical-materials change.
+Enable **Desktop bar** (`bar_enabled`, still off by default). A **GPUI build**
+uses the native strip and all its menus without a renderer flag. It does not
+compile the old AppBar presenter, register its HTML, CSS or JS routes, start
+its WebView, or create a backing glass pane. There is no mixed handoff.
+The launcher, Settings and dock can still use WebView2. The feature-off
+build, including the current packaging path, keeps its compatibility page
+in `bar/legacy.rs`; it cannot be selected as a runtime fallback in GPUI.
+
+Black and White use their normal colors. Acrylic and Glass intentionally
+keep solid native chrome in the current system theme. Optical materials
+are separate work.
+
+**Runtime ownership.** Without launcher flags, the launcher stays on its
+usual WebView. The AppBar starts GPUI only on demand, never while disabled
+at launch. GPUI 0.2 on Windows quits when its last platform window closes.
+A hidden, unfocused 1×1 lifetime window keeps the dedicated loop available
+across fullscreen and disable/re-enable. It never registers with the shell,
+paints a visible surface or receives user input. Quitting disconnects that
+loop. If `NEX_GPUI_SPIKE_ONLY=1` or `NEX_GPUI_SPIKE=1` requested a GPUI
+launcher, the AppBar instead shares its application and never quits it.
+Loss of a shared loop cannot start a duplicate application.
 
 The edge HWND has an empty input region, no popup room and no page.
 Preparing the GPUI window does not reserve desktop space. After the
 correctly sized frame, the owner acquires one shell edge and checks the
 committed physical band again before uncloaking. If the Shell moved it,
 Nex releases the edge and requests a new frame at the corrected position.
-A missing bridge, rejected reservation, unusable layout, viewport loss,
+A missing bridge, rejected reservation, unusable layout (including widths below 680 DIPs), viewport loss,
 stale renderer heartbeat or failed popup releases the edge, revokes
 input and retries with backoff. Fullscreen is a normal release; on return
 Nex asks for a fresh frame without failure backoff. Disabling or quitting
 drops the owner. Only a currently verified visible frame is advertised.
 
-Explorer and the tray stay available. `NEX_APPBAR_DOCK_PREVIEW=replace`
-is incompatible with this mode and ignored with a warning. Without the
-GPUI-only prerequisite the normal bar is retained, but explicit native
-intent still disarms taskbar replacement. To leave the mode, unset
-`NEX_GPUI_NATIVE_BAR` and restart. No persistent setting is changed.
+**Shell safety.** A native top bar never authorizes Explorer replacement.
+With no dock preview the taskbar and Nex tray stay available even if a
+legacy hide preference is saved. `NEX_APPBAR_DOCK_PREVIEW=1` remains the
+comparison dock; `=replace` still uses the independent WebView dock's
+recovery lease. Clear the obsolete `NEX_GPUI_NATIVE_BAR` and
+`NEX_GPUI_OPAQUE_BAR` switches when testing. The former only preserves
+the old fail-open opt-out for conflicting preview flags.
 
-### Control Center (page-free mode only)
+### Control Center
 
 There are four strip targets. **Nex** owns the existing update action and
 shows a dot when an update is available. **Search** opens the launcher.
@@ -59,8 +75,10 @@ $env:CARGO_BUILD_JOBS = '1'
 cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 if ($LASTEXITCODE) { throw 'Build failed' }
 $env:NEX_SKIP_STARTUP_SYNC = '1'
-$env:NEX_GPUI_SPIKE_ONLY = '1'
-$env:NEX_GPUI_NATIVE_BAR = '1'
+'NEX_GPUI_SPIKE_ONLY','NEX_GPUI_SPIKE','NEX_GPUI_NATIVE_BAR','NEX_GPUI_OPAQUE_BAR',
+'NEX_APPBAR_DOCK_PREVIEW','NEX_GPUI_NATIVE_DOCK' | ForEach-Object {
+    Remove-Item "Env:$_" -ErrorAction SilentlyContinue
+}
 & (Join-Path $env:CARGO_TARGET_DIR 'release\NexUIProcess.exe') --foreground
 ```
 
@@ -83,25 +101,20 @@ $env:NEX_GPUI_NATIVE_BAR = '1'
       once. A normal maximized window stays below the strip. Disable/re-enable,
       then quit normally: no invisible click target, gap or extra reservation.
 
-## Older mixed preview (separate opt-in)
+- [ ] With no flags expect the `AppBar-only loop` log and the usual WebView
+      search. Restart with just `NEX_GPUI_SPIKE_ONLY=1`: expect the
+      `shared launcher loop` log, native search and the same AppBar.
+      With either launcher, typing immediately after Search should work.
+- [ ] Start with Desktop bar off, then enable, disable and re-enable it.
+      No AppBar-only loop is created before first enable. Re-enabling
+      must not add another edge, launcher, or visible window.
+- [ ] In a disposable Windows profile only, verify an inherited hide
+      preference alone cannot hide Explorer. Comparison dock (`=1`) keeps
+      Explorer. Check explicit replacement separately using the
+      [dock recovery checklist](gpui-migration.md#appbar-and-dock-migration-ciq-365).
+      No taskbar setting changes are needed for the normal visual check.
 
-Leave `NEX_GPUI_NATIVE_BAR` unset for this comparison.
-
-With a GPUI-only launcher, an enabled **Black or White** desktop bar, and
-`NEX_GPUI_OPAQUE_BAR=1`, GPUI can present the 30-DIP strip. This does not
-enable Windows taskbar replacement or hide Explorer. Without the preview
-switch, without GPUI, on acrylic/glass, or on an unusually narrow monitor
-(<680 logical pixels), the original bar remains. If the two menu runs
-together cannot fit, Nex stays on WebView rather than hiding a control.
-
-The original AppBar HWND keeps the **single shell reservation**. All six
-dropdowns (Nex, Network, Bluetooth, Display, Sound and Calendar) now use
-bounded native windows; none reserves space. In this intermediate stack
-the original WebView is still constructed for fallback, but no GPUI popup
-request or health check depends on JavaScript. The native
-strip is a separate non-activating tool window. Search and Updates use the
-original host actions. Windows device identities stay on the host. The Rust
-owner samples short date and time together at the local minute boundary.
+### Native menu contracts
 
 **Calendar** uses the Windows regional first weekday, short weekday labels,
 and a six-week Gregorian grid with neighboring dates. The visible month
@@ -139,70 +152,14 @@ actual default before applying a command on the audio worker. A disappearing
 device or session cannot redirect a stale gesture to a different one. If
 endpoints are missing, the menu still offers **Open sound settings**.
 
-A replacement starts cloaked. The owner checks its generation, device-pixel
-client size/DPI, a completed content frame, and a closed fallback menu
-before switching. Failure, timeout, fullscreen, disable, display/scale changes
-and launcher loss cannot make a late frame replace the fallback. Existing
-popup actions remain host-authoritative. Look for the diagnostic
-`[nex][bar] native opaque strip presented; six native dropdowns`:
-a working fallback in the same place is **not** evidence that GPUI rendered.
-The `native=true` and `strip glass live=true` messages describe the retained
-WebView bar's background, not the GPUI renderer. When the native preview is
-requested, `GPUI opaque preview bridge installed` confirms initialization and
-`GPUI preview unavailable` or `GPUI preview fallback` reports why the old
-renderer remained visible. These diagnostics do not include user content.
-The preview overrides GPUI's titleless non-client insets for this window only, as
-the native dock does. The full 30-DIP window is client area. It must still match
-the reserved client rectangle and DPI exactly before reveal; placement failures
-report both requested and observed client bounds.
-Before handoff, the owner schedules a paint after applying the first valid clock
-model; heartbeat retries ask for a paint only while its first frame is missing.
-If GPUI still has a stale size, it is synchronized once from the measured native
-client rectangle. The first frame is acknowledged on a subsequent platform
-turn only if its viewport, DPI, window identity and native geometry still match.
-
-## Local verification (Windows PowerShell)
-
-On the PR branch with Nex stopped, enable the normal desktop bar in settings
-and select Black or White. Keep taskbar replacement off for this check.
-The opt-out below protects the installed startup entry for this test launch.
-
-```powershell
-cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
-$env:NEX_SKIP_STARTUP_SYNC = '1'
-$env:NEX_GPUI_SPIKE_ONLY = '1'
-$env:NEX_GPUI_OPAQUE_BAR = '1'
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-& (Join-Path $target 'release\NexUIProcess.exe') --foreground
-```
-
-Tick passes; for a failure, give the scale/material and what happened.
-
-- [ ] On first show there is one strip, no empty/doubled reserve. Confirm the native-presented diagnostic. At 100/125/150% the top reserve is 30/38/45 physical pixels; Search is in the left menu. At 820 logical pixels or narrower the date is omitted.
-- [ ] Type a few letters in a blank Notepad document. Without focusing Nex intentionally, click each of Nex menu, network, Bluetooth, sound, display and clock/calendar. Exactly one correct popup appears. At 125% and 150%, its first and last rows are clickable at the painted position below the strip, not one strip-height above or below.
-- [ ] Open **Nex**: the log says `[nex][bar] native Nex dropdown presented`. Arrow keys select real rows, Home/End move to the ends, Escape closes, and the first outside click reaches the app you clicked. Reopen, choose **Nex settings** once by keyboard and once by click; each invocation should open settings once. Do not invoke lock, sleep, restart, shutdown, sign out, or Quit for this test.
-- [ ] At 100%, 125%, 150%, check smooth corners, readable Black/White text, and first/last rows on small work areas. Alternate Nex → Sound → Nex rapidly: only one menu should remain visible. Check that crossing a minute changes the clock with all menus closed.
-- [ ] Click the clock. Look for `[nex][bar] native Calendar dropdown presented`. Check six rows, the local week start, adjacent dates, today, previous/next arrows, Left/Right and T. A long list scrolls without moving the strip. An empty or unavailable list still offers notification settings. Do not grant access, dismiss or clear notifications, or change Windows preferences.
-- [ ] Click Network and Bluetooth. Each opens below its corresponding icon; its log diagnostic contains `native Network dropdown presented` or `native Bluetooth dropdown presented`. Only one popup appears as you switch directly between them. Known Bluetooth devices are not labeled connected; Network distinguishes Online, Local, and Offline.
-- [ ] Arrow keys navigate enabled actions but skip informational device rows. An absent or ambiguous radio has no toggle. **Open network settings** and **Open Bluetooth settings** open their corresponding Windows Settings pages; no real radio needs to be toggled. Long inventories scroll; the Settings action remains reachable using End. Press Escape or click outside to dismiss.
-- [ ] Open Sound and compare the default output/input and any active app names with Windows Sound settings. With only one device or no input, missing controls are not fake zero readings; the Settings row remains reachable. A slider and its explicit mute action are separate. Opening, scrolling or dismissing the mixer does not change volume, mute, devices or microphone privacy. No hardware changes are required.
-- [ ] Open Display: the native diagnostic names Display. The menu offers Dock auto-hide and Windows Display Settings; with no unambiguous supported physical monitor it says brightness is unavailable. On a supported monitor the slider shows the reported value. Merely opening, navigating past, or dismissing this menu does **not** set brightness. You do not have to change brightness or a dock setting for this test.
-- [ ] Arrow Up/Down select controls; a selected slider supports Left/Right (1 point) and Page Up/Down (10). A drag previews locally, with a single set only on release; Escape cancels. The host rechecks its current physical-monitor receipt. Continuously dragging should not queue hardware operations.
-- [ ] Re-click a toggle or press Escape to dismiss; type again without clicking Notepad: the letters still go into the same document. Open a popup again and click an uncovered part of Notepad below or beside it: that **first click** lands in Notepad. No tall invisible window intercepts the click. (Search is intentionally different: it focuses the launcher.)
-- [ ] Search opens the launcher intentionally; type on first open. If an update indicator is already present, it opens the normal update view. Do not change devices, execute power actions, or clear notifications for this test.
-- [ ] Switch Black ↔ White and compare text/icon contrast; test with/without a monitor scale change. Reopen the menu: still one popup, no stale pixels or displaced clicks. Acrylic/glass continue using the previous bar.
-- [ ] Fullscreen, return, disable/re-enable the bar, and quit normally. The work area returns when released and is reserved only once when restored. Windows taskbar preferences are unchanged.
-- [ ] Stop Nex, remove the preview switch (`Remove-Item Env:NEX_GPUI_OPAQUE_BAR`), restart: the WebView strip and popup controls still work. Removing the GPUI-only flag also restores the normal launcher.
-
-Cloud tests check geometry, generation and command routing. The reference
-Chromium measurements and Windows-target compilation do **not** establish
-native focus, running-shell reservation, screenshot, or frame-time parity.
-
-For the exact Windows CI run, inspect the GPUI test step for
-`gpui_synthetic_hwnd_has_exactly_the_requested_input_region ... ok` and the
-`gpui_native_bar_tests` and `gpui_bar_layout_tests` cases. The HWND fixture is
-never shown and never registers a shell AppBar; it cannot substitute for the
-live foreground, taskbar and popup-offset checks above.
+The strip starts cloaked. The full 30-DIP strip must be client pixels,
+not a title bar. The owner requests a paint with a valid clock, corrects a
+stale viewport once and waits for a later platform turn to confirm identity,
+DPI and exact native geometry. The shell owner is invisible to input, and
+popup windows reserve no space. The Windows CI asset test exercises the
+real protocol handler in both builds. The synthetic region test never
+shows a window or registers a shell AppBar. Neither proves live focus,
+work-area or display behavior.
 
 ## Same-edge reservation reflow (CIQ-387)
 
@@ -229,82 +186,3 @@ is needed.
       is no gap or jitter after it settles. Quit Nex normally: the full original
       work area returns. A genuine fullscreen app still follows its existing
       policy; do this check **after** releasing the temporary test bar.
-- [ ] Repeat with the opaque GPUI preview off (WebView). At 100/125/150% Nex's
-      own strip remains 30/38/45 physical pixels. Taskbar settings stay unchanged.
-      If a failure occurs, record the renderer, scale and which transition failed.
-
-## Native menu bar design (CIQ-389)
-
-The WebView **AppBar and Dock are feature prototypes**, not visual
-specifications. Preserve working shell behavior, commands and recovery.
-Design both native features for their jobs; do not carry forward a visual
-defect or an interaction merely because it was present in the prototype.
-
-The GPUI AppBar is a desktop menu, not a second launcher compact row.
-The center is deliberately quiet. No permanent search field or boxes surround
-the menus or status icons. The single 30-DIP reservation is unchanged.
-
-- **Left:** the Nex mark and word open the system menu; Search opens the
-  existing launcher; Sound opens the mixer; Display opens brightness and
-  dock controls. Each named action uses the same plain 13-DIP title; the brand
-  is the only left-side glyph. Confirmed mute appears as secondary “Muted”
-  text on the Sound button. A real update adds “Update” with an optional
-  version in the same secondary style. These details are never separate
-  buttons. No fake File/Edit menus imply
-  control of another application.
-- **Right:** privacy indicators, network and Bluetooth, battery when present,
-  then date and time. Battery combines a level meter with a percentage and a
-  separate charging mark. The clock still opens the calendar and notifications.
-  Sound and Display are not duplicated here.
-- **Responsive:** below 1100 logical pixels the optional update version goes;
-  at 820 and below only the date goes. The complete command set remains.
-  The command and status runs share the full available width. If localized
-  content still cannot fit, the existing fallback wins over clipped controls.
-- **Interaction:** each popup opens beneath its actual GPUI button and stays
-  within the screen edge. The menu highlight follows the host's open panel,
-  including dismissal outside the bar; it is not a second open/close system.
-  All six native popups share one ownership model. Position is cleared
-  before returning to WebView. Popup material and glass self-reflection are separate
-  changes; this branch tests the opaque strip, not material appearance.
-- **Legibility:** menu text is 13 DIP, status artwork 15 DIP, and buttons are
-  24 DIP high. Primary ink is nearly black on White, nearly white on Black.
-  Opaque-theme fixtures check small-label/offline contrast of at least 4.5:1
-  through hover and press, and primary labels at least 10:1.
-
-**Local acceptance:** use the PowerShell steps above. The startup opt-out is
-not full runtime isolation; see [testing.md](testing.md). Confirm the GPUI log first.
-
-- [ ] At 100/125/150%, switch White and Black. At rest there is no Search
-      pill or status tray background. Named commands use text without leading
-      icons; system state uses the right-side glyphs and clock. Menu titles, date, icons and offline
-      state are readable without hovering. The clock is visually distinct.
-- [ ] From a blank editor open Sound, then Display: each opens under the
-      **left edge of its own title**, not at the old right-hand control. The
-      highlight moves to the active menu and clears on toggle/outside close.
-- [ ] Click the Nex mark, Network, Bluetooth and clock. Right-side popups
-      align to their own right edge and do not overflow the monitor. At 125%
-      and 150%, first and last panel rows are clickable beneath the pointer.
-- [ ] Search takes typed input immediately. All menus remain reachable on
-      narrow displays. If available, observe mute, updates, charging and
-      privacy status without forcing a system change; otherwise mark N/A.
-- [ ] Clicking outside reaches the editor on the first click. Fullscreen and
-      normal maximize still respect the bar policy; quitting releases the
-      only reservation. With the preview flag removed, retained WebView
-      menus open at their own original positions. Report theme, scale,
-      menu and observed result for any failure.
-
-## Opaque dropdown review
-
-The six AppBar dropdowns use one reading order, with consistent headers,
-grouped controls and a single scroll surface. Their color follows the saved
-surface, not the strip's wallpaper sample. An unavailable brightness value
-does not produce a pretend 0% slider.
-
-Preserve fractional popup bounds through the physical window-region calculation
-on White and Black so WebView2 can blend the curved edge. The real installed
-region decides whether a corner click is outside. No new Acrylic or Glass
-presenter is enabled by this change; the legacy fallback rectangles remain.
-
-In Windows, start on White at 125%, open Nex and Calendar over a dark editor,
-and verify both the edge and the first transparent-corner click. Spot-check
-100% and 150% and another dropdown with a slider.

@@ -2594,8 +2594,8 @@ pub(crate) fn spawn(
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
                 native_dock::start(cx, proxy.clone(), dock_icons);
+                super::bar::native::install(cx);
                 if only_mode() {
-                    super::bar::native::install(cx);
                     let tx = commands.clone();
                     let mut launcher = Some(window.into());
                     cx.on_window_closed(move |cx| {
@@ -2982,7 +2982,18 @@ fn interactive_mode() -> bool {
 
 /// Compare mode on its own opts into the GPUI renderer as well.
 pub(crate) fn enabled() -> bool {
-    only_mode() || switch_enabled(std::env::var("NEX_GPUI_SPIKE").ok().as_deref())
+    only_mode() || comparing()
+}
+
+// Latch loop selection separately from launcher health. The AppBar thread
+// and the Tao host must agree even if the native launcher has failed.
+pub(super) fn launcher_loop_requested() -> bool {
+    requested_only() || comparing()
+}
+
+fn comparing() -> bool {
+    static COMPARE: OnceLock<bool> = OnceLock::new();
+    *COMPARE.get_or_init(|| switch_enabled(std::env::var("NEX_GPUI_SPIKE").ok().as_deref()))
 }
 
 /// Native ownership is opt-in. Once failed, keep the WebView fallback for this run.

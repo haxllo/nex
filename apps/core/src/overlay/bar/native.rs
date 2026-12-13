@@ -1,8 +1,11 @@
-//! Opt-in opaque renderer. BarWindow remains the only AppBar owner throughout.
-//! Six GPUI dropdowns share this bridge. Only the mixed preview owns a fallback page.
+//! The native strip, typed menu channels and frame transaction share one
+//! reservation. Launcher selection never chooses the AppBar renderer.
+mod bridge;
+mod runtime;
+pub(in crate::overlay) use runtime::install;
 mod lifetime;
 mod owner;
-pub(super) use owner::run_page_free;
+pub(super) use owner::run;
 mod calendar;
 mod center;
 mod clock;
@@ -18,7 +21,7 @@ use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::BarAction;
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -31,7 +34,6 @@ enum Hit {
     Menu,
     Controls,
     Search,
-    Update,
     Network,
     Bluetooth,
     Sound,
@@ -71,20 +73,13 @@ struct Model {
     clock: Clock,
     wired: bool,
     network: bool,
-    bluetooth: bool,
     muted: bool,
     battery: Option<crate::status::Battery>,
     privacy: crate::status::Privacy,
-    control_center: bool,
     mic_output: Option<String>,
 }
 impl Model {
-    fn capture(
-        config: &BarConfig,
-        machine: &crate::status::Status,
-        clock: Clock,
-        control_center: bool,
-    ) -> Self {
+    fn capture(config: &BarConfig, machine: &crate::status::Status, clock: Clock) -> Self {
         let colour = super::bar_colour(config);
         let light_surface = super::surface_is_light(colour);
         Self {
@@ -99,17 +94,14 @@ impl Model {
                 .iter()
                 .any(|n| n.kind == "ethernet" && n.connected),
             network: machine.network,
-            bluetooth: machine.bluetooth,
             muted: machine.audio.is_some_and(|a| a.muted),
             battery: machine.battery,
             privacy: machine.privacy,
-            control_center,
             mic_output: center::mic_output(machine),
         }
     }
 }
 enum Reply {
-    UnsupportedLayout,
     LostViewport,
     Frame(isize, Instant),
     Hit(Hit, i32, Option<menu::Foreground>),
@@ -161,15 +153,7 @@ struct Prepare {
     events: Events,
     control: async_channel::Receiver<Control>,
 }
-static START: OnceLock<async_channel::Sender<Prepare>> = OnceLock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
-pub(in crate::overlay) fn page_free_requested() -> bool {
-    super::page_free_flag() && crate::overlay::gpui_host::requested_only()
-}
-fn opted_in() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("NEX_GPUI_OPAQUE_BAR").as_deref() == Ok("1"))
-}
 struct Session {
     token: usize,
     band: Band,
@@ -184,7 +168,6 @@ struct Session {
     next_clock: Instant,
     menu: Option<menu::Lease>,
     last_ui: Instant,
-    started: Instant,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -196,81 +179,13 @@ impl Drop for Session {
 #[derive(Default)]
 pub(super) struct Controller {
     session: Option<Session>,
-    retry: Option<Instant>,
-    last_gate: Option<&'static str>,
 }
 impl BarWindow {
     pub(super) fn stop_strip(&mut self) {
-        let was_live = self.native_live;
-        // Revoke the click generation and cloak native *before* returning the edge
-        // to the WebView. Never briefly expose two independently live input owners.
+        // Invalidate popup actions and the presented strip before giving the
+        // reservation back, including when a new band is about to replace it.
         self.strip.session.take();
         self.native_live = false;
-        if was_live && self.page.is_some() {
-            if let Some(page) = self.page.as_ref() {
-                // Already queued evaluations run first, then the old session is
-                // closed and its parked clicks are discarded, not replayed on fallback.
-                let _=page.evaluate_script("window.__NEX_BAR_CLOSE_POPUP__?.();window.__NEX_BAR_POPUP__='';window.__NEX_BAR_CMD__='';");
-            }
-            self.menu_rect = None;
-            let _ = self.apply_region();
-            self.pending = Default::default();
-            self.pending_read = Default::default();
-            crate::logging::info("[nex][bar] WebView strip restored");
-        }
-    }
-    pub(super) fn drive_strip(&mut self, shown: bool, config: &BarConfig) {
-        if !opted_in() {
-            return;
-        }
-        let start = START.get();
-        let band = if shown && config.background.is_opaque() {
-            window::from_host(self.hwnd.0 as _)
-        } else {
-            None
-        };
-        let gate = if !shown {
-            None
-        } else if !config.background.is_opaque() {
-            Some("Black or White is required for this preview")
-        } else if crate::overlay::gpui_host::owner_hwnd().is_none() {
-            Some("native GPUI launcher window is unavailable")
-        } else if start.is_none() {
-            Some("GPUI AppBar bridge was not installed")
-        } else if band.is_none() {
-            Some("invalid or unsupported shell band geometry")
-        } else {
-            None
-        };
-        if gate != self.strip.last_gate {
-            self.strip.last_gate = gate;
-            if let Some(reason) = gate {
-                crate::logging::warn(&format!("[nex][bar] GPUI preview unavailable: {reason}"));
-            }
-        }
-        let band = if gate.is_none() { band } else { None };
-        if self
-            .strip
-            .session
-            .as_ref()
-            .is_some_and(|s| Some(s.band) != band)
-        {
-            self.stop_strip();
-        }
-        let (Some(start), Some(band)) = (start, band) else {
-            return;
-        };
-        let now = Instant::now();
-        if self.strip.session.is_none()
-            && (self.menu_rect.is_some() || self.strip.retry.is_some_and(|t| now < t))
-        {
-            return;
-        }
-        if let Err(reason) = self.advance_strip(config, now, band, start) {
-            crate::logging::warn(&format!("[nex][bar] GPUI preview fallback: {reason}"));
-            self.stop_strip();
-            self.strip.retry = Some(now + Duration::from_secs(20));
-        }
     }
 
     fn advance_strip(
@@ -285,7 +200,7 @@ impl BarWindow {
             let (control, rx) = async_channel::bounded(6);
             let alive = Arc::new(AtomicBool::new(true));
             let (clock, next_clock) = clock::read(now);
-            let model = Model::capture(config, &self.machine, clock.clone(), self.page.is_none());
+            let model = Model::capture(config, &self.machine, clock.clone());
             let sender = Events {
                 tx,
                 hwnd: self.hwnd.0 as _,
@@ -317,7 +232,6 @@ impl BarWindow {
                 next_ping: now,
                 menu: None,
                 last_ui: now,
-                started: now,
             });
         }
         self.poll_strip(config, now)
@@ -328,7 +242,6 @@ impl BarWindow {
         while let Ok(reply) = s.events.try_recv() {
             match reply {
                 Reply::LostViewport => return Err("native renderer lost the client band"),
-                Reply::UnsupportedLayout => return Err("native controls do not fit in the band"),
                 Reply::Frame(h, painted) => {
                     s.hwnd = h;
                     s.last_ui = painted
@@ -491,7 +404,7 @@ impl BarWindow {
             }
         }
         if s.control.is_closed() {
-            return Err("native window or its control channel closed before handoff");
+            return Err("native window or its control channel closed");
         }
         if now.saturating_duration_since(s.last_ui) >= lifetime::HEARTBEAT {
             return Err("native renderer did not answer its heartbeat");
@@ -503,13 +416,6 @@ impl BarWindow {
         {
             return Err("native dropdown failed to present a correctly sized frame");
         }
-        if !self.native_live && now.duration_since(s.started) > Duration::from_secs(12) {
-            return Err(if s.hwnd == 0 {
-                "handoff timed out waiting for first correctly sized native frame"
-            } else {
-                "handoff timed out waiting for an idle strip"
-            });
-        }
         if now >= s.next_ping {
             s.next_ping = now + Duration::from_secs(2);
             if s.control.try_send(Control::Ping).is_err() {
@@ -519,7 +425,7 @@ impl BarWindow {
         if now >= s.next_clock {
             (s.clock, s.next_clock) = clock::read(now);
         }
-        let mut model = Model::capture(config, &self.machine, s.clock.clone(), self.page.is_none());
+        let mut model = Model::capture(config, &self.machine, s.clock.clone());
         if s.menu
             .as_ref()
             .is_some_and(|menu| menu.changed(&model, config.game_mode))
@@ -547,26 +453,8 @@ impl BarWindow {
         if s.hwnd != 0 && (!window::owned(s.hwnd, s.token) || !window::placed(s.hwnd, s.band)) {
             return Err("native window no longer owns the exact shell band");
         }
-        // Only the mixed preview switches from a visible legacy surface.
-        // The page-free path verifies the Shell's final band before revealing.
-        if self.page.is_some()
-            && !self.native_live
-            && s.hwnd != 0
-            && self.menu_rect.is_none()
-            && !self.pointer_on_strip()
-        {
-            let hwnd = self.strip.session.as_ref().unwrap().hwnd;
-            self.native_live = true;
-            if !self.apply_region() {
-                return Err("could not clip WebView to its popup region");
-            }
-            if !window::cloak(hwnd, false) {
-                return Err("DWM could not reveal the native window");
-            }
-            crate::logging::info("[nex][bar] native opaque strip presented; six native dropdowns");
-        }
         for (hit, edge, foreground) in hits {
-            let session = self.strip.session.as_mut().unwrap();
+            let session = &mut *s;
             let (previous_hit, foreground) = if let Some(menu) = session.menu.take() {
                 let previous = (Some(menu.root()), menu.return_target());
                 menu.close_from_strip();
@@ -578,21 +466,6 @@ impl BarWindow {
                 if previous_hit == Some(hit) {
                     continue;
                 }
-                if self.page.is_some() {
-                    // Closing the page synchronously in its JS queue precedes all later
-                    // page opens. The Win32 presenter is clipped back immediately, so
-                    // it cannot steal input from the independent native menu.
-                    self.dismiss_popup();
-                    // Results from a read that started under the prior presenter
-                    // must not reinstall its click region over this native popup.
-                    self.pending = Default::default();
-                    self.pending_read = Default::default();
-                    self.menu_rect = None;
-                    if !self.apply_region() {
-                        return Err("could not withdraw previous popup");
-                    }
-                }
-                let session = self.strip.session.as_mut().unwrap();
                 let token = NEXT.fetch_add(1, Ordering::Relaxed);
                 let (lease, request) = menu::request(
                     token,
@@ -617,41 +490,13 @@ impl BarWindow {
                 session.menu = Some(lease);
                 continue;
             }
-            if self.page.is_some() {
-                self.dismiss_popup();
-            }
             if hit == Hit::Search {
                 super::dispatch_bar_action(&self.actions, BarAction::Search)
-            } else if hit == Hit::Update
-                && config.update.as_ref().is_some_and(|s| !s.trim().is_empty())
-            {
-                super::dispatch_bar_action(&self.actions, BarAction::Menu("updates".into()))
             }
         }
         Ok(())
     }
 }
-pub(in crate::overlay) fn install(cx: &mut gpui::App) {
-    if !opted_in() && !page_free_requested() {
-        return;
-    }
-    let (tx, rx) = async_channel::bounded::<Prepare>(1);
-    if START.set(tx).is_err() {
-        return;
-    }
-    crate::logging::info(if page_free_requested() {
-        "[nex][bar] page-free GPUI AppBar bridge installed"
-    } else {
-        "[nex][bar] GPUI opaque preview bridge installed"
-    });
-    cx.spawn(async move |cx| {
-        while let Ok(p) = rx.recv().await {
-            let _ = cx.update(|cx| render::start(p, cx));
-        }
-    })
-    .detach();
-}
-
 #[cfg(test)]
 mod gpui_native_bar_tests {
     use super::*;
@@ -677,6 +522,6 @@ mod gpui_native_bar_tests {
             assert!(hit.native_menu());
         }
         assert!(!Hit::Clock.align_start());
-        assert!(!Hit::Search.native_menu() && !Hit::Update.native_menu());
+        assert!(!Hit::Search.native_menu());
     }
 }

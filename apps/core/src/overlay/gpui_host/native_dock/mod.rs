@@ -122,17 +122,48 @@ fn bridge() -> &'static Bridge {
         }
     })
 }
-/// Replacement is a third, explicitly selected mode. Comparison must
-/// remain non-owning even if both switches are present.
-pub(crate) fn replacement_requested() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        model::replace_opt_in(
-            super::requested_only(),
+static REPLACEMENT: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn select_startup_material(background: crate::config::PanelBackground) {
+    REPLACEMENT.get_or_init(|| {
+        model::replacement_at_startup(
+            background.is_opaque(),
             std::env::var("NEX_GPUI_NATIVE_DOCK_REPLACE").ok().as_deref(),
             std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
+            super::comparing() && !super::requested_only(),
         )
+    });
+}
+
+pub(crate) fn replacement_requested() -> bool {
+    REPLACEMENT.get().copied().unwrap_or(false)
+}
+
+/// AppBar may start its loop before Tao has an event proxy. This bounded
+/// registration works in either order, without a second GPUI application.
+fn coordinator() -> &'static (async_channel::Sender<Proxy>, async_channel::Receiver<Proxy>) {
+    static PIPE: OnceLock<(async_channel::Sender<Proxy>, async_channel::Receiver<Proxy>)> = OnceLock::new();
+    PIPE.get_or_init(|| async_channel::bounded(1))
+}
+
+pub(crate) fn register_desktop_coordinator(proxy: Proxy) {
+    if replacement_requested() && !super::launcher_loop_requested() {
+        let _ = coordinator().0.try_send(proxy);
+    }
+}
+
+pub(crate) fn install_on_desktop_loop(cx: &mut App) {
+    if !replacement_requested() {
+        return;
+    }
+    let rx = coordinator().1.clone();
+    cx.spawn(async move |cx| {
+        if let Ok(proxy) = rx.recv().await {
+            rx.close();
+            let _ = cx.update(|cx| start(cx, proxy));
+        }
     })
+    .detach();
 }
 
 #[derive(Default)]
@@ -203,7 +234,8 @@ pub(crate) fn requested() -> bool {
 }
 pub(crate) fn candidate(state: &SharedState) -> bool {
     requested()
-        && super::only_mode()
+        && (super::only_mode()
+            || (replacement_requested() && !super::launcher_loop_requested()))
         && !FAILED.load(Ordering::Acquire)
         && state.lock().is_ok_and(|s| s.panel_background.is_opaque())
 }

@@ -111,12 +111,12 @@ $env:NEX_SKIP_STARTUP_SYNC = '1'
       once. A normal maximized window stays below the strip. Disable/re-enable,
       then quit normally: no invisible click target, gap or extra reservation.
 
-- [ ] With no flags expect the `AppBar-only loop` log and the usual WebView
+- [ ] With no flags expect the `dedicated desktop loop` log and the usual WebView
       search. Restart with just `NEX_GPUI_SPIKE_ONLY=1`: expect the
       `shared launcher loop` log, native search and the same AppBar.
       With either launcher, typing immediately after Search should work.
-- [ ] Start with AppBar off, then enable, disable and re-enable it.
-      No AppBar-only loop is created before first enable. Re-enabling
+- [ ] Start with AppBar and Dock off, then enable, disable and re-enable AppBar.
+      No desktop GPUI loop is created before either surface needs it. Re-enabling
       must not add another edge, launcher, or visible window.
 - [ ] In a disposable Windows profile only, verify an inherited hide
       preference alone cannot hide Explorer. Comparison dock (`=1`) keeps

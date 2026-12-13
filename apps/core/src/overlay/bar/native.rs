@@ -2,7 +2,7 @@
 //! reservation. Launcher selection never chooses the AppBar renderer.
 mod bridge;
 mod runtime;
-pub(in crate::overlay) use runtime::install;
+pub(in crate::overlay) use runtime::{ensure_desktop_loop, install};
 mod lifetime;
 mod owner;
 pub(super) use owner::run;

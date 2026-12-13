@@ -185,6 +185,7 @@ pub(crate) fn run_windows_runtime(
         return Ok(());
     };
 
+    crate::overlay::host::configure_native_dock_startup(runtime_config.panel_background);
     let overlay_state = OverlayState::default();
     let overlay = NativeOverlayShell::create().map_err(RuntimeError::Overlay)?;
     overlay.observe_context_capabilities();

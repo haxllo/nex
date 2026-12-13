@@ -882,7 +882,16 @@ fn emit_outside_click_if_outside(source: &str) {
     if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
         return;
     }
-    if !cursor_outside_rect(cursor.x, cursor.y, rect.left, rect.top, rect.right, rect.bottom) {
+    let inside = !cursor_outside_rect(
+        cursor.x, cursor.y, rect.left, rect.top, rect.right, rect.bottom,
+    );
+    // A GPUI owner can have genuinely empty corners and invisible frame
+    // insets. The first press there must dismiss *and* reach the window below.
+    #[cfg(feature = "gpui-panel")]
+    let inside = inside
+        && (super::gpui_host::owner_hwnd() != Some(hwnd as isize)
+            || super::gpui_host::inside_region(hwnd, cursor.x - rect.left, cursor.y - rect.top));
+    if inside {
         if OVERLAY_VISIBLE.load(Ordering::SeqCst) {
             logging::info(&format!(
                 "[nex::debug] outside click ({source}) ignored: cursor inside panel cursor=({}, {}) rect=({},{})-({},{})",

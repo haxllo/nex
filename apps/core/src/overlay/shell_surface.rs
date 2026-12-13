@@ -165,7 +165,7 @@ impl DockSession {
         let route = host.escape_route();
         let active = plan.enabled()
             && (!plan.recovery() || route == Access::Ready)
-            && (!native || owner != Access::Lost);
+            && (!native || owner == Access::Ready);
         let fullscreen = active && host.fullscreen();
         // Constructing Settings runs synchronously on the Tao coordinator.
         // Don't start a first-frame deadline that it cannot service.
@@ -588,6 +588,30 @@ mod tests {
         session.sync(DockPlan::Replace, true, t + 2 * RECOVERY_TTL, &mut host);
         session.sync(DockPlan::Replace, true, t + 3 * RECOVERY_TTL, &mut host);
         assert_eq!(host.changes, [true, false]);
+    }
+
+    #[test]
+    fn native_dock_never_starts_its_frame_budget_before_the_desktop_owner_answers() {
+        let mut session = DockSession::default();
+        let mut host = Desktop {
+            owner: Access::Waiting,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let plan = DockPlan::ReplaceNative;
+        for now in [t, t + RECOVERY_TTL, t + 2 * RECOVERY_TTL] {
+            assert_eq!(session.sync(plan, false, now, &mut host), "waitingNative");
+            assert!(!session.shown());
+            assert!(host.changes.is_empty());
+        }
+        host.owner = Access::Ready;
+        let ready = t + 3 * RECOVERY_TTL;
+        assert_eq!(session.sync(plan, false, ready, &mut host), "waitingNative");
+        assert!(session.shown());
+        assert!(host.changes.is_empty());
+        host.native_frame = true;
+        assert_eq!(session.sync(plan, false, ready, &mut host), "leased");
+        assert_eq!(host.changes, [true]);
     }
 
     #[test]

@@ -75,8 +75,10 @@ choice exists and the original launch mode allowed that key: a feature-off
 legacy launch with AppBar already enabled, or the old explicit `=replace`
 preview without conflicting native flags. Neither AppBar availability nor
 the act of saving a setting can grant Explorer takeover. The Dock choice
-normally uses the recovery-capable WebView dock, not the GPUI-only comparison
-renderer. The native-replacement test opt-in below does not change the default. Check the live status under **Settings → General → Desktop**:
+uses the native Dock in a GPUI build launched with Black or White, without
+Dock or Launcher preview flags. A GPUI build launched with Liquid Glass or
+Acrylic, or a build without GPUI, continues to use its recoverable WebView
+Dock. The non-owning comparison mode is unchanged. Check the live status under **Settings → General → Desktop**:
 a lease request is not reported as hidden until Explorer visibility agrees.
 
 Windows checklist: Win opens focused search from the dock; Escape or outside
@@ -85,8 +87,9 @@ the strip; fullscreen gives the edge back; repeated fullscreen cycles do not
 accumulate a top gap; disabling the bar and normal quit leave no reserved
 strip. Compare 100%, 125%, and 150%, including 1920×1080 with taskbar visible.
 The comparison preview (`=1`) deliberately does not hide Explorer. To test
-**dock replacement** instead, start in a disposable single-monitor profile
-without preview flags. In **Settings → General → Desktop**, enable **Dock**,
+**WebView dock replacement** specifically, start in a disposable
+single-monitor profile without preview flags, with the feature off or
+`NEX_GPUI_NATIVE_DOCK_REPLACE=0`. In **Settings → General → Desktop**, enable **Dock**,
 leave **Auto-hide Dock** off, and save. Test with AppBar off and on.
 The WebView Dock requires a current, painted, hit-testable Restore button
 (even with no apps). Size timeout alone is never readiness. Every replacement
@@ -135,12 +138,13 @@ its current epoch. Native comparison paint cannot authorize WebView taskbar
 recovery; falling back to WebView starts a fresh epoch.
 The preview launcher flags and solid panel requirement still apply.
 
-### Opt-in native taskbar replacement (CIQ-423)
+### Native taskbar replacement (CIQ-423)
 
-Use an opaque **Black** or **White** panel and a disposable single-display
-Windows profile. Set `NEX_GPUI_SPIKE_ONLY=1` and
-`NEX_GPUI_NATIVE_DOCK_REPLACE=1`; clear `NEX_APPBAR_DOCK_PREVIEW` and
-`NEX_GPUI_NATIVE_DOCK`. Enable **Dock** in Settings → General → Desktop.
+Save **Black** or **White**, then launch the GPUI build in a disposable
+single-display Windows profile. Clear the Launcher and Dock preview flags;
+enable **Dock** in Settings → General → Desktop. The launcher renderer is
+unchanged. The Dock and AppBar share their existing desktop GPUI application,
+which starts only when either surface needs it, even with AppBar off.
 No permanent Restore button is added. **Dock Off** is the normal restore
 route; **Ctrl+Alt+Shift+F11** remains the independent emergency route.
 
@@ -153,8 +157,12 @@ concealed. The shared lease still requires the tray shortcut response and
 UI watchdog. A lost native owner, moved display or DPI, unsupported material,
 or missing returning frame restores Explorer rather than handing a native
 lease to WebView. After changing the display or DPI, turn Dock off and on
-to start a fresh session. Restart without the native replacement flag to
-use the existing WebView replacement path.
+to start a fresh session. A change to an unsupported material while native
+is selected returns the taskbar rather than handing an active lease to a
+different renderer. Restart on Glass/Acrylic (or set
+`NEX_GPUI_NATIVE_DOCK_REPLACE=0` before launching) to explicitly use the
+existing WebView replacement path. Starting on an unsupported material and
+then choosing Black/White takes a restart to select the native Dock.
 
 Opening Nex Settings from All Apps pauses native Dock presentation only
 during the window handoff. The first-frame timeout starts after Settings
@@ -171,10 +179,18 @@ checks continue to apply throughout.
   size, focus and hit testing. The host does not create a launcher WebView or
   wait for a page-ready/painted message. The hidden Tao HWND is still required
   for raw input, instance messages and auxiliary windows. Settings and the
-  default Dock still use WebView2; a WebView2 process alone is not evidence
+  Dock on unsupported materials still use WebView2; a WebView2 process alone is not evidence
   that the launcher uses it. If native creation or initial placement fails,
   the host falls back to the WebView launcher for the rest of that run.
   The separate glass presenter and acrylic appearance are not migrated here.
+
+For the opaque native Launcher, the edge follows the same 16-DIP contour
+as the native Dock: 16/20/24 physical pixels at 100/125/150%. GPUI paints the
+antialiased edge and a single one-physical-pixel hairline. The native input
+region follows visible coverage without swallowing clicks through the clear
+corners. If the composition path cannot support the custom edge, Windows
+retains ownership of the corners and border; there is no second stroke.
+Glass, Acrylic and the WebView launcher keep their existing edge behavior.
 
 Each native show chooses the cursor's monitor and centers the 760 DIP panel
 horizontally at the quarter-height work-area anchor. The search row is 60 DIP;

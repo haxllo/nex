@@ -3,6 +3,17 @@
 use std::time::{Duration, Instant};
 
 pub(super) const HEARTBEAT: Duration = Duration::from_secs(5);
+// Bound reads even when the owner is woken by a burst of input or shell
+// callbacks. Two consecutive mismatches distinguish a lost edge from a
+// work-area update that is still settling.
+const CHECK_EDGE: Duration = Duration::from_millis(250);
+
+pub(super) fn excludes_strip(top: i32, height: i32, work_top: i32) -> bool {
+    height > 0
+        && top
+            .checked_add(height)
+            .is_some_and(|bottom| work_top >= bottom)
+}
 
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub(super) enum Frame {
@@ -27,6 +38,10 @@ pub(super) trait Desktop {
     fn fullscreen(&self) -> bool;
     /// False if the Shell put us somewhere other than the painted band.
     fn reserve(&mut self) -> Result<bool, &'static str>;
+    /// Read back the work area, not our own window or last proposal.
+    fn work_area_excludes_strip(&self) -> Result<bool, &'static str>;
+    /// Reassert the existing lease; false means the painted band moved.
+    fn reassert(&mut self) -> Result<bool, &'static str>;
     fn reveal(&mut self) -> Result<(), &'static str>;
     fn publish(&self);
     /// Invalidate input, visibility and the shell lease. Only retain the
@@ -34,8 +49,18 @@ pub(super) trait Desktop {
     fn release(&mut self, keep_geometry: bool);
 }
 
+#[derive(Default, Clone, Copy)]
+enum Audit {
+    #[default]
+    Healthy,
+    Suspect,
+    Reasserted,
+}
+
 #[derive(Default)]
 pub(super) struct Lifetime {
+    audit: Audit,
+    next_check: Option<Instant>,
     pub phase: Phase,
     retry: Option<Instant>,
     failures: usize,
@@ -72,6 +97,8 @@ impl Lifetime {
                 self.failures = self.failures.saturating_add(1);
                 self.retry = Some(now + Duration::from_secs(delay));
                 self.phase = Phase::Backoff;
+                self.next_check = None;
+                self.audit = Audit::Healthy;
                 self.corrections = 0;
                 self.waiting_since = None;
                 Err(reason)
@@ -98,6 +125,8 @@ impl Lifetime {
             return Err("shell band did not settle");
         }
         self.corrections += 1;
+        self.next_check = None;
+        self.audit = Audit::Healthy;
         desktop.release(true);
         Ok(Phase::Preparing)
     }
@@ -131,13 +160,50 @@ impl Lifetime {
                 desktop.reveal()?;
             }
             Frame::Live if self.phase != Phase::Visible => return Err("unverified live frame"),
-            Frame::Live => {}
+            Frame::Live => {
+                if let Some(phase) = self.check_edge(desktop, now)? {
+                    return Ok(phase);
+                }
+            }
         }
         desktop.publish();
         self.waiting_since = None;
         self.corrections = 0;
-        self.failures = 0;
         Ok(Phase::Visible)
+    }
+
+    /// Returning a phase instead of None prevents republishing a window
+    /// that we just parked or moved. Ordinary ticks make no shell calls.
+    fn check_edge(
+        &mut self,
+        desktop: &mut impl Desktop,
+        now: Instant,
+    ) -> Result<Option<Phase>, &'static str> {
+        if self.next_check.is_some_and(|at| now < at) {
+            return Ok(None);
+        }
+        self.next_check = Some(now + CHECK_EDGE);
+        if desktop.work_area_excludes_strip()? {
+            self.audit = Audit::Healthy;
+            // A successful paint alone must not reset the retry budget if
+            // Explorer repeatedly fails to reserve a real work area.
+            self.failures = 0;
+            return Ok(None);
+        }
+        match self.audit {
+            Audit::Healthy => self.audit = Audit::Suspect,
+            Audit::Suspect => {
+                if desktop.fullscreen() {
+                    return Ok(Some(self.park(desktop, true)));
+                }
+                if !desktop.reassert()? {
+                    return self.reprepare(desktop).map(Some);
+                }
+                self.audit = Audit::Reasserted;
+            }
+            Audit::Reasserted => return Err("work area still overlaps the native strip"),
+        }
+        Ok(None)
     }
 }
 
@@ -158,6 +224,9 @@ mod gpui_page_free_owner_tests {
         registrations: u32,
         polls: u32,
         corrections: u32,
+        work_area: Result<bool, &'static str>,
+        reasserted: u32,
+        repair: Result<bool, &'static str>,
     }
     impl Default for Fake {
         fn default() -> Self {
@@ -173,6 +242,9 @@ mod gpui_page_free_owner_tests {
                 registrations: 0,
                 polls: 0,
                 corrections: 0,
+                work_area: Ok(true),
+                reasserted: 0,
+                repair: Ok(true),
             }
         }
     }
@@ -196,6 +268,15 @@ mod gpui_page_free_owner_tests {
             self.reserved = true;
             self.fullscreen |= self.fullscreen_at_commit;
             self.granted
+        }
+        fn work_area_excludes_strip(&self) -> Result<bool, &'static str> {
+            assert!(self.visible && self.reserved);
+            self.work_area
+        }
+        fn reassert(&mut self) -> Result<bool, &'static str> {
+            assert!(self.visible && self.reserved && !self.fullscreen);
+            self.reasserted += 1;
+            self.repair
         }
         fn reveal(&mut self) -> Result<(), &'static str> {
             assert!(!self.fullscreen && self.reserved && !self.advertised.get());
@@ -330,6 +411,126 @@ mod gpui_page_free_owner_tests {
             assert!(state.tick(&mut host, now + HEARTBEAT, true).is_err());
             host.assert_released();
             assert_eq!(host.registrations, 1);
+        }
+    }
+
+    #[test]
+    fn tray_restore_samples_and_displays_above_the_primary_use_physical_offsets() {
+        assert!(excludes_strip(0, 30, 30));
+        assert!(!excludes_strip(0, 30, 0));
+        for top in [0, -1080, 1080, 45] {
+            for height in [30, 38, 45] {
+                assert!(!excludes_strip(top, height, top + height - 1));
+                assert!(excludes_strip(top, height, top + height));
+                assert!(excludes_strip(top, height, top + height + 10));
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_a_lost_work_area_then_reassert_once_even_without_a_callback() {
+        let mut state = Lifetime::default();
+        let mut host = Fake {
+            frame: Ok(Frame::Painted),
+            ..Fake::default()
+        };
+        let now = Instant::now();
+        state.tick(&mut host, now, true).unwrap();
+        host.work_area = Ok(false);
+        for _ in 0..30 {
+            // burst of input, not independent samples
+            state.tick(&mut host, now, true).unwrap();
+        }
+        assert_eq!(host.reasserted, 0);
+        host.work_area = Ok(true);
+        state.tick(&mut host, now + CHECK_EDGE, true).unwrap();
+        assert_eq!(host.reasserted, 0);
+        host.work_area = Ok(false);
+        state.tick(&mut host, now + CHECK_EDGE * 2, true).unwrap();
+        state.tick(&mut host, now + CHECK_EDGE * 3, true).unwrap();
+        assert_eq!(host.reasserted, 1);
+        host.work_area = Ok(true);
+        for tick in 4..16 {
+            assert_eq!(
+                state.tick(&mut host, now + CHECK_EDGE * tick, true),
+                Ok(Phase::Visible)
+            );
+        }
+        assert_eq!((host.registrations, host.reasserted), (1, 1));
+    }
+
+    #[test]
+    fn unconfirmed_edge_rolls_back_and_a_moved_band_needs_fresh_paint() {
+        for result in [Ok(true), Ok(false), Err("failed repair")] {
+            let now = Instant::now();
+            let mut state = Lifetime::default();
+            let mut host = Fake {
+                frame: Ok(Frame::Painted),
+                work_area: Ok(false),
+                repair: result,
+                ..Fake::default()
+            };
+            state.tick(&mut host, now, true).unwrap();
+            state.tick(&mut host, now, true).unwrap();
+            let repair = state.tick(&mut host, now + CHECK_EDGE, true);
+            match result {
+                Ok(false) => assert_eq!(repair, Ok(Phase::Preparing)),
+                Err(_) => assert_eq!(repair, Err("failed repair")),
+                Ok(true) => {
+                    assert_eq!(repair, Ok(Phase::Visible));
+                    assert!(state.tick(&mut host, now + CHECK_EDGE * 2, true).is_err());
+                    assert_eq!(
+                        state.tick(&mut host, now + CHECK_EDGE * 3, true),
+                        Ok(Phase::Backoff)
+                    );
+                }
+            }
+            host.assert_released();
+            assert_eq!((host.registrations, host.reasserted), (1, 1));
+        }
+    }
+
+    #[test]
+    fn failed_work_area_reads_cannot_keep_a_live_strip_or_reset_retry_budget() {
+        let mut state = Lifetime::default();
+        let mut host = Fake {
+            work_area: Err("monitor disappeared"),
+            ..Fake::default()
+        };
+        let mut start = Instant::now();
+        for delay in [1, 3, 10, 30, 30] {
+            host.frame = Ok(Frame::Painted);
+            assert_eq!(state.tick(&mut host, start, true), Ok(Phase::Visible));
+            assert_eq!(
+                state.tick(&mut host, start, true),
+                Err("monitor disappeared")
+            );
+            host.assert_released();
+            start += Duration::from_secs(delay);
+            assert_eq!(
+                state.tick(&mut host, start - Duration::from_millis(1), true),
+                Ok(Phase::Backoff)
+            );
+        }
+        assert_eq!(host.reasserted, 0);
+    }
+
+    #[test]
+    fn fullscreen_or_disable_during_a_missing_edge_never_reclaims_it() {
+        for enabled in [true, false] {
+            let now = Instant::now();
+            let mut state = Lifetime::default();
+            let mut host = Fake {
+                frame: Ok(Frame::Painted),
+                work_area: Ok(false),
+                ..Fake::default()
+            };
+            state.tick(&mut host, now, true).unwrap();
+            state.tick(&mut host, now, true).unwrap();
+            host.fullscreen = enabled;
+            state.tick(&mut host, now + CHECK_EDGE, enabled).unwrap();
+            host.assert_released();
+            assert_eq!(host.reasserted, 0);
         }
     }
 

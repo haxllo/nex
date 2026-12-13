@@ -118,6 +118,8 @@ group; dots mark other running groups. The window picker adds readable titles
 and separate close controls without moving the bottom strip. An 8-DIP gap
 passes input through to the desktop; a short dismissal grace lets the pointer
 cross it. Right-click keeps that group selected while passing other icons.
+The picker closes on a foreground change or after 250 ms continuously outside
+its hit region. The close affordance keeps a fixed target and glyph position.
 
 The native strip is 56 DIP (56/70/84 physical pixels at 100/125/150%), while
 the picker and remaining app track are capped to the actual monitor work area.

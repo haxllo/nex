@@ -53,6 +53,22 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
     )
 }
 
+/// Outside time is continuous. Crossing the click-through gap is fine
+/// provided the pointer reaches either surface within the grace period.
+#[derive(Default)]
+pub(super) struct PickerExit(Option<std::time::Instant>);
+
+impl PickerExit {
+    pub(super) fn expired(&mut self, now: std::time::Instant, inside: bool) -> bool {
+        if inside {
+            self.0 = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.0.get_or_insert(now))
+            >= std::time::Duration::from_millis(250)
+    }
+}
+
 /// Only a release on the same control, window identity, button and
 /// presentation can complete a press. A recycled slot cannot inherit it.
 pub(super) struct Press<T>(Option<(u32, u8, T)>);
@@ -110,6 +126,21 @@ mod tests {
         assert_eq!(w, 256.);
         assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + PICKER_GAP + 2.);
     }
+    #[test]
+    fn picker_exit_waits_for_continuous_outside_time() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut exit = PickerExit::default();
+        assert!(!exit.expired(at(0), false));
+        assert!(!exit.expired(at(249), false));
+        assert!(!exit.expired(at(250), true));
+        assert!(!exit.expired(at(400), false));
+        assert!(!exit.expired(at(649), false));
+        assert!(exit.expired(at(650), false));
+        assert!(!exit.expired(at(700), true));
+    }
+
     #[test]
     fn native_dock_release_cannot_cross_target_button_or_presentation() {
         let mut p = Press::default();

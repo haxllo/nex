@@ -25,7 +25,7 @@ pub(super) struct Dock {
     frame: Frame,
     menu: Option<String>,
     menu_explicit: bool,
-    leave: Option<Task<()>>,
+    pointer_watch: Option<Task<()>>,
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
 }
@@ -38,27 +38,27 @@ impl Dock {
             frame: Frame::default(),
             menu: None,
             menu_explicit: false,
-            leave: None,
+            pointer_watch: None,
             press: Default::default(),
             announced: None,
         }
     }
     pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
-        if self.frame.epoch != f.epoch {
-            self.menu = None;
-            self.menu_explicit = false;
-            self.leave = None;
+        let new_epoch = self.frame.epoch != f.epoch;
+        let new_foreground = self.frame.foreground_revision != f.foreground_revision;
+        if new_epoch || new_foreground {
+            self.clear_picker();
             self.press = Default::default();
             self.announced = None;
         }
         let groups = f.snapshot.as_ref().map_or(&[][..], |s| s.groups.as_slice());
-        if !groups.iter().any(|g| Some(&g.path) == self.menu.as_ref()) {
-            self.menu = None;
-            self.menu_explicit = false;
-            self.leave = None;
-        }
-        if self.frame.foreground_revision != f.foreground_revision {
-            self.announced = None;
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|path| !groups.iter().any(|g| &g.path == path))
+        {
+            self.clear_picker();
+            self.press = Default::default();
         }
         let same_images = match (&self.frame.snapshot, &f.snapshot) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -96,35 +96,53 @@ impl Dock {
             icon.release(cx)
         }
     }
-    fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        self.leave = None;
-        if path.is_none() {
-            self.menu_explicit = false;
-        }
-        if self.menu != path {
-            self.menu = path;
-            super::wake_if_open();
-            cx.notify();
-        }
+    fn clear_picker(&mut self) {
+        self.menu = None;
+        self.menu_explicit = false;
+        self.pointer_watch = None;
     }
-    fn pointer_over(&mut self, over: bool, cx: &mut Context<Self>) {
-        if over {
-            self.leave = None;
-        } else if self.menu.is_some() && self.leave.is_none() {
-            // A real gap splits the HWND region. Let diagonal travel or a
-            // resize-induced mouse leave settle before dismissing the picker.
-            let epoch = self.frame.epoch;
-            self.leave = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(250))
-                    .await;
-                let _ = this.update(cx, |dock, cx| {
-                    if dock.frame.epoch == epoch {
-                        dock.choose(None, cx);
-                    }
-                });
-            }));
+    fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if self.menu == path {
+            return;
         }
+        if path.is_none() {
+            self.clear_picker();
+        } else {
+            self.menu = path;
+            if self.pointer_watch.is_none() {
+                let epoch = self.frame.epoch;
+                self.pointer_watch = Some(cx.spawn(async move |this, cx| {
+                    let mut exit = model::PickerExit::default();
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                        let keep = this
+                            .update(cx, |dock, cx| {
+                                if dock.frame.epoch != epoch || dock.menu.is_none() {
+                                    return false;
+                                }
+                                let inside = super::hwnd::pointer_inside(
+                                    super::HWND_NATIVE.load(Ordering::Acquire),
+                                );
+                                if !super::granted(epoch)
+                                    || exit.expired(std::time::Instant::now(), inside)
+                                {
+                                    dock.choose(None, cx);
+                                    return false;
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+        super::wake_if_open();
+        cx.notify();
     }
     fn button(
         &self,
@@ -348,14 +366,23 @@ impl Dock {
                     target.hwnd, target.generation
                 )))
                 .size(px(28.))
-                .line_height(px(28.))
-                .text_center()
-                .text_size(px(16.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_color(t.text_dim)
                 .rounded(px(7.))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover_strong).text_color(t.text))
-                .child("×")
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(16.))
+                        .line_height(px(16.))
+                        .text_center()
+                        .text_size(px(16.))
+                        .child("×"),
+                )
                 .tooltip(tooltip(t, "Close window"));
             rows = rows.child(
                 div()
@@ -465,10 +492,7 @@ impl Render for Dock {
             .flex_col()
             .justify_end()
             .font_family(LauncherType::FAMILY)
-            .text_color(t.text)
-            .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                this.pointer_over(*over, cx);
-            }));
+            .text_color(t.text);
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             root = root.child(
                 div()

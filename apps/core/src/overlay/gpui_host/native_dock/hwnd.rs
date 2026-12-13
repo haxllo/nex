@@ -62,6 +62,23 @@ unsafe extern "system" fn proc(
         _ => unsafe { DefSubclassProc(hwnd, msg, w, l) },
     }
 }
+/// GPUI hover does not always receive a leave across a disjoint Win32
+/// region. Read the pointer against the same hit geometry as WM_NCHITTEST.
+pub(super) fn pointer_inside(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    if unsafe {
+        GetCursorPos(&mut point) == 0
+            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(raw as HWND, &mut point) == 0
+    } {
+        return false;
+    }
+    HIT.get()
+        .is_some_and(|region| region.contains(point.x, point.y))
+}
+
 pub(super) fn foreground() -> Option<super::model::WindowOwner> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {

@@ -1,6 +1,7 @@
 //! The tool window belongs to GPUI. The Tao owner alone grants/revokes
 //! composition; its permission check never hands an HWND to page content.
-use std::sync::atomic::Ordering;
+use std::sync::{Mutex, atomic::Ordering};
+static CLICK_AREA: Mutex<Option<super::model::HitArea>> = Mutex::new(None);
 thread_local! { static HIT:std::cell::Cell<Option<super::model::HitArea>>=const {std::cell::Cell::new(None)};}
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -46,6 +47,7 @@ unsafe extern "system" fn proc(
         }
         WM_NCDESTROY => {
             HIT.set(None);
+            *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let _ = super::HWND_NATIVE.compare_exchange(
                 hwnd as isize,
                 0,
@@ -77,6 +79,23 @@ pub(super) fn pointer_inside(raw: isize) -> bool {
     }
     HIT.get()
         .is_some_and(|region| region.contains(point.x, point.y))
+}
+
+pub(super) fn screen_click_outside(
+    raw: isize,
+    mut point: windows_sys::Win32::Foundation::POINT,
+) -> bool {
+    if raw == 0
+        || unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(raw as HWND, &mut point) }
+            == 0
+    {
+        return false;
+    }
+    // Never block the existing low-level mouse hook on the GPUI owner.
+    CLICK_AREA
+        .try_lock()
+        .ok()
+        .is_some_and(|area| area.is_some_and(|region| !region.contains(point.x, point.y)))
 }
 
 pub(super) fn foreground() -> Option<super::model::WindowOwner> {
@@ -176,6 +195,7 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
         }
     }
     HIT.set(Some(area));
+    *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = Some(area);
     true
 }
 pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bool {

@@ -837,6 +837,8 @@ unsafe extern "system" fn mouse_hook_proc(
         // Skip injected (SendInput) clicks.
         const LLMHF_INJECTED: u32 = 0x1;
         if (msll.flags & LLMHF_INJECTED) == 0 {
+            #[cfg(feature = "gpui-panel")]
+            super::gpui_host::native_dock::observe_pointer_down(msll.pt);
             emit_outside_click_if_outside("mouse hook");
         }
     }
@@ -947,6 +949,8 @@ fn start_click_away_fallback(should_exit: Arc<AtomicBool>) {
             };
 
             let mut was_down = false;
+            #[cfg(feature = "gpui-panel")]
+            let mut picker_poll_active = false;
             logging::info("[nex] click-away poll active (40ms, visible only)");
             loop {
                 if should_exit.load(Ordering::SeqCst) {
@@ -954,7 +958,14 @@ fn start_click_away_fallback(should_exit: Arc<AtomicBool>) {
                 }
                 thread::sleep(Duration::from_millis(40));
 
-                if !OVERLAY_VISIBLE.load(Ordering::SeqCst) {
+                let launcher_visible = OVERLAY_VISIBLE.load(Ordering::SeqCst);
+                #[cfg(feature = "gpui-panel")]
+                let dock_picker = super::gpui_host::native_dock::picker_open();
+                #[cfg(not(feature = "gpui-panel"))]
+                let dock_picker = false;
+                if !launcher_visible && !dock_picker {
+                    #[cfg(feature = "gpui-panel")]
+                    { picker_poll_active = false; }
                     was_down = false;
                     continue;
                 }
@@ -964,8 +975,16 @@ fn start_click_away_fallback(should_exit: Arc<AtomicBool>) {
                         || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0
                 };
                 if down && !was_down {
+                    // The right button that *opened* a picker may still be
+                    // held on the first sample; it isn't an outside down.
+                    #[cfg(feature = "gpui-panel")]
+                    if picker_poll_active && dock_picker {
+                        super::gpui_host::native_dock::observe_pointer_down_at_cursor();
+                    }
                     emit_outside_click_if_outside("poll");
                 }
+                #[cfg(feature = "gpui-panel")]
+                { picker_poll_active = dock_picker; }
                 was_down = down;
             }
         });
@@ -1796,6 +1815,8 @@ fn read_helper_pipe(pipe_file: std::fs::File, event_tx: &Sender<OverlayEvent>) {
                 if OVERLAY_VISIBLE.load(Ordering::SeqCst) {
                     logging::info("[nex::debug] helper mouse-down received");
                 }
+                #[cfg(feature = "gpui-panel")]
+                super::gpui_host::native_dock::observe_pointer_down_at_cursor();
                 emit_outside_click_if_outside("helper")
             }
             Ok(_) => {}

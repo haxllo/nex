@@ -25,6 +25,7 @@ pub(super) struct Dock {
     frame: Frame,
     menu: Option<String>,
     menu_explicit: bool,
+    picker_id: u64,
     pointer_watch: Option<Task<()>>,
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
@@ -38,6 +39,7 @@ impl Dock {
             frame: Frame::default(),
             menu: None,
             menu_explicit: false,
+            picker_id: 0,
             pointer_watch: None,
             press: Default::default(),
             announced: None,
@@ -46,7 +48,11 @@ impl Dock {
     pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
         let new_epoch = self.frame.epoch != f.epoch;
         let new_foreground = self.frame.foreground_revision != f.foreground_revision;
-        if new_epoch || new_foreground {
+        let clicked_outside = model::picker_should_dismiss(
+            self.picker_id,
+            super::DISMISSED_PICKER.load(Ordering::Acquire),
+        );
+        if new_epoch || new_foreground || clicked_outside {
             self.clear_picker();
             self.press = Default::default();
             self.announced = None;
@@ -92,11 +98,13 @@ impl Dock {
         (count, rows)
     }
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
+        self.clear_picker();
         for (_, icon) in self.icons.drain() {
             icon.release(cx)
         }
     }
     fn clear_picker(&mut self) {
+        super::forget_picker(std::mem::take(&mut self.picker_id));
         self.menu = None;
         self.menu_explicit = false;
         self.pointer_watch = None;
@@ -109,7 +117,8 @@ impl Dock {
             self.clear_picker();
         } else {
             self.menu = path;
-            if self.pointer_watch.is_none() {
+            self.picker_id = super::new_picker();
+            if !self.menu_explicit && self.pointer_watch.is_none() {
                 let epoch = self.frame.epoch;
                 self.pointer_watch = Some(cx.spawn(async move |this, cx| {
                     let mut exit = model::PickerExit::default();
@@ -268,6 +277,7 @@ impl Dock {
                             this.choose(None, cx);
                         } else {
                             this.menu_explicit = true;
+                            this.pointer_watch = None;
                             this.choose(Some(right_path.clone()), cx);
                         }
                     }
@@ -526,6 +536,7 @@ impl Render for Dock {
                     .collect::<Vec<_>>(),
             );
         let strip = div()
+            .id("native-dock-strip")
             .w(px(model::strip_width(groups.len())))
             .flex()
             .items_center()
@@ -537,6 +548,18 @@ impl Render for Dock {
             .border_1()
             .border_color(t.border)
             .bg(t.bg_raised)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.choose(None, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| this.choose(None, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.choose(None, cx)),
+            )
             .child(self.library(t, cx))
             .child(
                 div()

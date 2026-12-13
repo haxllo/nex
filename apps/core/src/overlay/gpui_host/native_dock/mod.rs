@@ -16,7 +16,7 @@ use gpui::{
 use raw_window_handle::HasWindowHandle;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
 };
 use tao::event_loop::EventLoopProxy;
 type Proxy = EventLoopProxy<UiCommand>;
@@ -54,6 +54,44 @@ static GRANTED: AtomicU32 = AtomicU32::new(0);
 static DESIRED: AtomicU32 = AtomicU32::new(0);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static HWND_NATIVE: AtomicIsize = AtomicIsize::new(0);
+static NEXT_PICKER: AtomicU64 = AtomicU64::new(1);
+static OPEN_PICKER: AtomicU64 = AtomicU64::new(0);
+static DISMISSED_PICKER: AtomicU64 = AtomicU64::new(0);
+
+fn new_picker() -> u64 {
+    let id = NEXT_PICKER.fetch_add(1, Ordering::Relaxed);
+    OPEN_PICKER.store(id, Ordering::Release);
+    id
+}
+
+fn forget_picker(id: u64) {
+    let _ = OPEN_PICKER.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+pub(crate) fn picker_open() -> bool {
+    OPEN_PICKER.load(Ordering::Acquire) != 0
+}
+
+/// Reuse the launcher mouse-down observation without consuming or replaying it.
+pub(crate) fn observe_pointer_down(point: windows_sys::Win32::Foundation::POINT) {
+    let id = OPEN_PICKER.load(Ordering::Acquire);
+    if id != 0
+        && let Some(raw) = visible_hwnd()
+        && hwnd::screen_click_outside(raw, point)
+        && DISMISSED_PICKER.fetch_max(id, Ordering::AcqRel) < id
+    {
+        wake_if_open();
+    }
+}
+
+pub(crate) fn observe_pointer_down_at_cursor() {
+    if picker_open() {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } != 0 {
+            observe_pointer_down(point);
+        }
+    }
+}
 #[derive(Clone, Default)]
 struct Frame {
     epoch: u32,
@@ -209,6 +247,7 @@ pub(crate) fn expired() -> Option<u32> {
         .then_some(epoch)
 }
 pub(crate) fn cancel() {
+    OPEN_PICKER.store(0, Ordering::Release);
     let previous = DESIRED.swap(0, Ordering::AcqRel);
     PLACED.store(0, Ordering::Release);
     GRANTED.store(0, Ordering::Release);

@@ -53,6 +53,11 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
     )
 }
 
+/// A delayed click can close the old picker, never its successor.
+pub(super) fn picker_should_dismiss(current: u64, dismissed: u64) -> bool {
+    current != 0 && current <= dismissed
+}
+
 /// Outside time is continuous. Crossing the click-through gap is fine
 /// provided the pointer reaches either surface within the grace period.
 #[derive(Default)]
@@ -126,6 +131,13 @@ mod tests {
         assert_eq!(w, 256.);
         assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + PICKER_GAP + 2.);
     }
+    #[test]
+    fn outside_down_does_not_dismiss_newer_picker_or_empty_state() {
+        assert!(!picker_should_dismiss(0, 8));
+        assert!(picker_should_dismiss(8, 8));
+        assert!(!picker_should_dismiss(9, 8));
+    }
+
     #[test]
     fn picker_exit_waits_for_continuous_outside_time() {
         use std::time::{Duration, Instant};

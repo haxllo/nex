@@ -339,15 +339,16 @@ function applyPanelTheme(panel) {
 // The saved choice and Explorer's actual state are different. A blocked
 // replacement must never be reported as active just because Save succeeded.
 const DOCK_HINTS = {
-  off: "Replace the Windows taskbar when the dock is ready. One display only.",
+  off: "Keep the Windows taskbar hidden while Nex runs. One display only.",
   comparison: "Preview keeps the taskbar. Restart without the comparison flag to use Dock.",
   monitors: "Dock paused. Connect only one display to replace the taskbar.",
   unavailable: "Dock unavailable. Windows keeps the taskbar. Try restarting Nex.",
-  paused: "Dock paused while the launcher or a full-screen app is open.",
-  edge: "Move to the bottom edge to show Dock and replace the taskbar.",
+  conflict: "Restore shortcut unavailable. Windows keeps the taskbar.",
+  recoveryLost: "Recovery unavailable. Windows keeps the taskbar.",
+  checking: "Checking the independent Restore shortcut…",
   waiting: "Waiting for Dock’s Restore button. Windows keeps the taskbar for now.",
   pending: "Dock is ready, but Windows hasn’t hidden the taskbar.",
-  leased: "Windows taskbar hidden. Use Restore on the dock to bring it back.",
+  leased: "Windows taskbar hidden, even when Dock auto-hides or you search.",
 };
 
 function syncDockControls() {
@@ -361,7 +362,7 @@ function syncDockControls() {
   let hint = DOCK_HINTS[settings.dockStatus] || DOCK_HINTS.off;
   if (!preview && dock.checked !== settings.dockEnabled) {
     hint = dock.checked
-      ? "Save changes to replace the Windows taskbar on a single display."
+      ? "Save changes to keep the Windows taskbar hidden on one display."
       : "Save changes to turn off Dock and restore the Windows taskbar.";
   }
   document.getElementById("dockHint").textContent = hint;

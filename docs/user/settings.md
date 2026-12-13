@@ -52,7 +52,7 @@ These are the keys people change first.
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
-| `dock_enabled` | `false` | **Dock** shows running apps and replaces the Windows taskbar when the dock and its Restore button are ready. Requires one display. AppBar is optional. |
+| `dock_enabled` | `false` | **Dock** shows running apps and keeps the Windows taskbar hidden while Nex runs, including during search, auto-hide and fullscreen. Requires one display. AppBar is optional. |
 | `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
@@ -61,10 +61,16 @@ then select **Save changes**. Neither needs a restart. The Dock hint reports
 when Windows still has the taskbar, for example while waiting for the dock
 or when a second display is connected.
 
-Turn Dock off or select **Restore Windows taskbar** on the dock to bring
-Explorer back with its prior auto-hide preference. Opening the launcher,
-going fullscreen, hiding the dock or losing its recovery control also gives
-the taskbar back until the dock is ready again. Quitting Nex restores it.
+**Ctrl+Alt+Shift+F11** turns Dock off and restores the Windows taskbar
+even if Dock is hidden or the launcher is open. You can also choose
+**Restore Windows taskbar** on Dock or from the Nex tray menu when available,
+or turn Dock off in Settings. Normal quit restores your previous Windows
+auto-hide preference without forgetting your Dock choice for the next launch.
+
+Nex checks the shortcut before hiding anything. If another app owns it,
+the AppBar is still independent and Windows keeps its taskbar. A second
+display, failed recovery control, or unresponsive Nex also returns the
+taskbar. The **Auto-hide Dock** switch only changes when you see Dock.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

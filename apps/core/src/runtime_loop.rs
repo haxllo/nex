@@ -75,7 +75,7 @@ use crate::overlay::{
     signal_existing_instance_show, NativeOverlayShell, OverlayEvent, OverlayRow, OverlayRowRole,
 };
 #[cfg(target_os = "windows")]
-use crate::overlay::tray::TrayIcon;
+use crate::overlay::tray::TrayPump;
 
 /// Gate to prevent overlapping hotkey re-registration attempts.
 /// The re-registration thread sets this while it's starting a new listener,
@@ -309,7 +309,7 @@ pub(crate) fn run_windows_runtime(
     // switched off, because a user who turned the bar off would otherwise have no way
     // back to settings or quit. The choice is made per launch and re-made when the
     // setting changes, so it can never leave both surfaces off.
-    let mut tray_client = crate::overlay::tray::TrayClient {
+    let tray_client = crate::overlay::tray::TrayClient {
         event_tx: event_tx.clone(),
         config_path: runtime_config.config_path.to_string_lossy().to_string(),
         game_mode_enabled: runtime_config.game_mode_enabled,
@@ -320,41 +320,7 @@ pub(crate) fn run_windows_runtime(
         visible: !runtime_config.bar_enabled,
     };
 
-    // Channels for updating tray state (game mode, visibility) from the worker
-    // thread. A dedicated updater thread owns the tray icon, creating and dropping
-    // it as the strip comes and goes.
-    let (tray_gm_tx, tray_gm_rx) = crossbeam_channel::unbounded::<bool>();
-    let (tray_visible_tx, tray_visible_rx) = crossbeam_channel::unbounded::<bool>();
-    let _tray_updater = std::thread::Builder::new()
-        .name("nex-tray-updater".into())
-        .spawn(move || {
-            let mut tray = tray_client.start();
-            loop {
-                crossbeam_channel::select! {
-                    recv(tray_gm_rx) -> msg => {
-                        match msg {
-                            Ok(enabled) => {
-                                if let Some(icon) = tray.as_ref() {
-                                    icon.set_game_mode(enabled);
-                                }
-                                // Remembered even while the tray is off screen: a bar
-                                // that is switched back on later must not resurrect a
-                                // stale game mode state.
-                                tray_client.remember_game_mode(enabled);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    recv(tray_visible_rx) -> msg => {
-                        match msg {
-                            Ok(visible) => tray_client.set_visible(&mut tray, visible),
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-            // `tray` is dropped here, removing the icon from the notification area.
-        })
+    let tray = TrayPump::start(tray_client)
         .map_err(|e| RuntimeError::Overlay(format!("tray updater thread: {e}")))?;
 
     // Register the global hotkey on its own OS thread, sending
@@ -553,7 +519,7 @@ fn seeded_quick_launch_items(
         event_tx.clone(),
     );
     let (taskbar, taskbar_join) =
-        match crate::overlay::taskbar::spawn() {
+        match crate::overlay::taskbar::spawn(tray.guard.clone()) {
             Ok((sender, join)) => (Some(sender), Some(join)),
             Err(error) => {
                 crate::logging::warn(&format!(
@@ -586,7 +552,7 @@ fn seeded_quick_launch_items(
         shell_mode,
         dock_snapshot: None,
         icon_cache: icon_cache.clone(),
-        tray_visible: tray_visible_tx,
+        tray,
         suppressed_uninstall_titles: Vec::new(),
         pending_confirmation_shown_at: None,
         pending_confirmation: None,
@@ -602,7 +568,6 @@ fn seeded_quick_launch_items(
         hotkey_issue_status,
         event_rx,
         is_running,
-        tray_gm_tx,
         hotkey_listener: hotkey_listener.clone(),
         event_tx: event_tx.clone(),
         hotkey_check_counter: 0,
@@ -823,6 +788,7 @@ fn spawn_recent_documents_refresh(_service: &Arc<RwLock<CoreService>>) {
 }
 
 struct DesktopHost<'a> {
+    route: crate::overlay::shell_surface::recovery::Access,
     overlay: &'a NativeOverlayShell,
     worker: &'a mut Option<std::sync::mpsc::Sender<crate::overlay::taskbar::TaskbarGateConfig>>,
 }
@@ -845,6 +811,9 @@ impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
     }
     fn recovery_fresh(&self) -> bool {
         crate::overlay::host::dock_recovery_fresh()
+    }
+    fn escape_route(&self) -> crate::overlay::shell_surface::recovery::Access {
+        self.route
     }
     fn send_lease(&mut self, enabled: bool) -> bool {
         let request = crate::overlay::taskbar::TaskbarGateConfig { enabled };
@@ -896,12 +865,8 @@ struct RuntimeWorker {
     dock_snapshot: Option<Arc<crate::dock_snapshot::DockSnapshot>>,
     /// The same icon cache the overlay uses, so a dock icon is one decode.
     icon_cache: std::sync::Arc<crate::overlay::icons::IconCache>,
-    /// Whether the tray should be on screen: the fallback for when the strip is off.
-    ///
-    /// A channel rather than a flag, because the tray icon lives on the updater thread
-    /// that owns it - creating and dropping it from here would move it across threads
-    /// and take the notification area with it.
-    tray_visible: crossbeam_channel::Sender<bool>,
+    /// The tray thread owns its message window for the entire lifetime.
+    tray: TrayPump,
     /// The version an update check found, when it found one.
     ///
     /// Held here rather than read back out of the overlay's snapshot: the strip is
@@ -928,7 +893,6 @@ struct RuntimeWorker {
     hotkey_issue_status: Option<String>,
     event_rx: crossbeam_channel::Receiver<OverlayEvent>,
     is_running: Arc<AtomicBool>,
-    tray_gm_tx: crossbeam_channel::Sender<bool>,
     hotkey_listener: Arc<Mutex<Option<HotkeyListener>>>,
     event_tx: crossbeam_channel::Sender<OverlayEvent>,
     hotkey_check_counter: u32,
@@ -1248,14 +1212,20 @@ impl RuntimeWorker {
             );
         if self.last_tray_visible != Some(tray_visible) {
             self.last_tray_visible = Some(tray_visible);
-            let _ = self.tray_visible.send(tray_visible);
+            self.tray.visible(tray_visible);
+        }
+        let now = Instant::now();
+        let mut route = self.tray.recovery(plan.recovery(), &self.runtime_config.hotkey, now);
+        if !crate::overlay::probe::ui_responsive() {
+            route = crate::overlay::shell_surface::recovery::Access::Lost;
         }
         let was_shown = self.dock.shown();
         let mut status = self.dock.sync(
             plan,
             self.runtime_config.dock_auto_hide,
-            Instant::now(),
+            now,
             &mut DesktopHost {
+                route,
                 overlay: &self.overlay,
                 worker: &mut self.taskbar,
             },
@@ -2675,32 +2645,31 @@ impl RuntimeWorker {
             }
             OverlayEvent::TrayToggleGameMode => {
                 toggle_game_mode_from_tray(&self.overlay, &mut self.runtime_config);
-                let _ = self.tray_gm_tx.send(self.runtime_config.game_mode_enabled);
+                self.tray.game_mode(self.runtime_config.game_mode_enabled);
                 // The strip's menu row spells the state out ("Game Mode: Off" and a
                 // tick), so it is *content*, not a style: without this push the row
                 // kept the state it was sent at spawn until a restart, which made a
                 // working toggle look like a dead one.
                 self.push_bar_config();
             }
-            release @ (OverlayEvent::YieldDockTaskbar | OverlayEvent::RestoreWindowsTaskbar) => {
-                self.dock.release(&mut DesktopHost {
-                    overlay: &self.overlay,
-                    worker: &mut self.taskbar,
-                });
-                if matches!(release, OverlayEvent::RestoreWindowsTaskbar) {
-                    self.runtime_config.dock_enabled = Some(false);
-                    self.runtime_config.taskbar_gate_enabled = false;
-                    // Even a read-only config must not trap this session.
-                    let saved = self.save_config_and_prevent_reload();
-                    if let Err(error) = &saved {
-                        log_warn(&format!("[nex] restored taskbar for this session; {error}"));
-                    }
-                    self.sync_desktop();
-                    if self.settings_open {
-                        self.overlay.settings_save_result(serde_json::json!({
-                            "dockRestored": true, "persisted": saved.is_ok()
-                        }).to_string());
-                    }
+            // An intentional presentation handoff is not a request to
+            // reveal Explorer. Only the independent shortcut can bridge it.
+            OverlayEvent::YieldDockTaskbar => self.dock.transition(),
+            OverlayEvent::RestoreWindowsTaskbar => {
+                self.tray.guard.revoke();
+                self.runtime_config.dock_enabled = Some(false);
+                self.runtime_config.taskbar_gate_enabled = false;
+                // Revoke before doing any potentially blocking disk I/O.
+                self.sync_desktop();
+                // Even a read-only config must not trap this session.
+                let saved = self.save_config_and_prevent_reload();
+                if let Err(error) = &saved {
+                    log_warn(&format!("[nex] restored taskbar for this session; {error}"));
+                }
+                if self.settings_open {
+                    self.overlay.settings_save_result(serde_json::json!({
+                        "dockRestored": true, "persisted": saved.is_ok()
+                    }).to_string());
                 }
             }
             OverlayEvent::SetDockAutoHide(on) => {

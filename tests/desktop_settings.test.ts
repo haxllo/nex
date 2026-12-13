@@ -65,6 +65,8 @@ it("distinguishes saving a request from Windows actually hiding its taskbar", ()
   for (const [status, text] of [
     ["monitors", "only one display"], ["waiting", "Restore"], ["pending", "hasn’t hidden"],
     ["unavailable", "unavailable"], ["leased", "taskbar hidden"],
+    ["conflict", "shortcut unavailable"], ["recoveryLost", "Recovery unavailable"],
+    ["checking", "Checking"],
   ]) {
     saveResult({ dockStatus: status });
     expect(field("dockHint").textContent).toContain(text);
@@ -77,4 +79,15 @@ it("a comparison session cannot grant or clear a saved opt-in", () => {
   expect(field("dockEnabled").disabled).toBe(true);
   field("dockEnabled").checked = false;
   expect(submit()).not.toHaveProperty("dockEnabled");
+});
+
+it("makes the independent restore chord discoverable before and after enabling", () => {
+  const settings = readFileSync(new URL("../apps/core/assets/settings.html", import.meta.url), "utf8");
+  const dock = readFileSync(new URL("../apps/core/assets/index.html", import.meta.url), "utf8");
+  const policy = readFileSync(new URL("../apps/core/src/overlay/shell_surface/recovery.rs", import.meta.url), "utf8");
+  const chord = policy.match(/const SHORTCUT: &str = "([^"]+)"/)?.[1];
+  expect(chord).toBe("Ctrl+Alt+Shift+F11");
+  expect(settings).toContain('aria-describedby="dockHint dockShortcut"');
+  expect(settings).toContain(`Restore shortcut: <strong>${chord}</strong>`);
+  expect(dock).toContain(`title="Restore Windows taskbar (${chord})"`);
 });

@@ -1,5 +1,8 @@
 #![cfg(target_os = "windows")]
 
+mod pump;
+pub(crate) use pump::TrayPump;
+
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
@@ -18,6 +21,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::overlay::model::OverlayEvent;
+use crate::overlay::shell_surface::recovery::{Access, Guard};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F11,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, WM_HOTKEY};
+
+const RESTORE_CHORD_ID: i32 = 0x4e58;
+const RESTORE_MENU_ID: u32 = 41013;
 
 const NEX_WM_TRAY_ICON: u32 = WM_APP + 18;
 const TRAY_ICON_ID: u32 = 1;
@@ -217,6 +228,7 @@ struct TrayState {
     config_path: String,
     game_mode_enabled: bool,
     hotkey_issue_active: bool,
+    restore: Option<Guard>,
 }
 
 /// What the tray needs to exist, and the one place that decides whether it does.
@@ -300,12 +312,9 @@ pub(crate) struct TrayIcon {
     message_hwnd: HWND,
     icon_handle: isize,
     icon_added: bool,
+    restore_registered: bool,
     state: Arc<Mutex<TrayState>>,
 }
-
-// SAFETY: HWND is a Windows handle that can be safely sent between
-// threads. All mutable state is behind Arc<Mutex<>>.
-unsafe impl Send for TrayIcon {}
 
 impl TrayIcon {
     pub(crate) fn create(
@@ -322,6 +331,7 @@ impl TrayIcon {
             // toggled it twice.
             game_mode_enabled,
             hotkey_issue_active: false,
+            restore: None,
         }));
 
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -365,7 +375,11 @@ impl TrayIcon {
             ));
         }
 
-        let icon_handle = Self::load_icon()?;
+        let icon_handle = Self::load_icon().inspect_err(|_| {
+            // The HWND holds a borrowed pointer to state. Never leave that
+            // pointer in a window after a failed creation.
+            unsafe { DestroyWindow(msg_hwnd) };
+        })?;
 
         // NIM_ADD — only succeeds after the message window exists
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -379,12 +393,13 @@ impl TrayIcon {
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data as *const NOTIFYICONDATAW) };
         if ok == 0 {
-            // Destroy the message window but keep the icon handle in
-            // the returned struct so Drop can destroy it.
-            unsafe { DestroyWindow(msg_hwnd) };
+            let error = unsafe { GetLastError() };
+            unsafe {
+                DestroyWindow(msg_hwnd);
+                DestroyIcon(icon_handle as _);
+            }
             return Err(format!(
-                "Shell_NotifyIconW(NIM_ADD) failed: {}",
-                unsafe { GetLastError() }
+                "Shell_NotifyIconW(NIM_ADD) failed: {error}"
             ));
         }
 
@@ -392,6 +407,7 @@ impl TrayIcon {
             message_hwnd: msg_hwnd,
             icon_handle,
             icon_added: true,
+            restore_registered: false,
             state,
         };
         // Apply the tooltip once now that the icon exists. It was otherwise
@@ -455,7 +471,51 @@ impl TrayIcon {
         }
     }
 
+    // Runs only on the HWND owner. Windows holds the hotkey until this
+    // owner unregisters it or the window is destroyed. A mere icon handle
+    // is not proof: verify the Explorer callback and the window each time.
+    fn verify_restore(&mut self, on: bool, guard: &Guard) -> Access {
+        if let Ok(mut state) = self.state.lock() {
+            state.restore = on.then(|| guard.clone());
+        } else {
+            return Access::Lost;
+        }
+        if !on {
+            self.unregister_restore();
+            return Access::Lost;
+        }
+        if unsafe { IsWindow(self.message_hwnd) } == 0 {
+            return Access::Lost;
+        }
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.message_hwnd;
+        data.uID = TRAY_ICON_ID;
+        data.uFlags = NIF_MESSAGE;
+        data.uCallbackMessage = NEX_WM_TRAY_ICON;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+            return Access::Lost;
+        }
+        if !self.restore_registered {
+            self.restore_registered = unsafe {
+                RegisterHotKey(
+                    self.message_hwnd, RESTORE_CHORD_ID,
+                    MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F11 as u32,
+                ) != 0
+            };
+        }
+        if self.restore_registered { Access::Ready } else { Access::Conflict }
+    }
+
+    fn unregister_restore(&mut self) {
+        if self.restore_registered {
+            unsafe { UnregisterHotKey(self.message_hwnd, RESTORE_CHORD_ID) };
+            self.restore_registered = false;
+        }
+    }
+
     fn remove_tray_icon(&mut self) {
+        self.unregister_restore();
         if self.icon_added {
             self.icon_added = false;
             let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -500,7 +560,7 @@ unsafe extern "system" fn tray_wnd_proc(
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
         return 0;
     }
-    if msg == NEX_WM_TRAY_ICON {
+    if msg == NEX_WM_TRAY_ICON || (msg == WM_HOTKEY && wparam == RESTORE_CHORD_ID as usize) {
         if hwnd.is_null() {
             return 0;
         }
@@ -510,6 +570,15 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         let state: &Mutex<TrayState> = unsafe { &*(state_ptr as *const Mutex<TrayState>) };
 
+        if msg == WM_HOTKEY {
+            if let Ok(state) = state.lock()
+                && let Some(guard) = &state.restore
+            {
+                guard.revoke();
+                let _ = state.event_tx.send(OverlayEvent::RestoreWindowsTaskbar);
+            }
+            return 0;
+        }
         let lp = lparam as u32;
         if lp == WM_RBUTTONUP {
             // Snapshot what we need *before* TrackPopupMenu blocks,
@@ -520,6 +589,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     event_tx: guard.event_tx.clone(),
                     config_path: guard.config_path.clone(),
                     game_mode_enabled: guard.game_mode_enabled,
+                    restore: guard.restore.clone(),
                 }
             };
             show_context_menu(hwnd, &snapshot);
@@ -537,6 +607,7 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 struct MenuSnapshot {
+    restore: Option<Guard>,
     event_tx: Sender<OverlayEvent>,
     config_path: String,
     game_mode_enabled: bool,
@@ -551,7 +622,18 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
     // The rows are the table, not a second list written out here: the strip draws
     // the same entries, and the labels - including the one that spells out game
     // mode's state - are decided once.
-    let entries = menu_entries(s.game_mode_enabled);
+    let mut entries = menu_entries(s.game_mode_enabled);
+    if s.restore.is_some() {
+        entries.insert(1, MenuEntry {
+            id: "restore-taskbar",
+            label: format!("Restore Windows taskbar\t{}", super::shell_surface::recovery::SHORTCUT),
+            code: RESTORE_MENU_ID,
+            separator_before: false,
+            checked: false,
+            event: || OverlayEvent::RestoreWindowsTaskbar,
+            on_bar: false,
+        });
+    }
     let labels: Vec<Vec<u16>> = entries.iter().map(|entry| to_wide(&entry.label)).collect();
     unsafe {
         for (entry, label) in entries.iter().zip(&labels) {
@@ -595,6 +677,9 @@ fn show_context_menu(hwnd: HWND, s: &MenuSnapshot) {
     // One lookup, one send: the table says what a row means, so a row added there
     // cannot arrive in the menu and then do nothing.
     if let Some(entry) = entries.iter().find(|entry| entry.code == selected) {
+        if selected == RESTORE_MENU_ID && let Some(guard) = &s.restore {
+            guard.revoke();
+        }
         let _ = s.event_tx.send((entry.event)());
     }
     unsafe {
@@ -617,6 +702,16 @@ pub(crate) fn menu_event(id: &str) -> Option<fn() -> OverlayEvent> {
 #[cfg(test)]
 mod tests {
     use super::{menu_entries, tooltip_text};
+
+    #[test]
+    fn restore_cannot_alias_a_shared_menu_command() {
+        for game_mode in [false, true] {
+            let mut codes = std::collections::HashSet::from([super::RESTORE_MENU_ID]);
+            for row in menu_entries(game_mode) {
+                assert!(codes.insert(row.code), "duplicate menu command: {}", row.id);
+            }
+        }
+    }
 
     #[test]
     fn the_tray_stays_when_the_bar_is_not_really_there() {

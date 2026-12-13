@@ -360,6 +360,9 @@ mod tests {
                 view.current()
                     .is_some_and(|epoch| view.accepts_recovery(epoch, self.hit))
             }
+            fn escape_route(&self) -> crate::overlay::shell_surface::recovery::Access {
+                crate::overlay::shell_surface::recovery::Access::Ready
+            }
             fn send_lease(&mut self, enabled: bool) -> bool {
                 self.calls
                     .borrow_mut()

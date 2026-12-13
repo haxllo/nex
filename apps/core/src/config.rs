@@ -1306,7 +1306,7 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
         text.push_str("# Legacy taskbar setting. Choose Dock in Settings to replace this key.\n");
         text.push_str("taskbar_gate_enabled = true\n");
     } else {
-        text.push_str("# Dock: replace the Windows taskbar only while the dock is ready.\n");
+        text.push_str("# Dock: hide the Windows taskbar while Nex runs. Ctrl+Alt+Shift+F11 restores it.\n");
         text.push_str("dock_enabled = ");
         text.push_str(if cfg.dock_enabled.unwrap_or(false) { "true" } else { "false" });
         text.push('\n');

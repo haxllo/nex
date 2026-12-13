@@ -96,6 +96,9 @@ pub(crate) trait DockHost {
     fn show(&self, on: bool) -> bool;
     fn fullscreen(&self) -> bool;
     fn launcher_open(&self) -> bool;
+    fn settings_opening(&self) -> bool {
+        false
+    }
     fn near_edge(&self, revealed: bool) -> bool;
     fn recovery_fresh(&self) -> bool;
     fn escape_route(&self) -> Access;
@@ -164,7 +167,9 @@ impl DockSession {
             && (!plan.recovery() || route == Access::Ready)
             && (!native || owner != Access::Lost);
         let fullscreen = active && host.fullscreen();
-        let launcher = host.launcher_open();
+        // Constructing Settings runs synchronously on the Tao coordinator.
+        // Don't start a first-frame deadline that it cannot service.
+        let launcher = host.launcher_open() || (native && host.settings_opening());
         // A new native lease must prove a real painted, usable dock once.
         // Present it normally on enable even with Auto-hide on; never pop it
         // over Search or a fullscreen app just to acquire the lease.
@@ -420,6 +425,7 @@ mod tests {
 
     struct Desktop {
         launcher: bool,
+        settings_opening: bool,
         fullscreen: bool,
         edge: bool,
         clickable: bool,
@@ -433,6 +439,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 launcher: false,
+                settings_opening: false,
                 fullscreen: false,
                 edge: false,
                 clickable: false,
@@ -453,6 +460,9 @@ mod tests {
         }
         fn launcher_open(&self) -> bool {
             self.launcher
+        }
+        fn settings_opening(&self) -> bool {
+            self.settings_opening
         }
         fn fullscreen(&self) -> bool {
             self.fullscreen
@@ -655,6 +665,50 @@ mod tests {
             host.fullscreen = true;
             session.sync(plan, true, t + Duration::from_secs(10), &mut host);
             assert_eq!(host.changes.last(), Some(&false)); // No hidden reacquire.
+        }
+    }
+
+    #[test]
+    fn all_apps_to_slow_settings_defers_the_native_dock_frame_deadline() {
+        for auto_hide in [false, true] {
+            let mut session = DockSession::default();
+            let mut host = Desktop {
+                native_frame: true,
+                owner: Access::Ready,
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let plan = DockPlan::ReplaceNative;
+            session.sync(plan, auto_hide, start, &mut host);
+            assert_eq!(session.sync(plan, auto_hide, start, &mut host), "leased");
+            host.launcher = true; // All Apps conceals the Dock.
+            host.native_frame = false;
+            session.sync(plan, auto_hide, start, &mut host);
+            assert!(!session.shown());
+
+            // Settings starts before the launcher is dismissed. Even after
+            // dismissal no frame can be requested during cold WebView creation.
+            host.settings_opening = true;
+            host.launcher = false;
+            session.sync(plan, auto_hide, start + Duration::from_secs(1), &mut host);
+            assert!(!session.shown());
+            host.route = Access::Lost; // Coordinator watchdog fails open.
+            let resumed = start + 2 * RECOVERY_TTL;
+            assert_eq!(session.sync(plan, auto_hide, resumed, &mut host), "recoveryLost");
+            assert_eq!(host.changes.last(), Some(&false));
+            host.route = Access::Ready;
+            session.sync(plan, auto_hide, resumed, &mut host);
+            assert!(!session.shown()); // Cannot re-acquire during opening.
+            assert_eq!(host.changes.last(), Some(&false));
+
+            // Shown or failed to open ends the handoff; no process restart or
+            // Settings save is required to start a fresh Dock turn.
+            host.settings_opening = false;
+            session.sync(plan, auto_hide, resumed, &mut host);
+            assert!(session.shown());
+            host.native_frame = true;
+            assert_eq!(session.sync(plan, auto_hide, resumed, &mut host), "leased");
+            assert_eq!(host.changes.last(), Some(&true));
         }
     }
 

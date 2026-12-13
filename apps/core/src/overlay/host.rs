@@ -533,6 +533,8 @@ pub(crate) enum UiCommand {
     OpenSettings {
         snapshot: String,
     },
+    /// WebView finished loading; refresh the page without opening it again.
+    SettingsPageReady,
     /// Result of a settings save attempt, pushed into the settings page.
     SettingsSaveResult {
         json: String,
@@ -2728,6 +2730,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 crate::logging::warn(&format!(
                                     "[nex] settings window build failed: {error}; Settings stays closed"
                                 ));
+                                let _ = event_tx.send(OverlayEvent::SettingsClosed);
                                 return;
                             }
                         };
@@ -2736,7 +2739,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let settings_hwnd_for_ipc: Arc<Mutex<Option<HWND>>> = Arc::new(Mutex::new(Some(sw.hwnd() as HWND)));
                         let save_tx = event_tx.clone();
                         let record_hwnd = hwnd;
-                        let snapshot_for_ipc = last_settings_snapshot.clone();
                         let proxy_for_ipc = proxy.clone();
                         // One environment creation at a time, process-wide: see
                         // `overlay::lock_webview_build`. The page is built on this
@@ -2771,15 +2773,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                         }
                                     }
                                     Ok(SettingsMessage::Ready(_)) => {
-                                        let snap = snapshot_for_ipc
-                                            .lock()
-                                            .unwrap_or_else(|error| error.into_inner())
-                                            .clone();
-                                        if let Some(snap) = snap {
-                                            let _ = proxy_for_ipc.send_event(UiCommand::OpenSettings {
-                                                snapshot: snap,
-                                            });
-                                        };
+                                        let _ = proxy_for_ipc.send_event(UiCommand::SettingsPageReady);
                                     }
                                     Ok(SettingsMessage::RecordHotkey(_)) => {
                                         RECORDING_HOTKEY.store(true, Ordering::SeqCst);
@@ -2861,11 +2855,24 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 ));
                                 let _ = sw.set_visible(false);
                                 settings_window_id = None;
+                                let _ = event_tx.send(OverlayEvent::SettingsClosed);
                             }
                         }
                     }
                     // push config into the page (works for both fresh and warm opens)
                     if let Some((_, wv)) = &settings_ui {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.applySettings && window.applySettings({snapshot})"
+                        ));
+                        let _ = event_tx.send(OverlayEvent::SettingsOpened);
+                    }
+                }
+                UiCommand::SettingsPageReady => {
+                    let snapshot = last_settings_snapshot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    if let (Some((_, wv)), Some(snapshot)) = (&settings_ui, snapshot) {
                         let _ = wv.evaluate_script(&format!(
                             "window.applySettings && window.applySettings({snapshot})"
                         ));

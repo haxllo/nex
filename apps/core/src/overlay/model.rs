@@ -190,9 +190,11 @@ pub enum OverlayEvent {
     Tick,
     /// Open the settings window.
     OpenSettings,
+    /// Settings window construction and showing have finished.
+    SettingsOpened,
     /// Settings page requested a save; payload is the raw cfg JSON.
     SaveSettings(String),
-    /// The settings window was closed (hidden).
+    /// The settings window was closed (hidden) or could not open.
     SettingsClosed,
     /// A hotkey combo captured natively for the settings page.
     /// Empty string = recording cancelled.

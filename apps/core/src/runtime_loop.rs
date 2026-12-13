@@ -585,6 +585,7 @@ fn seeded_quick_launch_items(
         quick_launch_loaded: false,
         apps_expanded: None,
         settings_open: false,
+        settings_opening: false,
         pending_show_all: None,
         bar,
         taskbar,
@@ -793,6 +794,7 @@ fn spawn_recent_documents_refresh(_service: &Arc<RwLock<CoreService>>) {
 struct DesktopHost<'a> {
     route: crate::overlay::shell_surface::recovery::Access,
     overlay: &'a NativeOverlayShell,
+    settings_opening: bool,
     worker: &'a mut Option<std::sync::mpsc::Sender<crate::overlay::taskbar::TaskbarGateConfig>>,
 }
 
@@ -808,6 +810,9 @@ impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
     }
     fn launcher_open(&self) -> bool {
         self.overlay.is_visible()
+    }
+    fn settings_opening(&self) -> bool {
+        self.settings_opening
     }
     fn near_edge(&self, revealed: bool) -> bool {
         pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed)
@@ -931,6 +936,7 @@ struct RuntimeWorker {
     pending_show_all: Option<(QueryRevision, Vec<crate::model::SearchItem>)>,
     /// Set while the settings window is open — hotkey toggles are ignored.
     settings_open: bool,
+    settings_opening: bool,
     /// The bar's channel. A settings save sends here rather than stopping and
     /// starting the thread, so turning the bar off hands the edge back at once.
     bar: std::sync::mpsc::Sender<crate::overlay::bar::BarConfig>,
@@ -1245,6 +1251,7 @@ impl RuntimeWorker {
             &mut DesktopHost {
                 route,
                 overlay: &self.overlay,
+                settings_opening: self.settings_opening,
                 worker: &mut self.taskbar,
             },
         );
@@ -2742,14 +2749,24 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::OpenSettings => {
-                self.overlay.hide_now();
+                self.settings_opening = !self.settings_open || self.settings_opening;
                 self.settings_open = true;
+                let native = crate::overlay::host::native_dock_replacement_requested();
+                if native {
+                    // Queue Dock concealment before Hide can re-present it.
+                    // The cold Settings host and Dock acknowledgements share
+                    // a coordinator; its WebView build can take seconds.
+                    self.sync_desktop();
+                }
+                self.overlay.hide_now();
                 log_info("[nex] settings open — hotkey suppressed");
                 let theme = match crate::overlay::platform::detect_system_theme() {
                     crate::overlay::model::Theme::Light => "light",
                     _ => "dark",
                 };
-                self.sync_desktop();
+                if !native {
+                    self.sync_desktop();
+                }
                 let snap = crate::settings_snapshot::build(
                     &self.runtime_config, theme, self.dock_requested(), self.dock_status,
                 );
@@ -3009,8 +3026,20 @@ impl RuntimeWorker {
                     ),
                 }
             }
+            OverlayEvent::SettingsOpened => {
+                if std::mem::take(&mut self.settings_opening)
+                    && crate::overlay::host::native_dock_replacement_requested()
+                {
+                    self.sync_desktop();
+                }
+            }
             OverlayEvent::SettingsClosed => {
                 self.settings_open = false;
+                if std::mem::take(&mut self.settings_opening)
+                    && crate::overlay::host::native_dock_replacement_requested()
+                {
+                    self.sync_desktop();
+                }
                 log_info("[nex] settings closed — hotkey re-enabled");
             }
             OverlayEvent::HotkeyRecorded(combo) => {

@@ -156,6 +156,12 @@ lease to WebView. After changing the display or DPI, turn Dock off and on
 to start a fresh session. Restart without the native replacement flag to
 use the existing WebView replacement path.
 
+Opening Nex Settings from All Apps pauses native Dock presentation only
+during the window handoff. The first-frame timeout starts after Settings
+finishes opening, not while WebView2 is starting. If Settings fails to open,
+the handoff ends and Dock can still reappear. Existing watchdog and recovery
+checks continue to apply throughout.
+
 ## Window ownership (CIQ-357)
 
 - Default: the Tao/WebView2 launcher is unchanged.

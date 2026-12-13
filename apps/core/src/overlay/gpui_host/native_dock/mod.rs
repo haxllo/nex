@@ -6,7 +6,7 @@ mod model;
 pub(crate) use model::current_turn;
 mod view;
 
-use super::{IconCache, SharedState, ThemeMode};
+use super::{SharedState, ThemeMode};
 use crate::dock_snapshot::{DockAction, DockSnapshot, DockTarget};
 use crate::overlay::host::UiCommand;
 use crate::overlay::shell_surface::recovery::{Access, Challenge, Guard};
@@ -191,7 +191,7 @@ fn answer_replacement_probe() {
     }
 }
 
-fn requested() -> bool {
+pub(crate) fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     replacement_requested() || *ON.get_or_init(|| {
         model::opt_in(
@@ -355,7 +355,6 @@ fn send(proxy: &Proxy, event: Event) {
 fn create(
     cx: &mut App,
     proxy: &Proxy,
-    icons: &Arc<IconCache>,
 ) -> Option<(WindowHandle<view::Dock>, isize)> {
     let bounds = Bounds::centered(None, size(px(model::strip_width(0)), px(model::STRIP)), cx);
     let handle = cx
@@ -376,7 +375,7 @@ fn create(
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| view::Dock::new(proxy.clone(), icons.clone())),
+            |_, cx| cx.new(|_| view::Dock::new(proxy.clone())),
         )
         .ok()?;
     let raw = handle
@@ -400,7 +399,7 @@ fn create(
     .detach();
     Some((handle, raw))
 }
-pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
+pub(super) fn start(cx: &mut App, proxy: Proxy) {
     if !requested() {
         return;
     }
@@ -425,7 +424,7 @@ pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
                 continue;
             }
             if window.is_none() {
-                let created = cx.update(|cx| create(cx, &proxy, &icons)).ok().flatten();
+                let created = cx.update(|cx| create(cx, &proxy)).ok().flatten();
                 let Some((handle, raw)) = created else {
                     send(&proxy, Event::Failed(epoch));
                     continue;

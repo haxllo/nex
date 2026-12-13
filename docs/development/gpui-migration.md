@@ -124,6 +124,11 @@ also close after 250 ms outside. The close target and glyph stay fixed.
 
 The native strip is 56 DIP (56/70/84 physical pixels at 100/125/150%), while
 the picker and remaining app track are capped to the actual monitor work area.
+The strip's screen anchor is calculated before widening the chooser, and
+the artwork and hit region agree on the same physical-pixel inset.
+The inventory retains decoded artwork for the last observed running groups
+across idle or auto-hide. GPUI reads those bytes from its snapshot rather than
+depending on the launcher cache still holding them when the frame arrives.
 The comparison does not acquire a desktop taskbar lease or replace Explorer.
 Dock paint and input acknowledgements are scoped to both the presenter and
 its current epoch. Native comparison paint cannot authorize WebView taskbar

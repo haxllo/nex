@@ -83,6 +83,11 @@ pub(crate) fn native_dock_replacement_requested() -> bool {
     { false }
 }
 
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn native_dock_artwork_requested() -> bool {
+    native_dock::requested()
+}
+
 pub(super) fn native_dock_replacement_health(state: &SharedState, now: Instant) -> super::shell_surface::recovery::Access {
     #[cfg(feature = "gpui-panel")]
     { native_dock::replacement_health(state, now) }

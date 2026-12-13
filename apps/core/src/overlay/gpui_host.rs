@@ -2572,7 +2572,6 @@ pub(crate) fn spawn(
             register_launcher_fonts(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let host_state = state.clone();
-            let dock_icons = icon_cache.clone();
             let window = match cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2654,7 +2653,7 @@ pub(crate) fn spawn(
                 }
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
-                native_dock::start(cx, proxy.clone(), dock_icons);
+                native_dock::start(cx, proxy.clone());
                 super::bar::native::install(cx);
                 if only_mode() {
                     let tx = commands.clone();

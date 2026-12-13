@@ -1304,8 +1304,21 @@ impl RuntimeWorker {
         if self.dock_inventory.is_none() {
             let icons = self.icon_cache.clone();
             let events = self.event_tx.clone();
+            #[cfg(feature = "gpui-panel")]
+            let native_artwork = crate::overlay::host::native_dock_artwork_requested();
+            #[cfg(feature = "gpui-panel")]
+            let mut artwork = crate::dock_snapshot::DockArtwork::default();
             match dock_inventory::Inventory::spawn(
-                move || crate::window_list::running(&|path| icons.data_uri_cached(path)),
+                move || {
+                    let groups = crate::window_list::running(&|path| icons.data_uri_cached(path));
+                    #[cfg(feature = "gpui-panel")]
+                    if native_artwork {
+                        let mut groups = groups;
+                        artwork.capture(&mut groups, |path| icons.png_bytes_cached(path));
+                        return groups;
+                    }
+                    groups
+                },
                 move || events.send(OverlayEvent::DockScanReady).is_ok(),
             ) {
                 Ok(worker) => self.dock_inventory = Some(worker),

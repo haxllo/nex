@@ -25,6 +25,17 @@ pub(super) fn strip_width(groups: usize) -> f32 {
     2. * (PAD + 1.) + LIBRARY + 1. + 2. * SEPARATOR_GAP + track
 }
 
+/// Use the same physical-pixel offset for paint and hit testing. The strip
+/// is centered first; widening the containing HWND must not center it again.
+pub(super) fn strip_offset_px(window_width: i32, strip_width: i32) -> i32 {
+    (window_width - strip_width).max(0) / 2
+}
+
+pub(super) fn dock_left_px(work_left: i32, work_width: i32, window_width: i32, strip_width: i32) -> i32 {
+    work_left + strip_offset_px(work_width, strip_width)
+        - strip_offset_px(window_width, strip_width)
+}
+
 /// A cheap foreground observation, independent of a running-window scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WindowOwner(pub isize, pub u32, pub u32);
@@ -117,6 +128,26 @@ mod tests {
             assert_eq!((w * scale, h * scale), (209. * scale, 56. * scale));
         }
     }
+    #[test]
+    fn chooser_never_repositions_the_physical_strip_on_fractional_displays() {
+        for scale in [1., 1.25, 1.5] {
+            for work_width in [601, 800, 1919, 1920] {
+                for groups in [0, 1, 2, 3, 4, 6, 100] {
+                    for rows in [1, 8, 100] {
+                        let left = -1919;
+                        let work_dip = work_width as f32 / scale;
+                        let strip = (size(groups, 0, work_dip, 600.).0 * scale).round() as i32;
+                        let wide = (size(groups, rows, work_dip, 600.).0 * scale).round() as i32;
+                        let raw = dock_left_px(left, work_width, wide, strip);
+                        let anchor = dock_left_px(left, work_width, strip, strip);
+                        assert_eq!(raw + strip_offset_px(wide, strip), anchor);
+                        assert!(raw >= left && raw + wide <= left + work_width);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
         assert_eq!(size(100, 0, 900., 600.), (888., 56.));
@@ -261,7 +292,7 @@ impl HitArea {
         let strip_top = (self.height - self.strip_height).max(0);
         let (left, top, w, h) = if y >= strip_top {
             (
-                (self.width - self.strip_width) / 2,
+                strip_offset_px(self.width, self.strip_width),
                 strip_top,
                 self.strip_width,
                 self.height - strip_top,

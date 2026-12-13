@@ -195,7 +195,7 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             height: h,
             strip_width: (strip_w * scale).round() as i32,
             strip_height: (strip_h * scale).round() as i32,
-            radius: (8. * scale).round() as i32,
+            radius: (super::model::RADIUS * scale).round() as i32,
         };
         let x = r.left + (work_w - w) / 2;
         let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);

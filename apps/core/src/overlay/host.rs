@@ -2109,6 +2109,14 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     use native_dock::Event;
                     match event {
                         Event::Fallback(_) => {} // expired before dispatch
+                        Event::Library(epoch) => {
+                            if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
+                                && dock_presentation.accepts_input(epoch)
+                                && state.lock().is_ok_and(|s| !s.visible)
+                            {
+                                let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
+                            }
+                        }
                         Event::Action(epoch, target, action) => {
                             if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
                                 && dock_presentation.accepts_input(epoch)

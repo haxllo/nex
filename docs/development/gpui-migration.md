@@ -104,6 +104,19 @@ the launcher is open. Multi-monitor setups fail open because Windows auto-hide
 is global and Nex has only one dock. An additional monitor restores all
 taskbars. Turn **Dock** off and save to leave replacement mode.
 
+### Native Dock design preview
+
+The opt-in, opaque GPUI comparison and the recovery-capable WebView Dock are
+separate. The GPUI comparison has a fixed **All apps** rail and a horizontally
+scrollable track for running groups. A wider marker identifies the foreground
+group; dots mark other running groups. The window picker adds readable titles
+and separate close controls without moving the bottom strip.
+
+The native strip is 56 DIP (56/70/84 physical pixels at 100/125/150%), while
+the picker and remaining app track are capped to the actual monitor work area.
+The comparison does not acquire a desktop taskbar lease or replace Explorer.
+The preview launcher flags and solid panel requirement still apply.
+
 ## Window ownership (CIQ-357)
 
 - Default: the Tao/WebView2 launcher is unchanged.

@@ -11,6 +11,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
+    Library,
     Group(DockTarget),
     Open(DockTarget),
     Close(DockTarget),
@@ -98,7 +99,6 @@ impl Dock {
         node: Stateful<Div>,
         button: MouseButton,
         control: Control,
-        action: DockAction,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let epoch = self.frame.epoch;
@@ -116,10 +116,21 @@ impl Dock {
             button,
             cx.listener(move |this, _, _, cx| {
                 if this.press.finish(epoch, code, &control) && super::granted(epoch) {
-                    let target = match control {
-                        Control::Group(t) | Control::Open(t) | Control::Close(t) => t,
+                    let event = match control {
+                        Control::Library => Event::Library(epoch),
+                        Control::Group(t) => Event::Action(
+                            epoch,
+                            t,
+                            if code == 1 {
+                                DockAction::Minimize
+                            } else {
+                                DockAction::Activate
+                            },
+                        ),
+                        Control::Open(t) => Event::Action(epoch, t, DockAction::Activate),
+                        Control::Close(t) => Event::Action(epoch, t, DockAction::Close),
                     };
-                    send(&this.proxy, Event::Action(epoch, target, action));
+                    send(&this.proxy, event);
                     this.choose(None, cx);
                 }
                 cx.stop_propagation();
@@ -139,6 +150,33 @@ impl Dock {
             self.frame.foreground,
             model::WindowOwner(target.hwnd, target.pid, target.thread),
         )
+    }
+    fn library(&self, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let library = div()
+            .id("native-dock-all-apps")
+            .flex_none()
+            .size(px(model::LIBRARY))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .bg(t.hover)
+            .hover(|s| s.bg(t.hover_strong))
+            .active(|s| s.bg(t.pressed))
+            .cursor_pointer()
+            .tooltip(tooltip(t, "All apps"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children((0..2).map(|_| {
+                        div().flex().gap(px(2.)).children(
+                            (0..2).map(|_| div().size(px(6.)).rounded(px(1.5)).bg(t.text)),
+                        )
+                    })),
+            );
+        self.button(library, MouseButton::Left, Control::Library, cx)
     }
     fn slot(&self, g: &DockGroup, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(first) = g
@@ -162,9 +200,10 @@ impl Dock {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(t.r_md)
+            .rounded(px(10.))
             .cursor_pointer()
-            .hover(|s| s.bg(t.hover))
+            .hover(|s| s.bg(t.hover_strong))
+            .active(|s| s.bg(t.pressed))
             .when(active, |s| s.bg(t.hover))
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if *over {
@@ -180,20 +219,8 @@ impl Dock {
                     cx.stop_propagation();
                 }),
             );
-        slot = self.button(
-            slot,
-            MouseButton::Left,
-            Control::Group(target),
-            DockAction::Activate,
-            cx,
-        );
-        slot = self.button(
-            slot,
-            MouseButton::Middle,
-            Control::Group(target),
-            DockAction::Minimize,
-            cx,
-        );
+        slot = self.button(slot, MouseButton::Left, Control::Group(target), cx);
+        slot = self.button(slot, MouseButton::Middle, Control::Group(target), cx);
         if let Some(icon) = self.icons.get(&g.path) {
             slot = slot.child(img(icon.image.clone()).size(px(model::ART)));
         } else {
@@ -208,33 +235,43 @@ impl Dock {
                 ),
             );
         }
-        if active {
-            slot = slot.child(
-                div()
-                    .absolute()
-                    .bottom(px(1.))
-                    .left(px(18.))
-                    .size(px(4.))
-                    .rounded_full()
-                    .bg(t.text),
-            );
-        }
+        // Shape as well as color distinguishes focused from merely running.
+        slot = slot.child(
+            div()
+                .absolute()
+                .bottom(px(2.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(if active { 12. } else { 4. }))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(if active { t.text } else { t.text_dim }),
+                ),
+        );
         if count > 1 {
             slot = slot.child(
                 div()
                     .absolute()
-                    .top(px(1.))
-                    .right(px(1.))
-                    .min_w(px(12.))
-                    .h(px(12.))
-                    .px(px(2.))
+                    .top(px(0.))
+                    .right(px(0.))
+                    .min_w(px(14.))
+                    .h(px(14.))
+                    .px(px(3.))
                     .rounded_full()
                     .bg(t.accent)
                     .text_color(t.accent_fg)
-                    .text_size(px(8.))
-                    .line_height(px(12.))
+                    .text_size(px(9.))
+                    .line_height(px(14.))
                     .text_center()
-                    .child(count.to_string()),
+                    .child(if count > 99 {
+                        "99+".into()
+                    } else {
+                        count.to_string()
+                    }),
             );
         } else {
             slot = slot.tooltip(tooltip(t, first.title.clone()));
@@ -260,23 +297,27 @@ impl Dock {
                 .flex_1()
                 .truncate()
                 .h_full()
-                .px(px(6.))
-                .rounded(px(4.))
+                .px(px(8.))
+                .rounded(px(7.))
                 .cursor_pointer()
-                .hover(|s| s.bg(t.hover))
-                .when(self.is_active(target), |s| s.font_weight(gpui::FontWeight::SEMIBOLD))
+                .hover(|s| s.bg(t.hover_strong))
+                .when(self.is_active(target), |s| {
+                    s.bg(t.hover).font_weight(gpui::FontWeight::SEMIBOLD)
+                })
                 .child(w.title.clone());
             let close = div()
                 .id(SharedString::from(format!(
                     "close:{}:{}",
                     target.hwnd, target.generation
                 )))
-                .size(px(18.))
-                .line_height(px(18.))
+                .size(px(28.))
+                .line_height(px(28.))
                 .text_center()
-                .rounded(px(4.))
+                .text_size(px(16.))
+                .text_color(t.text_dim)
+                .rounded(px(7.))
                 .cursor_pointer()
-                .hover(|s| s.bg(t.hover).text_color(t.text))
+                .hover(|s| s.bg(t.hover_strong).text_color(t.text))
                 .child("×")
                 .tooltip(tooltip(t, "Close window"));
             rows = rows.child(
@@ -288,20 +329,8 @@ impl Dock {
                     .line_height(px(model::ROW))
                     .items_center()
                     .gap(px(2.))
-                    .child(self.button(
-                        open,
-                        MouseButton::Left,
-                        Control::Open(target),
-                        DockAction::Activate,
-                        cx,
-                    ))
-                    .child(self.button(
-                        close,
-                        MouseButton::Left,
-                        Control::Close(target),
-                        DockAction::Close,
-                        cx,
-                    )),
+                    .child(self.button(open, MouseButton::Left, Control::Open(target), cx))
+                    .child(self.button(close, MouseButton::Left, Control::Close(target), cx)),
             );
         }
         div()
@@ -311,18 +340,36 @@ impl Dock {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .p(px(4.))
-            .text_size(px(11.))
+            .p(px(model::PICKER_PADDING / 2.))
+            .text_size(px(12.))
             .child(
                 div()
-                    .text_size(px(9.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .h(px(model::HEADER))
                     .flex_none()
-                    .px(px(6.))
-                    .text_color(t.text_dim)
-                    .truncate()
-                    .child(g.app.to_uppercase()),
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(g.app.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(t.text_dim)
+                            .child(if g.windows.len() == 1 {
+                                "1 window".into()
+                            } else {
+                                format!("{} windows", g.windows.len())
+                            }),
+                    ),
             )
             .child(rows)
             .into_any_element()
@@ -395,7 +442,7 @@ impl Render for Dock {
                     .flex_col()
                     .min_h_0()
                     .flex_1()
-                    .rounded(t.r_md)
+                    .rounded(px(model::RADIUS))
                     .bg(t.bg_raised)
                     .border_1()
                     .border_color(t.border)
@@ -404,6 +451,7 @@ impl Render for Dock {
         }
         let items = div()
             .id("native-dock-icons")
+            .flex_1()
             .min_w_0()
             .overflow_x_scroll()
             .flex()
@@ -416,23 +464,33 @@ impl Render for Dock {
                     .collect::<Vec<_>>(),
             );
         let strip = div()
-            .w(px(model::size(groups.len(), 0, f32::MAX, f32::MAX).0))
+            .w(px(model::strip_width(groups.len())))
             .flex()
             .items_center()
-            .justify_center()
             .flex_none()
             .max_w_full()
             .h(px(model::STRIP))
-            .px(px(10.))
-            .rounded(t.r_md)
+            .px(px(model::PAD))
+            .rounded(px(model::RADIUS))
             .border_1()
             .border_color(t.border)
             .bg(t.bg_raised)
+            .child(self.library(t, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(model::SEPARATOR_GAP))
+                    .w(px(1.))
+                    .h(px(22.))
+                    .bg(t.divider),
+            )
             .when_else(
                 groups.is_empty(),
                 |s| {
                     s.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(12.))
                             .text_color(t.text_dim)
                             .child("No running apps"),

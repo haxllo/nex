@@ -25,6 +25,7 @@ pub(crate) enum Event {
     Failed(u32),
     Fallback(u32),
     Action(u32, DockTarget, DockAction),
+    Library(u32),
 }
 pub(crate) struct FrameReceipt {
     pub(super) viewport: (i32, i32),
@@ -238,7 +239,7 @@ fn create(
     proxy: &Proxy,
     icons: &Arc<IconCache>,
 ) -> Option<(WindowHandle<view::Dock>, isize)> {
-    let bounds = Bounds::centered(None, size(px(120.), px(model::STRIP)), cx);
+    let bounds = Bounds::centered(None, size(px(model::strip_width(0)), px(model::STRIP)), cx);
     let handle = cx
         .open_window(
             WindowOptions {

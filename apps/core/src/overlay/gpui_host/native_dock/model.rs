@@ -1,12 +1,28 @@
-//! The WebView dock occupies 60 DIP: 10 DIP inline padding and a 1 DIP
-//! border on each side, 40 DIP buttons, and 3 DIP gaps. A chooser extends
-//! upward from the same running-app strip; it never pushes the strip down.
-pub(super) const STRIP: f32 = 60.;
-pub(super) const BUTTON: f32 = 40.;
-pub(super) const GAP: f32 = 3.;
-pub(super) const ART: f32 = 26.;
-pub(super) const ROW: f32 = 23.;
-pub(super) const HEADER: f32 = 21.;
+//! Logical geometry shared by native Dock layout and its Win32 owner.
+//! Keep the All apps rail fixed; only the running-app row can scroll.
+pub(super) const STRIP: f32 = 56.;
+pub(super) const BUTTON: f32 = 42.;
+pub(super) const GAP: f32 = 4.;
+pub(super) const ART: f32 = 28.;
+pub(super) const RADIUS: f32 = 16.;
+pub(super) const PAD: f32 = 8.;
+pub(super) const LIBRARY: f32 = 40.;
+pub(super) const SEPARATOR_GAP: f32 = 8.;
+pub(super) const EMPTY_WIDTH: f32 = 96.;
+pub(super) const ROW: f32 = 32.;
+pub(super) const HEADER: f32 = 36.;
+pub(super) const PICKER_PADDING: f32 = 12.;
+const PICKER_MIN: f32 = 256.;
+const MAX_WIDTH: f32 = 960.;
+
+pub(super) fn strip_width(groups: usize) -> f32 {
+    let track = if groups == 0 {
+        EMPTY_WIDTH
+    } else {
+        BUTTON * groups as f32 + GAP * groups.saturating_sub(1) as f32
+    };
+    2. * (PAD + 1.) + LIBRARY + 1. + 2. * SEPARATOR_GAP + track
+}
 
 /// A cheap foreground observation, independent of a running-window scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,21 +33,21 @@ pub(super) fn is_foreground(foreground: Option<WindowOwner>, target: WindowOwner
 }
 
 pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32, f32) {
-    let strip = if groups == 0 {
-        120.
+    let strip = strip_width(groups);
+    let width = if rows == 0 {
+        strip
     } else {
-        22. + BUTTON * groups as f32 + GAP * groups.saturating_sub(1) as f32
+        strip.max(PICKER_MIN)
     };
-    let width = if rows == 0 { strip } else { strip.max(200.) };
     let popup = if rows == 0 {
         0.
     } else {
-        (HEADER + ROW * rows as f32 + 8.)
+        (HEADER + ROW * rows as f32 + PICKER_PADDING + 2.)
             .min((work_h - STRIP - 12.).max(0.))
             .min(work_h / 2.)
     };
     (
-        width.min(1200.).min((work_w - 12.).max(1.)),
+        width.min(MAX_WIDTH).min((work_w - 12.).max(1.)),
         (STRIP + popup).min((work_h - 6.).max(1.)),
     )
 }
@@ -72,18 +88,26 @@ mod tests {
 
     #[test]
     fn native_dock_strip_width_and_bottom_margin_are_dpi_independent() {
-        assert_eq!(size(1, 0, 1280., 720.), (62., 60.));
-        assert_eq!(size(3, 0, 1280., 720.), (148., 60.));
+        assert_eq!(size(1, 0, 1280., 720.), (117., 56.));
+        assert_eq!(size(3, 0, 1280., 720.), (209., 56.));
         for scale in [1., 1.25, 1.5] {
             let (w, h) = size(3, 0, 1920. / scale, 1080. / scale);
-            assert_eq!((w * scale, h * scale), (148. * scale, 60. * scale));
+            assert_eq!((w * scale, h * scale), (209. * scale, 56. * scale));
         }
     }
     #[test]
     fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
-        assert_eq!(size(100, 0, 900., 600.), (888., 60.));
-        assert_eq!(size(2, 100, 800., 400.), (200., 260.));
-        assert_eq!(size(0, 0, 1280., 720.), (120., 60.));
+        assert_eq!(size(100, 0, 900., 600.), (888., 56.));
+        assert_eq!(size(2, 100, 800., 400.), (256., 256.));
+        assert_eq!(size(0, 0, 1280., 720.), (171., 56.));
+    }
+    #[test]
+    fn fixed_library_survives_horizontal_overflow_and_picker_has_room() {
+        assert_eq!(strip_width(2) - strip_width(1), BUTTON + GAP);
+        assert_eq!(size(100, 0, 1280. / 1.5, 720. / 1.5).0, 1280. / 1.5 - 12.);
+        let (w, h) = size(3, 1, 800., 600.);
+        assert_eq!(w, 256.);
+        assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + 2.);
     }
     #[test]
     fn native_dock_release_cannot_cross_target_button_or_presentation() {

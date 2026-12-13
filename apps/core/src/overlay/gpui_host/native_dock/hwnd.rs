@@ -175,7 +175,7 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
     unsafe {
         if has_picker {
             let top = area.height - area.strip_height;
-            let x = (area.width - area.strip_width) / 2;
+            let x = super::model::strip_offset_px(area.width, area.strip_width);
             let region = CreateRectRgn(0, 0, area.width, area.picker_bottom());
             if region.is_null() {
                 return false;
@@ -234,7 +234,7 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             radius: (super::model::RADIUS * scale).round() as i32,
             picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
         };
-        let x = r.left + (work_w - w) / 2;
+        let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
         let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);
         let mut curr = RECT::default();
         let mut client = RECT::default();
@@ -275,6 +275,36 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             && client.bottom - client.top == h
     }
 }
+/// Use the physical display rectangle rather than the changing work area:
+/// Explorer hiding/reappearing intentionally moves the dock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DisplayStamp {
+    raw: isize,
+    monitor: isize,
+    bounds: [i32; 4],
+    dpi: u32,
+}
+
+pub(super) fn display_stamp(raw: isize) -> Option<DisplayStamp> {
+    use windows_sys::Win32::{Graphics::Gdi::MONITOR_DEFAULTTONULL, UI::HiDpi::GetDpiForWindow};
+    unsafe {
+        if raw == 0 || IsWindow(raw as _) == 0 {
+            return None;
+        }
+        let monitor = MonitorFromWindow(raw as _, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        let dpi = GetDpiForWindow(raw as _);
+        if dpi == 0 || monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some(DisplayStamp { raw, monitor: monitor as isize, bounds: [r.left, r.top, r.right, r.bottom], dpi })
+    }
+}
+
 pub(super) fn revealable(raw: isize) -> bool {
     let mut rc = RECT::default();
     raw != 0

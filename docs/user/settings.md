@@ -61,16 +61,19 @@ then select **Save changes**. Neither needs a restart. The Dock hint reports
 when Windows still has the taskbar, for example while waiting for the dock
 or when a second display is connected.
 
-**Ctrl+Alt+Shift+F11** turns Dock off and restores the Windows taskbar
-even if Dock is hidden or the launcher is open. You can also choose
-**Restore Windows taskbar** on Dock or from the Nex tray menu when available,
-or turn Dock off in Settings. Normal quit restores your previous Windows
-auto-hide preference without forgetting your Dock choice for the next launch.
+Turn **Dock** off in Settings to bring the Windows taskbar back. If
+Settings is not accessible, **Ctrl+Alt+Shift+F11** turns Dock off and
+restores the taskbar even while Dock is hidden or Search is open. The
+default Dock also offers **Restore Windows taskbar**; the opt-in native
+Dock has no separate Restore button. Quitting Nex restores the previous
+Windows auto-hide preference without forgetting your Dock choice.
 
 Nex checks the shortcut before hiding anything. If another app owns it,
-the AppBar is still independent and Windows keeps its taskbar. A second
-display, failed recovery control, or unresponsive Nex also returns the
-taskbar. The **Auto-hide Dock** switch only changes when you see Dock.
+or a second display is connected, Windows keeps its taskbar. The native
+preview also waits for the Dock to draw and respond before hiding the
+taskbar. Loss of that Dock or its recovery route restores the taskbar.
+Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
+is visible; revealing it at the edge does not bring back the Windows taskbar.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

@@ -1,4 +1,4 @@
-use super::super::{CachedIcon, IconCache, LauncherType, Theme, ThemeMode, tooltip};
+use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
 use super::{Event, Frame, Proxy, model, send};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
@@ -20,7 +20,6 @@ enum Control {
 
 pub(super) struct Dock {
     proxy: Proxy,
-    cache: Arc<IconCache>,
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
     menu: Option<String>,
@@ -31,10 +30,9 @@ pub(super) struct Dock {
     announced: Option<(u32, i32, i32)>,
 }
 impl Dock {
-    pub(super) fn new(proxy: Proxy, cache: Arc<IconCache>) -> Self {
+    pub(super) fn new(proxy: Proxy) -> Self {
         Self {
             proxy,
-            cache,
             icons: HashMap::new(),
             frame: Frame::default(),
             menu: None,
@@ -75,11 +73,11 @@ impl Dock {
             self.announced = None;
             let mut old = std::mem::take(&mut self.icons);
             for group in groups {
-                if let Some(bytes) = self.cache.peek_png_bytes(&group.path) {
-                    let icon = if old.get(&group.path).is_some_and(|i| i.matches(&bytes)) {
+                if let Some(bytes) = &group.artwork {
+                    let icon = if old.get(&group.path).is_some_and(|i| i.matches(bytes)) {
                         old.remove(&group.path).unwrap()
                     } else {
-                        CachedIcon::new(&bytes)
+                        CachedIcon::new(bytes)
                     };
                     self.icons.insert(group.path.clone(), icon);
                 }
@@ -535,9 +533,14 @@ impl Render for Dock {
                     .map(|g| self.slot(g, t, cx))
                     .collect::<Vec<_>>(),
             );
+        // Mirror the physical HWND region; flex centering can land on
+        // a different half pixel when the chooser widens the viewport.
+        let strip_px = ((model::strip_width(groups.len()) * scale).round() as i32).min(width);
+        let strip_left = model::strip_offset_px(width, strip_px);
         let strip = div()
             .id("native-dock-strip")
-            .w(px(model::strip_width(groups.len())))
+            .w(px(strip_px as f32 / scale))
+            .ml(px(strip_left as f32 / scale))
             .flex()
             .items_center()
             .flex_none()
@@ -583,6 +586,6 @@ impl Render for Dock {
                 },
                 |s| s.child(items),
             );
-        root.child(div().w_full().flex().justify_center().child(strip))
+        root.child(div().w_full().flex().child(strip))
     }
 }

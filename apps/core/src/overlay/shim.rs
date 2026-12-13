@@ -570,6 +570,13 @@ impl NativeOverlayShell {
         self.post_if_ready(UiCommand::ConfigureDockRecovery(enabled))
     }
 
+    pub(crate) fn native_dock_replacement_health(
+        &self,
+        now: std::time::Instant,
+    ) -> super::shell_surface::recovery::Access {
+        super::host::native_dock_replacement_health(&self.inner.state, now)
+    }
+
     /// Enter or leave the dock resting mode.
     pub fn set_dock_mode(&self, on: bool) -> bool {
         self.post_if_ready(UiCommand::DockMode { on, retry_generation: None })

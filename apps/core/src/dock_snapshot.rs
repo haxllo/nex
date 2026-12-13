@@ -38,7 +38,34 @@ pub struct DockGroup {
     pub app: String,
     #[serde(serialize_with = "serialize_icon")]
     pub icon: Option<Arc<str>>,
+    #[serde(skip)]
+    pub(crate) artwork: Option<Arc<Vec<u8>>>,
     pub windows: Vec<DockWindow>,
+}
+
+/// Native artwork belongs to the running group, not the launcher's shared
+/// eviction clock. Only the most recent observed set is retained; hiding the
+/// Dock does not enumerate an empty desktop or invalidate these assets.
+#[cfg(feature = "gpui-panel")]
+#[derive(Default)]
+pub(crate) struct DockArtwork(HashMap<String, Arc<Vec<u8>>>);
+
+#[cfg(feature = "gpui-panel")]
+impl DockArtwork {
+    pub(crate) fn capture(
+        &mut self,
+        groups: &mut [DockGroup],
+        mut shared: impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
+    ) {
+        let mut previous = std::mem::take(&mut self.0);
+        for group in groups {
+            let old = previous.remove(&group.path);
+            group.artwork = shared(&group.path).or(old);
+            if let Some(bytes) = &group.artwork {
+                self.0.insert(group.path.clone(), bytes.clone());
+            }
+        }
+    }
 }
 
 fn serialize_icon<S: serde::Serializer>(
@@ -145,6 +172,7 @@ mod tests {
             path: format!("{name}.exe"),
             app: name.to_string(),
             icon: None,
+            artwork: None,
             windows: handles
                 .iter()
                 .map(|h| DockWindow {
@@ -154,6 +182,29 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn dock_art_survives_launcher_cache_eviction_but_not_app_departure() {
+        let mut artwork = DockArtwork::default();
+        let original = Arc::new(vec![1]);
+        let new = Arc::new(vec![2]);
+        let mut running = [group("A", &[1], None), group("B", &[2], None)];
+        artwork.capture(&mut running, |path| (path == "A.exe").then(|| original.clone()));
+        assert!(Arc::ptr_eq(running[0].artwork.as_ref().unwrap(), &original));
+        assert!(running[1].artwork.is_none());
+        // Nothing is requested while the Dock is concealed. On reappearance
+        // even a completely cleared shared cache cannot strip A's artwork.
+        artwork.capture(&mut running, |_| None);
+        assert!(Arc::ptr_eq(running[0].artwork.as_ref().unwrap(), &original));
+        artwork.capture(&mut running, |_| Some(new.clone()));
+        assert!(Arc::ptr_eq(running[0].artwork.as_ref().unwrap(), &new));
+        artwork.capture(&mut running[1..], |_| None);
+        artwork.capture(&mut running, |_| None);
+        assert!(running[0].artwork.is_none());
+        assert!(Arc::ptr_eq(running[1].artwork.as_ref().unwrap(), &new));
+        assert!(serde_json::to_value(&running[1]).unwrap().get("artwork").is_none());
     }
 
     #[test]

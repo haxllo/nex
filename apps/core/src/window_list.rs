@@ -52,6 +52,7 @@ pub fn group(raw: Vec<RawWindow>, icon: &dyn Fn(&str) -> Option<Arc<str>>) -> Ve
                     path: window.process.clone(),
                     app,
                     icon: icon(&window.process),
+                    artwork: None,
                     windows: Vec::new(),
                 });
                 slot

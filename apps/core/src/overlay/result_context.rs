@@ -130,7 +130,8 @@ impl ShimState {
             pin_path,
             app,
             filesystem,
-            uninstall_token: if app {
+            // Library rows are not ordinary search/confirmation rows.
+            uninstall_token: if app && self.app_library.is_none() {
                 crate::uninstall_registry::context::cached_token(title, path)
             } else {
                 None

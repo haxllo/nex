@@ -487,6 +487,7 @@ pub(crate) enum UiCommand {
     DockWorkAreaChanged,
     DockRecoveryAlive(u32),
     DockRestoreTaskbar(u32),
+    DockAllApps(u32),
     /// Enter or leave the dock resting mode.
     DockMode { on: bool, retry_generation: Option<u64> },
     DockGroups(DockPublication),
@@ -1629,6 +1630,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 let _ = set_overlay_cloaked(hwnd, false);
                                 if let Ok(mut s) = state.lock() {
                                     s.visible = false;
+                                    s.app_library = None;
                                 }
                                 let _ = event_tx.send(OverlayEvent::UpdateStatus(
                                     "The panel could not be drawn. Quit and start Nex again.".to_string(),
@@ -2076,6 +2078,14 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if dock_presentation.current().is_some() {
                         begin_dock_presentation(&mut dock_presentation, &proxy, &window,
                             webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                    }
+                }
+                UiCommand::DockAllApps(epoch) => {
+                    if dock_mode && !launcher_active && dock_presentation.accepts_input(epoch)
+                        && dock_accepts_pointer(hwnd) && super::probe::cloaked(hwnd) == 0
+                        && state.lock().is_ok_and(|s| !s.visible)
+                    {
+                        let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
                     }
                 }
                 UiCommand::DockRecoveryAlive(epoch) | UiCommand::DockRestoreTaskbar(epoch) => {
@@ -3348,6 +3358,13 @@ fn handle_ipc(
         }
         OverlayMessage::DockFrame(p) => try_send_ui(proxy, UiCommand::DockFrame(p.v)),
         OverlayMessage::DockRecoveryAlive(p) => try_send_ui(proxy, UiCommand::DockRecoveryAlive(p.v.get())),
+        OverlayMessage::DockAllApps(p) => try_send_ui(proxy, UiCommand::DockAllApps(p.v.get())),
+        OverlayMessage::AppsNext(p) => {
+            let _ = event_tx.send(OverlayEvent::AppLibraryPage { revision: p.v, forward: true });
+        }
+        OverlayMessage::AppsPrevious(p) => {
+            let _ = event_tx.send(OverlayEvent::AppLibraryPage { revision: p.v, forward: false });
+        }
         OverlayMessage::DockRestoreTaskbar(p) => try_send_ui(proxy, UiCommand::DockRestoreTaskbar(p.v.get())),
         OverlayMessage::DockActivate(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Activate)),
         OverlayMessage::DockMinimize(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Minimize)),
@@ -4270,6 +4287,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
         "theme": theme,
         "accent": s.accent_color,
         "gridView": s.search_grid_view(),
+        "appLibrary": s.app_library,
         "bentoView": s.bento_view,
         "completion": s.completion(),
         "showPending": show_pending,
@@ -4294,7 +4312,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
         "glassInk": if transparent && s.glass_native { s.glass_ink } else { 0 },
         "glassClip": &*LENS_CLIP,
         "glassRadius": crate::overlay::refraction::CORNER_RADIUS,
-        "compactView": s.compact_view,
+        "compactView": s.compact_view && s.app_library.is_none(),
     })
     .to_string()
 }
@@ -4349,7 +4367,7 @@ fn snapshot_icons_json(s: &ShimState, icons: &Arc<IconCache>, show_pending: bool
         .iter()
         .map(|row| row.icon_path.as_str())
         .collect();
-    if show_pending && s.compact_view {
+    if show_pending && s.compact_view && s.app_library.is_none() {
         paths.extend(
             s.quick_launch_items
                 .iter()

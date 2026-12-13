@@ -208,6 +208,7 @@
   // Rows snapshot for event handlers on reused nodes (they must read the
   // CURRENT row for the live index, not the row captured at creation).
   let currentRows = [];
+  let appLibrary = null;
   let paintedRowsRevision = null;
   let paintedQuery = "";
   let selected = 0;
@@ -611,12 +612,72 @@
     // Handlers read the live index + current row so reused nodes always
     // act on the row they currently render (not the one from creation).
     li.addEventListener("mousemove", () => setSelected(Number(li.dataset.index), false));
-    li.addEventListener("click", () => {
+    let press = null;
+    li.addEventListener("pointerdown", (event) => {
+      press = event.button === 0 ? { revision: paintedRowsRevision, library: !!appLibrary } : null;
+    });
+    li.addEventListener("pointercancel", () => { press = null; });
+    li.addEventListener("click", (event) => {
+      const down = press;
+      press = null;
+      if (event.detail && (appLibrary || down?.library) &&
+          (!down?.library || !appLibrary || down.revision !== paintedRowsRevision)) return;
       const idx = Number(li.dataset.index);
       setSelected(idx, false);
-      post("submit", idx);
+      submitRow(idx);
     });
     return li;
+  }
+
+  function submitRow(index) {
+    if (!appLibrary) {
+      post("submit", index);
+      return;
+    }
+    // Never turn a stale position into a different app (edits, reflow,
+    // inventory refresh or a switch back to the Quick Launch feed).
+    if (searchComposing || input.value !== paintedQuery || !rows[index]?.selectable) return;
+    post("resultAction", { index, revision: paintedRowsRevision, query: paintedQuery, action: "open" });
+  }
+
+  function changeAppPage(forward, revision) {
+    if (!appLibrary || revision !== paintedRowsRevision ||
+        searchComposing || input.value !== paintedQuery) return;
+    const next = appLibrary.index + (forward ? 1 : -1);
+    if (next < 0 || next >= appLibrary.pages) return;
+    post(forward ? "appsNext" : "appsPrevious", revision);
+    input.focus({ preventScroll: true });
+  }
+
+  for (const [button, forward] of [[$("apps-prev"), false], [$("apps-next"), true]]) {
+    let revision = null;
+    button.onpointerdown = e => { revision = e.button === 0 ? paintedRowsRevision : null; };
+    button.onpointercancel = () => { revision = null; };
+    button.onclick = e => {
+      changeAppPage(forward, e.detail === 0 ? paintedRowsRevision : revision);
+      revision = null;
+    };
+  }
+
+  function syncAppLibrary(state) {
+    appLibrary = state.appLibrary || null;
+    $("app-library").classList.toggle("hidden", !appLibrary);
+    tabsEl.classList.toggle("hidden", !!appLibrary);
+    if (!appLibrary) return;
+    if (state.rowsRevision !== paintedRowsRevision) list.scrollTop = 0;
+    if (chatOpen) closeChatView(false);
+    if (mediaOpen) closeMediaView();
+    if (whatsNewOpen) closeWhatsNew();
+    const { index, pages, total } = appLibrary;
+    $("app-count").textContent = pages ? total : "";
+    $("app-pages").classList.toggle("hidden", pages < 2);
+    $("app-page").textContent = (index + 1) + " / " + pages;
+    $("apps-prev").disabled = index === 0;
+    $("apps-next").disabled = index + 1 >= pages;
+    for (const button of [$("apps-prev"), $("apps-next")]) {
+      button.style.opacity = button.disabled ? "0.5" : "";
+      button.style.cursor = button.disabled ? "default" : "";
+    }
   }
 
   function isResultRow(row) {
@@ -1474,7 +1535,13 @@
       // backspace-on-empty to exit ──
       // Only replace an empty or fully selected query. An @ typed in an
       // address, or > typed inside another query, is ordinary text.
-      if ((e.key === "@" || e.key === ">") && !inCommandMode &&
+      if (appLibrary && (e.key === "PageUp" || e.key === "PageDown") &&
+          !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        changeAppPage(e.key === "PageDown", paintedRowsRevision);
+        return;
+      }
+      if (!appLibrary && (e.key === "@" || e.key === ">") && !inCommandMode &&
           document.activeElement === input && !e.altKey && !e.ctrlKey && !e.metaKey &&
           input.selectionStart === 0 && input.selectionEnd === input.value.length) {
         e.preventDefault();
@@ -1516,8 +1583,13 @@
         }
       } else if (e.key === "Enter") {
         e.preventDefault();
-        if (selected >= 0) post("submit", selected);
+        if (appLibrary && e.target.closest?.("#app-pages")) {
+          e.target.click();
+          return;
+        }
+        if (selected >= 0) submitRow(selected);
       } else if (e.key === "Tab") {
+        if (appLibrary) return;
         // Dedicated views open: Tab closes them and returns to search.
         if (mediaOpen) {
           e.preventDefault();
@@ -1603,7 +1675,7 @@
     // In command mode the `@` prefix is kept out of the display
     // input — keydown handles enter/exit, `input` just sends
     // the text content (paste / IME also land here).
-    if (!inCommandMode && (raw.startsWith("@") || raw.startsWith(">"))) {
+    if (!appLibrary && !inCommandMode && (raw.startsWith("@") || raw.startsWith(">"))) {
       const caret = Math.max(0, input.selectionStart - 1);
       inCommandMode = true;
       raw = raw.slice(1);
@@ -4819,6 +4891,7 @@
   const dockItems = $("dock-items");
   const dockWindows = $("dock-windows");
   const dockRestore = $("dock-restore");
+  const dockAllApps = $("dock-all-apps");
   let dockEpoch = 0;
   let dockSizeRaf = 0;
   let dockRecoveryPaintEpoch = 0;
@@ -4904,6 +4977,20 @@
     dockWindows.replaceChildren();
     sizeDock();
   }
+
+  function bindDockLibrary(button) {
+    let pressed = 0;
+    button.onpointerdown = e => { pressed = e.button === 0 ? dockEpoch : 0; };
+    button.onpointercancel = () => { pressed = 0; };
+    button.onclick = e => {
+      if (!dock.hidden && dockEpoch && (e.detail === 0 || pressed === dockEpoch)) {
+        hideDockWindows();
+        post("dockAllApps", dockEpoch);
+      }
+      pressed = 0;
+    };
+  }
+  bindDockLibrary(dockAllApps);
 
   /**
    * The windows behind one dock icon, above the dock.
@@ -5219,6 +5306,7 @@
       // --accent-fg. A saturated system colour would break that pairing.
 
       // Toggle grid/list layout based on Rust config
+      syncAppLibrary(state);
       if (typeof state.gridView === "boolean") {
         list.classList.toggle("grid-view", state.gridView);
       }
@@ -5233,7 +5321,7 @@
       if (typeof state.query === "string" && !searchComposing) {
         let display = state.query;
         let wasCmd = inCommandMode;
-        if (display.startsWith("@") || display.startsWith(">")) {
+        if (!appLibrary && (display.startsWith("@") || display.startsWith(">"))) {
           inCommandMode = true;
           display = display.slice(1);
         } else {

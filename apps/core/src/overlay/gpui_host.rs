@@ -792,6 +792,7 @@ struct PanelSpike {
     results_layout: Option<ResultsLayout>,
     results_repack: bool,
     grid_view: bool,
+    app_library: Option<super::model::AppPage>,
     bento_view: bool,
     active_tab: Tab,
     compact: bool,
@@ -887,6 +888,7 @@ impl PanelSpike {
             results_layout: None,
             results_repack: false,
             grid_view: false,
+            app_library: None,
             bento_view: false,
             active_tab: Tab::All,
             compact: false,
@@ -916,14 +918,17 @@ impl PanelSpike {
             visible,
             show_id,
             grid_view,
+            app_library,
             bento_view,
             mode,
         ) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let compact_view = state.compact_view
+                && state.app_library.is_none()
                 && !state.bento_view
                 && !state.rows.iter().any(|row| selectable(row.role));
-            let show_pins = state.compact_view && !state.bento_view && state.visible;
+            let show_pins = state.compact_view && state.app_library.is_none()
+                && !state.bento_view && state.visible;
             let items = if show_pins {
                 state.quick_launch_items.as_slice()
             } else {
@@ -951,6 +956,7 @@ impl PanelSpike {
                 state.visible,
                 state.show_id,
                 state.search_grid_view(),
+                state.app_library,
                 state.bento_view,
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
             )
@@ -1033,6 +1039,7 @@ impl PanelSpike {
         self.search.update(cx, |input, cx| {
             input.sync_host_content(&query, completion, visible, cx);
             input.set_boxed(false, cx);
+            input.set_literal_query(app_library.is_some(), cx);
             input.set_placeholder(placeholder.into(), cx);
         });
         if rows_changed
@@ -1041,6 +1048,7 @@ impl PanelSpike {
             || rows_revision != self.rows_revision
             || compact_view != self.compact
             || grid_view != self.grid_view
+            || app_library != self.app_library
             || bento_view != self.bento_view
             || pins_changed
         {
@@ -1062,7 +1070,8 @@ impl PanelSpike {
                     self.rows.len()
                 ));
             }
-            if query_changed {
+            if query_changed || self.app_library != app_library {
+                self.app_library = app_library;
                 self.results_scroll.scroll_to(ListOffset::default());
             }
             cx.notify();
@@ -1458,6 +1467,7 @@ impl PanelSpike {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.visible
             && state.compact_view
+            && state.app_library.is_none()
             && !state.bento_view
             && state
                 .quick_launch_items
@@ -1484,6 +1494,14 @@ impl PanelSpike {
             return;
         }
         let key = &event.keystroke;
+        if self.app_library.is_some() && !key.modifiers.modified()
+            && matches!(key.key.as_str(), "pageup" | "pagedown")
+        {
+            self.change_app_page(self.rows_revision, key.key == "pagedown");
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let Some(command) = results_capture_key(key.key.as_str(), key.modifiers, self.grid_view)
         else {
             return;
@@ -1585,6 +1603,7 @@ impl PanelSpike {
             && !event.keystroke.modifiers.modified()
             && !event.is_held
             && !self.bento_view
+            && self.app_library.is_none()
             && self.open_media(cx)
         {
             window.prevent_default();
@@ -2169,6 +2188,46 @@ impl PanelSpike {
             .into_any_element()
     }
 
+    fn change_app_page(&self, revision: u64, forward: bool) {
+        if self.rows_revision == revision && self.app_library.and_then(|p| p.adjacent(forward)).is_some() {
+            let _ = self.events.send(OverlayEvent::AppLibraryPage { revision, forward });
+        }
+    }
+
+    fn app_library_header(&self, page: super::model::AppPage, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let revision = self.rows_revision;
+        let button = |forward: bool, cx: &mut Context<Self>| {
+            let enabled = page.adjacent(forward).is_some();
+            let label = if forward { "Next" } else { "Previous" };
+            div()
+                .id(label)
+                .flex().items_center().h(px(26.)).px(px(10.)).rounded(theme.r_sm)
+                .when(enabled, |item| {
+                    item.text_color(theme.text).cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.change_app_page(revision, forward);
+                        }))
+                })
+                .when(!enabled, |item| item.opacity(0.5))
+                .child(label)
+        };
+        div()
+            .flex().items_center().gap(px(8.))
+            .flex_shrink_0().h(px(41.)).pt(px(3.)).pl(px(18.)).pr(px(9.))
+            .text_size(px(12.5)).text_color(theme.secondary_label())
+            .child(div().text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child("All apps"))
+            .when(page.pages > 0, |row| row.child(page.total.to_string()))
+            .when(page.pages > 1, |row| {
+                row.child(div().flex_1())
+                    .child(button(false, cx))
+                    .child(format!("{} / {}", page.index + 1, page.pages))
+                    .child(button(true, cx))
+            })
+            .into_any_element()
+    }
+
     fn render_notice(&self, message: impl Into<SharedString>, compact: bool) -> AnyElement {
         div()
             .flex()
@@ -2425,8 +2484,9 @@ impl Render for PanelSpike {
             .on_mouse_move(cx.listener(Self::remember_pointer))
             .on_key_down(cx.listener(Self::handle_key))
             .child(header)
-            // Same tabs as the page; filtering follows `tabMatches`.
-            .child(
+            .child(if let Some(page) = self.app_library {
+                self.app_library_header(page, cx)
+            } else {
                 div()
                     .px(px(9.0)).pt(px(9.0)).pb(px(6.0))
                     .flex()
@@ -2452,8 +2512,9 @@ impl Render for PanelSpike {
                                     this.set_tab(tab, cx)
                                 },
                             ))
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             .child(match content {
                 LauncherContent::Status(message) => self.render_notice(message, true),
                 LauncherContent::Filtered => self.render_notice("Nothing in this tab", false),

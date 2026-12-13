@@ -112,6 +112,9 @@ pub enum OverlayRowRole {
 pub enum OverlayEvent {
     Hotkey { id: i32, enqueued_at: std::time::Instant },
     QueryChanged(String),
+    OpenAppLibrary,
+    AppLibraryReady,
+    AppLibraryPage { revision: u64, forward: bool },
     MoveSelection(i32),
     /// Return from this particular clipboard grid, never from a later show/query.
     ClipboardBack { show: u64, rows_revision: u64, query: std::sync::Arc<str> },
@@ -286,6 +289,7 @@ pub struct ShimState {
     pub hotkey_issue_active: bool,
     pub game_mode_enabled: bool,
     pub grid_view: bool,
+    pub(crate) app_library: Option<AppPage>,
     pub theme: Theme,
     /// System accent color as `#RRGGBB` (from DWM AccentColor), if readable.
     pub accent_color: Option<String>,
@@ -396,6 +400,23 @@ pub(crate) fn command_completion_suffix<'a>(query: &str, title: &'a str) -> Opti
     (prefix.eq_ignore_ascii_case(typed) && !suffix.is_empty()).then_some(suffix)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AppPage {
+    pub index: usize,
+    pub pages: usize,
+    pub total: usize,
+}
+
+impl AppPage {
+    pub fn adjacent(self, forward: bool) -> Option<usize> {
+        if forward {
+            self.index.checked_add(1).filter(|&n| n < self.pages)
+        } else {
+            self.index.checked_sub(1)
+        }
+    }
+}
+
 impl ShimState {
     pub(crate) fn power_snapshot(&self) -> Option<super::power_menu::Snapshot> {
         (self.visible
@@ -410,7 +431,7 @@ impl ShimState {
     /// Clipboard temporarily owns the results surface but must not overwrite
     /// the configured search layout when the user returns to search.
     pub(crate) fn search_grid_view(&self) -> bool {
-        self.grid_view && !self.bento_view
+        (self.grid_view || self.app_library.is_some()) && !self.bento_view
     }
 
     pub(crate) fn set_query(&mut self, query: &str) -> QueryRevision {
@@ -488,6 +509,7 @@ impl ShimState {
     }
 
     pub(crate) fn clear_rows(&mut self) {
+        self.app_library = None;
         self.clipboard_return = None;
         self.rows.clear();
         self.rows_query_revision = self.query_revision;
@@ -693,6 +715,7 @@ impl Default for ShimState {
             hotkey_issue_active: false,
             game_mode_enabled: false,
             grid_view: false,
+            app_library: None,
             theme: Theme::Dark,
             accent_color: None,
             rows: Vec::new(),
@@ -1147,6 +1170,23 @@ mod tests {
     #[test]
     fn content_pending_defaults_false() {
         assert!(!ShimState::default().content_pending);
+    }
+
+    #[test]
+    fn app_library_grid_is_transient_and_cannot_reuse_earlier_row_actions() {
+        let page = super::AppPage { index: 0, pages: 2, total: 90 };
+        assert_eq!(page.adjacent(false), None);
+        assert_eq!(page.adjacent(true), Some(1));
+        assert_eq!(super::AppPage { index: 1, ..page }.adjacent(true), None);
+        let mut state = ShimState { visible: true, app_library: Some(page), ..Default::default() };
+        assert!(state.search_grid_view());
+        state.replace_rows(vec![app("First", 0)], state.query_revision);
+        let painted = state.rows_revision;
+        state.replace_rows(vec![app("Next", 0)], state.query_revision);
+        assert!(state.select_gpui_row(painted, 0, "").is_none());
+        state.clear_rows();
+        assert!(!state.search_grid_view());
+        assert!(state.app_library.is_none());
     }
 
     #[test]

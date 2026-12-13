@@ -24,7 +24,7 @@ use tao::event_loop::EventLoopProxy;
 
 use crate::overlay::host::UiCommand;
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
+use crate::overlay::model::{AppPage, GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
 
 /// A safe-to-clone handle to the WebView overlay. Cheap to clone
 /// (`Arc` inside) so callers like `runtime_loop.rs` can hold one
@@ -814,19 +814,71 @@ impl NativeOverlayShell {
         self.post(UiCommand::SettingsHotkeyRecorded { combo });
     }
 
+    pub(crate) fn begin_app_library(&self) {
+        self.with_state(|s| {
+            s.clear_rows();
+            s.set_query("");
+            s.clear_completion();
+            s.power_menu.reset();
+            s.app_library = Some(AppPage::default());
+            s.selected = 0;
+            s.status_text = "Loading apps…".into();
+            s.placeholder_hint = Some("Search all apps".into());
+            s.content_pending = false;
+            s.quick_launch_visible = false;
+            s.bento_view = false;
+        });
+        self.show_and_focus();
+    }
+
+    pub(crate) fn app_library(&self) -> Option<AppPage> {
+        self.inner.state.lock().ok()?.app_library
+    }
+
+    pub(crate) fn adjacent_app_page(&self, revision: u64, forward: bool) -> Option<usize> {
+        let s = self.inner.state.lock().ok()?;
+        if !s.gpui_snapshot_is_current(revision, &s.query) { return None; }
+        s.app_library?.adjacent(forward)
+    }
+
+    pub(crate) fn set_app_page(
+        &self,
+        rows: &[OverlayRow],
+        source: QueryRevision,
+        page: AppPage,
+        message: &str,
+    ) -> bool {
+        self.publish_rows(rows, 1, source, Some((page, message)))
+    }
+
     pub(crate) fn set_results(
         &self,
         rows: &[OverlayRow],
         selected_index: usize,
         source: QueryRevision,
     ) -> bool {
+        self.publish_rows(rows, selected_index, source, None)
+    }
+
+    fn publish_rows(
+        &self,
+        rows: &[OverlayRow],
+        selected_index: usize,
+        source: QueryRevision,
+        library: Option<(AppPage, &str)>,
+    ) -> bool {
         let quick_launch_icons = {
             let Ok(mut s) = self.inner.state.lock() else { return false };
-            if !s.replace_rows(rows, source) {
+            if s.app_library.is_some() != library.is_some() || !s.replace_rows(rows, source) {
                 return false;
             }
             s.selected = selected_index.min(s.rows.len().saturating_sub(1));
-            s.placeholder_hint = None;
+            if let Some((page, message)) = library {
+                s.app_library = Some(page);
+                s.status_text = message.to_string();
+            } else {
+                s.placeholder_hint = None;
+            }
             // Any regular results push replaces the clipboard bento grid —
             // leaving the flag on would render plain rows inside the grid
             // layout (the "bento stuck" broken-UI bug).

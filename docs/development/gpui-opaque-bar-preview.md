@@ -2,7 +2,7 @@
 
 ## One renderer per build
 
-Enable **Desktop bar** (`bar_enabled`, still off by default). A **GPUI build**
+Enable **AppBar** (`bar_enabled`, still off by default). A **GPUI build**
 uses the native strip and all its menus without a renderer flag. It does not
 compile the old AppBar presenter, register its HTML, CSS or JS routes, start
 its WebView, or create a backing glass pane. There is no mixed handoff.
@@ -46,12 +46,12 @@ a new frame. A persistent overlap releases the reservation and retries
 with backoff; Nex never moves another application's window.
 
 **Shell safety.** A native top bar never authorizes Explorer replacement.
-With no dock preview the taskbar and Nex tray stay available even if a
-legacy hide preference is saved. `NEX_APPBAR_DOCK_PREVIEW=1` remains the
-comparison dock; `=replace` still uses the independent WebView dock's
-recovery lease. Clear the obsolete `NEX_GPUI_NATIVE_BAR` and
-`NEX_GPUI_OPAQUE_BAR` switches when testing. The former only preserves
-the old fail-open opt-out for conflicting preview flags.
+Use **Settings → General → Desktop → Dock** for independent, guarded
+replacement on a single display. The comparison override
+`NEX_APPBAR_DOCK_PREVIEW=1` keeps Explorer. Clear the old
+`NEX_GPUI_NATIVE_BAR` and `NEX_GPUI_OPAQUE_BAR` flags for normal tests;
+neither selects the AppBar renderer. Only the former affects eligibility
+of an old, pre-switch taskbar preference.
 
 ### Control Center
 
@@ -76,7 +76,7 @@ focus to a replacement at the same slot. No device ID goes to the painter.
 
 ### Page-free check (Windows PowerShell)
 
-Stop Nex normally and enable Desktop bar. Keep taskbar replacement off and
+Stop Nex normally and enable AppBar. Keep taskbar replacement off and
 use an account without private notifications. In a fresh PowerShell:
 
 ```powershell
@@ -115,7 +115,7 @@ $env:NEX_SKIP_STARTUP_SYNC = '1'
       search. Restart with just `NEX_GPUI_SPIKE_ONLY=1`: expect the
       `shared launcher loop` log, native search and the same AppBar.
       With either launcher, typing immediately after Search should work.
-- [ ] Start with Desktop bar off, then enable, disable and re-enable it.
+- [ ] Start with AppBar off, then enable, disable and re-enable it.
       No AppBar-only loop is created before first enable. Re-enabling
       must not add another edge, launcher, or visible window.
 - [ ] In a disposable Windows profile only, verify an inherited hide

@@ -537,7 +537,7 @@ fn seeded_quick_launch_items(
     // first search: the worker's list is empty until then, and the idle view would
     // open empty on a machine that has pins.
     let seeded_quick_launch = seeded_quick_launch_items(&service, &runtime_config);
-    let shell_mode = crate::overlay::shell_surface::ShellMode::detect();
+    let shell_mode = crate::overlay::shell_surface::ShellMode::detect(runtime_config.bar_enabled);
     let (bar, bar_join) = crate::overlay::bar::spawn(
         crate::overlay::bar::BarConfig {
             enabled: runtime_config.bar_enabled,
@@ -553,16 +553,7 @@ fn seeded_quick_launch_items(
         event_tx.clone(),
     );
     let (taskbar, taskbar_join) =
-        match crate::overlay::taskbar::spawn(crate::overlay::taskbar::TaskbarGateConfig {
-            // The setting alone is not enough: hiding the taskbar while the bar
-            // is absent leaves no menu surface. The tick re-evaluates this as
-            // the bar comes and goes.
-            enabled: shell_mode.replace_taskbar(
-                runtime_config.taskbar_gate_enabled,
-                runtime_config.bar_enabled,
-                crate::overlay::bar::is_available(),
-            ),
-        }, shell_mode.dock_replacement()) {
+        match crate::overlay::taskbar::spawn() {
             Ok((sender, join)) => (Some(sender), Some(join)),
             Err(error) => {
                 crate::logging::warn(&format!(
@@ -588,14 +579,11 @@ fn seeded_quick_launch_items(
         current_rows_source: QueryRevision::default(),
         bar_update: None,
         last_tray_visible: None,
-        last_taskbar_gate: None,
-        last_taskbar_pulse: None,
-        last_dock_recovery: None,
-        last_dock_mode: None,
+        dock: Default::default(),
+        dock_status: "off",
         last_dock_scan: None,
         dock_inventory: None,
         shell_mode,
-        dock_peek: Default::default(),
         dock_snapshot: None,
         icon_cache: icon_cache.clone(),
         tray_visible: tray_visible_tx,
@@ -834,6 +822,44 @@ fn spawn_recent_documents_refresh(_service: &Arc<RwLock<CoreService>>) {
     crate::ipc::send_indexer_command("recent_documents", serde_json::Value::Null);
 }
 
+struct DesktopHost<'a> {
+    overlay: &'a NativeOverlayShell,
+    worker: &'a mut Option<std::sync::mpsc::Sender<crate::overlay::taskbar::TaskbarGateConfig>>,
+}
+
+impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
+    fn configure_recovery(&self, on: bool) -> bool {
+        self.overlay.configure_dock_recovery(on)
+    }
+    fn show(&self, on: bool) -> bool {
+        self.overlay.set_dock_mode(on)
+    }
+    fn fullscreen(&self) -> bool {
+        crate::window_list::foreground_is_fullscreen()
+    }
+    fn launcher_open(&self) -> bool {
+        self.overlay.is_visible()
+    }
+    fn near_edge(&self, revealed: bool) -> bool {
+        pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed)
+    }
+    fn recovery_fresh(&self) -> bool {
+        crate::overlay::host::dock_recovery_fresh()
+    }
+    fn send_lease(&mut self, enabled: bool) -> bool {
+        let request = crate::overlay::taskbar::TaskbarGateConfig { enabled };
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|tx| tx.send(request).is_ok())
+        {
+            return true;
+        }
+        *self.worker = None;
+        false
+    }
+}
+
 /// All mutable state owned by the runtime worker thread. The
 /// `on_event` method is the body of the legacy Win32 message-pump
 /// callback, refactored from a closure into a method on a struct
@@ -861,18 +887,11 @@ struct RuntimeWorker {
     /// The tray visibility last sent, so a config reload or the bar appearing is
     /// noticed once instead of on every tick.
     last_tray_visible: Option<bool>,
-    /// The taskbar-gate state last sent. Same reason: the gate follows the bar's
-    /// real presence, not only the setting.
-    last_taskbar_gate: Option<bool>,
-    last_taskbar_pulse: Option<Instant>,
-    last_dock_recovery: Option<bool>,
-    /// The dock state last sent to the overlay, and the last window scan.
-    last_dock_mode: Option<bool>,
+    dock: crate::overlay::shell_surface::DockSession,
+    dock_status: &'static str,
     last_dock_scan: Option<std::time::Instant>,
     dock_inventory: Option<dock_inventory::Inventory<Vec<crate::dock_snapshot::DockGroup>>>,
-    /// Whether auto-hide currently has the dock revealed.
     shell_mode: crate::overlay::shell_surface::ShellMode,
-    dock_peek: crate::overlay::shell_surface::DockPeek,
     /// Last typed publication. Unchanged scans never encode a WebView message.
     dock_snapshot: Option<Arc<crate::dock_snapshot::DockSnapshot>>,
     /// The same icon cache the overlay uses, so a dock icon is one decode.
@@ -1205,6 +1224,78 @@ impl RuntimeWorker {
                 RE_REGISTERING.store(false, std::sync::atomic::Ordering::SeqCst);
             })
             .ok();
+    }
+
+    fn dock_requested(&self) -> bool {
+        self.shell_mode.requested(
+            self.runtime_config.dock_enabled,
+            self.runtime_config.taskbar_gate_enabled,
+        )
+    }
+
+    fn sync_desktop(&mut self) {
+        let requested = self.dock_requested();
+        let plan = self.shell_mode.plan(
+            requested,
+            self.taskbar.is_some(),
+            crate::overlay::taskbar::single_monitor,
+        );
+        let tray_visible = self.shell_mode.keep_tray
+            || requested
+            || crate::overlay::tray::tray_should_show(
+                self.runtime_config.bar_enabled,
+                crate::overlay::bar::is_available(),
+            );
+        if self.last_tray_visible != Some(tray_visible) {
+            self.last_tray_visible = Some(tray_visible);
+            let _ = self.tray_visible.send(tray_visible);
+        }
+        let was_shown = self.dock.shown();
+        let mut status = self.dock.sync(
+            plan,
+            self.runtime_config.dock_auto_hide,
+            Instant::now(),
+            &mut DesktopHost {
+                overlay: &self.overlay,
+                worker: &mut self.taskbar,
+            },
+        );
+        if self.settings_open {
+            // A sent request is not a successful handoff. Read back Explorer
+            // only for an open Settings page, never in the idle hot path.
+            if status == "leased" && !crate::overlay::taskbar::primary_hidden() {
+                status = "pending";
+            }
+            if self.dock_status != status {
+                self.dock_status = status;
+                self.overlay
+                    .settings_save_result(serde_json::json!({"dockStatus":status}).to_string());
+            }
+        }
+        if self.dock.shown() != was_shown {
+            if let Some(inventory) = &mut self.dock_inventory {
+                inventory.invalidate();
+            }
+            if !self.dock.shown()
+                && let Some(previous) = self.dock_snapshot.as_deref()
+                && let Some(empty) =
+                    crate::dock_snapshot::DockSnapshot::changed(Some(previous), Vec::new())
+            {
+                // A hidden dock stops observing these windows. Force new
+                // action identities when the next visible scan arrives.
+                let empty = Arc::new(empty);
+                self.overlay.set_dock_groups(empty.clone());
+                self.dock_snapshot = Some(empty);
+            }
+            self.last_dock_scan = None;
+        }
+        if self.dock.shown()
+            && self
+                .last_dock_scan
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+        {
+            self.request_dock_scan();
+        }
     }
 
     /// Tell the strip what changed: whether it is on, the menu's game-mode row,
@@ -2092,6 +2183,7 @@ impl RuntimeWorker {
         // the service lock is held — applied after the block above drops it.
         let mut needs_reregister: Option<String> = None;
 
+        let mut refresh_bar = false;
         if let Ok(svc) = self.service.try_write() {
             let reload = maybe_apply_runtime_config_reload(
                 &self.overlay,
@@ -2125,6 +2217,7 @@ impl RuntimeWorker {
                 // Status text already set by maybe_apply_runtime_config_reload.
             }
             if reload.values_changed {
+                refresh_bar = true;
                 // A reload that changed a value invalidates every search
                 // derived from the old config. The reload itself has already
                 // dropped the session; the generation is what makes the sync
@@ -2141,6 +2234,11 @@ impl RuntimeWorker {
             // index-refresh applicator, and watcher starter will
             // retry on the next event; the cost of skipping a tick
             // is bounded by the worker's per-item critical section.
+        }
+
+        if refresh_bar {
+            // The config watcher also handles edits made outside Settings.
+            self.push_bar_config();
         }
 
         // Keep the search worker's config in sync — but only when something
@@ -2585,17 +2683,23 @@ impl RuntimeWorker {
                 self.push_bar_config();
             }
             release @ (OverlayEvent::YieldDockTaskbar | OverlayEvent::RestoreWindowsTaskbar) => {
-                if self.shell_mode.dock_replacement() {
-                    if let Some(taskbar) = &self.taskbar {
-                        let _ = taskbar.send(crate::overlay::taskbar::TaskbarGateConfig { enabled: false });
+                self.dock.release(&mut DesktopHost {
+                    overlay: &self.overlay,
+                    worker: &mut self.taskbar,
+                });
+                if matches!(release, OverlayEvent::RestoreWindowsTaskbar) {
+                    self.runtime_config.dock_enabled = Some(false);
+                    self.runtime_config.taskbar_gate_enabled = false;
+                    // Even a read-only config must not trap this session.
+                    let saved = self.save_config_and_prevent_reload();
+                    if let Err(error) = &saved {
+                        log_warn(&format!("[nex] restored taskbar for this session; {error}"));
                     }
-                    self.last_taskbar_gate = Some(false);
-                    if matches!(release, OverlayEvent::RestoreWindowsTaskbar) {
-                        self.runtime_config.taskbar_gate_enabled = false;
-                        // Even a read-only config must not trap this session.
-                        if let Err(error) = self.save_config_and_prevent_reload() {
-                            log_warn(&format!("[nex] restored taskbar for this session; {error}"));
-                        }
+                    self.sync_desktop();
+                    if self.settings_open {
+                        self.overlay.settings_save_result(serde_json::json!({
+                            "dockRestored": true, "persisted": saved.is_ok()
+                        }).to_string());
                     }
                 }
             }
@@ -2614,7 +2718,7 @@ impl RuntimeWorker {
                     } else {
                         // Start from the pointer again: turning it on should not
                         // keep a stale "revealed" from the last session.
-                        self.dock_peek = Default::default();
+                        self.dock.reset_peek();
                     }
                     // The bar's Display switch is content; show what was saved.
                     self.push_bar_config();
@@ -2628,7 +2732,10 @@ impl RuntimeWorker {
                     crate::overlay::model::Theme::Light => "light",
                     _ => "dark",
                 };
-                let snap = crate::settings_snapshot::build(&self.runtime_config, theme);
+                self.sync_desktop();
+                let snap = crate::settings_snapshot::build(
+                    &self.runtime_config, theme, self.dock_requested(), self.dock_status,
+                );
                 crate::runtime::log_info(&format!("[nex] settings snapshot: {snap}"));
                 self.overlay.open_settings(snap);
             }
@@ -2808,7 +2915,7 @@ impl RuntimeWorker {
                 open_url_in_browser(&url);
             }
             OverlayEvent::SaveSettings(raw) => {
-                match crate::settings_snapshot::apply(&self.runtime_config, &raw) {
+                match crate::settings_snapshot::apply_desktop(&self.runtime_config, &raw, self.dock_requested()) {
                     Ok(updated) => {
                         let hotkey_changed = updated.hotkey != self.runtime_config.hotkey;
                         let new_hotkey = updated.hotkey.clone();
@@ -2837,7 +2944,13 @@ impl RuntimeWorker {
                                 // Adopt the saved config wholesale and sync
                                 // the watcher so the poller skips this save
                                 // (everything below already applied above).
+                                if updated.dock_auto_hide != self.runtime_config.dock_auto_hide {
+                                    self.dock.reset_peek();
+                                }
                                 self.runtime_config = updated.clone();
+                                // Apply immediately, even with Settings open. No startup
+                                // flag, config-watcher tick or AppBar restart required.
+                                self.sync_desktop();
                                 self.max_results = self.runtime_config.max_results as usize;
                                 if let Ok(mut cfg) = self.shared_config.write() {
                                     *cfg = self.runtime_config.clone();
@@ -3012,7 +3125,7 @@ impl RuntimeWorker {
             OverlayEvent::DockScanReady => {
                 // The event carries no window titles or paths (including in debug logs).
                 let fresh = self.dock_inventory.as_mut().and_then(|inv| inv.take());
-                if self.last_dock_mode == Some(true) {
+                if self.dock.shown() {
                     if let Some(fresh) = fresh {
                         if !self.overlay.is_visible() {
                             let missing: Vec<_> = fresh.iter().filter(|g| g.icon.is_none())
@@ -3034,80 +3147,7 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::Tick => {
-                let bar_shown = crate::overlay::bar::is_shown();
-                let bar_available = crate::overlay::bar::is_available();
-                let tray_visible = self.shell_mode.keep_tray()
-                    || crate::overlay::tray::tray_should_show(
-                        self.runtime_config.bar_enabled,
-                        bar_available,
-                    );
-                if self.last_tray_visible != Some(tray_visible) {
-                    self.last_tray_visible = Some(tray_visible);
-                    let _ = self.tray_visible.send(tray_visible);
-                }
-                let gate = self.shell_mode.replace_taskbar(
-                    self.runtime_config.taskbar_gate_enabled,
-                    self.runtime_config.bar_enabled,
-                    bar_available,
-                );
-                let replacement = self.shell_mode.dock_replacement();
-                let recovery = replacement && self.runtime_config.taskbar_gate_enabled;
-                if self.last_dock_recovery != Some(recovery)
-                    && replacement && self.overlay.configure_dock_recovery(recovery) {
-                    self.last_dock_recovery = Some(recovery);
-                }
-                // The explicit preview is independent of the optional top
-                // bar. Fullscreen still suppresses both surfaces.
-                let dock_enabled = self.shell_mode.dock_enabled(gate, bar_shown)
-                    && !crate::window_list::foreground_is_fullscreen();
-                let dock_wanted = self.dock_peek.update(
-                    std::time::Instant::now(),
-                    dock_enabled,
-                    self.runtime_config.dock_auto_hide,
-                    self.overlay.is_visible(),
-                    |revealed| pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed),
-                );
-                let allow = gate || (recovery && dock_wanted && !self.overlay.is_visible()
-                    && crate::overlay::host::dock_recovery_fresh());
-                // The child also requires a heartbeat from this runtime: a
-                // blocked worker, as well as a dead page, must release Explorer.
-                let renew = replacement && allow && self.last_taskbar_pulse.is_none_or(
-                    |last| last.elapsed() >= Duration::from_secs(1));
-                if let Some(taskbar) = &self.taskbar
-                    && (self.last_taskbar_gate != Some(allow) || renew)
-                    && taskbar.send(crate::overlay::taskbar::TaskbarGateConfig { enabled: allow }).is_ok() {
-                    self.last_taskbar_gate = Some(allow);
-                    self.last_taskbar_pulse = Some(Instant::now());
-                }
-                if crate::overlay::shell_surface::send_dock_mode(
-                    &mut self.last_dock_mode,
-                    dock_wanted,
-                    |on| self.overlay.set_dock_mode(on),
-                ) {
-                    if let Some(inventory) = &mut self.dock_inventory {
-                        inventory.invalidate();
-                    }
-                    if !dock_wanted && let Some(previous) = self.dock_snapshot.as_deref()
-                        && let Some(empty) = crate::dock_snapshot::DockSnapshot::changed(Some(previous), Vec::new()) {
-                        // A hidden dock stops observing these windows. Force new
-                        // action identities when the next visible scan arrives.
-                        let empty = Arc::new(empty);
-                        self.overlay.set_dock_groups(empty.clone());
-                        self.dock_snapshot = Some(empty);
-                    }
-                    self.last_dock_scan = None;
-                }
-                if dock_wanted
-                    && self.last_dock_mode == Some(true)
-                    && self.last_dock_scan.map_or(true, |at| {
-                        // Twice a second: the active-window dot is the only
-                        // thing this refresh changes most of the time, and one
-                        // second of lag on every app switch was visible.
-                        at.elapsed() >= std::time::Duration::from_millis(500)
-                    })
-                {
-                    self.request_dock_scan();
-                }
+                self.sync_desktop();
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen
                 // drops the game out of it, and game mode exists to prevent

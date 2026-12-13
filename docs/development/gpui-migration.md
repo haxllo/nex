@@ -65,11 +65,19 @@ sits above its monitor's work-area edge and displays an empty state if no apps
 are running. With auto-hide on, move the pointer to the work-area edge on the
 dock's monitor. A failed dock WebView start gets two delayed retries; hiding
 or entering fullscreen cancels them. The Windows taskbar and Nex tray icon stay available, and the
-preview also works without GPUI for fallback comparison. A GPUI-only launch
-without the preview will not replace the taskbar or show the legacy dock,
-even with a saved taskbar replacement setting. The legacy opt-in taskbar
-replacement remains available only in a feature-off build outside the
-preview modes. No native AppBar can grant Explorer takeover by itself.
+preview also works without GPUI for fallback comparison. The comparison
+override is deliberately non-owning and disables the Settings switch.
+
+**Live Desktop settings (CIQ-411).** Without a preview override, both GPUI
+and feature-off builds use `dock_enabled` independently of `bar_enabled`.
+The old `taskbar_gate_enabled` key is honoured only if no explicit Dock
+choice exists and the original launch mode allowed that key: a feature-off
+legacy launch with AppBar already enabled, or the old explicit `=replace`
+preview without conflicting native flags. Neither AppBar availability nor
+the act of saving a setting can grant Explorer takeover. The Dock choice
+always uses the recovery-capable WebView dock, not the GPUI-only comparison
+renderer. Check the live status under **Settings → General → Desktop**:
+a lease request is not reported as hidden until Explorer visibility agrees.
 
 Windows checklist: Win opens focused search from the dock; Escape or outside
 click returns to the previous dock state; a maximized app leaves space for
@@ -77,9 +85,9 @@ the strip; fullscreen gives the edge back; repeated fullscreen cycles do not
 accumulate a top gap; disabling the bar and normal quit leave no reserved
 strip. Compare 100%, 125%, and 150%, including 1920×1080 with taskbar visible.
 The comparison preview (`=1`) deliberately does not hide Explorer. To test
-**dock replacement** instead, start with `NEX_APPBAR_DOCK_PREVIEW=replace`,
-one monitor, Dock auto-hide off, then turn on **Hide Windows taskbar** in
-Settings → Display. The same launcher and dock run; the top bar is optional.
+**dock replacement** instead, start in a disposable single-monitor profile
+without preview flags. In **Settings → General → Desktop**, enable **Dock**,
+leave **Auto-hide Dock** off, and save. Test with AppBar off and on.
 A current painted, hit-testable recovery button at the left of the dock (even
 when there are no apps) is required. A timed-out size request is not proof of
 readiness. The dock button restores Explorer and turns off the setting.
@@ -94,8 +102,7 @@ A launcher/fullscreen/auto-hidden dock intentionally yields Explorer until
 the *next* dock presentation is ready, not a promise of seamless hiding while
 the launcher is open. Multi-monitor setups fail open because Windows auto-hide
 is global and Nex has only one dock. An additional monitor restores all
-taskbars. Use `=1` or remove the flag with the **Hide Windows taskbar** setting
-off to leave replacement mode.
+taskbars. Turn **Dock** off and save to leave replacement mode.
 
 ## Window ownership (CIQ-357)
 

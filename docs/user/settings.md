@@ -51,10 +51,25 @@ These are the keys people change first.
 | `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` refracts the desktop behind the panel and bends at its edges; `acrylic` frosts the same backdrop with no lens — a tinted, evenly blurred sheet; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
-| `bar_enabled` | `false` | A slim bar along the top edge, with that edge reserved from the shell so maximised windows stop below it instead of sliding under. It carries the Nex menu (the tray's rows: settings, game mode, updates, power and quit), a search entry that opens the panel, and a status cluster (update badge, privacy dots, network, Bluetooth, sound with mute, microphone level and a per-app mixer, battery, per-feature panels, and a clock that opens the calendar and notification centre). It steps aside for a fullscreen app and returns when the app leaves, handing the reserved edge over in the meantime. **Off by default until the bar's remaining acceptance checks pass.** |
-| `dock_auto_hide` | `false` | Show the dock when the pointer reaches its work-area edge. Moving into an open list of windows keeps the dock visible, even above the edge zone. It waits briefly before hiding when the pointer leaves both the dock and the edge zone; opening search suspends that timer. Off keeps running apps in sight while the dock is enabled. With `NEX_APPBAR_DOCK_PREVIEW=1` the dock works even with the top bar off. |
-| `taskbar_gate_enabled` | `false` | Off by default. In the explicit single-monitor dock replacement preview (`NEX_APPBAR_DOCK_PREVIEW=replace`), enable **Hide Windows taskbar** to replace Explorer only while the dock and its **Restore Windows taskbar** button are ready. The top bar is optional. The launcher, fullscreen, a hidden/unresponsive dock, or an extra monitor returns the taskbar with your prior Windows auto-hide preference. The dock button turns this setting off. The comparison preview (`=1`) and GPUI without a dock keep Explorer available regardless of the setting. The legacy WebView-only gate still requires a healthy top bar. |
+| `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
+| `dock_enabled` | `false` | **Dock** shows running apps and replaces the Windows taskbar when the dock and its Restore button are ready. Requires one display. AppBar is optional. |
+| `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
+
+In **Settings → General → Desktop**, choose AppBar and Dock independently,
+then select **Save changes**. Neither needs a restart. The Dock hint reports
+when Windows still has the taskbar, for example while waiting for the dock
+or when a second display is connected.
+
+Turn Dock off or select **Restore Windows taskbar** on the dock to bring
+Explorer back with its prior auto-hide preference. Opening the launcher,
+going fullscreen, hiding the dock or losing its recovery control also gives
+the taskbar back until the dock is ready again. Quitting Nex restores it.
+
+The old **Hide Windows taskbar** switch is no longer needed. Previously
+active legacy replacement settings are recognised only in compatible
+launch modes. A saved but inactive legacy preference does not opt you in
+to Dock simply because you turn on AppBar.
 
 A dock badge shows the number of windows in that app's group. The badge uses
 matching foreground and background colors so its count remains readable in

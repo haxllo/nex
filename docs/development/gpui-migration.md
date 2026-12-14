@@ -209,8 +209,13 @@ Tao are still compiled for other routes.
 
 Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
 
-- Open Settings from the launcher and tray. Look for
-  `[gpui] native Settings opened`. Reopen while editing: one window, same draft.
+- Open Settings from the launcher with an editor behind it. Look for
+  `[gpui] native Settings opened`. Without clicking Settings, Tab must move
+  its focus immediately; the editor must not take focus back.
+- Open from the tray with the launcher hidden. Minimize while editing, then
+  choose Settings again: one restored foreground window, same draft and
+  immediate keyboard input. Switch back to the editor during a status update;
+  no later activation or focus retry should pull you out of the editor.
 - With AppBar and Dock off, repeat from the tray in fresh launches with
   `NEX_GPUI_SPIKE_ONLY=0` and, separately, just `NEX_GPUI_SPIKE=1`. Each
   should still open native Settings. Closing restores the launcher hotkey.
@@ -237,9 +242,11 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   wait for a page-ready/painted message. The hidden Tao HWND is still required
   for raw input, instance messages and auxiliary windows. Explicit legacy Dock paths can still
   use WebView2; a WebView2 process alone is not evidence
-  that the launcher uses it. If native creation or initial placement fails,
-  the host falls back to the WebView launcher for the rest of that run.
-  Glass and Acrylic are solid unless the separate, explicitly consented
+  that the launcher uses it. Only a failed owner or unusable placement can
+  trigger automatic recovery to the WebView launcher. In GPUI builds all
+  compatibility pages, including explicit rollback, use solid fills and do
+  not start the legacy desktop capture worker. The native launcher also
+  paints Glass and Acrylic solid unless the explicitly consented
   [native launcher material preview](overlay-and-glass.md#gpui-launcher-preview)
   is active. This does not opt the Dock or the AppBar into monitor capture.
 - `NEX_GPUI_SPIKE_ONLY=0`: temporarily roll the launcher back to WebView2.
@@ -249,13 +256,14 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   script sets both switches. Restart to change modes. A lost shared owner
   cannot start a second GPUI application or transfer a native taskbar lease.
 
-For the opaque native Launcher, the edge follows the same 16-DIP contour
-as the native Dock: 16/20/24 physical pixels at 100/125/150%. GPUI paints the
+All four native Launcher backgrounds share the 16-DIP contour of
+the native Dock: 16/20/24 physical pixels at 100/125/150%. GPUI paints the
 antialiased edge and a single one-physical-pixel hairline. The native input
 region follows visible coverage without swallowing clicks through the clear
 corners. If the composition path cannot support the custom edge, Windows
 retains ownership of the corners and border; there is no second stroke.
-Glass, Acrylic and the WebView launcher keep their existing edge behavior.
+Changing materials never reinstates the comparison frame. If installing a
+region changes window insets, Nex remeasures before revealing the launcher.
 
 Each native show chooses the cursor's monitor and centers the 760 DIP panel
 horizontally at the quarter-height work-area anchor. The search row is 60 DIP;
@@ -281,7 +289,12 @@ layout. Layout changes never request keyboard focus.
    including a taskbar. On differently scaled monitors put the pointer on each
    in turn before opening. The window should start on that monitor, grow
    without jumping, keep its footer clear, and not resize by dragging an edge.
-4. Restart with just `NEX_GPUI_SPIKE_ONLY=0`: the WebView launcher should
+4. Without material flags, start on Glass and then on Acrylic. Check the
+   current log for `launcher owner=gpui background=Glass surface=solid`
+   or the corresponding Acrylic line. Switch Black → Glass → Acrylic → White
+   and reopen at each step. Expect a readable native fill, consistent corner
+   size and no `restoring WebView launcher` or `capture worker spawned`.
+5. Restart with just `NEX_GPUI_SPIKE_ONLY=0`: the WebView launcher should
    work. Restart with just `NEX_GPUI_SPIKE=1`: the native comparison window
    should follow it without taking focus.
 

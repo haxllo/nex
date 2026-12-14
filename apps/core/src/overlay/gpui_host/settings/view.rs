@@ -120,6 +120,8 @@ impl Settings {
         }
     }
 
+    pub(super) fn picking_folder(&self) -> bool { self.picking }
+
     pub fn opened(&mut self) {
         self.opened = true;
     }

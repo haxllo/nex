@@ -22,7 +22,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 use tao::event_loop::EventLoopProxy;
 
-use crate::overlay::host::UiCommand;
+use crate::overlay::host::{HideAck, UiCommand};
 use crate::overlay::icons::IconCache;
 use crate::overlay::model::{AppPage, GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
 
@@ -477,7 +477,23 @@ impl NativeOverlayShell {
         self.post(UiCommand::Hide);
     }
 
-    pub fn hide_sync(&self) {        self.with_state(|s| {
+    pub fn hide_sync(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hide_with_ack(HideAck::Restore(tx));
+        let _ = rx.recv_timeout(Duration::from_millis(500));
+    }
+
+    /// Let the GPUI task await the actual hide without blocking the
+    /// runtime worker or letting a late previous-app restore win.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn hide_for_settings(&self) -> async_channel::Receiver<super::gpui_host::settings::Foreground> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.hide_with_ack(HideAck::Settings(tx));
+        rx
+    }
+
+    fn hide_with_ack(&self, ack: HideAck) {
+        self.with_state(|s| {
             s.visible = false;
             s.power_menu.reset();
             s.has_focus = false;
@@ -490,9 +506,7 @@ impl NativeOverlayShell {
             s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.post(UiCommand::HideSync(tx));
-        let _ = rx.recv_timeout(Duration::from_millis(500));
+        self.post(UiCommand::HideSync(ack));
     }
 
     /// Close the chat file picker without hiding the overlay. The host

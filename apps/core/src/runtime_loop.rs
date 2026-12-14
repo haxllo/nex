@@ -2786,7 +2786,7 @@ impl RuntimeWorker {
             OverlayEvent::OpenSettings => {
                 #[cfg(feature = "gpui-panel")]
                 if let Some(session) = &self.native_settings {
-                    session.raise();
+                    session.raise(self.overlay.hide_for_settings());
                     return;
                 }
                 self.settings_opening = !self.settings_open || self.settings_opening;
@@ -2798,6 +2798,9 @@ impl RuntimeWorker {
                     // only when Settings has opened or the handoff failed.
                     self.sync_desktop();
                 }
+                #[cfg(feature = "gpui-panel")]
+                let handoff = self.overlay.hide_for_settings();
+                #[cfg(not(feature = "gpui-panel"))]
                 self.overlay.hide_now();
                 log_info("[nex] settings open — hotkey suppressed");
                 let theme = crate::overlay::platform::detect_system_theme();
@@ -2811,7 +2814,7 @@ impl RuntimeWorker {
                     // before a second Open can observe stale suppression.
                     self.native_settings = crate::overlay::gpui_host::settings::Session::open(
                         &self.runtime_config, self.dock_requested(), self.dock_status,
-                        theme, self.event_tx.clone(),
+                        theme, self.event_tx.clone(), handoff,
                     );
                     if self.native_settings.is_none() {
                         log_warn("[gpui] native Settings unavailable");

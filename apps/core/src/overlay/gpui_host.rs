@@ -101,7 +101,7 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Only the GPUI owner thread applies native window commands. The sender is
 /// installed before window creation, so a cold show can be queued safely.
-type Packet = (PanelCommand, Option<std::sync::mpsc::Sender<()>>);
+type Packet = (PanelCommand, Option<super::host::HideAck>);
 static PANEL_COMMANDS: OnceLock<async_channel::Sender<Packet>> = OnceLock::new();
 static NATIVE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2867,7 +2867,7 @@ pub(crate) fn spawn(
                             }
                         }
                         if let Some(ack) = ack {
-                            let _ = ack.send(());
+                            ack.complete();
                         }
                     }
                 })
@@ -2942,12 +2942,12 @@ fn send_panel_command(command: PanelCommand) {
     }
 }
 
-pub(super) fn hide_ack(ack: std::sync::mpsc::Sender<()>) {
+pub(super) fn hide_ack(ack: super::host::HideAck) {
     if let Some(tx) = PANEL_COMMANDS.get() {
-        // A dropped receiver also releases the waiter's recv_timeout.
+        // A failed send also drops the acknowledgement, releasing either waiter.
         let _ = tx.try_send((PanelCommand::Visibility(false), Some(ack)));
     } else {
-        let _ = ack.send(());
+        ack.complete();
     }
 }
 

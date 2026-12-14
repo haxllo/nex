@@ -418,6 +418,53 @@ impl DockPublication {
     }
 }
 
+/// A normal launch returns foreground to the previous application. Settings
+/// is an in-process handoff: an old foreground restore must never race the
+/// next window. Both routes acknowledge only after the real owner has hidden.
+pub(crate) enum HideAck {
+    Restore(std::sync::mpsc::Sender<()>),
+    #[cfg(feature = "gpui-panel")]
+    Settings(async_channel::Sender<super::gpui_host::settings::Foreground>),
+}
+
+impl HideAck {
+    fn restores_previous(&self) -> bool {
+        matches!(self, Self::Restore(_))
+    }
+
+    pub(super) fn complete(self) {
+        match self {
+            Self::Restore(tx) => { let _ = tx.send(()); }
+            #[cfg(feature = "gpui-panel")]
+            Self::Settings(tx) => {
+                let _ = tx.try_send(super::gpui_host::settings::Foreground::now());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gpui-panel"))]
+mod gpui_settings_handoff_tests {
+    use super::HideAck;
+
+    #[test]
+    fn explicit_settings_handoff_skips_restore_but_normal_launch_preserves_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let launch = HideAck::Restore(tx);
+        assert!(launch.restores_previous());
+        launch.complete();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let (tx, rx) = async_channel::bounded(1);
+        let settings = HideAck::Settings(tx);
+        assert!(!settings.restores_previous());
+        assert!(matches!(rx.try_recv(), Err(async_channel::TryRecvError::Empty)));
+        settings.complete();
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 pub(crate) enum UiCommand {
     /// The web page finished loading and registered `window.nex`.
     WebviewReady,
@@ -483,7 +530,7 @@ pub(crate) enum UiCommand {
     /// Hide the overlay and arm the warm-release timer.
     Hide,
     /// Hide and signal completion (used for synchronous hide-before-launch).
-    HideSync(std::sync::mpsc::Sender<()>),
+    HideSync(HideAck),
     /// The glass worker declared its D2D engine persistently failed. The
     /// panel switches to the opaque fallback instead of a transparent page
     /// over a surface that will not present.
@@ -642,16 +689,19 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     if let Ok(mut s) = state.lock() {
         s.hwnd = hwnd as isize;
     }
-    // Native refraction layer (enabled by default; NEX_REFRACT_LAB=0 opts
-    // out) sits below the WebView. Create it before build_webview so it
-    // stays lower in z-order without needing the WebView HWND. Any
-    // initialization failure keeps the acrylic fallback available.
-    let mut glass_layer = crate::overlay::refraction::GlassLayer::create_for_window(
-        hwnd as isize,
-        crate::overlay::refraction::physical_px(WINDOW_WIDTH, window.scale_factor()),
-        crate::overlay::refraction::physical_px(MAX_HEIGHT, window.scale_factor()),
-        proxy.clone(),
-    );
+    // The legacy worker prewarms and polls even behind a hidden HWND. A GPUI
+    // launch (including a later owner failure) must never start that capture.
+    // Only the native owner's explicitly consented optical path can do so.
+    let mut glass_layer = if LEGACY_MATERIALS {
+        crate::overlay::refraction::GlassLayer::create_for_window(
+            hwnd as isize,
+            crate::overlay::refraction::physical_px(WINDOW_WIDTH, window.scale_factor()),
+            crate::overlay::refraction::physical_px(MAX_HEIGHT, window.scale_factor()),
+            proxy.clone(),
+        )
+    } else {
+        None
+    };
     // The page drops its painted backgrounds when native glass is live
     // so refracted pixels show through (pushed with every snapshot).
     // Latch layer existence only — NOT the current panel mode. The
@@ -1942,6 +1992,21 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::HideSync(ack) => {
+                    // A tray request may arrive with no launcher on screen.
+                    // Preserve queue ordering but don't mask keys or disturb
+                    // the resting Dock on that route.
+                    if !ack.restores_previous() && !launcher_active && !show_pending
+                        && !OVERLAY_VISIBLE.load(Ordering::Acquire)
+                    {
+                        fg_stack.clear();
+                        #[cfg(feature = "gpui-panel")]
+                        if native_owner() {
+                            super::gpui_host::hide_ack(ack);
+                            return;
+                        }
+                        ack.complete();
+                        return;
+                    }
                     launcher_active = false;
                     crate::overlay::hotkey::hold_mask_before_hide();
                     register_raw_input_sink(hwnd);
@@ -1953,7 +2018,13 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if !native_owner() { crate::overlay::gpui_host::set_visible(false); }
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
+                    if ack.restores_previous() {
+                        restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
+                    } else {
+                        fg_stack.clear();
+                        deferred_hide_armed.store(false, Ordering::SeqCst);
+                        deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
+                    }
                     // Same cloak fallback as Hide (see above).
                     if unsafe { GetForegroundWindow() } == hwnd {
                         let _ = window.set_visible(false);
@@ -1993,7 +2064,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         super::gpui_host::hide_ack(ack);
                         return;
                     }
-                    let _ = ack.send(());
+                    ack.complete();
                 }
                 UiCommand::Teardown(generation) => {
                     // The dock keeps the WebView on screen even though the
@@ -3221,6 +3292,25 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     Ok(())
 }
 
+// A compatibility page in a GPUI build must be readable without a live
+// background, including on cold failure before the first launcher show.
+const LEGACY_MATERIALS: bool = !cfg!(feature = "gpui-panel");
+
+fn webview_transparency_enabled() -> bool {
+    LEGACY_MATERIALS && crate::overlay::platform::transparency_enabled()
+}
+
+fn initial_page_color(s: &ShimState) -> Option<wry::RGBA> {
+    use crate::config::PanelBackground::*;
+    match s.panel_background {
+        Black => Some(OPAQUE_DARK_RGBA),
+        White => Some(OPAQUE_LIGHT_RGBA),
+        Glass | Acrylic if LEGACY_MATERIALS => None,
+        Glass | Acrylic if s.theme == Theme::Light => Some(OPAQUE_LIGHT_RGBA),
+        Glass | Acrylic => Some(OPAQUE_DARK_RGBA),
+    }
+}
+
 /// Build a WebView on `window` with the custom protocol + IPC handler.
 fn build_webview(
     window: &Window,
@@ -3233,20 +3323,8 @@ fn build_webview(
     let ipc_proxy = proxy.clone();
     let ipc_tx = event_tx.clone();
 
-    // Opaque panel modes get an opaque surface from birth: Chromium
-    // picks subpixel (ClearType) vs grayscale at creation and ignores
-    // later switches, so this must match the startup mode. Glass stays
-    // transparent (refraction needs it).
-    let opaque_bg: Option<(u8, u8, u8, u8)> = state
-        .lock()
-        .ok()
-        .and_then(|s| match s.panel_background {
-            crate::config::PanelBackground::Black => Some(OPAQUE_DARK_RGBA),
-            crate::config::PanelBackground::White => Some(OPAQUE_LIGHT_RGBA),
-            // Both translucent modes are drawn by the GPU layer, so the WebView
-            // surface stays transparent and text is grayscaled in both.
-            crate::config::PanelBackground::Glass | crate::config::PanelBackground::Acrylic => None,
-        });
+    // Chromium chooses subpixel versus grayscale text at creation time.
+    let opaque_bg = state.lock().ok().and_then(|s| initial_page_color(&s));
     // The acrylic CSS override (transparent panel-surface) must also stay
     // glass-only: injected in an opaque mode it puts all text over a
     // transparent panel and grayscales everything, voiding the opaque
@@ -3827,7 +3905,7 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 /// Native glass renders only in glass panel mode: opaque black/white
 /// panels paint solid and the layer stays parked (no capture, no wait).
 fn glass_active(state: &Arc<SharedState>) -> bool {
-    crate::overlay::platform::transparency_enabled()
+    webview_transparency_enabled()
         && !crate::overlay::refraction::glass_failed()
         && state
             .lock()
@@ -3838,7 +3916,7 @@ fn glass_active(state: &Arc<SharedState>) -> bool {
 fn native_glass_expected(
     state: &Arc<SharedState>,
 ) -> bool {
-    crate::overlay::platform::transparency_enabled()
+    webview_transparency_enabled()
         && !crate::overlay::refraction::glass_failed()
         && state
             .lock()
@@ -3910,7 +3988,7 @@ fn arm_glass_show_timeout(
     if !glass_timeout_may_arm(
         show_pending,
         webview_ready,
-        crate::overlay::platform::transparency_enabled(),
+        webview_transparency_enabled(),
         crate::overlay::refraction::glass_failed(),
     ) {
         return;
@@ -4083,7 +4161,7 @@ fn effective_panel_mode(
             s.glass_show_fallback,
         ))
         .unwrap_or((crate::config::PanelBackground::Glass, false, false));
-    if (!crate::overlay::platform::transparency_enabled() && !mode.is_opaque())
+    if (!webview_transparency_enabled() && !mode.is_opaque())
         || crate::overlay::refraction::glass_failed()
         || (show_fallback && !mode.is_opaque())
     {
@@ -4247,7 +4325,7 @@ fn snapshot_state_json(s: &ShimState, show_pending: bool) -> String {
     snapshot_state_with_transparency(
         s,
         show_pending,
-        crate::overlay::platform::transparency_enabled()
+        webview_transparency_enabled()
             && !crate::overlay::refraction::glass_failed()
             && !s.glass_show_fallback,
     )
@@ -5953,6 +6031,29 @@ mod snapshot_tests {
 
     fn push(s: &ShimState) -> Value {
         serde_json::from_str(&snapshot_state_with_transparency(s, false, true)).expect("snapshot is JSON")
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_webview_recovery_starts_and_stays_opaque_without_legacy_capture() {
+        use super::{OPAQUE_DARK_RGBA, OPAQUE_LIGHT_RGBA, Theme, initial_page_color, snapshot_state_json};
+        assert!(!super::webview_transparency_enabled());
+        for background in [PanelBackground::Glass, PanelBackground::Acrylic] {
+            for (theme, color, name) in [
+                (Theme::Light, OPAQUE_LIGHT_RGBA, "white"),
+                (Theme::Dark, OPAQUE_DARK_RGBA, "black"),
+            ] {
+                let mut s = state(false, false, false, background);
+                s.theme = theme;
+                s.visible = true;
+                assert_eq!(initial_page_color(&s), Some(color));
+                let data: Value = serde_json::from_str(&snapshot_state_json(&s, true)).unwrap();
+                assert_eq!(data["panelBackground"], name);
+                assert_eq!(data["glassWaiting"], false);
+                assert_eq!(data["glassNative"], false);
+                assert_eq!(s.panel_background, background);
+            }
+        }
     }
 
     #[test]

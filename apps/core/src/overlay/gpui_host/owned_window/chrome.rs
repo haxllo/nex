@@ -1,6 +1,6 @@
-//! Exactly one edge owner for the independent GPUI launcher. Compare and
-//! non-preview materials retain original chrome. Only the owner thread touches
-//! the HWND, after measuring its final client rect and before showing it.
+//! A single frame for the independent GPUI launcher across every background.
+//! The material can change what fills the face, never who owns its edges.
+//! The comparison mirror retains its original frame.
 use super::super::{
     Theme,
     owned_contour::{Contour, hairline},
@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::{
             DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
             DwmSetWindowAttribute,
         },
         Gdi::{
@@ -145,25 +145,21 @@ fn install(hwnd: HWND, shape: Contour) -> bool {
     }
 }
 
-pub(super) fn apply(hwnd: HWND, opaque: bool, outer: Rect, client: Rect, dpi: u32) -> bool {
-    let candidate = if opaque && can_compose(hwnd) {
+pub(super) fn apply(hwnd: HWND, outer: Rect, client: Rect, dpi: u32) -> bool {
+    let candidate = if can_compose(hwnd) {
         Contour::measured(outer, client, dpi)
     } else {
         None
     };
-    commit(hwnd, opaque, candidate, frame)
+    commit(hwnd, candidate, frame)
 }
 
 fn commit(
     hwnd: HWND,
-    opaque: bool,
     candidate: Option<Contour>,
     mut set_frame: impl FnMut(HWND, i32, u32) -> bool,
 ) -> bool {
     let previous = EDGE.get();
-    if !opaque && previous == Edge::Original {
-        return true;
-    }
     let mut masked = matches!(previous, Edge::Custom(_));
     if let Some(shape) = candidate {
         // Reuse a matching mask but recheck frame suppression after a
@@ -189,18 +185,11 @@ fn commit(
         crate::logging::warn("[gpui] could not clear native launcher mask");
         return false;
     }
-    let next = if opaque { Edge::System } else { Edge::Original };
-    set_frame(
-        hwnd,
-        if opaque { DWMWCP_ROUND } else { DWMWCP_DEFAULT },
-        DWMWA_COLOR_DEFAULT,
-    );
-    if previous != next {
-        EDGE.set(next);
+    set_frame(hwnd, DWMWCP_ROUND, DWMWA_COLOR_DEFAULT);
+    if previous != Edge::System {
+        EDGE.set(Edge::System);
         DIRTY.set(true);
-        if opaque {
-            crate::logging::info("[gpui] launcher edge=system (custom edge unavailable)");
-        }
+        crate::logging::info("[gpui] launcher edge=system (custom edge unavailable)");
     }
     true
 }
@@ -212,10 +201,7 @@ mod tests {
     use std::ptr::null_mut;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
-    #[test]
-    fn gpui_input_mask_follows_resize_and_rolls_back_on_frame_failure() {
-        // A real hidden HWND, no injected input, shell changes or dependency
-        // on the CI desktop's DWM capabilities. Only the DWM setter is faked.
+    fn hidden_window() -> HWND {
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -234,6 +220,49 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         assert!(!can_compose(hwnd)); // absent WS_EX_NOREDIRECTIONBITMAP
+        hwnd
+    }
+
+    #[test]
+    fn gpui_launcher_uses_native_chrome_for_cold_and_live_material_fallback() {
+        use crate::config::PanelBackground::{Acrylic, Black, Glass, White};
+        use crate::overlay::gpui_host::owned_window as owner;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        // Exercise the actual owner placement entry, but never reveal the
+        // HWND or make it eligible for capture. This hidden STATIC has no
+        // composition chain, so only the native system edge is supported.
+        let hwnd = hidden_window();
+        let session = owner::Session {
+            hwnd: hwnd as isize,
+            monitor: 0, // exercise the nearest-monitor recovery path
+            desired: 60.,
+            applied: None,
+            background: None,
+        };
+        owner::set_capture_excluded(false);
+        for initial in [Glass, Acrylic, White, Black] {
+            owner::hide();
+            EDGE.set(Edge::Original);
+            for background in [initial, Black, Glass, Acrylic, White, Glass] {
+                owner::request_material(background);
+                assert!(owner::apply(owner::ACTIVE.get().unwrap_or(session), false));
+                let current = owner::ACTIVE.get().unwrap();
+                assert_eq!(current.hwnd, session.hwnd);
+                assert_eq!(current.background, Some(background));
+                assert_eq!(EDGE.get(), Edge::System);
+                assert!(!crate::overlay::refraction::launcher::live());
+                assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+            }
+        }
+        owner::hide();
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn gpui_input_mask_follows_resize_and_rolls_back_on_frame_failure() {
+        // A real hidden HWND. Only the DWM setter is faked.
+        let hwnd = hidden_window();
         let frame = Rect {
             left: -1500,
             top: 10,
@@ -250,7 +279,7 @@ mod tests {
                     height: dip(height),
                 };
                 let shape = Contour::measured(frame, client, dpi);
-                assert!(commit(hwnd, true, shape, |_, corners, color| {
+                assert!(commit(hwnd, shape, |_, corners, color| {
                     corners == DWMWCP_DONOTROUND && color == DWMWA_COLOR_NONE
                 }));
                 assert_eq!(EDGE.get(), Edge::Custom(shape.unwrap()));
@@ -278,7 +307,6 @@ mod tests {
         let mut calls = Vec::new();
         assert!(commit(
             hwnd,
-            true,
             Contour::measured(frame, client, 96),
             |_, corners, color| {
                 calls.push((corners, color));
@@ -294,8 +322,8 @@ mod tests {
         );
         assert_eq!(EDGE.get(), Edge::System);
         assert!(inside_region(hwnd, 0, 0));
-        assert!(commit(hwnd, false, None, |_, _, _| true));
-        assert_eq!(EDGE.get(), Edge::Original);
+        assert!(commit(hwnd, None, |_, _, _| true));
+        assert_eq!(EDGE.get(), Edge::System);
         unsafe {
             DestroyWindow(hwnd);
         }

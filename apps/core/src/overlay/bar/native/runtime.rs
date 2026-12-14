@@ -208,8 +208,8 @@ fn start_dedicated() -> Sender<Prepare> {
     tx
 }
 
-/// Settings, indexing and Dock share this loop even with a WebView launcher.
-/// An enabled AppBar may have already started this same application.
+/// Settings, indexing and Dock wait for the native Launcher loop.
+/// Legacy startup plumbing must not create a second GPUI application.
 pub(in crate::overlay) fn ensure_desktop_loop() {
     if !gpui_host::launcher_loop_requested() {
         let _ = BRIDGE.get(false, start_dedicated);

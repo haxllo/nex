@@ -25,6 +25,17 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the preview source revision
+        env:
+          PREVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:PREVIEW_SHA) {
+            throw "Preview source mismatch: expected $env:PREVIEW_SHA, got $actual."
+          }
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and archive the GPUI release binary
         run: ./scripts/windows/package-windows-artifact.ps1 -GpuiPreview
@@ -91,7 +102,7 @@ jobs:
       - name: Upload the verification archive and installer
         uses: actions/upload-artifact@v4
         with:
-          name: gpui-windows-preview
+          name: gpui-windows-preview-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             artifacts/windows/gpui-preview/*.zip
             artifacts/windows/gpui-preview/*-manifest.json

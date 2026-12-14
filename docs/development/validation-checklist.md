@@ -7,6 +7,24 @@ material, and the update flow.
 Automated gates are listed in [testing.md](testing.md). Passing them is a
 precondition, not a substitute.
 
+## GPUI package preview
+
+For the separate GPUI packaging verification (#658), run this from the
+repository root on Windows:
+
+```powershell
+./scripts/windows/package-windows-artifact.ps1 -GpuiPreview
+```
+
+This builds release-mode GPUI in `target/gpui-package-preview` and writes an
+unsigned preview ZIP and manifest under `artifacts/windows/gpui-preview`. It
+does not change the regular Windows package or publish a release. The
+**Verify GPUI Windows package** workflow checks the extracted binaries against
+their manifest, then smoke-tests the extracted UI executable's CLI entry.
+It compiles the installer from the same verified GPUI stage but does not
+install it or launch the tray. Actual install/uninstall, visual surfaces,
+work-area recovery, and startup/size comparisons remain release gates.
+
 ## Preconditions
 
 - A release build of all three binaries exists.

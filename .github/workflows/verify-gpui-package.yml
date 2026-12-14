@@ -54,12 +54,47 @@ jobs:
             throw "The archive does not contain the GPUI release build."
           }
           ./scripts/windows/test-gpui-entry-point.ps1 -Executable $exe
-      - name: Upload the verification archive
+      - name: Install Inno Setup 7.1.1
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri $url -OutFile $out
+          Start-Process -FilePath $out -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
+          $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 7.1.1 did not install; ISCC.exe is missing at $iscc" }
+          $banner = (& $iscc 2>&1 | Select-Object -First 1)
+          if ($banner -notmatch '7') { throw "Expected the Inno Setup 7 compiler, got: $banner" }
+          Write-Host $banner
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compile and verify the preview installer
+        run: |
+          $root = 'artifacts/windows/gpui-preview'
+          $manifests = @(Get-ChildItem -LiteralPath $root -Filter '*-manifest.json' -File)
+          if ($manifests.Count -ne 1) { throw "Expected one preview manifest." }
+          $path = $manifests[0].FullName
+          $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          $stage = Join-Path $root ($manifest.artifact + '-stage')
+          $stageExe = Join-Path $stage 'bin/NexUIProcess.exe'
+          $built = 'target/gpui-package-preview/release/NexUIProcess.exe'
+          if ((Get-FileHash -LiteralPath $stageExe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
+            throw "Preview installer input is not the GPUI release build."
+          }
+          ./scripts/windows/package-windows-installer.ps1 -Version $manifest.version -OutputRoot $root -InnoCompiler $env:ISCC
+          $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          $setup = Join-Path $root $manifest.artifacts.setup.name
+          if ($manifest.gpui_preview -ne $true -or $manifest.artifacts.setup.size_bytes -le 0 -or
+              (Get-FileHash -LiteralPath $setup).Hash -ne $manifest.artifacts.setup.sha256) {
+            throw "Preview installer does not match its manifest."
+          }
+      - name: Upload the verification archive and installer
         uses: actions/upload-artifact@v4
         with:
           name: gpui-windows-preview
           path: |
             artifacts/windows/gpui-preview/*.zip
             artifacts/windows/gpui-preview/*-manifest.json
+            artifacts/windows/gpui-preview/*-setup.exe
           if-no-files-found: error
           retention-days: 5

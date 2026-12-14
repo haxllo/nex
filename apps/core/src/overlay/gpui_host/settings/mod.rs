@@ -46,7 +46,8 @@ impl Drop for Opening {
 }
 
 fn hwnd(window: &gpui::Window) -> Option<isize> {
-    match window.window_handle().ok()?.as_raw() {
+    // GPUI also has an inherent window_handle() for its logical handle.
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
         _ => None,
     }

@@ -311,10 +311,14 @@ fn render(
 fn launcher_look(background: PanelBackground, light: bool) -> Option<glass_ps::Look> {
     // The label palette is the user's GPUI theme, not a sample of desktop
     // contents. Keep text readable even when the desktop is the opposite.
-    let wash = if light { 0.98 } else { 0.04 };
-    let mut look = match background {
-        PanelBackground::Glass => glass_ps::Look::clear([wash, wash, wash, 0.65]),
-        PanelBackground::Acrylic => glass_ps::Look::acrylic([wash, wash, wash, 0.76]),
+    // A near-black wash at 65–76% hid too much of a mid-tone backdrop,
+    // especially in Acrylic. Preserve more of the actual scene and lift the
+    // dark wash without exceeding the white-ink contrast ceiling.
+    let mut look = match (background, light) {
+        (PanelBackground::Glass, false) => glass_ps::Look::clear([0.10, 0.10, 0.10, 0.60]),
+        (PanelBackground::Acrylic, false) => glass_ps::Look::acrylic([0.16, 0.16, 0.16, 0.70]),
+        (PanelBackground::Glass, true) => glass_ps::Look::clear([0.98, 0.98, 0.98, 0.65]),
+        (PanelBackground::Acrylic, true) => glass_ps::Look::acrylic([0.98, 0.98, 0.98, 0.76]),
         _ => return None,
     };
     look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
@@ -324,6 +328,22 @@ fn launcher_look(background: PanelBackground, light: bool) -> Option<glass_ps::L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dark_materials_retain_more_backdrop_than_the_original_wash() {
+        for (background, old_alpha) in [
+            (PanelBackground::Glass, 0.65),
+            (PanelBackground::Acrylic, 0.76),
+        ] {
+            let [wash, _, _, alpha] = launcher_look(background, false).unwrap().tint;
+            assert!(alpha < old_alpha);
+            for backdrop in [0.25, 0.5, 0.75] {
+                let original = 0.04 * old_alpha + backdrop * (1.0 - old_alpha);
+                let new = wash * alpha + backdrop * (1.0 - alpha);
+                assert!(new - original > 0.045);
+            }
+        }
+    }
 
     #[test]
     fn optical_and_frosted_modes_keep_distinct_optics_and_legible_tint() {

@@ -155,7 +155,7 @@ pub(crate) fn select_startup_material(background: PanelBackground) {
             supported(background, true),
             std::env::var("NEX_GPUI_NATIVE_DOCK_REPLACE").ok().as_deref(),
             std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
-            super::comparing() && !super::requested_only(),
+            false, // Launcher comparison mode was retired.
         )
     });
 }

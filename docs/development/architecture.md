@@ -122,8 +122,10 @@ When `NexUIProcess.exe` runs:
 5. The hotkey registers, and the window is created hidden.
 6. The tray icon appears.
 
-The overlay window and the settings window share one WebView2 environment, which
-is why the second window costs little to open.
+In a GPUI build, Settings shares the single GPUI application with the other
+native windows. With a WebView launcher override, Settings can start the
+desktop loop on demand. The Settings WebView exists only in feature-off
+builds, which serialize controller creation over the shared user-data folder.
 
 ## What each process refuses to do
 

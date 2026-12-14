@@ -47,11 +47,15 @@ visual pass.
 
 ## What renders what (legacy launcher)
 
+The Settings button is an action, not a second embedded editor. In a GPUI
+build it opens [native Settings](gpui-migration.md#native-settings-535)
+even on the legacy launcher. Only feature-off builds have a Settings page.
+
 Two surfaces are stacked and kept aligned:
 
 | Surface | Drawn by | Contains |
 |---|---|---|
-| Page | WebView2, from HTML, CSS, and JavaScript | The search field, rows, tiles, the assistant, settings, What's New |
+| Page | WebView2, from HTML, CSS, and JavaScript | The search field, rows, tiles, the assistant, the Settings button, What's New |
 | Glass | A Direct3D 11 and Direct2D renderer on its own thread | The backdrop capture, the pane material, the rim, the shadow |
 
 The glass window is a separate top-level window: borderless, click-through, never

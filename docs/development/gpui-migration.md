@@ -182,8 +182,8 @@ checks continue to apply throughout.
 
 ## Native Settings (#535)
 
-The GPUI launcher also owns a regular Settings window on its existing GPUI
-loop. No additional flag is needed. **Desktop** controls AppBar, Dock,
+Settings is a regular window on the same GPUI application as the other
+native surfaces. No additional flag is needed. **Desktop** controls AppBar, Dock,
 auto-hide, sign-in and recording the launcher shortcut. **Launcher** controls appearance, idle layout, grid
 and Quick Launch. **Search** controls the default mode, files/folders,
 result limit, query syntax and provider. The editor sends only changed
@@ -199,15 +199,21 @@ status poll. A failed status request never means the index is up to date.
 
 The existing raw-input recorder serves a single foreground Settings window.
 Focus loss, Escape, cancellation and close release the lease. A recorded
-shortcut remains a draft until Save. No Settings page or page-ready signal
-is required in the native route, including on a cold open. Comparison,
-explicit launcher rollback and the feature-off build retain the legacy page.
-Wry and Tao are still compiled.
+shortcut remains a draft until Save. In GPUI builds the Settings controller,
+`settings.html`, `settings.js` and both asset routes are compiled out,
+including during launcher comparison and explicit launcher rollback.
+The latter starts the desktop loop lazily even if Dock and AppBar are off.
+A failed cold open releases the hotkey and Dock handoff instead of creating
+a page. Only the feature-off build retains the Settings WebView. Wry and
+Tao are still compiled for other routes.
 
 Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
 
 - Open Settings from the launcher and tray. Look for
   `[gpui] native Settings opened`. Reopen while editing: one window, same draft.
+- With AppBar and Dock off, repeat from the tray in fresh launches with
+  `NEX_GPUI_SPIKE_ONLY=0` and, separately, just `NEX_GPUI_SPIKE=1`. Each
+  should still open native Settings. Closing restores the launcher hotkey.
 - Check Tab, Shift+Tab, Space, Ctrl+S, Escape and the titlebar close button.
   Revert must not write; a failed save must keep edits available to retry.
 - Save Desktop changes independently. With Dock already enabled, use

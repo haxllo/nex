@@ -1,6 +1,6 @@
-//! Native Settings shares the launcher's GPUI loop. One session owns one
-//! window and a private reply channel. Closing the window drops its editor;
-//! the runtime alone decides when to release hotkey suppression.
+//! Native Settings shares the GPUI application with the desktop surfaces.
+//! One session owns one editor and a private reply channel. The runtime
+//! alone decides when to release hotkey suppression.
 mod extras;
 mod watch;
 mod model;
@@ -35,11 +35,29 @@ fn opens() -> &'static (async_channel::Sender<Request>, async_channel::Receiver<
     Q.get_or_init(|| async_channel::bounded(1))
 }
 
-pub(super) fn shutdown() {
-    let (tx, rx) = opens();
-    tx.close();
-    while let Ok(pending) = rx.try_recv() {
-        let _ = pending.events.send(OverlayEvent::SettingsClosed);
+/// Exactly one application is selected at startup. Give its thread the
+/// inbox *before* spawn, not after the first window: a failed spawn, early
+/// return, or cancelled task must also release any pending cold open.
+pub(in crate::overlay) struct Service(async_channel::Receiver<Request>);
+
+impl Service {
+    pub(in crate::overlay) fn new() -> Self {
+        Self(opens().1.clone())
+    }
+
+    pub(in crate::overlay) fn install(self, cx: &mut App) {
+        serve(cx, self);
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        // Close before draining. A concurrent open either queued a request
+        // that we now release, or sees the closed channel synchronously.
+        self.0.close();
+        while let Ok(pending) = self.0.try_recv() {
+            let _ = pending.events.send(OverlayEvent::SettingsClosed);
+        }
     }
 }
 
@@ -51,13 +69,20 @@ impl Session {
         system: SystemTheme,
         events: Sender<OverlayEvent>,
     ) -> Option<Self> {
+        // With an explicit WebView launcher, lazily reuse the dedicated
+        // desktop loop. Never start a second app on shared-loop failure.
+        crate::overlay::bar::native::ensure_desktop_loop();
+        Self::enqueue(&opens().0, Draft::from_config(cfg, dock_enabled, status), system, events)
+    }
+
+    fn enqueue(
+        queue: &async_channel::Sender<Request>,
+        draft: Draft,
+        system: SystemTheme,
+        events: Sender<OverlayEvent>,
+    ) -> Option<Self> {
         let (tx, commands) = async_channel::unbounded();
-        opens().0.try_send(Request {
-            draft: Draft::from_config(cfg, dock_enabled, status),
-            system,
-            events,
-            commands,
-        }).ok()?;
+        queue.try_send(Request { draft, system, events, commands }).ok()?;
         Some(Self(tx))
     }
 
@@ -70,11 +95,9 @@ impl Session {
     }
 }
 
-pub(super) fn install(cx: &mut App) {
-    if !super::only_mode() { return; }
-    let requests = opens().1.clone();
+fn serve(cx: &mut App, service: Service) {
     cx.spawn(async move |cx| {
-        while let Ok(Request { draft, system, events, commands }) = requests.recv().await {
+        while let Ok(Request { draft, system, events, commands }) = service.0.recv().await {
             let new_window = cx.update(|cx| {
                 let bounds = Bounds::centered(None, size(px(680.), px(502.)), cx);
                 cx.open_window(
@@ -115,4 +138,48 @@ pub(super) fn install(cx: &mut App) {
             }
         }
     }).detach();
+}
+
+#[cfg(test)]
+mod gpui_settings_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn failed_start_releases_one_cold_open_and_rejects_later_opens() {
+        let (queue, inbox) = async_channel::bounded(1);
+        let owner = Service(inbox);
+        let (events, received) = crossbeam_channel::unbounded();
+        let open = || Session::enqueue(
+            &queue, Draft::from_config(&Config::default(), false, "off"),
+            SystemTheme::Dark, events.clone(),
+        );
+        let session = open().expect("open before GPUI startup");
+        session.raise();
+        assert!(received.is_empty());
+        drop(owner);
+        assert!(matches!(received.try_recv(), Ok(OverlayEvent::SettingsClosed)));
+        assert!(session.0.is_closed());
+        // A rejected open releases suppression synchronously. It must not
+        // also post a late SettingsClosed against a subsequent session.
+        assert!(open().is_none());
+        assert!(received.is_empty());
+    }
+
+    #[test]
+    fn accepted_window_owns_its_close_independently_of_the_inbox() {
+        let (queue, inbox) = async_channel::bounded(1);
+        let owner = Service(inbox);
+        let (events, received) = crossbeam_channel::unbounded();
+        let session = Session::enqueue(
+            &queue, Draft::from_config(&Config::default(), false, "off"),
+            SystemTheme::Light, events,
+        ).unwrap();
+        let request = owner.0.try_recv().unwrap();
+        drop(owner);
+        assert!(received.is_empty());
+        session.raise();
+        assert!(matches!(request.commands.try_recv(), Ok(Command::Raise)));
+        drop(request);
+        assert!(session.0.is_closed());
+    }
 }

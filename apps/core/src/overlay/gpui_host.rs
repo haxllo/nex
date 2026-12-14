@@ -112,7 +112,6 @@ impl Drop for OwnerGuard {
     fn drop(&mut self) {
         if let Some(proxy) = self.0.take() {
             NATIVE_FAILED.store(true, Ordering::Release);
-            settings::shutdown();
             let hwnd = SPIKE_HWND.swap(0, Ordering::AcqRel);
             if hwnd != 0 {
                 owned_window::hide();
@@ -2609,6 +2608,7 @@ pub(crate) fn spawn(
     }
     PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
     let mut guard = OwnerGuard(only_mode().then(|| proxy.clone()));
+    let settings = settings::Service::new();
     let thread = std::thread::Builder::new().name("nex-launcher-gpui".into());
     let result = thread.spawn(move || {
         if !runtime_available() {
@@ -2718,7 +2718,7 @@ pub(crate) fn spawn(
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
                 native_dock::start(cx, proxy.clone());
                 super::bar::native::install(cx);
-                settings::install(cx);
+                settings.install(cx);
                 if only_mode() {
                     let tx = commands.clone();
                     let mut launcher = Some(window.into());

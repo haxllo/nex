@@ -2377,15 +2377,28 @@ impl RuntimeWorker {
         self.record_housekeeping(started.elapsed());
     }
 
+    fn finish_settings_close(&mut self) {
+        #[cfg(feature = "gpui-panel")]
+        { self.native_settings = None; }
+        self.settings_open = false;
+        if std::mem::take(&mut self.settings_opening)
+            && crate::overlay::host::native_dock_replacement_requested()
+        {
+            self.sync_desktop();
+        }
+        log_info("[nex] settings closed — hotkey re-enabled");
+    }
+
     fn settings_feedback(&self, feedback: crate::settings_snapshot::Feedback) {
         #[cfg(feature = "gpui-panel")]
         if let Some(session) = &self.native_settings {
             session.reply(feedback);
-            return;
         }
+        #[cfg(not(feature = "gpui-panel"))]
         self.overlay.settings_save_result(feedback.web_json());
     }
 
+    #[cfg(not(feature = "gpui-panel"))]
     fn open_full_settings(&self, theme: crate::overlay::model::Theme) {
         let palette = match theme {
             crate::overlay::model::Theme::Light => "light",
@@ -2776,15 +2789,13 @@ impl RuntimeWorker {
                     session.raise();
                     return;
                 }
-                #[cfg(feature = "gpui-panel")]
-                let fresh = !self.settings_open;
                 self.settings_opening = !self.settings_open || self.settings_opening;
                 self.settings_open = true;
                 let native = crate::overlay::host::native_dock_replacement_requested();
                 if native {
                     // Queue Dock concealment before Hide can re-present it.
-                    // The cold Settings host and Dock acknowledgements share
-                    // a coordinator; its WebView build can take seconds.
+                    // Settings and Dock share an owner loop. Resume Dock
+                    // only when Settings has opened or the handoff failed.
                     self.sync_desktop();
                 }
                 self.overlay.hide_now();
@@ -2794,17 +2805,20 @@ impl RuntimeWorker {
                     self.sync_desktop();
                 }
                 #[cfg(feature = "gpui-panel")]
-                if fresh && crate::overlay::gpui_host::only_mode() {
+                {
+                    // Launcher rollback and comparison do not own Settings.
+                    // A failed send cannot have queued a close; release now,
+                    // before a second Open can observe stale suppression.
                     self.native_settings = crate::overlay::gpui_host::settings::Session::open(
                         &self.runtime_config, self.dock_requested(), self.dock_status,
                         theme, self.event_tx.clone(),
                     );
                     if self.native_settings.is_none() {
                         log_warn("[gpui] native Settings unavailable");
-                        let _ = self.event_tx.send(OverlayEvent::SettingsClosed);
+                        self.finish_settings_close();
                     }
-                    return;
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 self.open_full_settings(theme);
             }
             OverlayEvent::CheckUpdates => {
@@ -3063,17 +3077,8 @@ impl RuntimeWorker {
                     self.sync_desktop();
                 }
             }
-            OverlayEvent::SettingsClosed => {
-                #[cfg(feature = "gpui-panel")]
-                { self.native_settings = None; }
-                self.settings_open = false;
-                if std::mem::take(&mut self.settings_opening)
-                    && crate::overlay::host::native_dock_replacement_requested()
-                {
-                    self.sync_desktop();
-                }
-                log_info("[nex] settings closed — hotkey re-enabled");
-            }
+            OverlayEvent::SettingsClosed => self.finish_settings_close(),
+            #[cfg(not(feature = "gpui-panel"))]
             OverlayEvent::HotkeyRecorded(combo) => {
                 self.overlay.settings_hotkey_recorded(combo);
             }

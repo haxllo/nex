@@ -11,6 +11,7 @@ pub(crate) enum Feedback {
     Saved(Result<(), String>),
 }
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 impl Feedback {
     pub(crate) fn web_json(&self) -> String {
         match self {
@@ -218,6 +219,7 @@ pub(crate) fn save(cfg: &Config) -> Result<(), String> {
 }
 
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 pub(crate) fn build(cfg: &Config, theme: &str, dock_enabled: bool, dock_status: &str) -> String {
     serde_json::json!({
         "gridView": cfg.grid_view,

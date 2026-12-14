@@ -151,6 +151,7 @@ mod anchor {
 
 fn start_dedicated() -> Sender<Prepare> {
     let (tx, rx) = async_channel::bounded(1);
+    let settings = gpui_host::settings::Service::new();
     let result = std::thread::Builder::new()
         .name("nex-desktop-gpui".into())
         .spawn(move || {
@@ -197,6 +198,7 @@ fn start_dedicated() -> Sender<Prepare> {
                         return;
                     }
                     gpui_host::native_dock::install_on_desktop_loop(cx);
+                    settings.install(cx);
                     serve(cx, rx, true);
                 });
         });
@@ -206,7 +208,7 @@ fn start_dedicated() -> Sender<Prepare> {
     tx
 }
 
-/// A WebView rollback may still need a native Dock without a GPUI launcher.
+/// Settings, indexing and Dock share this loop even with a WebView launcher.
 /// An enabled AppBar may have already started this same application.
 pub(in crate::overlay) fn ensure_desktop_loop() {
     if !gpui_host::launcher_loop_requested() {

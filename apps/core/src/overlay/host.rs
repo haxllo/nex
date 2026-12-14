@@ -333,8 +333,10 @@ const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
 /// still feeling snappy on a real outside click.
 const POST_SHOW_QUIESCENCE_MS: u64 = 2000;
 
-///Embedded UI assets for settings window
+// Only builds without GPUI embed the Settings page.
+#[cfg(not(feature = "gpui-panel"))]
 const SETTINGS_HTML: &str = include_str!("../../assets/settings.html");
+#[cfg(not(feature = "gpui-panel"))]
 const SETTINGS_JS: &str = include_str!("../../assets/settings.js");
 
 /// Embedded web UI assets (premium dark cmdk UI).
@@ -536,20 +538,25 @@ pub(crate) enum UiCommand {
     ApplyResize,
     /// Delayed keyboard state check (posted ~200ms after hide).
     CheckKeyboardState(Instant),
+    #[cfg(not(feature = "gpui-panel"))]
     /// Open/show the settings window, preload with a config snapshot.
     OpenSettings {
         snapshot: String,
     },
+    #[cfg(not(feature = "gpui-panel"))]
     /// WebView finished loading; refresh the page without opening it again.
     SettingsPageReady,
+    #[cfg(not(feature = "gpui-panel"))]
     /// Result of a settings save attempt, pushed into the settings page.
     SettingsSaveResult {
         json: String,
     },
+    #[cfg(not(feature = "gpui-panel"))]
     /// Push a captured hotkey combo into the settings page.
     SettingsHotkeyRecorded {
         combo: String,
     },
+    #[cfg(not(feature = "gpui-panel"))]
     /// Push the indexer's live status into the settings page.
     SettingsIndexingStatus {
         json: String,
@@ -557,6 +564,7 @@ pub(crate) enum UiCommand {
     /// Delayed focus re-assertion after show (fights Explorer focus theft
     /// on Win key hotkeys).  Spawned ~250ms after Painted.
     FocusReassert,
+    #[cfg(not(feature = "gpui-panel"))]
     /// Close (hide) the settings window via tao API.
     CloseSettings,
     /// Drive the indexing progress window (CIQ-79).
@@ -732,6 +740,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             }
         }
     };
+    #[cfg(not(feature = "gpui-panel"))]
     let mut settings_ui: Option<(tao::window::Window, wry::WebView)> = None;
     let mut progress_window: Option<super::indexing_progress::ProgressWindow> = None;
     let mut progress_window_gen: u64 = 0;
@@ -739,7 +748,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // it the foreground for one beat. The focus handler needs to know that so
     // it does not read the hand-off as the user dismissing the overlay.
     let mut progress_window_visible = false;
+    #[cfg(not(feature = "gpui-panel"))]
     let mut settings_window_id: Option<tao::window::WindowId> = None;
+    #[cfg(not(feature = "gpui-panel"))]
     let last_settings_snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
 
@@ -2614,6 +2625,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         focus_input(&webview);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::CloseSettings => {
                     if let Some((w, _)) = &settings_ui {
                         animate_window_close(w.hwnd() as HWND);
@@ -2698,6 +2710,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsIndexingStatus { json } => {
                     if let Some((_, wv)) = &settings_ui {
                         let arg = serde_json::to_string(&json).unwrap_or_else(|_| "\"{}\"".into());
@@ -2707,6 +2720,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = wv.evaluate_script(&script);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsHotkeyRecorded { combo } => {
                     if let Some((_, wv)) = &settings_ui {
                         // Combo originates from the recordHotkey native path,
@@ -2719,6 +2733,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = wv.evaluate_script(&script);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::OpenSettings { snapshot}=> {
                     *last_settings_snapshot
                         .lock()
@@ -2879,6 +2894,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = event_tx.send(OverlayEvent::SettingsOpened);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsPageReady => {
                     let snapshot = last_settings_snapshot
                         .lock()
@@ -2890,6 +2906,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         ));
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsSaveResult { json } => {
                     if let Some((_, wv)) = &settings_ui {
                         let _ = wv.evaluate_script(&format!(
@@ -3163,6 +3180,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
             }
+            #[cfg(not(feature = "gpui-panel"))]
             Event::WindowEvent {
                 window_id,
                 event: tao::event::WindowEvent::CloseRequested{ .. },
@@ -3299,7 +3317,9 @@ pub(crate) fn serve_asset(
         "/style.css" => ("text/css", STYLE_CSS.as_bytes().into()),
         "/app.js" => ("text/javascript", APP_JS.as_bytes().into()),
         "/media_clock.js" => ("text/javascript", MEDIA_CLOCK_JS.as_bytes().into()),
+        #[cfg(not(feature = "gpui-panel"))]
         "/settings.html" => ("text/html", SETTINGS_HTML.as_bytes().into()),
+        #[cfg(not(feature = "gpui-panel"))]
         "/settings.js" => ("text/javascript", SETTINGS_JS.as_bytes().into()),
         // The bar is a separate page in the same environment: a path filter on
         // the page name, not a second registration. Sharing the environment is
@@ -5110,6 +5130,7 @@ fn position_window(window: &Window, _hwnd: HWND) {
     let y = top + (work_h as f32 * 0.25) as i32;
     window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
 }
+#[cfg(not(feature = "gpui-panel"))]
 /// Center a window on the cursor's monitor work area (both axes).
 fn position_window_centered(window: &Window) {
     let Some((left, top, right, bottom)) = cursor_monitor_work_area() else {
@@ -5121,6 +5142,7 @@ fn position_window_centered(window: &Window) {
     window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
 }
 
+#[cfg(not(feature = "gpui-panel"))]
 fn animate_window_open(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AnimateWindow;
     const AW_BLEND: u32 = 0x00080000;
@@ -5130,6 +5152,7 @@ fn animate_window_open(hwnd: HWND) {
     }
 }
 
+#[cfg(not(feature = "gpui-panel"))]
 fn animate_window_close(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AnimateWindow;
     const AW_BLEND: u32 = 0x00080000;
@@ -5688,9 +5711,9 @@ unsafe fn install_instance_signal_subclass(
 pub(crate) mod gpui_recording;
 
 /// While RECORDING_HOTKEY is armed, translate raw keyboard events into a
-/// canonical hotkey string and report via OverlayEvent::HotkeyRecorded.
+/// canonical hotkey string. Native Settings replies directly to its recorder.
 /// Every event is swallowed (returns 0) — nothing leaks to the OS.
-unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> LRESULT {
+unsafe fn handle_recording_key(vk: u16, flags: u16, _ctx: &InstanceSignalCtx) -> LRESULT {
     // Native Settings can cancel on focus loss, Escape or close while a
     // raw message is in flight. Check ownership before translating anything.
     #[cfg(feature = "gpui-panel")]
@@ -5711,7 +5734,8 @@ unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> 
             return;
         }
         RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-        let _ = ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
+        #[cfg(not(feature = "gpui-panel"))]
+        let _ = _ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
     };
     let is_break = (flags & RI_KEY_BREAK) != 0;
     //ESC cancels recording, any other key is a candidate.
@@ -6070,16 +6094,20 @@ mod launcher_height_tests {
 }
 
 #[cfg(test)]
-mod appbar_assets {
+mod page_assets {
     #[test]
-    fn gpui_build_has_no_appbar_page_or_styles_but_keeps_other_webviews() {
-        for path in ["bar.html", "bar.js", "bar.css", "index.html", "app.js", "settings.html"] {
+    fn gpui_build_serves_neither_settings_nor_appbar_assets() {
+        for path in [
+            "bar.html", "bar.js", "bar.css", "settings.html", "settings.js",
+            "index.html", "style.css", "app.js", "media_clock.js",
+        ] {
             let request = wry::http::Request::builder()
                 .uri(format!("nexasset://localhost/{path}"))
                 .body(Vec::new())
                 .unwrap();
             let response = super::serve_asset(request, false);
-            let absent = cfg!(feature = "gpui-panel") && path.starts_with("bar.");
+            let absent = cfg!(feature = "gpui-panel")
+                && (path.starts_with("bar.") || path.starts_with("settings."));
             assert_eq!(response.status().as_u16(), if absent { 404 } else { 200 }, "{path}");
         }
     }

@@ -2612,15 +2612,11 @@ pub(crate) fn spawn(
     let thread = std::thread::Builder::new().name("nex-launcher-gpui".into());
     let result = thread.spawn(move || {
         if !runtime_available() {
-            crate::logging::warn("[gpui] DXGI 1.6 unavailable; keeping WebView launcher");
+            crate::logging::warn("[gpui] DXGI 1.6 unavailable; native launcher cannot start");
             return;
         }
         let started = Instant::now();
-        let comparison_theme = match std::env::var("NEX_GPUI_SPIKE_THEME").ok().as_deref() {
-            Some("light") => Some(ThemeMode::Light),
-            Some("dark") => Some(ThemeMode::Dark),
-            _ => None,
-        };
+        let comparison_theme = None;
         let theme = {
             let state = state.lock().unwrap_or_else(|error| error.into_inner());
             Theme::for_mode(ThemeMode::for_panel(
@@ -2710,7 +2706,7 @@ pub(crate) fn spawn(
             if hwnd != 0 {
                 if only_mode() && !owned_window::install(hwnd) {
                     crate::logging::warn(
-                        "[gpui] could not install native launcher geometry; falling back",
+                        "[gpui] could not install native launcher geometry",
                     );
                     return;
                 }
@@ -3108,81 +3104,21 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
-/// The owner always handles keyboard input, including IME. Only the
-/// comparison window needs an explicit override to take input from WebView.
-fn interactive_mode() -> bool {
-    std::env::var("NEX_GPUI_SPIKE_INTERACTIVE")
-        .map(|value| value != "0")
-        .unwrap_or(false)
-        || only_mode()
-}
-
-/// Launcher, Dock and AppBar must agree on one GPUI application, regardless
-/// of startup order. A failed native owner does not change the renderer or
-/// start a second GPUI application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LauncherMode {
-    Native,
-    Compare,
-    WebView,
-}
-
-impl LauncherMode {
-    fn select(only: Option<&str>, compare: Option<&str>) -> Self {
-        let on = |value: &str| !value.is_empty() && value != "0";
-        if only.is_some_and(on) {
-            Self::Native // Older test scripts explicitly set both switches.
-        } else if compare.is_some_and(on) {
-            Self::Compare
-        } else if only.is_some() {
-            Self::WebView // Explicit rollback, including an empty switch.
-        } else {
-            Self::Native
-        }
-    }
-
-    fn unavailable(self, failed: bool) -> bool {
-        self == Self::Native && failed
-    }
-
-    fn uses_gpui(self) -> bool {
-        self != Self::WebView
-    }
-}
-
-fn requested_launcher() -> LauncherMode {
-    static MODE: OnceLock<LauncherMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        LauncherMode::select(
-            std::env::var("NEX_GPUI_SPIKE_ONLY").ok().as_deref(),
-            std::env::var("NEX_GPUI_SPIKE").ok().as_deref(),
-        )
-    })
-}
+// The GPUI-enabled binary has a single Launcher owner. Keeping this static
+// across failures prevents the Tao coordinator from becoming a WebView host.
+fn interactive_mode() -> bool { true }
 
 pub(crate) fn launcher_unavailable() -> bool {
-    requested_launcher().unavailable(NATIVE_FAILED.load(Ordering::Acquire))
+    NATIVE_FAILED.load(Ordering::Acquire)
 }
 
-pub(crate) fn enabled() -> bool {
-    requested_launcher().uses_gpui() && !launcher_unavailable()
-}
+pub(crate) fn enabled() -> bool { !launcher_unavailable() }
 
-pub(super) fn launcher_loop_requested() -> bool {
-    requested_launcher().uses_gpui()
-}
+pub(super) fn launcher_loop_requested() -> bool { true }
 
-fn comparing() -> bool {
-    requested_launcher() == LauncherMode::Compare
-}
+pub(crate) fn only_mode() -> bool { true }
 
-pub(crate) fn only_mode() -> bool {
-    requested_launcher() == LauncherMode::Native
-}
-
-pub(super) fn requested_only() -> bool {
-    requested_launcher() == LauncherMode::Native
-}
+pub(super) fn requested_only() -> bool { only_mode() }
 
 #[cfg(test)]
 mod tests {
@@ -3214,37 +3150,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn gpui_launcher_default_rollback_and_comparison_dispatch() {
-        use super::LauncherMode::{self, Compare, Native, WebView};
-        for (only, compare, expected) in [
-            (None, None, Native),
-            (None, Some("0"), Native),
-            (None, Some(""), Native),
-            (Some("1"), None, Native),
-            (Some("1"), Some("1"), Native),
-            (Some("0"), None, WebView),
-            (Some(""), None, WebView),
-            (Some("0"), Some("0"), WebView),
-            (None, Some("1"), Compare),
-            (Some("0"), Some("1"), Compare),
-        ] {
-            let route = LauncherMode::select(only, compare);
-            assert_eq!(route, expected, "{only:?}, {compare:?}");
-            assert!(!route.unavailable(false));
-            assert_eq!(route.unavailable(true), expected == Native);
-            assert_eq!(route.uses_gpui(), expected != WebView);
-        }
-    }
-
-    #[test]
-    fn gpui_launcher_failure_leaves_native_ownership_selected() {
-        use super::LauncherMode::{self, Native};
-        for (only, compare) in [(None, None), (Some("1"), None), (Some("1"), Some("1"))] {
-            let route = LauncherMode::select(only, compare);
-            assert_eq!(route, Native);
-            assert!(route.unavailable(true));
-            assert!(route.uses_gpui()); // Do not start a second application.
-        }
+    fn gpui_build_uses_the_native_launcher_and_shared_loop() {
+        assert!(super::only_mode());
+        assert!(super::requested_only());
+        assert!(super::launcher_loop_requested());
     }
 
     #[test]

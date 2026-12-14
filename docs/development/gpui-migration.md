@@ -216,9 +216,8 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   choose Settings again: one restored foreground window, same draft and
   immediate keyboard input. Switch back to the editor during a status update;
   no later activation or focus retry should pull you out of the editor.
-- With AppBar and Dock off, repeat from the tray in fresh launches with
-  `NEX_GPUI_SPIKE_ONLY=0` and, separately, just `NEX_GPUI_SPIKE=1`. Each
-  should still open native Settings. Closing restores the launcher hotkey.
+- With AppBar and Dock off, repeat from the tray in a fresh launch.
+  Closing native Settings restores the launcher hotkey.
 - Check Tab, Shift+Tab, Space, Ctrl+S, Escape and the titlebar close button.
   Revert must not write; a failed save must keep edits available to retry.
 - Save Desktop changes independently. With Dock already enabled, use
@@ -245,18 +244,15 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   that the launcher uses it. A rejected placement cancels only that open;
   the next hotkey retries in GPUI. Terminal owner loss keeps the tray available
   and restores the Windows taskbar without changing the saved Dock setting.
-  It never switches renderers. Restart Nex to try the native owner again. In GPUI builds all
-  compatibility pages, including explicit rollback, use solid fills and do
-  not start the legacy desktop capture worker. The native launcher also
+  It never switches renderers. Restart Nex to try the native owner again.
+  The native launcher
   paints Glass and Acrylic solid unless the explicitly consented
   [native launcher material preview](overlay-and-glass.md#gpui-launcher-preview)
   is active. This does not opt the Dock or the AppBar into monitor capture.
-- `NEX_GPUI_SPIKE_ONLY=0`: temporarily roll the launcher back to WebView2.
-- `NEX_GPUI_SPIKE=1` without a forced native owner: compare mode. WebView
-  owns input and geometry; a click-through GPUI window mirrors its rect.
-- `NEX_GPUI_SPIKE_ONLY=1` still forces native ownership even if an older test
-  script sets both switches. Restart to change modes. A lost shared owner
-  cannot start a second GPUI application or transfer a native taskbar lease.
+- GPUI builds ignore old `NEX_GPUI_SPIKE_ONLY` and `NEX_GPUI_SPIKE` route
+  variables. There is no Launcher rollback or comparison window. A lost
+  shared owner cannot start a second GPUI application or transfer a taskbar
+  lease. This does not change builds compiled without `gpui-panel`.
 
 All four native Launcher backgrounds share the 16-DIP contour of
 the native Dock: 16/20/24 physical pixels at 100/125/150%. GPUI paints the
@@ -296,9 +292,9 @@ layout. Layout changes never request keyboard focus.
    or the corresponding Acrylic line. Switch Black → Glass → Acrylic → White
    and reopen at each step. Expect a readable native fill, consistent corner
    size and no `restoring WebView launcher` or `capture worker spawned`.
-5. Restart with just `NEX_GPUI_SPIKE_ONLY=0`: the WebView launcher should
-   work. Restart with just `NEX_GPUI_SPIKE=1`: the native comparison window
-   should follow it without taking focus.
+5. Old environments may still set `NEX_GPUI_SPIKE_ONLY=0` or
+   `NEX_GPUI_SPIKE=1`. With either flag, expect the same single native
+   Launcher and logs as the no-flags case.
 
 For a read-only measurement on Windows, run
 `./scripts/windows/check-gpui-owner.ps1` with the compact launcher closed.
@@ -536,10 +532,8 @@ entry from `@clip`; no extra reopen or keypress should be needed.
 The GPUI launcher follows the Appearance setting: Dark (`black` in config)
 uses the dark palette, and Light (`white`) uses the light palette, regardless
 of the Windows app theme. Changes apply from the shared host settings without restarting,
-including the search field, selection, result rows, pins, and footer. The
-optional `NEX_GPUI_SPIKE_THEME` comparison override still takes precedence.
-Clear it when comparing the actual setting. Liquid glass and acrylic rendering
-are unchanged.
+including the search field, selection, result rows, pins, and footer.
+Liquid glass and acrylic rendering are unchanged.
 
 ## Result selection and shortcuts (CIQ-379)
 

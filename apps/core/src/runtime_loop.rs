@@ -1226,14 +1226,20 @@ impl RuntimeWorker {
             crate::overlay::taskbar::single_monitor,
         );
         use crate::overlay::shell_surface::DockPlan;
-        let plan = if plan == DockPlan::Replace
+        #[cfg(feature = "gpui-panel")]
+        let launcher_unavailable = crate::overlay::gpui_host::launcher_unavailable();
+        #[cfg(not(feature = "gpui-panel"))]
+        let launcher_unavailable = false;
+        let plan = if launcher_unavailable {
+            DockPlan::Off
+        } else if plan == DockPlan::Replace
             && crate::overlay::host::native_dock_replacement_requested()
         {
             DockPlan::ReplaceNative
         } else {
             plan
         };
-        let tray_visible = self.shell_mode.keep_tray
+        let tray_visible = launcher_unavailable || self.shell_mode.keep_tray
             || requested
             || crate::overlay::tray::tray_should_show(
                 self.runtime_config.bar_enabled,
@@ -2747,6 +2753,8 @@ impl RuntimeWorker {
             // An intentional presentation handoff is not a request to
             // reveal Explorer. Only the independent shortcut can bridge it.
             OverlayEvent::YieldDockTaskbar => self.dock.transition(),
+            #[cfg(feature = "gpui-panel")]
+            OverlayEvent::NativeLauncherUnavailable => self.sync_desktop(),
             OverlayEvent::RestoreWindowsTaskbar => {
                 self.tray.guard.revoke();
                 self.runtime_config.dock_enabled = Some(false);

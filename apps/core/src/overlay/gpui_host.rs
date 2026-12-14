@@ -2808,19 +2808,24 @@ pub(crate) fn spawn(
                                     let (id, height) = match show {
                                         Ok(Some(layout)) => layout,
                                         Ok(None) => continue,
-                                        Err(_) => return, // owner guard resumes the fallback
+                                        Err(_) => return, // owner guard reports terminal loss
                                     };
                                     if host_state.lock().is_ok_and(|s| {
                                         visibility.accepts_native(s.visible, s.show_id)
                                     }) {
                                         if !owned_window::show(hwnd, height) {
                                             crate::logging::warn(
-                                                "[gpui] native placement failed; falling back",
+                                                "[gpui] native placement rejected; next open can retry",
                                             );
+                                            owned_window::hide();
                                             unsafe {
                                                 ShowWindow(hwnd as _, SW_HIDE);
                                             }
-                                            return;
+                                            mirror_wake.set_visible(false);
+                                            let _ = proxy.send_event(
+                                                super::host::UiCommand::NativeShowRejected(id),
+                                            );
+                                            continue;
                                         }
                                         // Never hold the host mutex across Win32 focus/placement;
                                         // either can synchronously dispatch activation callbacks.
@@ -3113,8 +3118,8 @@ fn interactive_mode() -> bool {
 }
 
 /// Launcher, Dock and AppBar must agree on one GPUI application, regardless
-/// of startup order. A failed native owner changes the visible renderer, not
-/// the original loop selection: never start a second application on failure.
+/// of startup order. A failed native owner does not change the renderer or
+/// start a second GPUI application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LauncherMode {
     Native,
@@ -3136,12 +3141,8 @@ impl LauncherMode {
         }
     }
 
-    fn active(self, failed: bool) -> Self {
-        if self == Self::Native && failed {
-            Self::WebView
-        } else {
-            self
-        }
+    fn unavailable(self, failed: bool) -> bool {
+        self == Self::Native && failed
     }
 
     fn uses_gpui(self) -> bool {
@@ -3159,12 +3160,12 @@ fn requested_launcher() -> LauncherMode {
     })
 }
 
-fn active_launcher() -> LauncherMode {
-    requested_launcher().active(NATIVE_FAILED.load(Ordering::Acquire))
+pub(crate) fn launcher_unavailable() -> bool {
+    requested_launcher().unavailable(NATIVE_FAILED.load(Ordering::Acquire))
 }
 
 pub(crate) fn enabled() -> bool {
-    active_launcher().uses_gpui()
+    requested_launcher().uses_gpui() && !launcher_unavailable()
 }
 
 pub(super) fn launcher_loop_requested() -> bool {
@@ -3176,7 +3177,7 @@ fn comparing() -> bool {
 }
 
 pub(crate) fn only_mode() -> bool {
-    active_launcher() == LauncherMode::Native
+    requested_launcher() == LauncherMode::Native
 }
 
 pub(super) fn requested_only() -> bool {
@@ -3228,18 +3229,21 @@ mod tests {
             (Some("0"), Some("1"), Compare),
         ] {
             let route = LauncherMode::select(only, compare);
-            assert_eq!(route.active(false), expected, "{only:?}, {compare:?}");
+            assert_eq!(route, expected, "{only:?}, {compare:?}");
+            assert!(!route.unavailable(false));
+            assert_eq!(route.unavailable(true), expected == Native);
             assert_eq!(route.uses_gpui(), expected != WebView);
         }
     }
 
     #[test]
-    fn gpui_launcher_fallback_does_not_start_a_second_desktop_loop() {
-        use super::LauncherMode::{self, WebView};
+    fn gpui_launcher_failure_leaves_native_ownership_selected() {
+        use super::LauncherMode::{self, Native};
         for (only, compare) in [(None, None), (Some("1"), None), (Some("1"), Some("1"))] {
             let route = LauncherMode::select(only, compare);
-            assert_eq!(route.active(true), WebView);
-            assert!(route.uses_gpui()); // Shared loop remains selected.
+            assert_eq!(route, Native);
+            assert!(route.unavailable(true));
+            assert!(route.uses_gpui()); // Do not start a second application.
         }
     }
 

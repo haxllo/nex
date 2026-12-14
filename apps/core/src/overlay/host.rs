@@ -76,13 +76,6 @@ fn native_dock_candidate(state: &SharedState) -> bool {
     { let _ = state; false }
 }
 
-pub(crate) fn configure_native_dock_startup(background: crate::config::PanelBackground) {
-    #[cfg(feature = "gpui-panel")]
-    native_dock::select_startup_material(background);
-    #[cfg(not(feature = "gpui-panel"))]
-    let _ = background;
-}
-
 pub(crate) fn native_dock_replacement_requested() -> bool {
     #[cfg(feature = "gpui-panel")]
     { native_dock::replacement_requested() }
@@ -2342,9 +2335,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         "[nex][dock] mode={on} launcher_up={}",
                         OVERLAY_VISIBLE.load(Ordering::SeqCst)
                     ));
-                    // The dock is a separate, optional WebView consumer. Never
-                    // build one merely to measure/reveal the native launcher.
-                    if on && !native_dock_replacement_requested() && webview.is_none()
+                    // The WebView Dock is reachable only in a feature-off build.
+                    if !cfg!(feature = "gpui-panel") && on && webview.is_none()
                         && (!native_dock_candidate(&state) || dock_presentation.recovery_button) {
                         ready = false;
                         match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {

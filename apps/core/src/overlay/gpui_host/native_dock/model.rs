@@ -210,51 +210,10 @@ impl<T: PartialEq> Press<T> {
     }
 }
 
-/// The legacy comparison flag never grants Explorer ownership.
-pub(super) fn opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
-    native_launcher && dock == Some("1") && matches!(shell, Some("1" | "true"))
-}
-/// Choose the renderer before a Dock/Explorer lease exists. Changing
-/// themes does not transfer the lease or change the renderer.
-pub(super) fn replacement_at_startup(
-    native_material: bool,
-    override_value: Option<&str>,
-    shell: Option<&str>,
-    launcher_comparison: bool,
-) -> bool {
-    !launcher_comparison
-        && !matches!(shell, Some("1" | "true" | "replace"))
-        && match override_value {
-            Some("0") => false,
-            Some("1") => true,
-            _ => native_material,
-        }
-}
-
 #[cfg(test)]
-mod opt_in_tests {
+mod release_tests {
     use super::*;
-    #[test]
-    fn supported_native_is_default_but_never_steals_legacy_or_comparison_modes() {
-        assert!(replacement_at_startup(true, None, None, false));
-        assert!(!replacement_at_startup(false, None, None, false));
-        assert!(!replacement_at_startup(true, Some("0"), None, false));
-        assert!(replacement_at_startup(true, Some("1"), None, false));
-        assert!(!replacement_at_startup(true, Some("1"), None, true));
-        for shell in ["1", "true", "replace"] {
-            assert!(!replacement_at_startup(true, Some("1"), Some(shell), false));
-        }
-    }
 
-    #[test]
-    fn default_legacy_and_replacement_never_use_the_native_dock() {
-        for mode in [None, Some("0"), Some("replace"), Some("anything")] {
-            assert!(!opt_in(true, Some("1"), mode));
-        }
-        assert!(!opt_in(false, Some("1"), Some("1")));
-        assert!(!opt_in(true, None, Some("1")));
-        assert!(opt_in(true, Some("1"), Some("true")));
-    }
     #[test]
     fn release_outside_cancels_only_the_exact_control() {
         let mut p = Press::default();

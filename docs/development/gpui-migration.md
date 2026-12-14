@@ -59,13 +59,13 @@ Choose an opaque appearance and start a new process with
 `NEX_APPBAR_DOCK_PREVIEW=1` alongside `NEX_GPUI_SPIKE_ONLY=1`. The dock preview
 works independently of the top bar; enable `bar_enabled` to test the bar as
 well. A GPUI build uses the native AppBar with or without launcher flags.
-The comparison dock still uses WebView2 unless the native dock preview is
-explicitly requested. With auto-hide off the dock
+In a GPUI build the comparison Dock is also native, and does not hide
+Explorer. With auto-hide off the dock
 sits above its monitor's work-area edge and displays an empty state if no apps
 are running. With auto-hide on, move the pointer to the work-area edge on the
-dock's monitor. A failed dock WebView start gets two delayed retries; hiding
-or entering fullscreen cancels them. The Windows taskbar and Nex tray icon stay available, and the
-preview also works without GPUI for fallback comparison. The comparison
+dock's monitor. The Windows taskbar and Nex tray icon stay available.
+In a feature-off build the WebView preview can retry a failed start twice;
+hiding or entering fullscreen cancels those retries. The comparison
 override is deliberately non-owning and disables the Settings switch.
 
 **Live Desktop settings (CIQ-411).** Without a preview override, both GPUI
@@ -87,8 +87,8 @@ accumulate a top gap; disabling the bar and normal quit leave no reserved
 strip. Compare 100%, 125%, and 150%, including 1920×1080 with taskbar visible.
 The comparison preview (`=1`) deliberately does not hide Explorer. To test
 **WebView dock replacement** specifically, start in a disposable
-single-monitor profile without preview flags, with the feature off or
-`NEX_GPUI_NATIVE_DOCK_REPLACE=0`. In **Settings → General → Desktop**, enable **Dock**,
+single-monitor profile without preview flags using a build without
+`gpui-panel`. In **Settings → General → Desktop**, enable **Dock**,
 leave **Auto-hide Dock** off, and save. Test with AppBar off and on.
 The WebView Dock requires a current, painted, hit-testable Restore button
 (even with no apps). Size timeout alone is never readiness. Every replacement
@@ -156,8 +156,10 @@ concealed. The shared lease still requires the tray shortcut response and
 UI watchdog. A lost native owner, moved display or DPI, or missing returning
 frame restores Explorer rather than handing a native lease to WebView. After
 changing the display or DPI, turn Dock off and on to start a fresh session.
-Only an explicit rollback (`NEX_GPUI_NATIVE_DOCK_REPLACE=0` before launch)
-or a legacy mode selects the older replacement path in GPUI builds.
+The old `NEX_GPUI_NATIVE_DOCK_REPLACE` and `NEX_GPUI_NATIVE_DOCK` variables
+no longer select a renderer. A GPUI build does not create a WebView Dock.
+Settings remain the normal opt-in; the non-owning comparison preview stays
+non-owning.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.
@@ -239,9 +241,8 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
 - In a GPUI build, no launcher flags are needed. The native GPUI HWND owns visibility,
   size, focus and hit testing. The host does not create a launcher WebView or
   wait for a page-ready/painted message. The hidden Tao HWND is still required
-  for raw input, instance messages and auxiliary windows. Explicit legacy Dock paths can still
-  use WebView2; a WebView2 process alone is not evidence
-  that the launcher uses it. A rejected placement cancels only that open;
+  for raw input, instance messages and auxiliary windows. The GPUI Dock
+  also stays native. A rejected placement cancels only that open;
   the next hotkey retries in GPUI. Terminal owner loss keeps the tray available
   and restores the Windows taskbar without changing the saved Dock setting.
   It never switches renderers. Restart Nex to try the native owner again.

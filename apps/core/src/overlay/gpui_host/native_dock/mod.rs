@@ -140,29 +140,10 @@ fn bridge() -> &'static Bridge {
         }
     })
 }
-static REPLACEMENT: OnceLock<bool> = OnceLock::new();
-
-// Every Settings theme can use the same solid GPUI surface. A material
-// selection is never a renderer switch. The non-owning comparison stays
-// opaque-only so it cannot alter the explicit legacy preview contract.
-fn supported(background: PanelBackground, replacement: bool) -> bool {
-    replacement || background.is_opaque()
-}
-
-pub(crate) fn select_startup_material(background: PanelBackground) {
-    REPLACEMENT.get_or_init(|| {
-        model::replacement_at_startup(
-            supported(background, true),
-            std::env::var("NEX_GPUI_NATIVE_DOCK_REPLACE").ok().as_deref(),
-            std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
-            false, // Launcher comparison mode was retired.
-        )
-    });
-}
-
-pub(crate) fn replacement_requested() -> bool {
-    REPLACEMENT.get().copied().unwrap_or(false)
-}
+/// The feature-enabled build never starts a legacy Dock presenter. This
+/// selects a renderer, not a lease: ShellMode still controls whether the
+/// Dock is enabled and whether its preview may touch Explorer.
+pub(crate) fn replacement_requested() -> bool { true }
 
 /// AppBar may start its loop before Tao has an event proxy. This bounded
 /// registration works in either order, without a second GPUI application.
@@ -247,22 +228,13 @@ fn answer_replacement_probe() {
     }
 }
 
-pub(crate) fn requested() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    replacement_requested() || *ON.get_or_init(|| {
-        model::opt_in(
-            super::requested_only(),
-            std::env::var("NEX_GPUI_NATIVE_DOCK").ok().as_deref(),
-            std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
-        )
-    })
-}
+pub(crate) fn requested() -> bool { replacement_requested() }
+
 pub(crate) fn candidate(state: &SharedState) -> bool {
     requested()
-        && (super::only_mode()
-            || (replacement_requested() && !super::launcher_loop_requested()))
+        && !super::launcher_unavailable()
         && !FAILED.load(Ordering::Acquire)
-        && state.lock().is_ok_and(|s| supported(s.panel_background, replacement_requested()))
+        && state.lock().is_ok()
 }
 pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
     if !candidate(state) {
@@ -270,9 +242,6 @@ pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
         return false;
     }
     let Ok(s) = state.lock() else { return false };
-    if !supported(s.panel_background, replacement_requested()) {
-        return false;
-    }
     cancel();
     let mut f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
     f.anchor = anchor;
@@ -539,16 +508,14 @@ mod gpui_dock_material_tests {
     use super::*;
 
     #[test]
-    fn every_settings_theme_keeps_native_ownership_but_honours_explicit_rollback() {
+    fn gpui_dock_has_native_ownership_for_all_settings_themes() {
         use PanelBackground::*;
+        assert!(replacement_requested());
+        assert!(requested());
         for background in [Black, White, Acrylic, Glass] {
-            let native = supported(background, true);
-            assert!(native);
-            assert!(model::replacement_at_startup(native, None, None, false));
-            assert!(!model::replacement_at_startup(native, Some("0"), None, false));
-            assert!(!model::replacement_at_startup(native, None, Some("1"), false));
-            assert!(!model::replacement_at_startup(native, None, None, true));
-            assert_eq!(supported(background, false), background.is_opaque());
+            let mut frame = Frame::default();
+            assert!(frame.set_style(ThemeMode::Dark, background));
+            assert_eq!(frame.background, Some(background));
         }
     }
 

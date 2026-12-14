@@ -1,6 +1,9 @@
 //! Operations here run only on the GPUI owner thread. Win32 dispatches DPI
 //! changes synchronously during SetWindowPos; never hold a RefCell borrow
 //! across that call, and let the GPUI window proc see the original message.
+mod chrome;
+pub(super) use chrome::{changed as edge_changed, panel};
+
 use super::owned_geometry::{self as geometry, Rect};
 use std::cell::Cell;
 use windows_sys::Win32::{
@@ -15,7 +18,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             GetClientRect, GetCursorPos, GetWindowRect, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
-            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE,
+            WM_THEMECHANGED,
         },
     },
 };
@@ -28,7 +32,22 @@ struct Session {
     desired: f64,
     applied: Option<Rect>,
 }
-thread_local! { static ACTIVE: Cell<Option<Session>> = const { Cell::new(None) }; }
+thread_local! {
+    static ACTIVE: Cell<Option<Session>> = const { Cell::new(None) };
+    static OPAQUE: Cell<bool> = const { Cell::new(false) };
+}
+
+// A live material change may preserve both palette and height. Coalesce with
+// placement instead of changing the window region inside GPUI's state update.
+pub(super) fn request_opaque(opaque: bool) {
+    if OPAQUE.replace(opaque) != opaque
+        && let Some(mut s) = ACTIVE.get()
+    {
+        s.applied = None;
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    }
+}
 
 unsafe extern "system" fn geometry_proc(
     hwnd: HWND,
@@ -45,8 +64,14 @@ unsafe extern "system" fn geometry_proc(
         return 0;
     }
     let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
-    if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
-        && let Some(mut s) = ACTIVE.get()
+    if matches!(
+        msg,
+        WM_DPICHANGED
+            | WM_DISPLAYCHANGE
+            | WM_SETTINGCHANGE
+            | WM_DWMCOMPOSITIONCHANGED
+            | WM_THEMECHANGED
+    ) && let Some(mut s) = ACTIVE.get()
     {
         s.applied = None;
         ACTIVE.set(Some(s));
@@ -164,7 +189,13 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 return false;
             }
         }
-        if !measured_rects(hwnd).is_some_and(|(_, client)| client == target) {
+        let Some((frame, client)) = measured_rects(hwnd) else {
+            return false;
+        };
+        if client != target
+            || !chrome::apply(hwnd, OPAQUE.get(), frame, client, dpi)
+            || !measured_rects(hwnd).is_some_and(|(_, after)| after == target)
+        {
             crate::logging::warn(
                 "[gpui] native client bounds did not settle after frame adjustment",
             );

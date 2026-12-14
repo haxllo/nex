@@ -214,20 +214,36 @@ impl<T: PartialEq> Press<T> {
 pub(super) fn opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
     native_launcher && dock == Some("1") && matches!(shell, Some("1" | "true"))
 }
-pub(super) fn replace_opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
-    native_launcher && dock == Some("1") && !matches!(shell, Some("1" | "true"))
+/// Choose the renderer before a Dock/Explorer lease exists. Live theme
+/// changes may suspend a native lease but cannot convert it into WebView.
+pub(super) fn replacement_at_startup(
+    opaque: bool,
+    override_value: Option<&str>,
+    shell: Option<&str>,
+    launcher_comparison: bool,
+) -> bool {
+    !launcher_comparison
+        && !matches!(shell, Some("1" | "true" | "replace"))
+        && match override_value {
+            Some("0") => false,
+            Some("1") => true,
+            _ => opaque,
+        }
 }
 
 #[cfg(test)]
 mod opt_in_tests {
     use super::*;
     #[test]
-    fn replacement_requires_a_separate_flag_and_never_overrides_comparison() {
-        assert!(!replace_opt_in(true, None, None));
-        assert!(!replace_opt_in(false, Some("1"), None));
-        assert!(!replace_opt_in(true, Some("1"), Some("1")));
-        assert!(!replace_opt_in(true, Some("1"), Some("true")));
-        assert!(replace_opt_in(true, Some("1"), None));
+    fn opaque_native_is_default_but_never_steals_legacy_or_comparison_modes() {
+        assert!(replacement_at_startup(true, None, None, false));
+        assert!(!replacement_at_startup(false, None, None, false));
+        assert!(!replacement_at_startup(true, Some("0"), None, false));
+        assert!(replacement_at_startup(true, Some("1"), None, false));
+        assert!(!replacement_at_startup(true, Some("1"), None, true));
+        for shell in ["1", "true", "replace"] {
+            assert!(!replacement_at_startup(true, Some("1"), Some(shell), false));
+        }
     }
 
     #[test]

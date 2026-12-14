@@ -76,6 +76,13 @@ fn native_dock_candidate(state: &SharedState) -> bool {
     { let _ = state; false }
 }
 
+pub(crate) fn configure_native_dock_startup(background: crate::config::PanelBackground) {
+    #[cfg(feature = "gpui-panel")]
+    native_dock::select_startup_material(background);
+    #[cfg(not(feature = "gpui-panel"))]
+    let _ = background;
+}
+
 pub(crate) fn native_dock_replacement_requested() -> bool {
     #[cfg(feature = "gpui-panel")]
     { native_dock::replacement_requested() }
@@ -601,6 +608,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
 
     let mut event_loop = EventLoopBuilder::<UiCommand>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    #[cfg(feature = "gpui-panel")]
+    native_dock::register_desktop_coordinator(proxy.clone());
     if let Ok(mut slot) = proxy_slot.lock() {
         *slot = Some(proxy.clone());
     }
@@ -2105,7 +2114,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 UiCommand::ConfigureDockRecovery(enabled) => {
                     #[cfg(feature = "gpui-panel")]
                     if native_dock_replacement_requested() {
-                        if !enabled { native_dock::reset_replacement(); }
+                        if enabled {
+                            super::bar::native::ensure_desktop_loop();
+                        } else {
+                            native_dock::reset_replacement();
+                        }
                         return;
                     }
                     if dock_presentation.recovery_button == enabled { return; }

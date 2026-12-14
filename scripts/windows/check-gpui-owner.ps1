@@ -30,6 +30,7 @@ public static class NexOwnerProbe {
         IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             IntPtr h = IntPtr.Zero;
+            int[] visible = null;
             while ((h = FindWindowEx(IntPtr.Zero, h, "Zed::Window", null)) != IntPtr.Zero) {
                 if (!IsWindowVisible(h)) continue;
                 int pid; uint tid = GetWindowThreadProcessId(h, out pid);
@@ -41,9 +42,12 @@ public static class NexOwnerProbe {
                 if (!GetClientRect(h, out r) || !GetGUIThreadInfo(tid, ref g) ||
                     !GetMonitorInfo(MonitorFromWindow(h, 2), ref m)) continue;
                 int focused = GetForegroundWindow() == h && g.active == h && g.focus == h ? 1 : 0;
-                return new [] {r.r-r.l, r.b-r.t, (int)GetDpiForWindow(h), focused, m.work.r-m.work.l};
+                // Dock and AppBar share the same GPUI class and process. A
+                // visible, nonactivating strip is not the keyboard owner.
+                visible = new [] {r.r-r.l, r.b-r.t, (int)GetDpiForWindow(h), focused, m.work.r-m.work.l};
+                if (focused != 0) break;
             }
-            return null;
+            return visible;
         } finally { if (old != IntPtr.Zero) SetThreadDpiAwarenessContext(old); }
     }
 }
@@ -57,7 +61,7 @@ do {
     Start-Sleep -Milliseconds 40
 } while ([DateTime]::UtcNow -lt $until)
 if (!$sample) { throw 'No visible native Nex launcher found.' }
-if (!$sample[3]) { throw 'The native launcher is visible but does not own keyboard focus.' }
+if (!$sample[3]) { throw 'Native Nex windows are visible but none owns keyboard focus.' }
 $dpi = $sample[2]
 $width = [Math]::Min([int][Math]::Round(760 * $dpi / 96), $sample[4])
 $height = [int][Math]::Round(60 * $dpi / 96)

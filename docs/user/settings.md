@@ -64,8 +64,8 @@ or when a second display is connected.
 Turn **Dock** off in Settings to bring the Windows taskbar back. If
 Settings is not accessible, **Ctrl+Alt+Shift+F11** turns Dock off and
 restores the taskbar even while Dock is hidden or Search is open. The
-default Dock also offers **Restore Windows taskbar**; the opt-in native
-Dock has no separate Restore button. Quitting Nex restores the previous
+WebView Dock also offers **Restore Windows taskbar**; the native Dock
+has no separate Restore button. Quitting Nex restores the previous
 Windows auto-hide preference without forgetting your Dock choice.
 
 Nex checks the shortcut before hiding anything. If another app owns it,
@@ -74,6 +74,11 @@ preview also waits for the Dock to draw and respond before hiding the
 taskbar. Loss of that Dock or its recovery route restores the taskbar.
 Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
 is visible; revealing it at the edge does not bring back the Windows taskbar.
+
+In GPUI builds that start with Black or White, the Dock uses the native
+renderer. Glass and Acrylic still use the WebView Dock when selected before
+launch. Switching from a native session to an unsupported material brings
+the Windows taskbar back; restart to use the Dock with that material.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

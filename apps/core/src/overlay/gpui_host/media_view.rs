@@ -195,7 +195,7 @@ impl PanelSpike {
     }
 
     pub(super) fn open_media(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.media.open || !interactive_mode() {
+        if self.media.open {
             return false;
         }
         let Some(snap) = &self.media.source else {

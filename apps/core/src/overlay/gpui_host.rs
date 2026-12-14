@@ -112,6 +112,7 @@ impl Drop for OwnerGuard {
     fn drop(&mut self) {
         if let Some(proxy) = self.0.take() {
             NATIVE_FAILED.store(true, Ordering::Release);
+            settings::shutdown();
             let hwnd = SPIKE_HWND.swap(0, Ordering::AcqRel);
             if hwnd != 0 {
                 owned_window::hide();

@@ -1,7 +1,8 @@
 //! Native Settings shares the launcher's GPUI loop. One session owns one
 //! window and a private reply channel. Closing the window drops its editor;
-//! the runtime alone decides when to release hotkey suppression or hand off
-//! to the remaining advanced page.
+//! the runtime alone decides when to release hotkey suppression.
+mod extras;
+mod watch;
 mod model;
 mod view;
 
@@ -10,7 +11,7 @@ use crate::config::Config;
 use crate::overlay::model::Theme as SystemTheme;
 use crate::settings_snapshot::Feedback;
 use gpui::prelude::*;
-use model::{Draft, Values};
+use model::Draft;
 use std::sync::OnceLock;
 
 enum Command {
@@ -27,7 +28,20 @@ struct Request {
     commands: async_channel::Receiver<Command>,
 }
 
-static OPENS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
+// Install the queue on first use so an early Settings command cannot
+// accidentally construct a WebView while the GPUI loop is starting.
+fn opens() -> &'static (async_channel::Sender<Request>, async_channel::Receiver<Request>) {
+    static Q: OnceLock<(async_channel::Sender<Request>, async_channel::Receiver<Request>)> = OnceLock::new();
+    Q.get_or_init(|| async_channel::bounded(1))
+}
+
+pub(super) fn shutdown() {
+    let (tx, rx) = opens();
+    tx.close();
+    while let Ok(pending) = rx.try_recv() {
+        let _ = pending.events.send(OverlayEvent::SettingsClosed);
+    }
+}
 
 impl Session {
     pub(crate) fn open(
@@ -37,10 +51,9 @@ impl Session {
         system: SystemTheme,
         events: Sender<OverlayEvent>,
     ) -> Option<Self> {
-        if !super::only_mode() { return None; }
         let (tx, commands) = async_channel::unbounded();
-        OPENS.get()?.try_send(Request {
-            draft: Draft::new(Values::from_config(cfg, dock_enabled), status),
+        opens().0.try_send(Request {
+            draft: Draft::from_config(cfg, dock_enabled, status),
             system,
             events,
             commands,
@@ -59,8 +72,7 @@ impl Session {
 
 pub(super) fn install(cx: &mut App) {
     if !super::only_mode() { return; }
-    let (tx, requests) = async_channel::bounded(1);
-    if OPENS.set(tx).is_err() { return; }
+    let requests = opens().1.clone();
     cx.spawn(async move |cx| {
         while let Ok(Request { draft, system, events, commands }) = requests.recv().await {
             let new_window = cx.update(|cx| {
@@ -81,8 +93,8 @@ pub(super) fn install(cx: &mut App) {
                 )
             });
             let Ok(Ok(handle)) = new_window else {
-                crate::logging::warn("[gpui] could not open Settings; using the full page");
-                let _ = events.send(OverlayEvent::OpenAdvancedSettings);
+                crate::logging::warn("[gpui] could not open native Settings; releasing hotkey suppression");
+                let _ = events.send(OverlayEvent::SettingsClosed);
                 continue;
             };
             if handle.update(cx, |view, _, _| view.opened()).is_err() {
@@ -92,11 +104,11 @@ pub(super) fn install(cx: &mut App) {
             crate::logging::info("[gpui] native Settings opened");
             let _ = events.send(OverlayEvent::SettingsOpened);
             // The handle does not retain the view. Its Drop sends exactly one
-            // close/handoff; the runtime then drops this Session's sender.
+            // close; the runtime then drops this Session's sender.
             while let Ok(command) = commands.recv().await {
                 if handle.update(cx, |view, window, cx| match command {
                     Command::Raise => window.activate_window(),
-                    Command::Feedback(reply) => view.receive(reply, cx),
+                    Command::Feedback(reply) => view.receive(reply, window, cx),
                 }).is_err() {
                     break;
                 }

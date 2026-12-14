@@ -5684,18 +5684,40 @@ unsafe fn install_instance_signal_subclass(
 // Raw input helpers — suppress Win-key Start while overlay is foreground.
 // ─────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod gpui_recording;
+
 /// While RECORDING_HOTKEY is armed, translate raw keyboard events into a
 /// canonical hotkey string and report via OverlayEvent::HotkeyRecorded.
 /// Every event is swallowed (returns 0) — nothing leaks to the OS.
 unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> LRESULT {
+    // Native Settings can cancel on focus loss, Escape or close while a
+    // raw message is in flight. Check ownership before translating anything.
+    #[cfg(feature = "gpui-panel")]
+    let mut editor = gpui_recording::lock();
+    if !RECORDING_HOTKEY.load(Ordering::SeqCst) { return 0; }
+    #[cfg(feature = "gpui-panel")]
+    if editor.as_ref().is_some_and(|record| !record.foreground()) {
+        if let Some(record) = editor.take() {
+            record.finish(String::new());
+        }
+        return 0;
+    }
+    #[allow(unused_mut)]
+    let mut complete = |combo: String| {
+        #[cfg(feature = "gpui-panel")]
+        if let Some(record) = editor.take() {
+            record.finish(combo);
+            return;
+        }
+        RECORDING_HOTKEY.store(false, Ordering::SeqCst);
+        let _ = ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
+    };
     let is_break = (flags & RI_KEY_BREAK) != 0;
     //ESC cancels recording, any other key is a candidate.
     let is_win = vk == VK_LWIN || vk == VK_RWIN;
     if vk == 0x1B && !is_break {
-        RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-        let _ = ctx
-            .event_tx
-            .send(OverlayEvent::HotkeyRecorded(String::new()));
+        complete(String::new());
         return 0;
     }
     let is_modifier = matches!(vk, 0xA0..=0xA5 | 0x10 | 0x11 | 0x12 | 0x5B | 0x5C);
@@ -5716,10 +5738,7 @@ unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> 
         }
         // Commit bare "Win" on keyup only if no other key joined it.
         if is_break && !RECORD_WIN_CHORD.load(Ordering::SeqCst) {
-            RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-            let _ = ctx
-                .event_tx
-                .send(OverlayEvent::HotkeyRecorded("Win".into()));
+            complete("Win".into());
         }
         return 0;
     }
@@ -5752,9 +5771,7 @@ unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> 
         }
         if let Some(name) = vk_to_hotkey(vk) {
             parts.push(name);
-            let combo = parts.join("+");
-            RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-            let _ = ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
+            complete(parts.join("+"));
         }
         //unrecordable vks are swallowed silently (no beep, no OS hotkey).  The settings page
     }

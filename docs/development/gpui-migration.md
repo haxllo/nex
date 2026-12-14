@@ -184,18 +184,25 @@ checks continue to apply throughout.
 
 The GPUI launcher also owns a regular Settings window on its existing GPUI
 loop. No additional flag is needed. **Desktop** controls AppBar, Dock,
-auto-hide and sign-in. **Launcher** controls appearance, idle layout, grid
+auto-hide, sign-in and recording the launcher shortcut. **Launcher** controls appearance, idle layout, grid
 and Quick Launch. **Search** controls the default mode, files/folders,
 result limit, query syntax and provider. The editor sends only changed
 fields to the existing runtime validator and atomic save path. A saved
 preference is not evidence Windows has hidden its taskbar: only the live
 Explorer readback permits the hidden-state label.
 
-**More settings** is the temporary WebView boundary for shortcut recording,
-discovery folders and index status. Save or revert first. The native editor
-closes before the runtime builds a fresh snapshot for the full page. The
-comparison build, the feature-off build and an unavailable native window
-still use the full page. This does not remove Wry or Tao yet.
+**Folders** uses the Windows folder picker (including typed paths) and an
+explicit Paste path action. Remove affects only the list of indexed roots,
+never files. Saving goes through the same validation, filesystem checks and
+config write. Only a successful roots change starts a serial background
+status poll. A failed status request never means the index is up to date.
+
+The existing raw-input recorder serves a single foreground Settings window.
+Focus loss, Escape, cancellation and close release the lease. A recorded
+shortcut remains a draft until Save. No Settings page or page-ready signal
+is required in the native route, including on a cold open. Comparison,
+explicit launcher rollback and the feature-off build retain the legacy page.
+Wry and Tao are still compiled.
 
 Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
 
@@ -206,8 +213,15 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
 - Save Desktop changes independently. With Dock already enabled, use
   Ctrl+Alt+Shift+F11 during an unsaved grid edit: the taskbar returns,
   Dock switches off and saving the grid change must not re-enable Dock.
-- Save and reopen Launcher and Search changes. More settings must open with
-  those same values. Close it; the launcher hotkey and Dock work again.
+- Record and cancel a shortcut; Alt+Tab during recording. Other windows'
+  typing must not be captured. Close while holding Win, then release: no
+  launcher flash or stuck key, and the next launcher shortcut works normally.
+  Save a different shortcut, check it, then restore the original.
+- Add a disposable folder, try a duplicate, save, reopen and remove it.
+  Check the index status, then verify no file was removed. Repeat with
+  a quoted folder path using Paste path; reject a relative or missing root.
+- Save and reopen Launcher and Search changes. Check Save and close,
+  Keep editing, and Discard; the launcher hotkey and Dock must recover.
 
 ## Window ownership (CIQ-357)
 
@@ -215,8 +229,8 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
 - In a GPUI build, no launcher flags are needed. The native GPUI HWND owns visibility,
   size, focus and hit testing. The host does not create a launcher WebView or
   wait for a page-ready/painted message. The hidden Tao HWND is still required
-  for raw input, instance messages and auxiliary windows. Advanced Settings and explicit legacy
-  Dock paths can still use WebView2; a WebView2 process alone is not evidence
+  for raw input, instance messages and auxiliary windows. Explicit legacy Dock paths can still
+  use WebView2; a WebView2 process alone is not evidence
   that the launcher uses it. If native creation or initial placement fails,
   the host falls back to the WebView launcher for the rest of that run.
   Glass and Acrylic are solid unless the separate, explicitly consented
@@ -603,7 +617,7 @@ their query/row/show identity back to the host for validation.
 This changes the launcher state sync, not the timer policy. Media clocks,
 async artwork, compare-window geometry and hidden housekeeping keep their
 own cadence. WebView state serialization and indexer IPC are unchanged.
-Chat and the remaining advanced Settings controls still need native ownership.
+Chat remains separate from Settings migration.
 
 ### Warm launcher reveal with a running-app dock
 

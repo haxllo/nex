@@ -3,6 +3,7 @@
 //! changed unrelated preferences while the user was editing.
 use crate::config::{Config, PanelBackground, SearchMode, ViewMode, WebSearchProvider};
 use crate::settings_snapshot::Feedback;
+use super::extras::Extra;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +55,7 @@ pub(super) enum Page {
     Desktop,
     Launcher,
     Search,
+    Folders,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -63,13 +65,14 @@ pub(super) enum Field {
 }
 
 impl Page {
-    pub const ALL: [Self; 3] = [Self::Desktop, Self::Launcher, Self::Search];
+    pub const ALL: [Self; 4] = [Self::Desktop, Self::Launcher, Self::Search, Self::Folders];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Desktop => "Desktop",
             Self::Launcher => "Launcher",
             Self::Search => "Search",
+            Self::Folders => "Folders",
         }
     }
 
@@ -79,6 +82,7 @@ impl Page {
             Self::Desktop => &[Bar, Dock, AutoHide, Startup],
             Self::Launcher => &[Material, Layout, Grid, Fill, Pins],
             Self::Search => &[Mode, Files, Folders, Results, Dsl, Provider],
+            Self::Folders => &[],
         }
     }
 }
@@ -144,6 +148,9 @@ fn cycle<T: Copy + Eq>(value: &mut T, options: &[T], forward: bool) {
 }
 
 pub(super) struct Draft {
+    pub extra: Extra,
+    baseline: Extra,
+    next_id: usize,
     pub saved: Values,
     pub edit: Values,
     pub status: &'static str,
@@ -156,6 +163,9 @@ pub(super) struct Draft {
 impl Draft {
     pub fn new(saved: Values, status: &'static str) -> Self {
         Self {
+            extra: Extra::default(),
+            baseline: Extra::default(),
+            next_id: 0,
             saved,
             edit: saved,
             status,
@@ -166,8 +176,50 @@ impl Draft {
         }
     }
 
+    pub fn from_config(cfg: &Config, dock_enabled: bool, status: &'static str) -> Self {
+        let mut draft = Self::new(Values::from_config(cfg, dock_enabled), status);
+        draft.extra = Extra::from_config(cfg);
+        draft.baseline = draft.extra.clone();
+        draft.next_id = draft.extra.folders.len();
+        draft
+    }
+
+    pub fn changed(&self) -> bool {
+        self.edit != self.saved || self.extra.different(&self.baseline)
+    }
+
     pub fn dirty(&self) -> bool {
-        self.edit != self.saved || self.needs_persist
+        self.changed() || self.needs_persist
+    }
+
+    pub fn roots_changed(&self) -> bool {
+        self.extra.folders_changed(&self.baseline)
+    }
+
+    pub fn add_folder(&mut self, path: &str) {
+        if self.saving { return; }
+        self.applied = false;
+        self.error = self.extra.add(path, self.next_id).err();
+        if self.error.is_none() { self.next_id += 1; }
+    }
+
+    pub fn remove_folder(&mut self, id: usize) {
+        if !self.saving && self.extra.remove(id) {
+            self.applied = false;
+            self.error = None;
+        }
+    }
+
+    pub fn set_shortcut(&mut self, combo: &str) {
+        if self.saving || combo.is_empty() { return; }
+        self.applied = false;
+        match crate::settings::validate_hotkey(combo) {
+            Ok(combo) => {
+                self.extra.shortcut = combo;
+                self.error = None;
+            }
+            Err(message) => self.error = Some(message),
+        }
     }
 
     pub fn enabled(&self, field: Field, forward: bool) -> bool {
@@ -222,6 +274,7 @@ impl Draft {
     pub fn revert(&mut self) {
         if !self.saving {
             self.edit = self.saved;
+            self.extra = self.baseline.clone();
             self.error = None;
             self.applied = false;
         }
@@ -233,6 +286,7 @@ impl Draft {
         let saved = serde_json::json!(self.saved);
         let fields = cfg.as_object_mut()?;
         fields.retain(|key, value| saved.get(key.as_str()) != Some(&*value));
+        self.extra.patch(&self.baseline, fields);
         if self.status == "comparison" {
             fields.remove("dockEnabled");
         } else if self.needs_persist {
@@ -262,6 +316,7 @@ impl Draft {
                 match result {
                     Ok(()) => {
                         self.saved = self.edit;
+                        self.baseline = self.extra.clone();
                         self.needs_persist = false;
                         self.applied = true;
                     }
@@ -382,6 +437,67 @@ mod gpui_settings_tests {
             assert_eq!(draft.edit.max_results, if forward { 100 } else { 5 });
         }
         draft.revert();
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn shortcut_is_validated_and_never_resaves_unrelated_roots() {
+        let mut cfg = Config::default();
+        cfg.discovery_roots = vec![std::path::PathBuf::from(r"Z:\offline")];
+        let mut draft = Draft::from_config(&cfg, false, "off");
+        draft.set_shortcut("Alt+F4");
+        assert!(draft.error.is_some());
+        assert!(!draft.dirty());
+        draft.set_shortcut("shift+control+space");
+        draft.set_shortcut(""); // Escape does not erase the last draft.
+        let body = draft.begin_save().unwrap();
+        assert_eq!(parse(&body)["cfg"], serde_json::json!({"hotkey":"Ctrl+Shift+Space"}));
+        let next = apply_desktop(&cfg, &body, false).unwrap();
+        assert_eq!(next.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(next.discovery_roots, cfg.discovery_roots);
+    }
+
+    #[test]
+    fn stale_or_duplicate_root_never_removes_its_successor() {
+        let mut cfg = Config::default();
+        cfg.discovery_roots = vec![r"C:\one".into(), r"C:\two".into()];
+        let mut draft = Draft::from_config(&cfg, false, "off");
+        draft.add_folder(r#""c:\ONE\""#);
+        assert!(draft.error.is_some());
+        assert!(!draft.dirty());
+        draft.add_folder("relative");
+        assert!(draft.error.is_some());
+        assert!(!draft.dirty());
+        draft.add_folder(r"C:\three");
+        let old = draft.extra.folders[0].id;
+        draft.remove_folder(old);
+        draft.remove_folder(old);
+        assert_eq!(draft.extra.folders.len(), 2);
+        assert_eq!(draft.extra.folders[0].path, r"C:\two");
+        draft.revert();
+        assert!(!draft.dirty());
+        draft.remove_folder(0);
+        draft.remove_folder(1);
+        assert_eq!(draft.extra.folders.len(), 1);
+    }
+
+    #[test]
+    fn folder_save_round_trip_rechecks_the_filesystem_and_keeps_failed_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.discovery_roots = vec![dir.path().to_owned()];
+        let next_root = dir.path().join("to-index");
+        let mut draft = Draft::from_config(&cfg, false, "off");
+        draft.add_folder(next_root.to_str().unwrap());
+        assert!(draft.roots_changed());
+        let body = draft.begin_save().unwrap();
+        let error = apply_desktop(&cfg, &body, false).unwrap_err();
+        draft.receive(Feedback::Saved(Err(error)));
+        assert!(draft.roots_changed());
+        std::fs::create_dir(&next_root).unwrap();
+        let next = apply_desktop(&cfg, &draft.begin_save().unwrap(), false).unwrap();
+        assert_eq!(next.discovery_roots, vec![dir.path().to_owned(), next_root]);
+        draft.receive(Feedback::Saved(Ok(())));
         assert!(!draft.dirty());
     }
 }

@@ -2770,16 +2770,6 @@ impl RuntimeWorker {
                     self.push_bar_config();
                 }
             }
-            #[cfg(feature = "gpui-panel")]
-            OverlayEvent::OpenAdvancedSettings => {
-                // The native editor has gone away. Keep hotkeys suppressed
-                // and open exactly one full page from the *current* config.
-                if self.native_settings.take().is_some() {
-                    self.settings_opening = true;
-                    self.sync_desktop();
-                    self.open_full_settings(crate::overlay::platform::detect_system_theme());
-                }
-            }
             OverlayEvent::OpenSettings => {
                 #[cfg(feature = "gpui-panel")]
                 if let Some(session) = &self.native_settings {
@@ -2804,11 +2794,15 @@ impl RuntimeWorker {
                     self.sync_desktop();
                 }
                 #[cfg(feature = "gpui-panel")]
-                if fresh && let Some(session) = crate::overlay::gpui_host::settings::Session::open(
-                    &self.runtime_config, self.dock_requested(), self.dock_status,
-                    theme, self.event_tx.clone(),
-                ) {
-                    self.native_settings = Some(session);
+                if fresh && crate::overlay::gpui_host::only_mode() {
+                    self.native_settings = crate::overlay::gpui_host::settings::Session::open(
+                        &self.runtime_config, self.dock_requested(), self.dock_status,
+                        theme, self.event_tx.clone(),
+                    );
+                    if self.native_settings.is_none() {
+                        log_warn("[gpui] native Settings unavailable");
+                        let _ = self.event_tx.send(OverlayEvent::SettingsClosed);
+                    }
                     return;
                 }
                 self.open_full_settings(theme);

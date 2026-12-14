@@ -1,16 +1,22 @@
 use super::model::{Draft, Field, Page};
+use super::watch;
+use crate::overlay::host::gpui_recording::Lease;
+use raw_window_handle::HasWindowHandle;
 use super::{Feedback, OverlayEvent, Sender, SystemTheme};
 use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, Render, Window,
-    ScrollHandle, StatefulInteractiveElement, div, prelude::*, px,
+    PathPromptOptions, ScrollHandle, StatefulInteractiveElement, Task, div, prelude::*, px,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Page(Page),
     Step(Field, bool),
-    More,
+    Record,
+    Browse,
+    Paste,
+    Remove(usize),
     Revert,
     Save,
     Stay,
@@ -26,13 +32,21 @@ pub(super) struct Settings {
     page: Page,
     selected: Option<Action>,
     confirm_close: bool,
-    on_exit: Option<OverlayEvent>,
+    close_after_save: bool,
+    opened: bool,
+    picking: bool,
+    recording: Option<Lease>,
+    gesture: u64,
+    index: Option<watch::State>,
+    index_task: Option<Task<()>>,
 }
 
 impl Drop for Settings {
     fn drop(&mut self) {
-        if let Some(event) = self.on_exit.take() {
-            let _ = self.events.send(event);
+        self.recording = None;
+        self.index_task = None;
+        if self.opened {
+            let _ = self.events.send(OverlayEvent::SettingsClosed);
         }
     }
 }
@@ -47,6 +61,11 @@ impl Settings {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() && view.recording.take().is_some() {
+                cx.notify();
+            }
+        }).detach();
         let editor = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             editor.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true)
@@ -57,21 +76,117 @@ impl Settings {
             page: Page::Desktop,
             selected: None,
             confirm_close: false,
-            on_exit: None,
+            close_after_save: false,
+            opened: false,
+            picking: false,
+            recording: None,
+            gesture: 0,
+            index: None,
+            index_task: None,
         }
     }
 
     pub fn opened(&mut self) {
-        self.on_exit = Some(OverlayEvent::SettingsClosed);
+        self.opened = true;
     }
 
-    pub fn receive(&mut self, feedback: Feedback, cx: &mut Context<Self>) {
+    pub fn receive(&mut self, feedback: Feedback, window: &mut Window, cx: &mut Context<Self>) {
+        let ack = self.draft.saving && matches!(&feedback, Feedback::Saved(_));
+        let index = ack && self.draft.roots_changed();
         self.draft.receive(feedback);
+        if ack {
+            if std::mem::take(&mut self.close_after_save) && self.draft.applied {
+                window.remove_window();
+                return;
+            }
+            if index && self.draft.applied {
+                self.watch_index(cx);
+            }
+        }
         if !self.draft.dirty() { self.confirm_close = false; }
         cx.notify();
     }
 
+    fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hwnd = match window.window_handle().ok().map(|h| h.as_raw()) {
+            Some(raw_window_handle::RawWindowHandle::Win32(win)) => win.hwnd.get(),
+            _ => 0,
+        };
+        let Some((lease, result)) = Lease::start(hwnd) else {
+            self.draft.error = Some("Couldn't start shortcut recording. Focus Settings and try again.".into());
+            return;
+        };
+        self.draft.error = None;
+        self.selected = None;
+        self.recording = Some(lease);
+        self.gesture = self.gesture.wrapping_add(1);
+        let gesture = self.gesture;
+        cx.spawn(async move |this, cx| {
+            let combo = result.recv().await.unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                if view.gesture == gesture && view.recording.take().is_some() {
+                    view.draft.set_shortcut(&combo);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        self.picking = true;
+        self.draft.error = None;
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = result.await;
+            let _ = this.update(cx, |view, cx| {
+                view.picking = false;
+                match paths {
+                    Ok(Ok(Some(paths))) => {
+                        for path in paths {
+                            if let Some(path) = path.to_str() {
+                                view.draft.add_folder(path);
+                            } else {
+                                view.draft.error = Some("That path cannot be stored as text.".into());
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => view.draft.error = Some("Could not open the folder picker. Try Paste path.".into()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn watch_index(&mut self, cx: &mut Context<Self>) {
+        self.index = Some(watch::State::Waiting);
+        // Replacing this Task cancels the previous sample loop. Never
+        // overlap requests, block the owner loop, or poll a closed editor.
+        self.index_task = Some(cx.spawn(async move |this, cx| {
+            let start = std::time::Instant::now();
+            let mut watch = watch::Watch::default();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                let status = cx.background_executor().spawn(async { watch::sample() }).await;
+                let state = watch.observe(status, start.elapsed());
+                if this.update(cx, |view, cx| {
+                    if view.index != Some(state) {
+                        view.index = Some(state);
+                        cx.notify();
+                    }
+                }).is_err() || state.terminal() { break; }
+            }
+        }));
+    }
+
     fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.recording = None;
+        if self.picking { return false; }
         if self.draft.saving { return false; }
         if !self.draft.dirty() { return true; }
         self.confirm_close = true;
@@ -81,12 +196,16 @@ impl Settings {
     }
 
     fn enabled(&self, action: Action) -> bool {
-        if self.confirm_close { return matches!(action, Action::Stay | Action::Discard); }
+        if self.picking { return false; }
+        if self.recording.is_some() { return action == Action::Record; }
+        if self.confirm_close { return matches!(action, Action::Stay | Action::Discard | Action::Save); }
         match action {
             Action::Page(_) => true,
             Action::Step(field, forward) => self.draft.enabled(field, forward),
-            Action::More => !self.draft.saving && !self.draft.dirty(),
-            Action::Revert => !self.draft.saving && self.draft.edit != self.draft.saved,
+            Action::Record | Action::Browse | Action::Paste => !self.draft.saving,
+            Action::Remove(id) => !self.draft.saving && self.draft.extra.folders.len() > 1
+                && self.draft.extra.folders.iter().any(|folder| folder.id == id),
+            Action::Revert => !self.draft.saving && self.draft.changed(),
             Action::Save => !self.draft.saving && self.draft.dirty(),
             Action::Stay | Action::Discard => false,
         }
@@ -102,10 +221,12 @@ impl Settings {
             Action::Step(field, forward) => self.draft.change(field, forward),
             Action::Revert => self.draft.revert(),
             Action::Save => {
-                if let Some(body) = self.draft.begin_save()
-                    && self.events.send(OverlayEvent::SaveSettings(body)).is_err()
-                {
-                    self.draft.receive(Feedback::Saved(Err("Nex is no longer running.".into())));
+                if let Some(body) = self.draft.begin_save() {
+                    self.close_after_save = std::mem::take(&mut self.confirm_close);
+                    if self.events.send(OverlayEvent::SaveSettings(body)).is_err() {
+                        self.close_after_save = false;
+                        self.draft.receive(Feedback::Saved(Err("Nex is no longer running.".into())));
+                    }
                 }
             }
             Action::Stay => {
@@ -113,34 +234,62 @@ impl Settings {
                 self.confirm_close = false;
             }
             Action::Discard => window.remove_window(),
-            Action::More => {
-                // The runtime builds a new snapshot only after this editor
-                // is gone. Do not reopen the launcher between the two windows.
-                self.on_exit = Some(OverlayEvent::OpenAdvancedSettings);
-                window.remove_window();
+            Action::Record => {
+                if self.recording.take().is_none() { self.record(window, cx); }
+            }
+            Action::Browse => self.choose_folder(cx),
+            Action::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.draft.add_folder(&text);
+                } else {
+                    self.draft.error = Some("Copy a folder path first.".into());
+                }
+            }
+            Action::Remove(id) => {
+                self.draft.remove_folder(id);
+                self.selected = None;
             }
         }
         cx.notify();
     }
 
     fn actions(&self) -> Vec<Action> {
-        if self.confirm_close { return vec![Action::Stay, Action::Discard]; }
+        if self.confirm_close { return vec![Action::Stay, Action::Discard, Action::Save]; }
         let mut result = Page::ALL.map(Action::Page).to_vec();
         for &field in self.page.fields() {
             if !field.is_toggle() { result.push(Action::Step(field, false)); }
             result.push(Action::Step(field, true));
         }
-        result.extend([Action::More, Action::Revert, Action::Save]);
+        if self.page == Page::Desktop { result.push(Action::Record); }
+        if self.page == Page::Folders {
+            result.extend([Action::Paste, Action::Browse]);
+            result.extend(self.draft.extra.folders.iter().map(|f| Action::Remove(f.id)));
+        }
+        result.extend([Action::Revert, Action::Save]);
         result.retain(|a| self.enabled(*a));
         result
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if self.picking { return; }
+        if self.recording.is_some() {
+            if key.key == "escape" {
+                self.recording = None;
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if key.modifiers.alt || key.modifiers.platform { return; }
         if key.modifiers.control {
-            if key.key != "s" || event.is_held { return; }
-            self.run(Action::Save, window, cx);
+            if event.is_held { return; }
+            match key.key.as_str() {
+                "s" => self.run(Action::Save, window, cx),
+                "v" if self.page == Page::Folders => self.run(Action::Paste, window, cx),
+                _ => return,
+            }
         } else {
             match key.key.as_str() {
                 "escape" if !event.is_held => {
@@ -158,11 +307,15 @@ impl Settings {
                     let next = if previous { (index.unwrap_or(0) + n - 1) % n }
                         else { index.map_or(0, |i| (i + 1) % n) };
                     self.selected = Some(actions[next]);
-                    if let Action::Step(field, _) = actions[next]
-                        && let Some(i) = self.page.fields().iter().position(|f| *f == field)
-                    {
-                        self.scroll.scroll_to_item(i);
-                    }
+                    let row = match actions[next] {
+                        Action::Step(field, _) => self.page.fields().iter().position(|f| *f == field),
+                        Action::Record => Some(self.page.fields().len()),
+                        Action::Browse | Action::Paste => Some(0),
+                        Action::Remove(id) => self.draft.extra.folders.iter()
+                            .position(|f| f.id == id).map(|i| i + 1),
+                        _ => None,
+                    };
+                    if let Some(i) = row { self.scroll.scroll_to_item(i); }
                 }
                 "enter" | "space" if !event.is_held => {
                     if let Some(action) = self.selected { self.run(action, window, cx); }
@@ -189,7 +342,10 @@ impl Settings {
         let id = match action {
             Action::Page(p) => p as usize,
             Action::Step(f, forward) => 10 + (f as usize) * 2 + (forward as usize),
-            Action::More => 100,
+            Action::Record => 100,
+            Action::Browse => 105,
+            Action::Paste => 106,
+            Action::Remove(id) => 200 + id,
             Action::Revert => 101,
             Action::Save => 102,
             Action::Stay => 103,
@@ -240,16 +396,58 @@ impl Settings {
         row.into_any_element()
     }
 
+    fn shortcut(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let recording = self.recording.is_some();
+        let label = if recording { "Cancel" } else { self.draft.extra.shortcut.as_str() };
+        div().flex().items_center().justify_between().h(px(53.)).flex_shrink_0()
+            .border_b_1().border_color(t.divider)
+            .child(div().flex().flex_col().gap(px(2.))
+                .child("Launcher shortcut")
+                .child(div().text_size(px(11.5)).text_color(t.text_dim)
+                    .child(if recording { "Press your shortcut. Escape cancels." }
+                        else { "Select the shortcut to record a new one." })))
+            .child(self.button(Action::Record, label, recording, t, cx))
+            .into_any_element()
+    }
+
+    fn folders(&self, t: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let header = div().flex().items_center().gap(px(8.)).flex_shrink_0().h(px(55.))
+            .child(div().flex_1().child("Folders indexed for file search"))
+            .child(self.button(Action::Paste, "Paste path", false, t, cx))
+            .child(self.button(Action::Browse, "Add folder", false, t, cx));
+        let mut rows = vec![header.into_any_element()];
+        for folder in &self.draft.extra.folders {
+            let path = folder.path.clone();
+            rows.push(div().flex().items_center().gap(px(10.)).min_h(px(46.)).flex_shrink_0()
+                .border_b_1().border_color(t.divider)
+                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5))
+                    .id(("root-path", folder.id)).whitespace_nowrap().overflow_x_scroll().child(path))
+                .child(self.button(Action::Remove(folder.id), "Remove", false, t, cx))
+                .into_any_element());
+        }
+        rows
+    }
+
     fn status(&self) -> String {
-        if self.confirm_close { return "Discard unsaved changes?".into(); }
+        if self.confirm_close { return "Save changes before closing?".into(); }
+        if self.picking { return "Select a folder…".into(); }
+        if self.recording.is_some() { return "Listening for a shortcut. Escape cancels.".into(); }
         if self.draft.saving { return "Saving…".into(); }
         if let Some(error) = &self.draft.error { return error.clone(); }
         if self.draft.needs_persist {
             return "Taskbar restored for this session only. Save to persist.".into();
         }
-        if self.draft.dirty() { return "Save or revert before opening more settings.".into(); }
+        if self.draft.dirty() { return "Unsaved changes".into(); }
+        if let Some(index) = self.index
+            && (self.page == Page::Folders || !index.terminal())
+        {
+            return index.label().into();
+        }
         if self.draft.applied { return "Saved".into(); }
-        "Hotkey, folders and indexing are in More settings.".into()
+        if self.page == Page::Folders {
+            return "Keep at least one folder. Save to update the search index.".into();
+        }
+        "Ready".into()
     }
 }
 
@@ -265,12 +463,16 @@ impl Render for Settings {
         for &field in self.page.fields() {
             rows = rows.child(self.row(field, t, cx));
         }
+        if self.page == Page::Desktop { rows = rows.child(self.shortcut(t, cx)); }
+        if self.page == Page::Folders { rows = rows.children(self.folders(t, cx)); }
         let footer = div().flex().items_center().gap(px(8.)).flex_shrink_0().h(px(56.));
         let footer = if self.confirm_close {
             footer.child(self.button(Action::Stay, "Keep editing", true, t, cx))
                 .child(self.button(Action::Discard, "Discard", false, t, cx))
+                .child(self.button(Action::Save, "Save and close", false, t, cx))
         } else {
-            footer.child(self.button(Action::More, "More settings", false, t, cx))
+            footer.child(div().text_size(px(12.)).text_color(t.text_dim)
+                    .child(concat!("Nex v", env!("CARGO_PKG_VERSION"))))
                 .child(div().flex_1())
                 .child(self.button(Action::Revert, "Revert", false, t, cx))
                 .child(self.button(Action::Save, "Save changes", true, t, cx))

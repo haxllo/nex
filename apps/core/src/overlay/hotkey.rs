@@ -53,9 +53,33 @@ static HOOK_CTX: Mutex<Option<HookContext>> = Mutex::new(None);
 static WIN_PRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD_SEEN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "gpui-panel")]
+static CANCELLED_WIN_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// The recorder, not the launcher, owns this press. A cancelled capture
+/// must not summon the launcher if Settings closes before Win comes up.
+/// The helper sends its bare-Win HOTKEY on release, on a different thread.
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn finish_recording_press(held: bool, helper_detects_win: bool) {
+    if held && helper_detects_win {
+        CANCELLED_WIN_RELEASE.store(true, Ordering::SeqCst);
+    }
+    reset_win_press_state();
+    finish_bare_win_press();
+}
+
+#[cfg(feature = "gpui-panel")]
+fn take_cancelled_release() -> bool {
+    CANCELLED_WIN_RELEASE.swap(false, Ordering::SeqCst)
+}
+
 /// Start of a physical Win press. Idempotent — auto-repeat and the second
 /// detector both land here and neither may extend the press.
 pub(crate) fn note_win_press_start() {
+    // A chord can end without the helper emitting any HOTKEY. Do not
+    // carry a cancelled release into the next physical Win press.
+    #[cfg(feature = "gpui-panel")]
+    CANCELLED_WIN_RELEASE.store(false, Ordering::SeqCst);
     WIN_CHORD_SEEN.store(false, Ordering::SeqCst);
     WIN_PRESS_ACTIVE.store(true, Ordering::SeqCst);
 }
@@ -1811,6 +1835,11 @@ fn read_helper_pipe(pipe_file: std::fs::File, event_tx: &Sender<OverlayEvent>) {
     for line in reader.lines() {
         match line {
             Ok(l) if l == "HOTKEY" => {
+                #[cfg(feature = "gpui-panel")]
+                if take_cancelled_release() && is_win_key_hotkey() {
+                    finish_bare_win_press();
+                    continue;
+                }
                 logging::info("[nex] pipe: HOTKEY received from helper");
                 // Stamped on arrival: the helper's copy of a press that raw
                 // input also saw lands here within the same 50 ms gate.
@@ -3301,6 +3330,29 @@ mod tests {
         WIN_PRESS_GATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_cancel_during_win_press_clears_local_and_helper_release_once() {
+        let _gate = win_press_guard();
+        note_win_press_start();
+        set_suppress_focus_escape(true);
+        finish_recording_press(true, true);
+        assert!(!is_bare_win_press_active());
+        assert!(!finish_win_press());
+        assert!(take_cancelled_release());
+        assert!(!take_cancelled_release());
+
+        // A chord never sends a helper release. The next bare tap is valid.
+        finish_recording_press(true, true);
+        note_win_press_start();
+        assert!(!take_cancelled_release());
+        assert!(finish_win_press());
+        finish_recording_press(true, false);
+        assert!(!take_cancelled_release());
+        finish_recording_press(false, true);
+        assert!(!take_cancelled_release());
     }
 
     #[test] fn bare_press_fires_exactly_once() {

@@ -206,7 +206,7 @@ pub(crate) fn normalize_discovery_roots(raw: &[String]) -> Result<Vec<PathBuf>, 
     Ok(roots)
 }
 
-fn discovery_root_key(path: &Path) -> String {
+pub(crate) fn discovery_root_key(path: &Path) -> String {
     let text = path.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
     trimmed.to_lowercase()

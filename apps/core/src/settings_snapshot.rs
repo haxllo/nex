@@ -3,6 +3,26 @@ use crate::overlay_ipc_max_bytes;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// A completed save and Explorer's actual state are independent signals.
+/// Only the legacy presenter needs a JS representation of these replies.
+pub(crate) enum Feedback {
+    DockStatus(&'static str),
+    DockRestored(bool),
+    Saved(Result<(), String>),
+}
+
+#[cfg(any(test, not(feature = "gpui-panel")))]
+impl Feedback {
+    pub(crate) fn web_json(&self) -> String {
+        match self {
+            Self::DockStatus(status) => serde_json::json!({"dockStatus":status}),
+            Self::DockRestored(persisted) => serde_json::json!({"dockRestored":true,"persisted":persisted}),
+            Self::Saved(Ok(())) => serde_json::json!({"saved":true}),
+            Self::Saved(Err(error)) => serde_json::json!({"saved":false,"error":error}),
+        }.to_string()
+    }
+}
+
 /// Strict schema for the settings-page save payload. Unknown fields are
 /// rejected (the page must not smuggle keys past review by adding them
 /// to the cfg object), and every value is range-checked before it
@@ -187,7 +207,7 @@ pub(crate) fn normalize_discovery_roots(raw: &[String]) -> Result<Vec<PathBuf>, 
     Ok(roots)
 }
 
-fn discovery_root_key(path: &Path) -> String {
+pub(crate) fn discovery_root_key(path: &Path) -> String {
     let text = path.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
     trimmed.to_lowercase()
@@ -199,6 +219,7 @@ pub(crate) fn save(cfg: &Config) -> Result<(), String> {
 }
 
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 pub(crate) fn build(cfg: &Config, theme: &str, dock_enabled: bool, dock_status: &str) -> String {
     serde_json::json!({
         "gridView": cfg.grid_view,
@@ -232,6 +253,18 @@ pub(crate) fn build(cfg: &Config, theme: &str, dock_enabled: bool, dock_status: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_feedback_preserves_full_page_contract() {
+        for (reply, expected) in [
+            (Feedback::DockStatus("pending"), serde_json::json!({"dockStatus":"pending"})),
+            (Feedback::DockRestored(false), serde_json::json!({"dockRestored":true,"persisted":false})),
+            (Feedback::Saved(Ok(())), serde_json::json!({"saved":true})),
+            (Feedback::Saved(Err("disk full".into())), serde_json::json!({"saved":false,"error":"disk full"})),
+        ] {
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&reply.web_json()).unwrap(), expected);
+        }
+    }
 
     /// Every `FIELDS` id the settings page sends on save, parsed from the
     /// embedded script so this test tracks the page as it ships.

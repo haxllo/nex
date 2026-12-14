@@ -27,8 +27,17 @@ requires privilege a Medium process does not have. When the helper is not ready,
 the delta pass waits and then falls back to a full walk rather than failing. That
 is why a helper outage costs a slower scan and not an empty index.
 
-A full MFT pass publishes progress counts, which is what the small progress window
-in the bottom right of the screen reports. Short incremental passes do not show it.
+Only full discovery passes feed the indexing window. It opens after two seconds
+and 5,000 discovered items, or after ten seconds regardless of count. USN deltas
+and watcher batches do not show it. Completion stays visible for two seconds;
+losing the indexer dismisses the window without reporting success.
+
+With `gpui-panel`, the notice runs on the existing launcher or desktop GPUI loop,
+not in a WebView. It is a nonactivating 340 × 104 DIP tool window, inset 16
+physical pixels from the primary work area's bottom-right corner. For a visual
+check, set `NEX_TEST_PROGRESS_WINDOW=1` before launching Nex. Expect 13,031
+files (with local grouping), 0:42 and a moving bar, without interrupting typing.
+Unset the variable and restart to check actual completion or cancellation.
 
 **One pass at a time.** A full pass prunes against a seen set held in one TEMP
 table on the one connection the store shares (`scan_begin` / `scan_mark` /

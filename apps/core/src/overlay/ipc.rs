@@ -394,6 +394,7 @@ pub(crate) struct ResultActionPayload {
     pub v: ResultActionInner,
 }
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavePayload {
@@ -525,6 +526,7 @@ pub(crate) enum OverlayMessage {
     OpenExternal(TextPayload),
 }
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 /// Settings-window IPC envelope. Deliberately separate from
 /// [`OverlayMessage`] so a settings-only message can never be delivered
 /// to the launcher handler and vice versa.
@@ -1095,6 +1097,7 @@ pub(crate) fn parse_bar_action_path(name: &str) -> BarAction {
     }
 }
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 /// Strictly parse one settings-window IPC body.
 pub(crate) fn parse_settings(body: &str) -> Result<SettingsMessage, IpcReject> {
     if body.len() > MAX_IPC_BYTES {

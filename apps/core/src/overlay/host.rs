@@ -333,8 +333,10 @@ const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
 /// still feeling snappy on a real outside click.
 const POST_SHOW_QUIESCENCE_MS: u64 = 2000;
 
-///Embedded UI assets for settings window
+// Only builds without GPUI embed the Settings page.
+#[cfg(not(feature = "gpui-panel"))]
 const SETTINGS_HTML: &str = include_str!("../../assets/settings.html");
+#[cfg(not(feature = "gpui-panel"))]
 const SETTINGS_JS: &str = include_str!("../../assets/settings.js");
 
 /// Embedded web UI assets (premium dark cmdk UI).
@@ -416,6 +418,53 @@ impl DockPublication {
     }
 }
 
+/// A normal launch returns foreground to the previous application. Settings
+/// is an in-process handoff: an old foreground restore must never race the
+/// next window. Both routes acknowledge only after the real owner has hidden.
+pub(crate) enum HideAck {
+    Restore(std::sync::mpsc::Sender<()>),
+    #[cfg(feature = "gpui-panel")]
+    Settings(async_channel::Sender<super::gpui_host::settings::Foreground>),
+}
+
+impl HideAck {
+    fn restores_previous(&self) -> bool {
+        matches!(self, Self::Restore(_))
+    }
+
+    pub(super) fn complete(self) {
+        match self {
+            Self::Restore(tx) => { let _ = tx.send(()); }
+            #[cfg(feature = "gpui-panel")]
+            Self::Settings(tx) => {
+                let _ = tx.try_send(super::gpui_host::settings::Foreground::now());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gpui-panel"))]
+mod gpui_settings_handoff_tests {
+    use super::HideAck;
+
+    #[test]
+    fn explicit_settings_handoff_skips_restore_but_normal_launch_preserves_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let launch = HideAck::Restore(tx);
+        assert!(launch.restores_previous());
+        launch.complete();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let (tx, rx) = async_channel::bounded(1);
+        let settings = HideAck::Settings(tx);
+        assert!(!settings.restores_previous());
+        assert!(matches!(rx.try_recv(), Err(async_channel::TryRecvError::Empty)));
+        settings.complete();
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 pub(crate) enum UiCommand {
     /// The web page finished loading and registered `window.nex`.
     WebviewReady,
@@ -481,7 +530,7 @@ pub(crate) enum UiCommand {
     /// Hide the overlay and arm the warm-release timer.
     Hide,
     /// Hide and signal completion (used for synchronous hide-before-launch).
-    HideSync(std::sync::mpsc::Sender<()>),
+    HideSync(HideAck),
     /// The glass worker declared its D2D engine persistently failed. The
     /// panel switches to the opaque fallback instead of a transparent page
     /// over a surface that will not present.
@@ -536,20 +585,25 @@ pub(crate) enum UiCommand {
     ApplyResize,
     /// Delayed keyboard state check (posted ~200ms after hide).
     CheckKeyboardState(Instant),
+    #[cfg(not(feature = "gpui-panel"))]
     /// Open/show the settings window, preload with a config snapshot.
     OpenSettings {
         snapshot: String,
     },
+    #[cfg(not(feature = "gpui-panel"))]
     /// WebView finished loading; refresh the page without opening it again.
     SettingsPageReady,
+    #[cfg(not(feature = "gpui-panel"))]
     /// Result of a settings save attempt, pushed into the settings page.
     SettingsSaveResult {
         json: String,
     },
+    #[cfg(not(feature = "gpui-panel"))]
     /// Push a captured hotkey combo into the settings page.
     SettingsHotkeyRecorded {
         combo: String,
     },
+    #[cfg(not(feature = "gpui-panel"))]
     /// Push the indexer's live status into the settings page.
     SettingsIndexingStatus {
         json: String,
@@ -557,6 +611,7 @@ pub(crate) enum UiCommand {
     /// Delayed focus re-assertion after show (fights Explorer focus theft
     /// on Win key hotkeys).  Spawned ~250ms after Painted.
     FocusReassert,
+    #[cfg(not(feature = "gpui-panel"))]
     /// Close (hide) the settings window via tao API.
     CloseSettings,
     /// Drive the indexing progress window (CIQ-79).
@@ -634,16 +689,19 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     if let Ok(mut s) = state.lock() {
         s.hwnd = hwnd as isize;
     }
-    // Native refraction layer (enabled by default; NEX_REFRACT_LAB=0 opts
-    // out) sits below the WebView. Create it before build_webview so it
-    // stays lower in z-order without needing the WebView HWND. Any
-    // initialization failure keeps the acrylic fallback available.
-    let mut glass_layer = crate::overlay::refraction::GlassLayer::create_for_window(
-        hwnd as isize,
-        crate::overlay::refraction::physical_px(WINDOW_WIDTH, window.scale_factor()),
-        crate::overlay::refraction::physical_px(MAX_HEIGHT, window.scale_factor()),
-        proxy.clone(),
-    );
+    // The legacy worker prewarms and polls even behind a hidden HWND. A GPUI
+    // launch (including a later owner failure) must never start that capture.
+    // Only the native owner's explicitly consented optical path can do so.
+    let mut glass_layer = if LEGACY_MATERIALS {
+        crate::overlay::refraction::GlassLayer::create_for_window(
+            hwnd as isize,
+            crate::overlay::refraction::physical_px(WINDOW_WIDTH, window.scale_factor()),
+            crate::overlay::refraction::physical_px(MAX_HEIGHT, window.scale_factor()),
+            proxy.clone(),
+        )
+    } else {
+        None
+    };
     // The page drops its painted backgrounds when native glass is live
     // so refracted pixels show through (pushed with every snapshot).
     // Latch layer existence only — NOT the current panel mode. The
@@ -700,8 +758,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // was cached, so settle the capture flag now that both are known.
     sync_capture_exclusion(&state);
 
-    // GPUI migration spike (#528): a second, GPUI-owned panel window beside
-    // the WebView2 one. Opt-in only, so the normal overlay path is untouched.
+    // Native builds normally share one GPUI loop with Dock and AppBar.
+    // Only comparison mode needs two launcher windows.
     #[cfg(feature = "gpui-panel")]
     if crate::overlay::gpui_host::enabled() {
         crate::overlay::gpui_host::spawn(
@@ -718,9 +776,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // only so registered system hotkeys keep working while nex is
     // focused.
 
-    // Build the WebView eagerly at startup so the page is fully
-    // rendered in the background before the first show.  The WebView
-    // stays resident; only the icon cache is released on idle.
+    // Only WebView launchers need a prewarmed page. The native owner queues
+    // an early Show until its HWND is ready; a later failure builds on demand.
     let mut webview = if native_owner() {
         crate::logging::info("[gpui] native launcher selected: no launcher WebView created");
         None
@@ -733,6 +790,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             }
         }
     };
+    #[cfg(not(feature = "gpui-panel"))]
     let mut settings_ui: Option<(tao::window::Window, wry::WebView)> = None;
     let mut progress_window: Option<super::indexing_progress::ProgressWindow> = None;
     let mut progress_window_gen: u64 = 0;
@@ -740,7 +798,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // it the foreground for one beat. The focus handler needs to know that so
     // it does not read the hand-off as the user dismissing the overlay.
     let mut progress_window_visible = false;
+    #[cfg(not(feature = "gpui-panel"))]
     let mut settings_window_id: Option<tao::window::WindowId> = None;
+    #[cfg(not(feature = "gpui-panel"))]
     let last_settings_snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
 
@@ -1932,6 +1992,21 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::HideSync(ack) => {
+                    // A tray request may arrive with no launcher on screen.
+                    // Preserve queue ordering but don't mask keys or disturb
+                    // the resting Dock on that route.
+                    if !ack.restores_previous() && !launcher_active && !show_pending
+                        && !OVERLAY_VISIBLE.load(Ordering::Acquire)
+                    {
+                        fg_stack.clear();
+                        #[cfg(feature = "gpui-panel")]
+                        if native_owner() {
+                            super::gpui_host::hide_ack(ack);
+                            return;
+                        }
+                        ack.complete();
+                        return;
+                    }
                     launcher_active = false;
                     crate::overlay::hotkey::hold_mask_before_hide();
                     register_raw_input_sink(hwnd);
@@ -1943,7 +2018,13 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if !native_owner() { crate::overlay::gpui_host::set_visible(false); }
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
+                    if ack.restores_previous() {
+                        restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
+                    } else {
+                        fg_stack.clear();
+                        deferred_hide_armed.store(false, Ordering::SeqCst);
+                        deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
+                    }
                     // Same cloak fallback as Hide (see above).
                     if unsafe { GetForegroundWindow() } == hwnd {
                         let _ = window.set_visible(false);
@@ -1983,7 +2064,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         super::gpui_host::hide_ack(ack);
                         return;
                     }
-                    let _ = ack.send(());
+                    ack.complete();
                 }
                 UiCommand::Teardown(generation) => {
                     // The dock keeps the WebView on screen even though the
@@ -2615,6 +2696,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         focus_input(&webview);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::CloseSettings => {
                     if let Some((w, _)) = &settings_ui {
                         animate_window_close(w.hwnd() as HWND);
@@ -2699,6 +2781,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsIndexingStatus { json } => {
                     if let Some((_, wv)) = &settings_ui {
                         let arg = serde_json::to_string(&json).unwrap_or_else(|_| "\"{}\"".into());
@@ -2708,6 +2791,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = wv.evaluate_script(&script);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsHotkeyRecorded { combo } => {
                     if let Some((_, wv)) = &settings_ui {
                         // Combo originates from the recordHotkey native path,
@@ -2720,6 +2804,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = wv.evaluate_script(&script);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::OpenSettings { snapshot}=> {
                     *last_settings_snapshot
                         .lock()
@@ -2880,6 +2965,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = event_tx.send(OverlayEvent::SettingsOpened);
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsPageReady => {
                     let snapshot = last_settings_snapshot
                         .lock()
@@ -2891,6 +2977,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         ));
                     }
                 }
+                #[cfg(not(feature = "gpui-panel"))]
                 UiCommand::SettingsSaveResult { json } => {
                     if let Some((_, wv)) = &settings_ui {
                         let _ = wv.evaluate_script(&format!(
@@ -2956,6 +3043,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // dismissal arrives as an outside click instead.
                     let foreground = unsafe { GetForegroundWindow() };
                     let progress_took_focus = progress_window_visible
+                        && !foreground.is_null()
                         && progress_window
                             .as_ref()
                             .is_some_and(|window| window.hwnd() == foreground);
@@ -3163,6 +3251,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
             }
+            #[cfg(not(feature = "gpui-panel"))]
             Event::WindowEvent {
                 window_id,
                 event: tao::event::WindowEvent::CloseRequested{ .. },
@@ -3203,6 +3292,25 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     Ok(())
 }
 
+// A compatibility page in a GPUI build must be readable without a live
+// background, including on cold failure before the first launcher show.
+const LEGACY_MATERIALS: bool = !cfg!(feature = "gpui-panel");
+
+fn webview_transparency_enabled() -> bool {
+    LEGACY_MATERIALS && crate::overlay::platform::transparency_enabled()
+}
+
+fn initial_page_color(s: &ShimState) -> Option<wry::RGBA> {
+    use crate::config::PanelBackground::*;
+    match s.panel_background {
+        Black => Some(OPAQUE_DARK_RGBA),
+        White => Some(OPAQUE_LIGHT_RGBA),
+        Glass | Acrylic if LEGACY_MATERIALS => None,
+        Glass | Acrylic if s.theme == Theme::Light => Some(OPAQUE_LIGHT_RGBA),
+        Glass | Acrylic => Some(OPAQUE_DARK_RGBA),
+    }
+}
+
 /// Build a WebView on `window` with the custom protocol + IPC handler.
 fn build_webview(
     window: &Window,
@@ -3215,20 +3323,8 @@ fn build_webview(
     let ipc_proxy = proxy.clone();
     let ipc_tx = event_tx.clone();
 
-    // Opaque panel modes get an opaque surface from birth: Chromium
-    // picks subpixel (ClearType) vs grayscale at creation and ignores
-    // later switches, so this must match the startup mode. Glass stays
-    // transparent (refraction needs it).
-    let opaque_bg: Option<(u8, u8, u8, u8)> = state
-        .lock()
-        .ok()
-        .and_then(|s| match s.panel_background {
-            crate::config::PanelBackground::Black => Some(OPAQUE_DARK_RGBA),
-            crate::config::PanelBackground::White => Some(OPAQUE_LIGHT_RGBA),
-            // Both translucent modes are drawn by the GPU layer, so the WebView
-            // surface stays transparent and text is grayscaled in both.
-            crate::config::PanelBackground::Glass | crate::config::PanelBackground::Acrylic => None,
-        });
+    // Chromium chooses subpixel versus grayscale text at creation time.
+    let opaque_bg = state.lock().ok().and_then(|s| initial_page_color(&s));
     // The acrylic CSS override (transparent panel-surface) must also stay
     // glass-only: injected in an opaque mode it puts all text over a
     // transparent panel and grayscales everything, voiding the opaque
@@ -3299,7 +3395,9 @@ pub(crate) fn serve_asset(
         "/style.css" => ("text/css", STYLE_CSS.as_bytes().into()),
         "/app.js" => ("text/javascript", APP_JS.as_bytes().into()),
         "/media_clock.js" => ("text/javascript", MEDIA_CLOCK_JS.as_bytes().into()),
+        #[cfg(not(feature = "gpui-panel"))]
         "/settings.html" => ("text/html", SETTINGS_HTML.as_bytes().into()),
+        #[cfg(not(feature = "gpui-panel"))]
         "/settings.js" => ("text/javascript", SETTINGS_JS.as_bytes().into()),
         // The bar is a separate page in the same environment: a path filter on
         // the page name, not a second registration. Sharing the environment is
@@ -3807,7 +3905,7 @@ fn post_json(webview: &WebView, json: impl std::fmt::Display) {
 /// Native glass renders only in glass panel mode: opaque black/white
 /// panels paint solid and the layer stays parked (no capture, no wait).
 fn glass_active(state: &Arc<SharedState>) -> bool {
-    crate::overlay::platform::transparency_enabled()
+    webview_transparency_enabled()
         && !crate::overlay::refraction::glass_failed()
         && state
             .lock()
@@ -3818,7 +3916,7 @@ fn glass_active(state: &Arc<SharedState>) -> bool {
 fn native_glass_expected(
     state: &Arc<SharedState>,
 ) -> bool {
-    crate::overlay::platform::transparency_enabled()
+    webview_transparency_enabled()
         && !crate::overlay::refraction::glass_failed()
         && state
             .lock()
@@ -3890,7 +3988,7 @@ fn arm_glass_show_timeout(
     if !glass_timeout_may_arm(
         show_pending,
         webview_ready,
-        crate::overlay::platform::transparency_enabled(),
+        webview_transparency_enabled(),
         crate::overlay::refraction::glass_failed(),
     ) {
         return;
@@ -4063,7 +4161,7 @@ fn effective_panel_mode(
             s.glass_show_fallback,
         ))
         .unwrap_or((crate::config::PanelBackground::Glass, false, false));
-    if (!crate::overlay::platform::transparency_enabled() && !mode.is_opaque())
+    if (!webview_transparency_enabled() && !mode.is_opaque())
         || crate::overlay::refraction::glass_failed()
         || (show_fallback && !mode.is_opaque())
     {
@@ -4227,7 +4325,7 @@ fn snapshot_state_json(s: &ShimState, show_pending: bool) -> String {
     snapshot_state_with_transparency(
         s,
         show_pending,
-        crate::overlay::platform::transparency_enabled()
+        webview_transparency_enabled()
             && !crate::overlay::refraction::glass_failed()
             && !s.glass_show_fallback,
     )
@@ -5110,6 +5208,7 @@ fn position_window(window: &Window, _hwnd: HWND) {
     let y = top + (work_h as f32 * 0.25) as i32;
     window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
 }
+#[cfg(not(feature = "gpui-panel"))]
 /// Center a window on the cursor's monitor work area (both axes).
 fn position_window_centered(window: &Window) {
     let Some((left, top, right, bottom)) = cursor_monitor_work_area() else {
@@ -5121,6 +5220,7 @@ fn position_window_centered(window: &Window) {
     window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
 }
 
+#[cfg(not(feature = "gpui-panel"))]
 fn animate_window_open(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AnimateWindow;
     const AW_BLEND: u32 = 0x00080000;
@@ -5130,6 +5230,7 @@ fn animate_window_open(hwnd: HWND) {
     }
 }
 
+#[cfg(not(feature = "gpui-panel"))]
 fn animate_window_close(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AnimateWindow;
     const AW_BLEND: u32 = 0x00080000;
@@ -5684,18 +5785,41 @@ unsafe fn install_instance_signal_subclass(
 // Raw input helpers — suppress Win-key Start while overlay is foreground.
 // ─────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod gpui_recording;
+
 /// While RECORDING_HOTKEY is armed, translate raw keyboard events into a
-/// canonical hotkey string and report via OverlayEvent::HotkeyRecorded.
+/// canonical hotkey string. Native Settings replies directly to its recorder.
 /// Every event is swallowed (returns 0) — nothing leaks to the OS.
-unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> LRESULT {
+unsafe fn handle_recording_key(vk: u16, flags: u16, _ctx: &InstanceSignalCtx) -> LRESULT {
+    // Native Settings can cancel on focus loss, Escape or close while a
+    // raw message is in flight. Check ownership before translating anything.
+    #[cfg(feature = "gpui-panel")]
+    let mut editor = gpui_recording::lock();
+    if !RECORDING_HOTKEY.load(Ordering::SeqCst) { return 0; }
+    #[cfg(feature = "gpui-panel")]
+    if editor.as_ref().is_some_and(|record| !record.foreground()) {
+        if let Some(record) = editor.take() {
+            record.finish(String::new());
+        }
+        return 0;
+    }
+    #[allow(unused_mut)]
+    let mut complete = |combo: String| {
+        #[cfg(feature = "gpui-panel")]
+        if let Some(record) = editor.take() {
+            record.finish(combo);
+            return;
+        }
+        RECORDING_HOTKEY.store(false, Ordering::SeqCst);
+        #[cfg(not(feature = "gpui-panel"))]
+        let _ = _ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
+    };
     let is_break = (flags & RI_KEY_BREAK) != 0;
     //ESC cancels recording, any other key is a candidate.
     let is_win = vk == VK_LWIN || vk == VK_RWIN;
     if vk == 0x1B && !is_break {
-        RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-        let _ = ctx
-            .event_tx
-            .send(OverlayEvent::HotkeyRecorded(String::new()));
+        complete(String::new());
         return 0;
     }
     let is_modifier = matches!(vk, 0xA0..=0xA5 | 0x10 | 0x11 | 0x12 | 0x5B | 0x5C);
@@ -5716,10 +5840,7 @@ unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> 
         }
         // Commit bare "Win" on keyup only if no other key joined it.
         if is_break && !RECORD_WIN_CHORD.load(Ordering::SeqCst) {
-            RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-            let _ = ctx
-                .event_tx
-                .send(OverlayEvent::HotkeyRecorded("Win".into()));
+            complete("Win".into());
         }
         return 0;
     }
@@ -5752,9 +5873,7 @@ unsafe fn handle_recording_key(vk: u16, flags: u16, ctx: &InstanceSignalCtx) -> 
         }
         if let Some(name) = vk_to_hotkey(vk) {
             parts.push(name);
-            let combo = parts.join("+");
-            RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-            let _ = ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
+            complete(parts.join("+"));
         }
         //unrecordable vks are swallowed silently (no beep, no OS hotkey).  The settings page
     }
@@ -5914,6 +6033,29 @@ mod snapshot_tests {
         serde_json::from_str(&snapshot_state_with_transparency(s, false, true)).expect("snapshot is JSON")
     }
 
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_webview_recovery_starts_and_stays_opaque_without_legacy_capture() {
+        use super::{OPAQUE_DARK_RGBA, OPAQUE_LIGHT_RGBA, Theme, initial_page_color, snapshot_state_json};
+        assert!(!super::webview_transparency_enabled());
+        for background in [PanelBackground::Glass, PanelBackground::Acrylic] {
+            for (theme, color, name) in [
+                (Theme::Light, OPAQUE_LIGHT_RGBA, "white"),
+                (Theme::Dark, OPAQUE_DARK_RGBA, "black"),
+            ] {
+                let mut s = state(false, false, false, background);
+                s.theme = theme;
+                s.visible = true;
+                assert_eq!(initial_page_color(&s), Some(color));
+                let data: Value = serde_json::from_str(&snapshot_state_json(&s, true)).unwrap();
+                assert_eq!(data["panelBackground"], name);
+                assert_eq!(data["glassWaiting"], false);
+                assert_eq!(data["glassNative"], false);
+                assert_eq!(s.panel_background, background);
+            }
+        }
+    }
+
     #[test]
     fn capture_exclusion_follows_the_material_not_the_window() {
         use super::capture_exclusion_needed;
@@ -6053,16 +6195,20 @@ mod launcher_height_tests {
 }
 
 #[cfg(test)]
-mod appbar_assets {
+mod page_assets {
     #[test]
-    fn gpui_build_has_no_appbar_page_or_styles_but_keeps_other_webviews() {
-        for path in ["bar.html", "bar.js", "bar.css", "index.html", "app.js", "settings.html"] {
+    fn gpui_build_serves_neither_settings_nor_appbar_assets() {
+        for path in [
+            "bar.html", "bar.js", "bar.css", "settings.html", "settings.js",
+            "index.html", "style.css", "app.js", "media_clock.js",
+        ] {
             let request = wry::http::Request::builder()
                 .uri(format!("nexasset://localhost/{path}"))
                 .body(Vec::new())
                 .unwrap();
             let response = super::serve_asset(request, false);
-            let absent = cfg!(feature = "gpui-panel") && path.starts_with("bar.");
+            let absent = cfg!(feature = "gpui-panel")
+                && (path.starts_with("bar.") || path.starts_with("settings."));
             assert_eq!(response.status().as_u16(), if absent { 404 } else { 200 }, "{path}");
         }
     }

@@ -33,6 +33,7 @@ struct Session {
     monitor: isize,
     desired: f64,
     applied: Option<Rect>,
+    background: Option<PanelBackground>,
 }
 thread_local! {
     static ACTIVE: Cell<Option<Session>> = const { Cell::new(None) };
@@ -50,9 +51,9 @@ pub(super) fn request_material(background: PanelBackground) {
     if STYLE.replace(background) != background
         && let Some(mut s) = ACTIVE.get()
     {
-        if background.is_opaque() {
-            launcher::stop();
-        }
+        // Retire the old ticket immediately, including Glass ↔ Acrylic.
+        // A queued frame cannot make the new style transparent before relayout.
+        launcher::stop();
         s.applied = None;
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
@@ -117,6 +118,7 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
         monitor: monitor as isize,
         desired,
         applied: None,
+        background: None,
     };
     apply(session, true)
 }
@@ -131,6 +133,41 @@ pub(super) fn request_height(desired: f64) {
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
     }
+}
+
+// Installing a region can synchronously change the non-client insets. Allow
+// one pass using those new measurements before declaring real placement loss.
+// Both the initial reveal and a visible relayout use this same bounded path.
+fn settle_client(
+    target: Rect,
+    mut measure: impl FnMut() -> Option<(Rect, Rect)>,
+    mut position: impl FnMut(Rect) -> bool,
+    mut style: impl FnMut(Rect, Rect) -> bool,
+) -> bool {
+    for _ in 0..2 {
+        for _ in 0..2 {
+            let Some((frame, client)) = measure() else { return false };
+            if client == target {
+                break;
+            }
+            let Some(outer) = geometry::outer_for_client(target, frame, client) else {
+                return false;
+            };
+            if !position(outer) {
+                return false;
+            }
+        }
+        let Some((frame, client)) = measure() else { return false };
+        if client != target || !style(frame, client) {
+            return false;
+        }
+        // The mask is window-relative. An outer-only change needs a fresh
+        // contour too, even when Windows preserved the requested client.
+        if measure() == Some((frame, target)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn apply(mut s: Session, reveal: bool) -> bool {
@@ -189,31 +226,12 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         s.applied = None;
         ACTIVE.set(Some(s));
 
-        // Measure after placement. One bounded correction accommodates a
-        // frame recalculation during the first move; never cache a guess.
-        for _ in 0..2 {
-            let Some((frame, client)) = measured_rects(hwnd) else {
-                return false;
-            };
-            if client == target {
-                break;
-            }
-            let Some(outer) = geometry::outer_for_client(target, frame, client) else {
-                return false;
-            };
-            if !position_without_activation(hwnd, outer) {
-                return false;
-            }
-        }
-        let Some((frame, client)) = measured_rects(hwnd) else {
-            return false;
-        };
-        let background = STYLE.get();
-        let material = launcher::requested(background, EXCLUDED.get());
-        if client != target
-            || !chrome::apply(hwnd, background.is_opaque() || material, frame, client, dpi)
-            || !measured_rects(hwnd).is_some_and(|(_, after)| after == target)
-        {
+        if !settle_client(
+            target,
+            || measured_rects(hwnd),
+            |outer| position_without_activation(hwnd, outer),
+            |frame, client| chrome::apply(hwnd, frame, client, dpi),
+        ) {
             crate::logging::warn(
                 "[gpui] native client bounds did not settle after frame adjustment",
             );
@@ -239,18 +257,29 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 target.width, target.height
             ));
         }
-        if material && chrome::custom() {
+        // Eligibility controls the lower tree only. It cannot tear down
+        // the owner, or change the frame on a solid Glass/Acrylic fallback.
+        let background = STYLE.get();
+        let material = chrome::custom() && launcher::requested(background, EXCLUDED.get());
+        if reveal || s.background != Some(background) {
+            let surface = if material { "solid-until-presented" } else { "solid" };
+            crate::logging::info(&format!(
+                "[gpui] launcher owner=gpui background={background:?} surface={surface}"
+            ));
+        }
+        if material {
             launcher::present(
                 s.hwnd,
                 s.monitor,
                 info.rcMonitor,
-                (client.left, client.top, client.width, client.height),
+                (target.left, target.top, target.width, target.height),
                 dpi,
                 background,
             );
         } else {
             launcher::stop();
         }
+        s.background = Some(background);
         s.applied = Some(target);
         ACTIVE.set(Some(s));
         true
@@ -299,4 +328,44 @@ fn measured_rects(hwnd: HWND) -> Option<(Rect, Rect)> {
             height: client.bottom - client.top,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpui_client_rechecks_insets_after_chrome_but_never_accepts_unstable_bounds() {
+        let target = Rect { left: -960, top: 120, width: 950, height: 75 };
+        for unstable in [false, true] {
+            let rects = Cell::new((target, target));
+            let mut commits = 0;
+            let placed = settle_client(
+                target,
+                || Some(rects.get()),
+                |outer| {
+                    // Correct for a one-pixel top inset added by the first commit.
+                    assert_eq!(outer.top, target.top - 1);
+                    assert_eq!(outer.height, target.height + 1);
+                    rects.set((outer, target));
+                    true
+                },
+                |frame, client| {
+                    commits += 1;
+                    assert_eq!(client, target);
+                    if commits == 1 || unstable {
+                        let shifted = Rect {
+                            top: client.top + 1,
+                            height: client.height - 1,
+                            ..client
+                        };
+                        rects.set((frame, shifted));
+                    }
+                    true
+                },
+            );
+            assert_eq!(commits, 2);
+            assert_eq!(placed, !unstable);
+        }
+    }
 }

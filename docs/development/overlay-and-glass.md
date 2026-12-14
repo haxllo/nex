@@ -7,13 +7,16 @@ by a GPU renderer. The relevant modules are `overlay::host`, `overlay::glass_ps`
 
 ## GPUI launcher preview
 
-Only in a GPUI build with `NEX_GPUI_SPIKE_ONLY=1` and an explicit process-local
+The native launcher is the default in a GPUI build. Its material preview is
+**not** on by default: it requires an explicit process-local
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
 Windows desktop without private content. This grants the preview access to
 **the whole monitor** containing the launcher while it is visible in Glass
 or Acrylic. Windows' capture indicator stays enabled. No frames are saved,
 read back to the CPU or transmitted by this path. Remove the opt-in and
-restart to disable it. This does not change the legacy host's DXGI worker.
+restart to disable it. A GPUI build never starts the legacy DXGI worker,
+including during rollback or recovery. Those compatibility pages are solid.
+The feature-off build keeps its existing legacy renderer.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
@@ -23,16 +26,17 @@ top. No second window, work-area change, new focus target or wallpaper
 substitute. Neither the AppBar nor the Dock is an input to this feature.
 Live Glass and Acrylic use a bright neutral wash with dark GPUI controls,
 independent of the Windows theme. This avoids tinting the whole backdrop
-dark to support white text. It is not the legacy Dock's scene-adaptive tint.
-Black, White, and a failed material capture still use their normal opaque
-palette.
+Black, White, and a failed or disabled material capture still use their normal
+opaque palette. The native launcher keeps its 16-DIP edge across these changes
+where composition supports it. `surface=solid-until-presented` indicates an
+eligible request, not proof of a live material.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
 and checks the setting before starting. A presentation needs a matching
 monitor-sized source, a compositor timestamp after the current placement,
 and a successful swap-chain present and composition commit. Hiding, changing
 the request or losing the native owner invalidates old acknowledgements.
-Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE`),
+Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`),
 High Contrast, disabled transparency, a missing shader or a failed source
 keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
 presented` or `material=Acrylic presented`, not the legacy worker's log.
@@ -46,11 +50,15 @@ visual pass.
 
 ## What renders what (legacy launcher)
 
+The Settings button is an action, not a second embedded editor. In a GPUI
+build it opens [native Settings](gpui-migration.md#native-settings-535)
+even on the legacy launcher. Only feature-off builds have a Settings page.
+
 Two surfaces are stacked and kept aligned:
 
 | Surface | Drawn by | Contains |
 |---|---|---|
-| Page | WebView2, from HTML, CSS, and JavaScript | The search field, rows, tiles, the assistant, settings, What's New |
+| Page | WebView2, from HTML, CSS, and JavaScript | The search field, rows, tiles, the assistant, the Settings button, What's New |
 | Glass | A Direct3D 11 and Direct2D renderer on its own thread | The backdrop capture, the pane material, the rim, the shadow |
 
 The glass window is a separate top-level window: borderless, click-through, never

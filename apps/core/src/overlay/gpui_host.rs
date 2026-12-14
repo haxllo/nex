@@ -72,6 +72,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[path = "gpui_result_menu.rs"]
 mod result_menu;
 
+/// A reused HWND can disappear without a pointer leave. GPUI 0.2.2
+/// retains its cached position even for MouseExited. A local, button-free
+/// move outside the client cancels pending Div tooltip tasks; prepaint
+/// then clears visible tips as well. This does not move the OS pointer.
+fn hover_exit(modifiers: Modifiers) -> MouseMoveEvent {
+    MouseMoveEvent {
+        position: gpui::point(px(-1.), px(-1.)),
+        pressed_button: None,
+        modifiers,
+    }
+}
+
+fn reset_hover(handle: gpui::AnyWindowHandle, cx: &mut impl gpui::AppContext) {
+    // Dispatch without borrowing the root entity: listeners may re-enter it.
+    let _ = handle.update(cx, |_, window, cx| {
+        let event = hover_exit(window.modifiers());
+        window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+        window.refresh();
+    });
+}
+
 /// The GPUI window's HWND, published once the window exists.
 static SPIKE_HWND: AtomicIsize = AtomicIsize::new(0);
 /// The WebView2 panel HWND, used to mirror its position and size.
@@ -2727,6 +2748,9 @@ pub(crate) fn spawn(
                             ack = barrier;
                             Some(command)
                         }));
+                        if action.resets_hover() {
+                            reset_hover(window.into(), cx);
+                        }
                         match action {
                             PanelAction::None => {}
                             PanelAction::Hide => {
@@ -3102,6 +3126,15 @@ fn switch_enabled(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpui_hover_exit_cancels_hits_without_modifying_buttons_or_keys() {
+        let modifiers = gpui::Modifiers { shift: true, ..Default::default() };
+        let event = super::hover_exit(modifiers);
+        assert!(event.position.x < gpui::px(0.) && event.position.y < gpui::px(0.));
+        assert!(event.pressed_button.is_none());
+        assert_eq!(event.modifiers, modifiers);
+    }
+
     #[test]
     fn gpui_grid_tiles_match_the_webview_result_roles() {
         use super::{OverlayRowRole as Role, is_grid_tile};

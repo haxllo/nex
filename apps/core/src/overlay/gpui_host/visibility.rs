@@ -28,6 +28,18 @@ pub(super) enum PanelAction {
     Focus,
 }
 
+impl PanelAction {
+    pub(super) fn resets_hover(&self) -> bool {
+        matches!(self, Self::Hide | Self::Show(_))
+    }
+}
+
+/// Dock wakes are coalesced. A changed epoch is a new presentation even
+/// if the owner never observed the intervening park (epoch zero).
+pub(super) fn dock_hover_boundary(previous: &mut u32, desired: u32) -> bool {
+    std::mem::replace(previous, desired) != desired
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct PanelVisibility {
     visible: bool,
@@ -91,6 +103,25 @@ mod tests {
         // substitute. Shut off the launcher's command/focus receiver now.
         assert!(take_closed_owner(&mut launcher, &[12]));
         assert!(!take_closed_owner(&mut launcher, &[]));
+    }
+
+    #[test]
+    fn gpui_hover_resets_on_real_and_coalesced_boundaries_not_on_focus_or_refresh() {
+        use PanelCommand::*;
+        let mut panel = PanelVisibility::default();
+        assert!(panel.apply([OwnedShow(1)]).resets_hover());
+        assert!(!panel.apply([Refocus]).resets_hover());
+        assert!(panel.apply([Visibility(false), OwnedShow(2)]).resets_hover());
+        assert!(!panel.apply([RetryFocus(1)]).resets_hover());
+        assert!(panel.apply([Visibility(false)]).resets_hover());
+
+        let mut dock = 10;
+        assert!(!dock_hover_boundary(&mut dock, 10)); // ordinary refresh
+        assert!(dock_hover_boundary(&mut dock, 11)); // rapid hide/reveal
+        assert!(!dock_hover_boundary(&mut dock, 11)); // allow fresh hover
+        assert!(dock_hover_boundary(&mut dock, 0)); // park
+        assert!(!dock_hover_boundary(&mut dock, 0)); // parked heartbeat
+        assert!(dock_hover_boundary(&mut dock, 12)); // reveal
     }
 
     #[test]

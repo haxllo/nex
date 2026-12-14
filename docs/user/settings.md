@@ -75,10 +75,11 @@ taskbar. Loss of that Dock or its recovery route restores the taskbar.
 Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
 is visible; revealing it at the edge does not bring back the Windows taskbar.
 
-In GPUI builds that start with Black or White, the Dock uses the native
-renderer. Glass and Acrylic still use the WebView Dock when selected before
-launch. Switching from a native session to an unsupported material brings
-the Windows taskbar back; restart to use the Dock with that material.
+GPUI builds that start with Black, White or Acrylic use the native Dock.
+Acrylic frosts the Dock and its window list when Windows supports Desktop
+Acrylic and transparency is enabled. Otherwise the same controls stay solid.
+Glass still uses the WebView Dock at startup. Switching from a native session
+to Glass brings the Windows taskbar back; restart to use the Dock with Glass.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

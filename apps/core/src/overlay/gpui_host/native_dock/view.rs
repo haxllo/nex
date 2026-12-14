@@ -1,5 +1,5 @@
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
-use super::{Event, Frame, Proxy, model, send};
+use super::{Event, Frame, Proxy, coating::Finish, model, send};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
     AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
@@ -22,6 +22,7 @@ pub(super) struct Dock {
     proxy: Proxy,
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
+    finish: Finish,
     menu: Option<String>,
     menu_explicit: bool,
     picker_id: u64,
@@ -35,6 +36,7 @@ impl Dock {
             proxy,
             icons: HashMap::new(),
             frame: Frame::default(),
+            finish: Finish::default(),
             menu: None,
             menu_explicit: false,
             picker_id: 0,
@@ -43,7 +45,16 @@ impl Dock {
             announced: None,
         }
     }
-    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
+    pub(super) fn update(
+        &mut self,
+        f: Frame,
+        finish: Finish,
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
+        if self.frame.style_revision != f.style_revision || self.finish.acrylic != finish.acrylic {
+            self.announced = None;
+        }
+        self.finish = finish;
         let new_epoch = self.frame.epoch != f.epoch;
         let new_foreground = self.frame.foreground_revision != f.foreground_revision;
         let clicked_outside = model::picker_should_dismiss(
@@ -449,8 +460,25 @@ impl Dock {
 }
 impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
+        let mut t = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
         let epoch = self.frame.epoch;
+        if let Some(cover) = self.finish.cover.clone() {
+            // This frame paints an opaque face before the owner replaces
+            // the material. Never tear DWM down from inside a GPUI borrow.
+            window.on_next_frame(move |_, _| {
+                if super::owns(epoch) && !cover.swap(true, Ordering::AcqRel) {
+                    super::wake_if_open();
+                }
+            });
+            window.request_animation_frame();
+        }
+        let mut surface = t.bg_raised;
+        if self.finish.acrylic {
+            // DWM supplies the actual tint and frost. Keep the GPUI outline
+            // and controls, with a light veil over the native backdrop.
+            surface.a = 0.12;
+            t = t.with_glass_ink(1.0);
+        }
         // This callback is registered DURING draw. The next display tick can
         // acknowledge this scene only after the current draw/present turn.
         let viewport = window.viewport_size();
@@ -473,6 +501,7 @@ impl Render for Dock {
             self.announced = Some(key);
             let proxy = self.proxy.clone();
             let foreground_revision = self.frame.foreground_revision;
+            let style_revision = self.frame.style_revision;
             window.on_next_frame(move |_, _| {
                 if super::owns(epoch) {
                     send(
@@ -482,6 +511,7 @@ impl Render for Dock {
                             viewport: (width, height),
                             snapshot,
                             foreground_revision,
+                            style_revision,
                         }),
                     );
                 }
@@ -513,7 +543,7 @@ impl Render for Dock {
                     .min_h_0()
                     .flex_1()
                     .rounded(px(model::RADIUS))
-                    .bg(t.bg_raised)
+                    .bg(surface)
                     .border_1()
                     .border_color(t.border)
                     .child(self.chooser(g, t, cx)),
@@ -550,7 +580,7 @@ impl Render for Dock {
             .rounded(px(model::RADIUS))
             .border_1()
             .border_color(t.border)
-            .bg(t.bg_raised)
+            .bg(surface)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),

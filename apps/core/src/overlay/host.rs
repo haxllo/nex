@@ -122,7 +122,7 @@ fn note_dock_renderer(native: bool) {
     let id = if native { 1 } else { 2 };
     if LAST.swap(id, Ordering::Relaxed) != id {
         crate::logging::info(if native {
-            "[gpui] native opaque dock shown after current frame"
+            "[gpui] native dock shown after current frame"
         } else {
             "[dock] WebView dock visible for current presentation"
         });

@@ -1,12 +1,14 @@
-//! Optional opaque running-app strip on the launcher's existing GPUI loop.
+//! Native running-app strip on the shared desktop GPUI loop.
 //! Preparation is invisible. Only the Tao coordinator can reveal a painted
 //! presentation. The runtime owns Explorer and its independent recovery route.
+mod coating;
 mod hwnd;
 mod model;
 pub(crate) use model::current_turn;
 mod view;
 
 use super::{SharedState, ThemeMode};
+use crate::config::PanelBackground;
 use crate::dock_snapshot::{DockAction, DockSnapshot, DockTarget};
 use crate::overlay::host::UiCommand;
 use crate::overlay::shell_surface::recovery::{Access, Challenge, Guard};
@@ -34,15 +36,16 @@ pub(crate) struct FrameReceipt {
     pub(crate) epoch: u32,
     pub(super) snapshot: Arc<DockSnapshot>,
     foreground_revision: u64,
+    style_revision: u64,
 }
 impl FrameReceipt {
     pub(crate) fn matches(&self, current: &Arc<DockSnapshot>) -> bool {
-        let foreground_revision = bridge()
-            .value
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .foreground_revision;
-        self.foreground_revision == foreground_revision
+        let current_style = {
+            let f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
+            self.foreground_revision == f.foreground_revision
+                && self.style_revision == f.style_revision
+        };
+        current_style
             && Arc::ptr_eq(&self.snapshot, current)
             && hwnd::matches_view(
                 HWND_NATIVE.load(Ordering::Acquire),
@@ -99,6 +102,8 @@ struct Frame {
     epoch: u32,
     anchor: isize,
     mode: Option<ThemeMode>,
+    acrylic: bool,
+    style_revision: u64,
     snapshot: Option<Arc<DockSnapshot>>,
     foreground: Option<model::WindowOwner>,
     // A→B→A can coalesce into one wake; do not let an old receipt
@@ -106,6 +111,20 @@ struct Frame {
     foreground_revision: u64,
     deadline: Option<std::time::Instant>,
 }
+impl Frame {
+    // A Black -> dark Acrylic transition doesn't change ThemeMode. A
+    // coalesced A -> B -> A must also retire the old first-frame receipt.
+    fn set_style(&mut self, mode: ThemeMode, acrylic: bool) -> bool {
+        if self.mode == Some(mode) && self.acrylic == acrylic {
+            return false;
+        }
+        self.mode = Some(mode);
+        self.acrylic = acrylic;
+        self.style_revision = self.style_revision.wrapping_add(1);
+        true
+    }
+}
+
 struct Bridge {
     value: Mutex<Frame>,
     tx: async_channel::Sender<()>,
@@ -124,10 +143,17 @@ fn bridge() -> &'static Bridge {
 }
 static REPLACEMENT: OnceLock<bool> = OnceLock::new();
 
-pub(crate) fn select_startup_material(background: crate::config::PanelBackground) {
+// A rejected Acrylic backdrop leaves the same native controls on a
+// solid surface. Glass still lacks a native Dock renderer. The comparison
+// preview retains its opaque-only contract and never owns Explorer.
+fn supported(background: PanelBackground, replacement: bool) -> bool {
+    background.is_opaque() || (replacement && background == PanelBackground::Acrylic)
+}
+
+pub(crate) fn select_startup_material(background: PanelBackground) {
     REPLACEMENT.get_or_init(|| {
         model::replacement_at_startup(
-            background.is_opaque(),
+            supported(background, true),
             std::env::var("NEX_GPUI_NATIVE_DOCK_REPLACE").ok().as_deref(),
             std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
             super::comparing() && !super::requested_only(),
@@ -237,7 +263,7 @@ pub(crate) fn candidate(state: &SharedState) -> bool {
         && (super::only_mode()
             || (replacement_requested() && !super::launcher_loop_requested()))
         && !FAILED.load(Ordering::Acquire)
-        && state.lock().is_ok_and(|s| s.panel_background.is_opaque())
+        && state.lock().is_ok_and(|s| supported(s.panel_background, replacement_requested()))
 }
 pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
     if !candidate(state) {
@@ -245,7 +271,7 @@ pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
         return false;
     }
     let Ok(s) = state.lock() else { return false };
-    if !s.panel_background.is_opaque() {
+    if !supported(s.panel_background, replacement_requested()) {
         return false;
     }
     cancel();
@@ -254,7 +280,10 @@ pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
     f.foreground = hwnd::foreground();
     f.epoch = epoch;
     f.deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(1500));
-    f.mode = Some(ThemeMode::for_panel(s.panel_background, s.theme, None));
+    f.set_style(
+        ThemeMode::for_panel(s.panel_background, s.theme, None),
+        s.panel_background == PanelBackground::Acrylic,
+    );
     DESIRED.store(epoch, Ordering::Release);
     drop(f);
     wake_if_open();
@@ -266,11 +295,12 @@ pub(crate) fn refresh(state: &SharedState) {
     }
     if let Ok(s) = state.lock() {
         let mut f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
-        let mode = Some(ThemeMode::for_panel(s.panel_background, s.theme, None));
-        if f.mode == mode {
+        if !f.set_style(
+            ThemeMode::for_panel(s.panel_background, s.theme, None),
+            s.panel_background == PanelBackground::Acrylic,
+        ) {
             return;
         }
-        f.mode = mode;
     }
     wake_if_open()
 }
@@ -437,7 +467,9 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
     }
     let rx = bridge().rx.clone();
     cx.spawn(async move |cx| {
-        let mut window = None;
+        let mut window: Option<WindowHandle<view::Dock>> = None;
+        let mut hover_epoch = 0;
+        let mut surface = coating::Surface::default();
         while rx.recv().await.is_ok() {
             if replacement_requested() {
                 answer_replacement_probe();
@@ -449,6 +481,11 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
                 .clone();
             let epoch = frame.epoch;
             let anchor = frame.anchor;
+            if super::visibility::dock_hover_boundary(&mut hover_epoch, DESIRED.load(Ordering::Acquire))
+                && let Some(handle) = window
+            {
+                super::reset_hover(handle.into(), cx);
+            }
             if !owns(epoch) {
                 if !active() {
                     hwnd::park(HWND_NATIVE.load(Ordering::Acquire));
@@ -472,14 +509,19 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
                 window = Some(handle);
             }
             let Some(handle) = window else { continue };
-            let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
+            // DWM can synchronously dispatch window messages. Do not hold
+            // a GPUI entity or bridge borrow while negotiating the backdrop.
+            let raw = HWND_NATIVE.load(Ordering::Acquire);
+            let finish = surface.prepare(raw, &frame);
+            let contour = frame.acrylic || finish.cover.is_some();
+            let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, finish, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             };
             if !owns(epoch) {
                 continue;
             }
-            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows) {
+            if !hwnd::place(raw, anchor, groups, rows, contour) {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             }
@@ -497,4 +539,35 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
         }
     })
     .detach()
+}
+
+#[cfg(test)]
+mod gpui_dock_material_tests {
+    use super::*;
+
+    #[test]
+    fn native_settings_support_acrylic_but_not_glass_or_comparison_takeover() {
+        use PanelBackground::*;
+        for background in [Black, White, Acrylic] {
+            assert!(supported(background, true));
+            assert!(model::replacement_at_startup(supported(background, true), None, None, false));
+            assert!(!model::replacement_at_startup(supported(background, true), Some("0"), None, false));
+            assert!(!model::replacement_at_startup(supported(background, true), None, Some("1"), false));
+        }
+        assert!(!supported(Acrylic, false));
+        assert!(!supported(Glass, true));
+        assert!(!supported(Glass, false));
+    }
+
+    #[test]
+    fn same_palette_switches_and_round_trips_invalidate_old_frame_proof() {
+        let mut f = Frame::default();
+        assert!(f.set_style(ThemeMode::Dark, false));
+        let start = f.style_revision;
+        assert!(f.set_style(ThemeMode::Dark, true));
+        assert!(!f.set_style(ThemeMode::Dark, true));
+        assert!(f.set_style(ThemeMode::Dark, false));
+        assert_eq!(f.style_revision, start + 2);
+        assert!(f.set_style(ThemeMode::Light, false));
+    }
 }

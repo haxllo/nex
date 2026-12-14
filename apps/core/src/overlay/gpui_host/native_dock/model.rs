@@ -217,7 +217,7 @@ pub(super) fn opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&s
 /// Choose the renderer before a Dock/Explorer lease exists. Live theme
 /// changes may suspend a native lease but cannot convert it into WebView.
 pub(super) fn replacement_at_startup(
-    opaque: bool,
+    native_material: bool,
     override_value: Option<&str>,
     shell: Option<&str>,
     launcher_comparison: bool,
@@ -227,7 +227,7 @@ pub(super) fn replacement_at_startup(
         && match override_value {
             Some("0") => false,
             Some("1") => true,
-            _ => opaque,
+            _ => native_material,
         }
 }
 
@@ -235,7 +235,7 @@ pub(super) fn replacement_at_startup(
 mod opt_in_tests {
     use super::*;
     #[test]
-    fn opaque_native_is_default_but_never_steals_legacy_or_comparison_modes() {
+    fn supported_native_is_default_but_never_steals_legacy_or_comparison_modes() {
         assert!(replacement_at_startup(true, None, None, false));
         assert!(!replacement_at_startup(false, None, None, false));
         assert!(!replacement_at_startup(true, Some("0"), None, false));

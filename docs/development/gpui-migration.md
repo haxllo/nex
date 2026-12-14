@@ -75,9 +75,9 @@ choice exists and the original launch mode allowed that key: a feature-off
 legacy launch with AppBar already enabled, or the old explicit `=replace`
 preview without conflicting native flags. Neither AppBar availability nor
 the act of saving a setting can grant Explorer takeover. The Dock choice
-uses the native Dock in a GPUI build launched with Black or White, without
-Dock or Launcher preview flags. A GPUI build launched with Liquid Glass or
-Acrylic, or a build without GPUI, continues to use its recoverable WebView
+uses the native Dock in a GPUI build launched with Black, White or Acrylic,
+without Dock or Launcher preview flags. A GPUI build launched with Liquid
+Glass, or a build without GPUI, continues to use its recoverable WebView
 Dock. The non-owning comparison mode is unchanged. Check the live status under **Settings → General → Desktop**:
 a lease request is not reported as hidden until Explorer visibility agrees.
 
@@ -140,7 +140,7 @@ The preview launcher flags and solid panel requirement still apply.
 
 ### Native taskbar replacement (CIQ-423)
 
-Save **Black** or **White**, then launch the GPUI build in a disposable
+Save **Black**, **White** or **Acrylic**, then launch the GPUI build in a disposable
 single-display Windows profile. Clear the Launcher and Dock preview flags;
 enable **Dock** in Settings → General → Desktop. The launcher renderer is
 unchanged. The Dock and AppBar share their existing desktop GPUI application,
@@ -159,10 +159,28 @@ or missing returning frame restores Explorer rather than handing a native
 lease to WebView. After changing the display or DPI, turn Dock off and on
 to start a fresh session. A change to an unsupported material while native
 is selected returns the taskbar rather than handing an active lease to a
-different renderer. Restart on Glass/Acrylic (or set
+different renderer. Restart on Glass (or set
 `NEX_GPUI_NATIVE_DOCK_REPLACE=0` before launching) to explicitly use the
 existing WebView replacement path. Starting on an unsupported material and
-then choosing Black/White takes a restart to select the native Dock.
+then choosing Black/White/Acrylic takes a restart to select the native Dock.
+
+**Native Dock Acrylic (CIQ-429).** Check the current-run line
+`native dock shown after current frame`, not just the Settings choice.
+The strip and window picker share one GPUI window. An HWND region bounds
+DWM Desktop Acrylic to their 16-DIP contours; the 8-DIP gap and the strip's
+side margins stay clear. Neither surface requests monitor capture. The
+`[nex][dock] DWM Desktop Acrylic accepted` line reports a positive attribute
+readback only: confirm a moving backdrop looks frosted, not flat or mirrored.
+Unsupported DWM, High Contrast and reduced transparency keep the same
+controls solid without switching ownership. A live transition paints solid
+before removing a backdrop, even when the system palette stays the same.
+
+Test cold Acrylic startup with the AppBar off, then switch Black → Acrylic →
+White → Acrylic. Check that focus, menu placement and the taskbar lease stay
+intact. Check clear corners and the click-through gap with a single-app
+picker over an editor at 100%, 125% and 150%. Toggle Windows Transparency
+effects; expect a readable native solid face when disabled. Auto-hide and
+reveal the Dock, then verify Dock Off and emergency recovery separately.
 
 Opening Nex Settings from All Apps pauses native Dock presentation only
 during the window handoff. The first-frame timeout starts after Settings

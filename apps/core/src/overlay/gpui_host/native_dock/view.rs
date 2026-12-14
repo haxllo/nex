@@ -23,6 +23,7 @@ pub(super) struct Dock {
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
     finish: Finish,
+    glass: Option<super::optics::Proof>,
     menu: Option<String>,
     menu_explicit: bool,
     picker_id: u64,
@@ -37,6 +38,7 @@ impl Dock {
             icons: HashMap::new(),
             frame: Frame::default(),
             finish: Finish::default(),
+            glass: None,
             menu: None,
             menu_explicit: false,
             picker_id: 0,
@@ -49,12 +51,14 @@ impl Dock {
         &mut self,
         f: Frame,
         finish: Finish,
+        glass: Option<super::optics::Proof>,
         cx: &mut Context<Self>,
     ) -> (usize, usize) {
         if self.frame.style_revision != f.style_revision || self.finish.acrylic != finish.acrylic {
             self.announced = None;
         }
         self.finish = finish;
+        self.glass = glass;
         let new_epoch = self.frame.epoch != f.epoch;
         let new_foreground = self.frame.foreground_revision != f.foreground_revision;
         let clicked_outside = model::picker_should_dismiss(
@@ -125,6 +129,9 @@ impl Dock {
         if path.is_none() {
             self.clear_picker();
         } else {
+            // Even a picker that opens and closes in the same owner turn
+            // must not expose a stale resting-strip proof during resize.
+            self.glass = None;
             self.menu = path;
             self.picker_id = super::new_picker();
             if !self.menu_explicit && self.pointer_watch.is_none() {
@@ -486,6 +493,16 @@ impl Render for Dock {
         let raw = super::HWND_NATIVE.load(Ordering::Acquire);
         let width = (f32::from(viewport.width) * scale).round() as i32;
         let height = (f32::from(viewport.height) * scale).round() as i32;
+        if self.menu.is_none()
+            && super::owns(epoch)
+            && super::granted(epoch)
+            && self.glass.as_ref().is_some_and(|p| p.live(width, height))
+        {
+            // The lower tree owns both the neutral wash and its 16-DIP
+            // silhouette. Do not apply a second translucent/dark fill.
+            t = Theme::for_mode(ThemeMode::Light).with_glass_ink(1.0);
+            surface.a = 0.0;
+        }
         let key = (epoch, width, height);
         if !super::granted(epoch)
             && self.announced != Some(key)

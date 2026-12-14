@@ -44,6 +44,30 @@ and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
 the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
 
+## GPUI resting Dock Glass preview
+
+`NEX_GPUI_DOCK_MATERIALS=allow-monitor-capture` independently selects the
+native Glass replacement in a GPUI build. It authorizes **whole-monitor**
+Windows Graphics Capture, not a cropped window capture. Use a disposable,
+non-sensitive desktop only. Frames stay on the GPU; no recording, CPU
+readback, network output or suppression of the Windows indicator. Remove
+the grant and restart to disable the preview. This is not a global switch
+for the legacy DXGI renderer or for other applications.
+
+The Dock owns a separate worker and a second DirectComposition tree on its
+own capture-excluded HWND, not the launcher's. A solid first frame must
+already have been granted. The source rejects cursor inclusion before
+start and on acquisition. Only a matching post-placement, committed lower
+tree can open the GPUI fill; dark controls sit over the neutral Glass wash.
+An expanded picker, auto-hide, changed policy, style or ownership retires
+the receipt. Unsupported capture, screenshot mode or reduced transparency
+uses solid native controls, not a wallpaper, cursor-bearing mirror or page.
+The Acrylic path uses DWM and does not need this permission.
+
+The Dock's recovery lease remains independent of the optical surface.
+A successful frame does not validate behind-window pixels on a given
+driver or establish AppBar provenance. See the [live Dock checks](gpui-migration.md#native-taskbar-replacement-ciq-423).
+
 ## What renders what (legacy launcher)
 
 Two surfaces are stacked and kept aligned:

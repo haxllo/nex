@@ -1,6 +1,6 @@
 //! Owner-thread material transition. DWM changes do not select a renderer,
 //! grant a presentation, or acquire/renew an Explorer lease.
-use super::{Frame, ThemeMode, granted, hwnd};
+use super::{Frame, PanelBackground, ThemeMode, granted};
 use crate::overlay::bar::native::acrylic::{Face, Material};
 use std::sync::{
     Arc,
@@ -30,13 +30,13 @@ impl Default for Surface {
 }
 
 impl Surface {
-    pub(super) fn prepare(&mut self, raw: isize, frame: &Frame) -> Finish {
-        let next = Material::requested(frame.acrylic, frame.mode == Some(ThemeMode::Dark));
-        let dirty = hwnd::take_policy_change();
+    pub(super) fn prepare(&mut self, raw: isize, frame: &Frame, dirty: bool) -> Finish {
+        let acrylic = frame.background == Some(PanelBackground::Acrylic);
+        let next = Material::requested(acrylic, frame.mode == Some(ThemeMode::Dark));
         self.transition(
             next,
             granted(frame.epoch),
-            dirty && frame.acrylic,
+            dirty && acrylic,
             |material| material.confirmed(raw),
             |old, desired| old.prepare(raw, desired, "dock"),
         )

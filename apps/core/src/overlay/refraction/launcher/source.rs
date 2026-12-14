@@ -1,7 +1,7 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
 //! Keep the OS capture indicator, accept only matching monitor-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
-use super::{Gpu, View};
+use super::{Gpu, Ticket, View};
 use crossbeam_channel::{Receiver, bounded};
 use windows::{
     Foundation::TypedEventHandler,
@@ -48,7 +48,7 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub(super) fn new(gpu: &Gpu, view: View) -> Result<Self> {
+    pub(super) fn new(gpu: &Gpu, view: View, ticket: &Ticket) -> Result<Option<Self>> {
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(E_NOTIMPL.into());
         }
@@ -96,11 +96,21 @@ impl Capture {
             closed,
             frames,
         };
+        // Pool creation can be slow. A hide, picker or style switch during
+        // setup must not start a new monitor session for a stale placement.
+        if !ticket.current() || !view.owner_visible() {
+            return Ok(None);
+        }
         capture.session.StartCapture()?;
-        Ok(capture)
+        Ok(Some(capture))
     }
 
     pub(super) fn acquire(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+        // Never display a cursor-bearing feed, even if an accepted setting
+        // is later lost. The OS capture indicator is intentionally untouched.
+        if self.session.IsCursorCaptureEnabled()? {
+            return Err(Error::new(E_FAIL, "cursor exclusion lost"));
+        }
         let mut latest = None;
         for _ in 0..2 {
             match self.pool.TryGetNextFrame() {

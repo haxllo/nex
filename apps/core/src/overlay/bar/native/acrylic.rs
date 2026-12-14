@@ -55,6 +55,13 @@ trait Backdrop {
     fn clear(&self);
 }
 
+/// Common GPUI composition / accessibility policy, not a request to
+/// install a system backdrop or to start a capture session.
+#[cfg(windows)]
+pub(crate) fn allows_transparency(hwnd: isize) -> bool {
+    desktop::Window(hwnd).allowed()
+}
+
 impl Face {
     pub(crate) fn show_backdrop(self) -> bool {
         self == Self::Acrylic

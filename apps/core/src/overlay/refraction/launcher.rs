@@ -1,10 +1,11 @@
-//! Opt-in native launcher material. GPUI 0.2.2 binds the top DirectComposition
+//! Opt-in native launcher and resting Dock material. GPUI 0.2.2 binds the top DirectComposition
 //! tree. The lower tree on the *same* excluded HWND holds the optical surface:
 //! no sibling to align, cloak, focus, clip or independently exclude.
 //!
 //! The UI sends measured geometry and polls one acknowledgement on its existing
 //! mirror tick. It never waits for a frame. An old size, even A -> B -> A, and
 //! a previous show each own different readiness flags. Opaque until proven.
+pub(crate) mod dock;
 mod gate;
 mod geometry;
 mod source;
@@ -24,6 +25,7 @@ use windows::Win32::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct View {
+    dock: Option<dock::Owner>,
     hwnd: isize,
     monitor: isize,
     crop: Crop,
@@ -69,14 +71,16 @@ pub(crate) fn live() -> bool {
 }
 
 pub(crate) fn stop() {
-    BRIDGE.with_borrow_mut(|slot| {
-        if let Some(bridge) = slot
-            && let Some(request) = bridge.current.take()
-        {
-            request.ticket.retire();
-            let _ = bridge.sender.send(None);
-        }
-    });
+    BRIDGE.with_borrow_mut(stop_slot);
+}
+
+fn stop_slot(slot: &mut Option<Bridge>) {
+    if let Some(bridge) = slot
+        && let Some(request) = bridge.current.take()
+    {
+        request.ticket.retire();
+        let _ = bridge.sender.send(None);
+    }
 }
 
 // WGC timestamps use the compositor's QPC clock in 100 ns units. A frame
@@ -111,48 +115,55 @@ pub(crate) fn present(
         return stop();
     };
     let view = View {
+        dock: None,
         hwnd,
         monitor,
         crop,
         dpi,
         background,
     };
-    BRIDGE.with_borrow_mut(|slot| {
-        if slot.is_none() {
-            let (sender, commands) = unbounded();
-            if std::thread::Builder::new()
-                .name("gpui-launcher-material".into())
-                .spawn(move || worker(commands))
-                .is_err()
-            {
-                crate::logging::warn("[gpui] launcher material: no worker, keeping solid");
-                return;
-            }
-            *slot = Some(Bridge {
-                sender,
-                current: None,
-            });
-        }
-        let Some(bridge) = slot else { return };
-        if bridge.current.as_ref().is_some_and(|r| r.view == view) {
+    BRIDGE.with_borrow_mut(|slot| submit_slot(slot, view, after_qpc));
+}
+
+fn submit_slot(slot: &mut Option<Bridge>, view: View, after_qpc: i64) {
+    if slot.is_none() {
+        let (sender, commands) = unbounded();
+        if std::thread::Builder::new()
+            .name(format!("gpui-{}-material", view.name()))
+            .spawn(move || worker(commands))
+            .is_err()
+        {
+            crate::logging::warn("[gpui] material: no worker, keeping solid");
             return;
         }
-        let request = Request {
-            view,
-            ticket: Ticket::new(after_qpc),
-        };
-        if let Some(old) = bridge.current.replace(request.clone()) {
-            old.ticket.retire();
-        }
-        if bridge.sender.send(Some(request)).is_err() {
-            *slot = None;
-        }
-    });
+        *slot = Some(Bridge {
+            sender,
+            current: None,
+        });
+    }
+    let Some(bridge) = slot else { return };
+    if bridge.current.as_ref().is_some_and(|r| r.view == view) {
+        return;
+    }
+    let request = Request {
+        view,
+        ticket: Ticket::new(after_qpc),
+    };
+    if let Some(old) = bridge.current.replace(request.clone()) {
+        old.ticket.retire();
+    }
+    if bridge.sender.send(Some(request)).is_err() {
+        *slot = None;
+    }
 }
 
 fn worker(commands: Receiver<Option<Request>>) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-        crate::logging::warn("[gpui] launcher material: WinRT unavailable, keeping solid");
+        crate::logging::warn("[gpui] material: WinRT unavailable, keeping solid");
+        if let Ok(Some(request)) = commands.recv() {
+            request.ticket.retire();
+            request.view.notify_owner();
+        }
         return;
     }
     let mut next = None;
@@ -170,19 +181,37 @@ fn worker(commands: Receiver<Option<Request>>) {
         let Some(mut request) = latest else { continue };
         let outcome = session(&commands, &mut request);
         request.ticket.retire();
+        request.view.notify_owner();
         match outcome {
             Ok(value) => next = value,
             Err(error) => crate::logging::warn(&format!(
-                "[gpui] launcher material unavailable, keeping solid: {error}"
+                "[gpui] {} material unavailable, keeping solid: {error}", request.view.name()
             )),
         }
     }
     unsafe { RoUninitialize() };
 }
 
-fn owner_visible(hwnd: isize) -> bool {
-    crate::overlay::gpui_host::owner_hwnd() == Some(hwnd)
-        && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
+impl View {
+    fn name(self) -> &'static str {
+        if self.dock.is_some() { "dock" } else { "launcher" }
+    }
+
+    fn notify_owner(self) {
+        if self.dock.is_some() {
+            crate::overlay::gpui_host::native_dock::wake_if_open();
+        }
+    }
+
+    fn owner_visible(self) -> bool {
+        if let Some(owner) = self.dock {
+            return owner.measure() == Some(self);
+        }
+        crate::overlay::gpui_host::owner_hwnd() == Some(self.hwnd)
+            && unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd as _) != 0
+            }
+    }
 }
 
 fn session(
@@ -190,7 +219,7 @@ fn session(
     request: &mut Request,
 ) -> Result<Option<Request>, String> {
     let view = request.view;
-    if !request.ticket.current() || !owner_visible(view.hwnd) {
+    if !request.ticket.current() || !request.view.owner_visible() {
         return Ok(None);
     }
     let hwnd = HWND(view.hwnd as _);
@@ -202,10 +231,21 @@ fn session(
     if let Ok(next) = commands.try_recv() {
         return Ok(next);
     }
-    if !request.ticket.current() || !owner_visible(view.hwnd) {
+    if !request.ticket.current() || !request.view.owner_visible() {
         return Ok(None);
     }
-    let source = source::Capture::new(&gpu, view).map_err(|e| format!("start: {e}"))?;
+    let Some(source) = source::Capture::new(&gpu, view, &request.ticket)
+        .map_err(|e| format!("start: {e}"))?
+    else {
+        return Ok(None);
+    };
+    // A static desktop need not deliver a new frame after a hide or a
+    // lost owner. Keep a bounded recheck only for the visible Dock.
+    let owner_check = if view.dock.is_some() {
+        crossbeam_channel::tick(Duration::from_millis(250))
+    } else {
+        never()
+    };
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
     loop {
@@ -219,13 +259,18 @@ fn session(
                 *request = next;
                 deadline = after(Duration::from_secs(2));
             }
+            recv(owner_check) -> _ => {
+                if !request.ticket.current() || !request.view.owner_visible() {
+                    return Ok(None);
+                }
+            }
             recv(deadline) -> _ => return Err("no fresh frame".into()),
             recv(source.closed) -> _ => return Err("display closed".into()),
             recv(source.frames) -> event => {
                 event.map_err(|_| "frame notification closed")?;
                 let Some(frame) = source.acquire().map_err(|e| format!("frame: {e}"))? else { continue };
                 let stamp = frame.SystemRelativeTime().map_err(|e| format!("timestamp: {e}"))?;
-                if !owner_visible(view.hwnd) {
+                if !request.view.owner_visible() {
                     return Ok(None);
                 }
                 if !request.ticket.accepts(stamp.Duration) {
@@ -244,6 +289,9 @@ fn session(
                 if !request.ticket.current() {
                     continue;
                 }
+                if current.dock.is_some_and(|owner| !owner.active()) {
+                    return Ok(None);
+                }
                 presenter.present()?;
                 if !request.ticket.live() {
                     unsafe { presenter.dcomp.WaitForCommitCompletion() }
@@ -252,9 +300,10 @@ fn session(
                     if !request.ticket.acknowledge() {
                         continue;
                     }
+                    current.notify_owner();
                     crate::logging::info(&format!(
-                        "[gpui] launcher material={:?} presented {}x{}px dpi={} lower-tree cursor=off",
-                        current.background, size.0, size.1, current.dpi
+                        "[gpui] {} material={:?} presented {}x{}px dpi={} lower-tree cursor=off",
+                        current.name(), current.background, size.0, size.1, current.dpi
                     ));
                 }
             }

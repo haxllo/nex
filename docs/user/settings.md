@@ -78,8 +78,11 @@ is visible; revealing it at the edge does not bring back the Windows taskbar.
 GPUI builds that start with Black, White or Acrylic use the native Dock.
 Acrylic frosts the Dock and its window list when Windows supports Desktop
 Acrylic and transparency is enabled. Otherwise the same controls stay solid.
-Glass still uses the WebView Dock at startup. Switching from a native session
-to Glass brings the Windows taskbar back; restart to use the Dock with Glass.
+By default Glass still uses the WebView Dock at startup. Switching from a native
+session to Glass brings the Windows taskbar back; restart to use Glass.
+A [separate developer preview](../development/gpui-migration.md#native-taskbar-replacement-ciq-423)
+can instead render Glass on the resting native Dock. It requires explicit
+whole-monitor capture permission. Selecting Glass does not grant that permission.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

@@ -159,10 +159,34 @@ or missing returning frame restores Explorer rather than handing a native
 lease to WebView. After changing the display or DPI, turn Dock off and on
 to start a fresh session. A change to an unsupported material while native
 is selected returns the taskbar rather than handing an active lease to a
-different renderer. Restart on Glass (or set
+different renderer. Without the opt-in below, restart on Glass (or set
 `NEX_GPUI_NATIVE_DOCK_REPLACE=0` before launching) to explicitly use the
 existing WebView replacement path. Starting on an unsupported material and
 then choosing Black/White/Acrylic takes a restart to select the native Dock.
+
+**Native Dock Liquid Glass (opt-in, #677).** On an empty, disposable
+single-display Windows desktop only, set
+`$env:NEX_GPUI_DOCK_MATERIALS='allow-monitor-capture'` for the GPUI build.
+This permits Windows Graphics Capture of the **whole monitor** behind the
+visible resting Dock. Windows' capture indicator remains on. The launcher's
+grant does not enable this, or vice versa. Clear all Dock comparison and
+override flags. Use Glass with Dock on. Check the current-run
+`native dock shown after current frame` followed by
+`[gpui] dock material=Glass presented` and `lower-tree cursor=off`.
+This proves a native present, **not** the pixels the driver returned.
+
+- [ ] At 100/125/150%, move a high-contrast pattern behind the strip. Check
+  live motion and refraction, no black rectangle, repeated icon or reflected
+  pointer. Try both an arrow and text cursor.
+- [ ] Open the window picker. Both parts go solid, the gap stays clear and
+  the Dock capture stops. Click outside, auto-hide and immediately reopen.
+  Only a fresh frame should restore Glass. Do not run another capturer
+  during this check.
+- [ ] Switch Glass → Acrylic → Glass → Black. Controls and Explorer recovery
+  must still work. High Contrast or disabled transparency should leave the
+  Glass strip solid. Dock Off and emergency restore must end Dock capture.
+- [ ] Remove the grant with `Remove-Item Env:NEX_GPUI_DOCK_MATERIALS` and
+  restart on Black. No Dock preview capture should start.
 
 **Native Dock Acrylic (CIQ-429).** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

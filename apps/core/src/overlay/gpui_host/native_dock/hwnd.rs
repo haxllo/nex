@@ -362,6 +362,24 @@ pub(super) fn display_stamp(raw: isize) -> Option<DisplayStamp> {
     }
 }
 
+type PhysicalRect = (i32, i32, i32, i32);
+
+/// This borderless popup has no nonclient insets. Reject a resize in
+/// flight rather than sampling a stale rectangle from a previous layout.
+pub(crate) fn glass_geometry(raw: isize) -> Option<(isize, PhysicalRect, PhysicalRect, u32)> {
+    let stamp = display_stamp(raw)?;
+    let [l, t, r, b] = stamp.bounds;
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(raw as _, &mut rc) } == 0 {
+        return None;
+    }
+    let width = rc.right.checked_sub(rc.left)?;
+    let height = rc.bottom.checked_sub(rc.top)?;
+    matches_view(raw, width, height).then_some((
+        stamp.monitor, (l, t, r, b), (rc.left, rc.top, width, height), stamp.dpi,
+    ))
+}
+
 pub(super) fn revealable(raw: isize) -> bool {
     let mut rc = RECT::default();
     raw != 0

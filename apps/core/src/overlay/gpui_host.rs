@@ -8,6 +8,7 @@ mod owned_contour;
 mod owned_focus;
 mod owned_geometry;
 mod owned_window;
+pub(crate) mod settings;
 mod visibility;
 
 use visibility::{PanelAction, PanelCommand, PanelVisibility};
@@ -2716,6 +2717,7 @@ pub(crate) fn spawn(
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
                 native_dock::start(cx, proxy.clone());
                 super::bar::native::install(cx);
+                settings::install(cx);
                 if only_mode() {
                     let tx = commands.clone();
                     let mut launcher = Some(window.into());

@@ -1,0 +1,387 @@
+//! Typed projection of the editable Settings fields. Never send a full old
+//! snapshot back: the AppBar, recovery shortcut or config watcher may have
+//! changed unrelated preferences while the user was editing.
+use crate::config::{Config, PanelBackground, SearchMode, ViewMode, WebSearchProvider};
+use crate::settings_snapshot::Feedback;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Values {
+    pub bar_enabled: bool,
+    pub dock_enabled: bool,
+    pub dock_auto_hide: bool,
+    launch_at_startup: bool,
+    pub panel_background: PanelBackground,
+    view_mode: ViewMode,
+    grid_view: bool,
+    quick_launch_auto_fill: bool,
+    quick_launch_max_items: u8,
+    max_results: u16,
+    show_files: bool,
+    show_folders: bool,
+    search_mode_default: SearchMode,
+    search_dsl_enabled: bool,
+    web_search_provider: WebSearchProvider,
+    #[serde(skip)]
+    custom_available: bool,
+}
+
+impl Values {
+    pub fn from_config(cfg: &Config, dock_enabled: bool) -> Self {
+        Self {
+            bar_enabled: cfg.bar_enabled,
+            dock_enabled,
+            dock_auto_hide: cfg.dock_auto_hide,
+            launch_at_startup: cfg.launch_at_startup,
+            panel_background: cfg.panel_background,
+            view_mode: cfg.view_mode,
+            grid_view: cfg.grid_view,
+            quick_launch_auto_fill: cfg.quick_launch.auto_fill,
+            quick_launch_max_items: cfg.quick_launch.max_items,
+            max_results: cfg.max_results,
+            show_files: cfg.show_files,
+            show_folders: cfg.show_folders,
+            search_mode_default: cfg.search_mode_default,
+            search_dsl_enabled: cfg.search_dsl_enabled,
+            web_search_provider: cfg.web_search_provider,
+            custom_available: cfg.web_search_custom_template.contains("{query}"),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Page {
+    Desktop,
+    Launcher,
+    Search,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Field {
+    Bar, Dock, AutoHide, Startup, Material, Layout, Grid, Fill, Pins,
+    Mode, Files, Folders, Results, Dsl, Provider,
+}
+
+impl Page {
+    pub const ALL: [Self; 3] = [Self::Desktop, Self::Launcher, Self::Search];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Launcher => "Launcher",
+            Self::Search => "Search",
+        }
+    }
+
+    pub fn fields(self) -> &'static [Field] {
+        use Field::*;
+        match self {
+            Self::Desktop => &[Bar, Dock, AutoHide, Startup],
+            Self::Launcher => &[Material, Layout, Grid, Fill, Pins],
+            Self::Search => &[Mode, Files, Folders, Results, Dsl, Provider],
+        }
+    }
+}
+
+impl Field {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Bar => "AppBar",
+            Self::Dock => "Dock",
+            Self::AutoHide => "Auto-hide Dock",
+            Self::Startup => "Launch Nex at sign-in",
+            Self::Material => "Appearance",
+            Self::Layout => "Launcher on open",
+            Self::Grid => "Show apps in a grid",
+            Self::Fill => "Fill Quick Launch with recent apps",
+            Self::Pins => "Quick Launch target",
+            Self::Mode => "Start search in",
+            Self::Files => "Include files",
+            Self::Folders => "Include folders",
+            Self::Results => "Maximum results",
+            Self::Dsl => "Search query syntax",
+            Self::Provider => "Web search provider",
+        }
+    }
+
+    pub fn is_toggle(self) -> bool {
+        !matches!(self, Self::Material | Self::Layout | Self::Pins | Self::Mode | Self::Results | Self::Provider)
+    }
+
+    pub fn value(self, v: Values) -> String {
+        let on = match self {
+            Self::Bar => v.bar_enabled,
+            Self::Dock => v.dock_enabled,
+            Self::AutoHide => v.dock_auto_hide,
+            Self::Startup => v.launch_at_startup,
+            Self::Grid => v.grid_view,
+            Self::Fill => v.quick_launch_auto_fill,
+            Self::Files => v.show_files,
+            Self::Folders => v.show_folders,
+            Self::Dsl => v.search_dsl_enabled,
+            Self::Provider => return v.web_search_provider.label().into(),
+            Self::Pins => return v.quick_launch_max_items.to_string(),
+            Self::Results => return v.max_results.to_string(),
+            Self::Material => return match v.panel_background {
+                PanelBackground::Black => "Black",
+                PanelBackground::White => "White",
+                PanelBackground::Glass => "Liquid Glass",
+                PanelBackground::Acrylic => "Acrylic",
+            }.into(),
+            Self::Layout => return match v.view_mode {
+                ViewMode::Compact => "Compact",
+                ViewMode::Expanded => "Expanded",
+            }.into(),
+            Self::Mode => return format!("{:?}", v.search_mode_default),
+        };
+        (if on { "On" } else { "Off" }).into()
+    }
+}
+
+fn cycle<T: Copy + Eq>(value: &mut T, options: &[T], forward: bool) {
+    let Some(i) = options.iter().position(|x| *x == *value) else { return };
+    *value = options[(i + if forward { 1 } else { options.len() - 1 }) % options.len()];
+}
+
+pub(super) struct Draft {
+    pub saved: Values,
+    pub edit: Values,
+    pub status: &'static str,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub applied: bool,
+    pub needs_persist: bool,
+}
+
+impl Draft {
+    pub fn new(saved: Values, status: &'static str) -> Self {
+        Self {
+            saved,
+            edit: saved,
+            status,
+            saving: false,
+            error: None,
+            applied: false,
+            needs_persist: false,
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.edit != self.saved || self.needs_persist
+    }
+
+    pub fn enabled(&self, field: Field, forward: bool) -> bool {
+        if self.saving { return false; }
+        match field {
+            Field::Dock => self.status != "comparison",
+            Field::AutoHide => self.edit.dock_enabled || self.status == "comparison",
+            Field::Pins => if forward { self.edit.quick_launch_max_items < 12 }
+                            else { self.edit.quick_launch_max_items > 3 },
+            Field::Results => if forward { self.edit.max_results < 100 }
+                               else { self.edit.max_results > 5 },
+            _ => true,
+        }
+    }
+
+    pub fn change(&mut self, field: Field, forward: bool) {
+        if !self.enabled(field, forward) { return; }
+        use PanelBackground as P;
+        use SearchMode as S;
+        use WebSearchProvider as W;
+        let v = &mut self.edit;
+        match field {
+            Field::Bar => v.bar_enabled = !v.bar_enabled,
+            Field::Dock => v.dock_enabled = !v.dock_enabled,
+            Field::AutoHide => v.dock_auto_hide = !v.dock_auto_hide,
+            Field::Startup => v.launch_at_startup = !v.launch_at_startup,
+            Field::Grid => v.grid_view = !v.grid_view,
+            Field::Fill => v.quick_launch_auto_fill = !v.quick_launch_auto_fill,
+            Field::Files => v.show_files = !v.show_files,
+            Field::Folders => v.show_folders = !v.show_folders,
+            Field::Dsl => v.search_dsl_enabled = !v.search_dsl_enabled,
+            Field::Material => cycle(&mut v.panel_background, &[P::Black, P::White, P::Acrylic, P::Glass], forward),
+            Field::Layout => cycle(&mut v.view_mode, &[ViewMode::Compact, ViewMode::Expanded], forward),
+            Field::Mode => cycle(&mut v.search_mode_default,
+                &[S::All, S::Apps, S::Files, S::Folders, S::Actions, S::Clipboard], forward),
+            Field::Provider => {
+                let options = [
+                    W::Google, W::Duckduckgo, W::Bing, W::Brave, W::Startpage, W::Ecosia, W::Yahoo, W::Custom,
+                ];
+                // Custom is usable only if a template was configured outside Settings.
+                let n = if v.custom_available { options.len() } else { options.len() - 1 };
+                cycle(&mut v.web_search_provider, &options[..n], forward);
+            }
+            Field::Pins => v.quick_launch_max_items = if forward { v.quick_launch_max_items + 1 }
+                else { v.quick_launch_max_items - 1 },
+            Field::Results => v.max_results = if forward { v.max_results + 1 } else { v.max_results - 1 },
+        }
+        self.applied = false;
+        self.error = None;
+    }
+
+    pub fn revert(&mut self) {
+        if !self.saving {
+            self.edit = self.saved;
+            self.error = None;
+            self.applied = false;
+        }
+    }
+
+    pub fn begin_save(&mut self) -> Option<String> {
+        if !self.dirty() || self.saving { return None; }
+        let mut cfg = serde_json::json!(self.edit);
+        let saved = serde_json::json!(self.saved);
+        let fields = cfg.as_object_mut()?;
+        fields.retain(|key, value| saved.get(key.as_str()) != Some(&*value));
+        if self.status == "comparison" {
+            fields.remove("dockEnabled");
+        } else if self.needs_persist {
+            fields.insert("dockEnabled".into(), self.edit.dock_enabled.into());
+        }
+        self.saving = true;
+        self.error = None;
+        Some(serde_json::json!({"t":"save","cfg":cfg}).to_string())
+    }
+
+    pub fn receive(&mut self, update: Feedback) {
+        match update {
+            Feedback::DockStatus(status) => {
+                self.status = status;
+                if status == "comparison" { self.edit.dock_enabled = self.saved.dock_enabled; }
+            }
+            Feedback::DockRestored(persisted) => {
+                // Ctrl+Alt+Shift+F11 wins over a pending edit. Keep unrelated edits.
+                self.saved.dock_enabled = false;
+                self.edit.dock_enabled = false;
+                self.status = "off";
+                self.needs_persist = !persisted;
+                self.applied = false;
+            }
+            Feedback::Saved(result) if self.saving => {
+                self.saving = false;
+                match result {
+                    Ok(()) => {
+                        self.saved = self.edit;
+                        self.needs_persist = false;
+                        self.applied = true;
+                    }
+                    Err(message) => self.error = Some(message),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn dock_hint(&self) -> &'static str {
+        if self.status == "comparison" { return "Comparison mode keeps the Windows taskbar."; }
+        if self.edit.dock_enabled != self.saved.dock_enabled {
+            return if self.edit.dock_enabled { "Save to replace the Windows taskbar on one display." }
+                else { "Save to turn off Dock and restore the taskbar." };
+        }
+        match self.status {
+            "leased" => "Windows taskbar hidden. Restore with Ctrl+Alt+Shift+F11.",
+            "pending" => "Dock ready. Windows has not hidden the taskbar.",
+            "monitors" => "Dock paused. Replacement requires one display.",
+            "conflict" => "Restore shortcut unavailable. Taskbar stays visible.",
+            "recoveryLost" | "unavailable" => "Dock unavailable. Windows keeps the taskbar.",
+            "checking" => "Checking the independent restore shortcut…",
+            "waiting" | "waitingNative" => "Waiting for Dock. Windows keeps the taskbar.",
+            _ => "Replace the Windows taskbar while Nex runs on one display.",
+        }
+    }
+}
+
+#[cfg(test)]
+mod gpui_settings_tests {
+    use super::*;
+    use crate::settings_snapshot::{apply_desktop, build};
+    use serde_json::Value;
+
+    fn parse(body: &str) -> Value {
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn every_edit_crosses_the_real_desktop_validator_as_one_field() {
+        let cfg = Config::default();
+        let initial = Values::from_config(&cfg, true);
+        let snapshot = parse(&build(&cfg, "light", true, "checking"));
+        let fields = serde_json::json!(initial);
+        let mut tested = std::collections::HashSet::new();
+        for page in Page::ALL {
+            for &field in page.fields() {
+                let mut draft = Draft::new(initial, "checking");
+                draft.change(field, draft.enabled(field, true));
+                let body = draft.begin_save().expect("one changed field");
+                let payload = parse(&body);
+                let patch = payload["cfg"].as_object().unwrap();
+                assert_eq!(patch.len(), 1, "{field:?}");
+                let key = patch.keys().next().unwrap();
+                assert!(tested.insert(key.clone()));
+                assert_eq!(snapshot[key.as_str()], fields[key.as_str()]);
+                let updated = apply_desktop(&cfg, &body, true).unwrap();
+                let dock = updated.dock_enabled.unwrap_or(true);
+                assert_eq!(Values::from_config(&updated, dock), draft.edit, "{field:?}");
+                assert!(draft.begin_save().is_none());
+                draft.receive(Feedback::Saved(Ok(())));
+                assert!(!draft.dirty());
+            }
+        }
+        assert_eq!(tested.len(), 15);
+    }
+
+    #[test]
+    fn recovery_and_a_concurrent_appbar_change_survive_a_launcher_save() {
+        let mut cfg = Config::default();
+        let mut draft = Draft::new(Values::from_config(&cfg, true), "leased");
+        draft.change(Field::Grid, true);
+        draft.receive(Feedback::DockRestored(true));
+        cfg.dock_enabled = Some(false);
+        cfg.dock_auto_hide = !cfg.dock_auto_hide;
+        cfg.bar_enabled = !cfg.bar_enabled;
+        let edit = draft.begin_save().unwrap();
+        let next = apply_desktop(&cfg, &edit, false).unwrap();
+        assert_eq!(next.dock_enabled, Some(false));
+        assert_eq!(next.dock_auto_hide, cfg.dock_auto_hide);
+        assert_eq!(next.bar_enabled, cfg.bar_enabled);
+        assert_ne!(next.grid_view, cfg.grid_view);
+        draft.receive(Feedback::Saved(Err("disk full".into())));
+        assert!(draft.dirty());
+        assert_eq!(draft.error.as_deref(), Some("disk full"));
+        assert_eq!(draft.begin_save().unwrap(), edit);
+    }
+
+    #[test]
+    fn status_is_not_a_save_ack_or_a_claim_that_the_taskbar_is_hidden() {
+        let mut draft = Draft::new(Values::from_config(&Config::default(), false), "comparison");
+        draft.change(Field::Dock, true);
+        assert!(draft.begin_save().is_none());
+        draft.receive(Feedback::DockStatus("off"));
+        draft.change(Field::Dock, true);
+        assert!(draft.begin_save().is_some());
+        draft.receive(Feedback::DockStatus("pending"));
+        assert!(draft.saving);
+        draft.receive(Feedback::Saved(Ok(())));
+        assert!(draft.dock_hint().contains("has not hidden"));
+        draft.receive(Feedback::DockStatus("leased"));
+        assert!(draft.dock_hint().contains("Ctrl+Alt+Shift+F11"));
+        draft.receive(Feedback::DockRestored(false));
+        assert!(!draft.edit.dock_enabled);
+        assert_eq!(parse(&draft.begin_save().unwrap())["cfg"], serde_json::json!({"dockEnabled":false}));
+    }
+
+    #[test]
+    fn stepper_limits_and_revert() {
+        let mut draft = Draft::new(Values::from_config(&Config::default(), false), "off");
+        for forward in [true, false] {
+            for _ in 0..120 {
+                draft.change(Field::Pins, forward);
+                draft.change(Field::Results, forward);
+            }
+            assert_eq!(draft.edit.quick_launch_max_items, if forward { 12 } else { 3 });
+            assert_eq!(draft.edit.max_results, if forward { 100 } else { 5 });
+        }
+        draft.revert();
+        assert!(!draft.dirty());
+    }
+}

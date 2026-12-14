@@ -180,13 +180,42 @@ finishes opening, not while WebView2 is starting. If Settings fails to open,
 the handoff ends and Dock can still reappear. Existing watchdog and recovery
 checks continue to apply throughout.
 
+## Native Settings (#535)
+
+The GPUI launcher also owns a regular Settings window on its existing GPUI
+loop. No additional flag is needed. **Desktop** controls AppBar, Dock,
+auto-hide and sign-in. **Launcher** controls appearance, idle layout, grid
+and Quick Launch. **Search** controls the default mode, files/folders,
+result limit, query syntax and provider. The editor sends only changed
+fields to the existing runtime validator and atomic save path. A saved
+preference is not evidence Windows has hidden its taskbar: only the live
+Explorer readback permits the hidden-state label.
+
+**More settings** is the temporary WebView boundary for shortcut recording,
+discovery folders and index status. Save or revert first. The native editor
+closes before the runtime builds a fresh snapshot for the full page. The
+comparison build, the feature-off build and an unavailable native window
+still use the full page. This does not remove Wry or Tao yet.
+
+Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
+
+- Open Settings from the launcher and tray. Look for
+  `[gpui] native Settings opened`. Reopen while editing: one window, same draft.
+- Check Tab, Shift+Tab, Space, Ctrl+S, Escape and the titlebar close button.
+  Revert must not write; a failed save must keep edits available to retry.
+- Save Desktop changes independently. With Dock already enabled, use
+  Ctrl+Alt+Shift+F11 during an unsaved grid edit: the taskbar returns,
+  Dock switches off and saving the grid change must not re-enable Dock.
+- Save and reopen Launcher and Search changes. More settings must open with
+  those same values. Close it; the launcher hotkey and Dock work again.
+
 ## Window ownership (CIQ-357)
 
 - Without the `gpui-panel` build feature, the Tao/WebView2 launcher is unchanged.
 - In a GPUI build, no launcher flags are needed. The native GPUI HWND owns visibility,
   size, focus and hit testing. The host does not create a launcher WebView or
   wait for a page-ready/painted message. The hidden Tao HWND is still required
-  for raw input, instance messages and auxiliary windows. Settings and legacy
+  for raw input, instance messages and auxiliary windows. Advanced Settings and explicit legacy
   Dock paths can still use WebView2; a WebView2 process alone is not evidence
   that the launcher uses it. If native creation or initial placement fails,
   the host falls back to the WebView launcher for the rest of that run.
@@ -574,7 +603,7 @@ their query/row/show identity back to the host for validation.
 This changes the launcher state sync, not the timer policy. Media clocks,
 async artwork, compare-window geometry and hidden housekeeping keep their
 own cadence. WebView state serialization and indexer IPC are unchanged.
-The future Chat, Settings and Bar surfaces still need their own typed models.
+Chat and the remaining advanced Settings controls still need native ownership.
 
 ### Warm launcher reveal with a running-app dock
 

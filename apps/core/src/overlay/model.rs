@@ -190,6 +190,9 @@ pub enum OverlayEvent {
     Tick,
     /// Open the settings window.
     OpenSettings,
+    /// Native Settings closed to open controls not ported yet.
+    #[cfg(feature = "gpui-panel")]
+    OpenAdvancedSettings,
     /// Settings window construction and showing have finished.
     SettingsOpened,
     /// Settings page requested a save; payload is the raw cfg JSON.

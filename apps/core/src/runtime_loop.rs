@@ -587,6 +587,8 @@ fn seeded_quick_launch_items(
         apps_expanded: None,
         settings_open: false,
         settings_opening: false,
+        #[cfg(feature = "gpui-panel")]
+        native_settings: None,
         pending_show_all: None,
         bar,
         taskbar,
@@ -938,6 +940,8 @@ struct RuntimeWorker {
     /// Set while the settings window is open — hotkey toggles are ignored.
     settings_open: bool,
     settings_opening: bool,
+    #[cfg(feature = "gpui-panel")]
+    native_settings: Option<crate::overlay::gpui_host::settings::Session>,
     /// The bar's channel. A settings save sends here rather than stopping and
     /// starting the thread, so turning the bar off hands the edge back at once.
     bar: std::sync::mpsc::Sender<crate::overlay::bar::BarConfig>,
@@ -1264,8 +1268,7 @@ impl RuntimeWorker {
             }
             if self.dock_status != status {
                 self.dock_status = status;
-                self.overlay
-                    .settings_save_result(serde_json::json!({"dockStatus":status}).to_string());
+                self.settings_feedback(crate::settings_snapshot::Feedback::DockStatus(status));
             }
         }
         if self.dock.shown() != was_shown {
@@ -2374,6 +2377,26 @@ impl RuntimeWorker {
         self.record_housekeeping(started.elapsed());
     }
 
+    fn settings_feedback(&self, feedback: crate::settings_snapshot::Feedback) {
+        #[cfg(feature = "gpui-panel")]
+        if let Some(session) = &self.native_settings {
+            session.reply(feedback);
+            return;
+        }
+        self.overlay.settings_save_result(feedback.web_json());
+    }
+
+    fn open_full_settings(&self, theme: crate::overlay::model::Theme) {
+        let palette = match theme {
+            crate::overlay::model::Theme::Light => "light",
+            crate::overlay::model::Theme::Dark => "dark",
+        };
+        let snap = crate::settings_snapshot::build(
+            &self.runtime_config, palette, self.dock_requested(), self.dock_status,
+        );
+        self.overlay.open_settings(snap);
+    }
+
     fn on_event(&mut self, event: OverlayEvent) {
         let received_at = Instant::now();
         // Resolve a menu intent on the owning worker. Never use the current
@@ -2723,9 +2746,7 @@ impl RuntimeWorker {
                     log_warn(&format!("[nex] restored taskbar for this session; {error}"));
                 }
                 if self.settings_open {
-                    self.overlay.settings_save_result(serde_json::json!({
-                        "dockRestored": true, "persisted": saved.is_ok()
-                    }).to_string());
+                    self.settings_feedback(crate::settings_snapshot::Feedback::DockRestored(saved.is_ok()));
                 }
             }
             OverlayEvent::SetDockAutoHide(on) => {
@@ -2749,7 +2770,24 @@ impl RuntimeWorker {
                     self.push_bar_config();
                 }
             }
+            #[cfg(feature = "gpui-panel")]
+            OverlayEvent::OpenAdvancedSettings => {
+                // The native editor has gone away. Keep hotkeys suppressed
+                // and open exactly one full page from the *current* config.
+                if self.native_settings.take().is_some() {
+                    self.settings_opening = true;
+                    self.sync_desktop();
+                    self.open_full_settings(crate::overlay::platform::detect_system_theme());
+                }
+            }
             OverlayEvent::OpenSettings => {
+                #[cfg(feature = "gpui-panel")]
+                if let Some(session) = &self.native_settings {
+                    session.raise();
+                    return;
+                }
+                #[cfg(feature = "gpui-panel")]
+                let fresh = !self.settings_open;
                 self.settings_opening = !self.settings_open || self.settings_opening;
                 self.settings_open = true;
                 let native = crate::overlay::host::native_dock_replacement_requested();
@@ -2761,17 +2799,19 @@ impl RuntimeWorker {
                 }
                 self.overlay.hide_now();
                 log_info("[nex] settings open — hotkey suppressed");
-                let theme = match crate::overlay::platform::detect_system_theme() {
-                    crate::overlay::model::Theme::Light => "light",
-                    _ => "dark",
-                };
+                let theme = crate::overlay::platform::detect_system_theme();
                 if !native {
                     self.sync_desktop();
                 }
-                let snap = crate::settings_snapshot::build(
-                    &self.runtime_config, theme, self.dock_requested(), self.dock_status,
-                );
-                self.overlay.open_settings(snap);
+                #[cfg(feature = "gpui-panel")]
+                if fresh && let Some(session) = crate::overlay::gpui_host::settings::Session::open(
+                    &self.runtime_config, self.dock_requested(), self.dock_status,
+                    theme, self.event_tx.clone(),
+                ) {
+                    self.native_settings = Some(session);
+                    return;
+                }
+                self.open_full_settings(theme);
             }
             OverlayEvent::CheckUpdates => {
                 self.overlay.set_status_text("Updating...");
@@ -3014,17 +3054,12 @@ impl RuntimeWorker {
                                         self.config_watcher.last_checked = std::time::Instant::now();
                                     }
                                 }
-                                self.overlay.settings_save_result("{\"saved\":true}".into())
+                                self.settings_feedback(crate::settings_snapshot::Feedback::Saved(Ok(())));
                             }
-                            Err(e) => self.overlay.settings_save_result(
-                                serde_json::json!({ "saved": false, "error": e }).to_string(),
-                            ),
+                            Err(e) => self.settings_feedback(crate::settings_snapshot::Feedback::Saved(Err(e))),
                         }
-
                     }
-                    Err(e) => self.overlay.settings_save_result(
-                        serde_json::json!({ "saved": false, "error": e }).to_string(),
-                    ),
+                    Err(e) => self.settings_feedback(crate::settings_snapshot::Feedback::Saved(Err(e))),
                 }
             }
             OverlayEvent::SettingsOpened => {
@@ -3035,6 +3070,8 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::SettingsClosed => {
+                #[cfg(feature = "gpui-panel")]
+                { self.native_settings = None; }
                 self.settings_open = false;
                 if std::mem::take(&mut self.settings_opening)
                     && crate::overlay::host::native_dock_replacement_requested()

@@ -7,7 +7,8 @@ by a GPU renderer. The relevant modules are `overlay::host`, `overlay::glass_ps`
 
 ## GPUI launcher preview
 
-Only in a GPUI build with `NEX_GPUI_SPIKE_ONLY=1` and an explicit process-local
+The native launcher is the default in a GPUI build. Its material preview is
+**not** on by default: it requires an explicit process-local
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
 Windows desktop without private content. This grants the preview access to
 **the whole monitor** containing the launcher while it is visible in Glass
@@ -32,7 +33,7 @@ and checks the setting before starting. A presentation needs a matching
 monitor-sized source, a compositor timestamp after the current placement,
 and a successful swap-chain present and composition commit. Hiding, changing
 the request or losing the native owner invalidates old acknowledgements.
-Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE`),
+Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`),
 High Contrast, disabled transparency, a missing shader or a failed source
 keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
 presented` or `material=Acrylic presented`, not the legacy worker's log.

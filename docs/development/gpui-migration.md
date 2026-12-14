@@ -1,8 +1,8 @@
 # GPUI migration
 
-Status: in progress. The WebView2 panel still ships; GPUI runs beside it behind
-an off-by-default feature. Tracking issues are GitHub #526-#538 (Linear
-CIQ-355-CIQ-367) in the **GPUI migration** milestone.
+Status: in progress. The feature-off package still ships WebView2. Builds
+with `gpui-panel` now use the native Launcher by default. Tracking issues are
+GitHub #526-#538 (Linear CIQ-355-CIQ-367) in the **GPUI migration** milestone.
 
 ## Why
 
@@ -142,9 +142,9 @@ The preview launcher flags and solid panel requirement still apply.
 
 Save **Black** or **White**, then launch the GPUI build in a disposable
 single-display Windows profile. Clear the Launcher and Dock preview flags;
-enable **Dock** in Settings → General → Desktop. The launcher renderer is
-unchanged. The Dock and AppBar share their existing desktop GPUI application,
-which starts only when either surface needs it, even with AppBar off.
+enable **Dock** in Settings → General → Desktop. The native Launcher, Dock
+and AppBar share one GPUI application. With a WebView launcher rollback the
+desktop loop starts only when a native desktop surface needs it.
 No permanent Restore button is added. **Dock Off** is the normal restore
 route; **Ctrl+Alt+Shift+F11** remains the independent emergency route.
 
@@ -172,19 +172,23 @@ checks continue to apply throughout.
 
 ## Window ownership (CIQ-357)
 
-- Default: the Tao/WebView2 launcher is unchanged.
-- `NEX_GPUI_SPIKE=1`: compare mode. The WebView owns input and geometry;
-  the click-through GPUI window mirrors its rect.
-- `NEX_GPUI_SPIKE_ONLY=1`: the native GPUI HWND owns launcher visibility,
+- Without the `gpui-panel` build feature, the Tao/WebView2 launcher is unchanged.
+- In a GPUI build, no launcher flags are needed. The native GPUI HWND owns visibility,
   size, focus and hit testing. The host does not create a launcher WebView or
   wait for a page-ready/painted message. The hidden Tao HWND is still required
-  for raw input, instance messages and auxiliary windows. Settings and the
-  Dock on unsupported materials still use WebView2; a WebView2 process alone is not evidence
+  for raw input, instance messages and auxiliary windows. Settings and legacy
+  Dock paths can still use WebView2; a WebView2 process alone is not evidence
   that the launcher uses it. If native creation or initial placement fails,
   the host falls back to the WebView launcher for the rest of that run.
   Glass and Acrylic are solid unless the separate, explicitly consented
   [native launcher material preview](overlay-and-glass.md#gpui-launcher-preview)
   is active. This does not opt the Dock or the AppBar into monitor capture.
+- `NEX_GPUI_SPIKE_ONLY=0`: temporarily roll the launcher back to WebView2.
+- `NEX_GPUI_SPIKE=1` without a forced native owner: compare mode. WebView
+  owns input and geometry; a click-through GPUI window mirrors its rect.
+- `NEX_GPUI_SPIKE_ONLY=1` still forces native ownership even if an older test
+  script sets both switches. Restart to change modes. A lost shared owner
+  cannot start a second GPUI application or transfer a native taskbar lease.
 
 For the opaque native Launcher, the edge follows the same 16-DIP contour
 as the native Dock: 16/20/24 physical pixels at 100/125/150%. GPUI paints the
@@ -205,9 +209,10 @@ layout. Layout changes never request keyboard focus.
 ### Checking a Windows build
 
 1. Build the UI with the `gpui-panel` feature and launch a **fresh**
-   `NexUIProcess` with only `NEX_GPUI_SPIKE_ONLY=1`. Disable the optional
-   dock for this first check. Look for “no launcher WebView created” in the
-   log. Cold-open via hotkey; type without clicking or reopening. No launcher
+   `NexUIProcess` with both launcher flags cleared and `NEX_SKIP_STARTUP_SYNC=1`
+   for the test. Disable the optional Dock for this first check. Look for
+   “no launcher WebView created” in the log. Cold-open via hotkey; type without
+   clicking or reopening. Check IME composition and commit. No launcher
    page-ready/painted notification should be needed.
 2. Escape and reopen quickly, then click outside and type in another app.
    No delayed reveal or focus retry should reclaim the keyboard. Reopen from
@@ -217,9 +222,9 @@ layout. Layout changes never request keyboard focus.
    including a taskbar. On differently scaled monitors put the pointer on each
    in turn before opening. The window should start on that monitor, grow
    without jumping, keep its footer clear, and not resize by dragging an edge.
-4. Restart with neither flag: the WebView launcher should work. Restart with
-   just `NEX_GPUI_SPIKE=1`: the native comparison window should follow it
-   without taking focus.
+4. Restart with just `NEX_GPUI_SPIKE_ONLY=0`: the WebView launcher should
+   work. Restart with just `NEX_GPUI_SPIKE=1`: the native comparison window
+   should follow it without taking focus.
 
 For a read-only measurement on Windows, run
 `./scripts/windows/check-gpui-owner.ps1` with the compact launcher closed.
@@ -314,15 +319,14 @@ input width. Up and Down select pins; Enter launches the highlighted pin.
 Clicking a pin launches that exact target. Explicit views such as clipboard
 history still open the panel body.
 
-For first-open search checks, start a fresh `NexUIProcess` with
-`NEX_GPUI_SPIKE=1` and `NEX_GPUI_SPIKE_ONLY=1`. Open the launcher once and
+For first-open search checks, start a fresh GPUI `NexUIProcess` without
+launcher flags. Open the launcher once and
 type a known app name without clicking the field or reopening. The GPUI field
 writes the query into the shared snapshot before dispatch; the search worker
 uses that snapshot to distinguish a live query from stale results after hide.
 In GPUI-only mode there is no launcher WebView in the reveal path. An early
 show or hide is queued until the native GPUI window is ready, and a delayed
-focus retry only applies to the show that scheduled it. The GPUI-only flag
-also starts the GPUI renderer when set on its own.
+focus retry only applies to the show that scheduled it.
 
 ## Command completion (CIQ-372)
 

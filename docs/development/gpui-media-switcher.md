@@ -1,6 +1,6 @@
 # GPUI Now Playing and media session switching
 
-The opt-in interactive launcher consumes the same Windows media session snapshot as the WebView. Plain Tab accepts a command completion first. With no completion and a fresh playing or paused session, Tab opens Now Playing. With no session it leaves Tab alone. Native chat is not part of this slice: the WebView's Search → Chat → Media cycle is unchanged.
+The native launcher in a GPUI build consumes the same Windows media session snapshot as the WebView. Plain Tab accepts a command completion first. With no completion and a fresh playing or paused session, Tab opens Now Playing. With no session it leaves Tab alone. Native chat is not part of this slice: the WebView's Search → Chat → Media cycle is unchanged.
 
 The 186-DIP player preserves the 148-DIP record and top-right source dots (6 DIP on 12-DIP centers) from `#media-view`. Dots represent distinct source apps rather than individual browser tabs. The selected dot follows its source key, not its position. Artwork is center-cropped; missing artwork falls back to the track's first letter. While playing, the record sheen and equalizer animate; unlike the WebView's composited CSS transform the raster cover label is stationary. Reduced motion disables the decorative animation. No glass or acrylic changes.
 
@@ -15,7 +15,8 @@ Start a fresh process from this branch in PowerShell, with any already running N
 ```powershell
 $env:CARGO_TARGET_DIR = 'G:\nex-target'
 $env:CARGO_BUILD_JOBS = '1'
-$env:NEX_GPUI_SPIKE_ONLY = '1'
+$env:NEX_SKIP_STARTUP_SYNC = '1'
+Remove-Item Env:NEX_GPUI_SPIKE_ONLY,Env:NEX_GPUI_SPIKE -ErrorAction SilentlyContinue
 cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 & 'G:\nex-target\release\NexUIProcess.exe' --foreground
 ```

@@ -26,15 +26,15 @@ policy change, even when the fallback colors are identical. The existing
 heartbeat checks the live strip's DWM attributes. Black and White remain
 opaque. Glass on the native AppBar is still solid, not an Acrylic substitute.
 
-**Runtime ownership.** Without launcher flags, the launcher stays on its
-usual WebView. The AppBar starts GPUI only on demand, never while disabled
-at launch. GPUI 0.2 on Windows quits when its last platform window closes.
-A hidden, unfocused 1×1 lifetime window keeps the dedicated loop available
-across fullscreen and disable/re-enable. It never registers with the shell,
-paints a visible surface or receives user input. Quitting disconnects that
-loop. If `NEX_GPUI_SPIKE_ONLY=1` or `NEX_GPUI_SPIKE=1` requested a GPUI
-launcher, the AppBar instead shares its application and never quits it.
+**Runtime ownership.** By default the AppBar shares the native launcher's
+GPUI application and never quits it. Compare mode also shares the loop.
 Loss of a shared loop cannot start a duplicate application.
+With the launcher rolled back to WebView (`NEX_GPUI_SPIKE_ONLY=0`), a native
+AppBar or Dock starts a dedicated application on demand. GPUI 0.2 on Windows
+quits when its last platform window closes. A hidden, unfocused 1×1 lifetime
+window keeps the dedicated loop available across fullscreen and disable/re-enable.
+It never registers with the shell, paints a visible surface or receives user
+input. Quitting disconnects that loop.
 
 The edge HWND has an empty input region, no popup room and no page.
 Preparing the GPUI window does not reserve desktop space. After the
@@ -135,13 +135,13 @@ $env:NEX_SKIP_STARTUP_SYNC = '1'
       once. A normal maximized window stays below the strip. Disable/re-enable,
       then quit normally: no invisible click target, gap or extra reservation.
 
-- [ ] With no flags expect the `dedicated desktop loop` log and the usual WebView
-      search. Restart with just `NEX_GPUI_SPIKE_ONLY=1`: expect the
-      `shared launcher loop` log, native search and the same AppBar.
-      With either launcher, typing immediately after Search should work.
-- [ ] Start with AppBar and Dock off, then enable, disable and re-enable AppBar.
-      No desktop GPUI loop is created before either surface needs it. Re-enabling
-      must not add another edge, launcher, or visible window.
+- [ ] With no flags expect the `shared launcher loop` log and native search.
+      Restart with just `NEX_GPUI_SPIKE_ONLY=0`: expect the `dedicated desktop loop`
+      log, WebView search and the same AppBar. With either launcher, typing
+      immediately after Search should work.
+- [ ] With that rollback, start with AppBar and Dock off, then enable, disable
+      and re-enable AppBar. No dedicated loop is created before either surface
+      needs it. Re-enabling must not add another edge, launcher, or visible window.
 - [ ] In a disposable Windows profile only, verify an inherited hide
       preference alone cannot hide Explorer. Comparison dock (`=1`) keeps
       Explorer. Check explicit replacement separately using the

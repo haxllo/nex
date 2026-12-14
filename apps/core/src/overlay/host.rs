@@ -753,12 +753,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // was cached, so settle the capture flag now that both are known.
     sync_capture_exclusion(&state);
 
-    // Native builds normally share one GPUI loop with Dock and AppBar.
-    // Only comparison mode needs two launcher windows.
+    // Native builds share one GPUI loop with Dock and AppBar.
     #[cfg(feature = "gpui-panel")]
     if crate::overlay::gpui_host::enabled() {
         crate::overlay::gpui_host::spawn(
-            hwnd as isize,
             proxy.clone(),
             state.clone(),
             icon_cache.clone(),

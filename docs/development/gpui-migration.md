@@ -251,7 +251,8 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   [native launcher material preview](overlay-and-glass.md#gpui-launcher-preview)
   is active. This does not opt the Dock or the AppBar into monitor capture.
 - GPUI builds ignore old `NEX_GPUI_SPIKE_ONLY` and `NEX_GPUI_SPIKE` route
-  variables. There is no Launcher rollback or comparison window. A lost
+  variables. There is no Launcher rollback or comparison window. GPUI owns
+  window placement; it no longer tracks a hidden Tao window’s geometry. A lost
   shared owner cannot start a second GPUI application or transfer a taskbar
   lease. This does not change builds compiled without `gpui-panel`.
 

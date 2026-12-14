@@ -1,0 +1,65 @@
+name: Verify GPUI Windows package
+
+# Read-only verification; no tag trigger, signing, installation, or publication.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-gpui-package.yml'
+      - 'scripts/windows/package-windows-artifact.ps1'
+      - 'scripts/windows/package-windows-installer.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and archive the GPUI release binary
+        run: ./scripts/windows/package-windows-artifact.ps1 -GpuiPreview
+      - name: Verify the extracted binary and companion processes
+        run: |
+          $root = 'artifacts/windows/gpui-preview'
+          $manifests = @(Get-ChildItem -LiteralPath $root -Filter '*-manifest.json' -File)
+          if ($manifests.Count -ne 1) { throw "Expected one preview manifest." }
+          $manifest = Get-Content -LiteralPath $manifests[0].FullName -Raw | ConvertFrom-Json
+          if ($manifest.gpui_preview -ne $true -or $manifest.signed) { throw "Expected an unsigned GPUI verification package." }
+          $extract = Join-Path $env:RUNNER_TEMP 'nex-gpui-unpacked'
+          $zip = Join-Path $root $manifest.artifacts.zip.name
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $manifest.artifacts.zip.sha256) {
+            throw "Preview ZIP does not match its manifest."
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          foreach ($name in 'NexUIProcess.exe', 'NexHelper.exe', 'NexIndexerProcess.exe') {
+            $path = Join-Path $extract "bin/$name"
+            $entry = @($manifest.files | Where-Object path -eq "bin/$name")
+            if ($entry.Count -ne 1 -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry[0].sha256) {
+              throw "Packaged $name does not match its manifest."
+            }
+          }
+          $exe = Join-Path $extract 'bin/NexUIProcess.exe'
+          $built = 'target/gpui-package-preview/release/NexUIProcess.exe'
+          if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
+            throw "The archive does not contain the GPUI release build."
+          }
+          ./scripts/windows/test-gpui-entry-point.ps1 -Executable $exe
+      - name: Upload the verification archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-windows-preview
+          path: |
+            artifacts/windows/gpui-preview/*.zip
+            artifacts/windows/gpui-preview/*-manifest.json
+          if-no-files-found: error
+          retention-days: 5

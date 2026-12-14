@@ -210,18 +210,12 @@ impl PanelSpike {
             });
         // Preserve the normal search key/IME path. Use a tiny transparent input
         // rather than fabricating a character from its physical keyboard key.
-        div()
-            .size_full()
+        self.panel_root()
             .relative()
             .flex()
             .items_center()
-            .overflow_hidden()
             .px(px(23.))
             .gap(px(20.))
-            .rounded(t.radius)
-            .bg(t.panel_surface)
-            .border_1()
-            .border_color(t.border)
             .text_color(t.text)
             .font_family(LauncherType::FAMILY)
             .capture_key_down(cx.listener(Self::media_keys))

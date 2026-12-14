@@ -1,6 +1,7 @@
 //! The tool window belongs to GPUI. The Tao owner alone grants/revokes
 //! composition; its permission check never hands an HWND to page content.
-use std::sync::atomic::Ordering;
+use std::sync::{Mutex, atomic::Ordering};
+static CLICK_AREA: Mutex<Option<super::model::HitArea>> = Mutex::new(None);
 thread_local! { static HIT:std::cell::Cell<Option<super::model::HitArea>>=const {std::cell::Cell::new(None)};}
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -46,6 +47,7 @@ unsafe extern "system" fn proc(
         }
         WM_NCDESTROY => {
             HIT.set(None);
+            *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let _ = super::HWND_NATIVE.compare_exchange(
                 hwnd as isize,
                 0,
@@ -62,6 +64,40 @@ unsafe extern "system" fn proc(
         _ => unsafe { DefSubclassProc(hwnd, msg, w, l) },
     }
 }
+/// GPUI hover does not always receive a leave across a disjoint Win32
+/// region. Read the pointer against the same hit geometry as WM_NCHITTEST.
+pub(super) fn pointer_inside(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    if unsafe {
+        GetCursorPos(&mut point) == 0
+            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(raw as HWND, &mut point) == 0
+    } {
+        return false;
+    }
+    HIT.get()
+        .is_some_and(|region| region.contains(point.x, point.y))
+}
+
+pub(super) fn screen_click_outside(
+    raw: isize,
+    mut point: windows_sys::Win32::Foundation::POINT,
+) -> bool {
+    if raw == 0
+        || unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(raw as HWND, &mut point) }
+            == 0
+    {
+        return false;
+    }
+    // Never block the existing low-level mouse hook on the GPUI owner.
+    CLICK_AREA
+        .try_lock()
+        .ok()
+        .is_some_and(|area| area.is_some_and(|region| !region.contains(point.x, point.y)))
+}
+
 pub(super) fn foreground() -> Option<super::model::WindowOwner> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
@@ -124,7 +160,7 @@ pub(super) fn configure(raw: isize) -> bool {
 }
 /// HTTRANSPARENT only routes reliably between HWNDs on the same input
 /// thread. Exclude the wide popup’s empty *side bands* from the HWND itself
-/// so clicks there go straight to other applications. Keep the rectangular
+/// and the transparent gap so clicks go straight to other applications. Keep the rectangular
 /// outer mask outside GPUI's antialiased corners, not a jagged rounded GDI mask.
 fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
@@ -134,14 +170,13 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
     if previous == Some(area) {
         return true;
     }
-    let wide = area.width > area.strip_width && area.height > area.strip_height;
-    let previously_wide =
-        previous.is_some_and(|p| p.width > p.strip_width && p.height > p.strip_height);
+    let has_picker = area.height > area.strip_height;
+    let had_picker = previous.is_some_and(|p| p.height > p.strip_height);
     unsafe {
-        if wide {
+        if has_picker {
             let top = area.height - area.strip_height;
-            let x = (area.width - area.strip_width) / 2;
-            let region = CreateRectRgn(0, 0, area.width, top);
+            let x = super::model::strip_offset_px(area.width, area.strip_width);
+            let region = CreateRectRgn(0, 0, area.width, area.picker_bottom());
             if region.is_null() {
                 return false;
             }
@@ -155,11 +190,12 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
                 DeleteObject(region);
                 return false;
             }
-        } else if previously_wide && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
+        } else if had_picker && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
             return false;
         }
     }
     HIT.set(Some(area));
+    *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = Some(area);
     true
 }
 pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bool {
@@ -195,9 +231,10 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             height: h,
             strip_width: (strip_w * scale).round() as i32,
             strip_height: (strip_h * scale).round() as i32,
-            radius: (8. * scale).round() as i32,
+            radius: (super::model::RADIUS * scale).round() as i32,
+            picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
         };
-        let x = r.left + (work_w - w) / 2;
+        let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
         let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);
         let mut curr = RECT::default();
         let mut client = RECT::default();
@@ -238,6 +275,36 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
             && client.bottom - client.top == h
     }
 }
+/// Use the physical display rectangle rather than the changing work area:
+/// Explorer hiding/reappearing intentionally moves the dock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DisplayStamp {
+    raw: isize,
+    monitor: isize,
+    bounds: [i32; 4],
+    dpi: u32,
+}
+
+pub(super) fn display_stamp(raw: isize) -> Option<DisplayStamp> {
+    use windows_sys::Win32::{Graphics::Gdi::MONITOR_DEFAULTTONULL, UI::HiDpi::GetDpiForWindow};
+    unsafe {
+        if raw == 0 || IsWindow(raw as _) == 0 {
+            return None;
+        }
+        let monitor = MonitorFromWindow(raw as _, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        let dpi = GetDpiForWindow(raw as _);
+        if dpi == 0 || monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some(DisplayStamp { raw, monitor: monitor as isize, bounds: [r.left, r.top, r.right, r.bottom], dpi })
+    }
+}
+
 pub(super) fn revealable(raw: isize) -> bool {
     let mut rc = RECT::default();
     raw != 0

@@ -1,12 +1,40 @@
-//! The WebView dock occupies 60 DIP: 10 DIP inline padding and a 1 DIP
-//! border on each side, 40 DIP buttons, and 3 DIP gaps. A chooser extends
-//! upward from the same running-app strip; it never pushes the strip down.
-pub(super) const STRIP: f32 = 60.;
-pub(super) const BUTTON: f32 = 40.;
-pub(super) const GAP: f32 = 3.;
-pub(super) const ART: f32 = 26.;
-pub(super) const ROW: f32 = 23.;
-pub(super) const HEADER: f32 = 21.;
+//! Logical geometry shared by native Dock layout and its Win32 owner.
+//! Keep the All apps rail fixed; only the running-app row can scroll.
+pub(super) const STRIP: f32 = 56.;
+pub(super) const BUTTON: f32 = 42.;
+pub(super) const GAP: f32 = 4.;
+pub(super) const ART: f32 = 28.;
+pub(super) const RADIUS: f32 = 16.;
+pub(super) const PAD: f32 = 8.;
+pub(super) const LIBRARY: f32 = 40.;
+pub(super) const SEPARATOR_GAP: f32 = 8.;
+pub(super) const EMPTY_WIDTH: f32 = 96.;
+pub(super) const ROW: f32 = 32.;
+pub(super) const HEADER: f32 = 36.;
+pub(super) const PICKER_PADDING: f32 = 12.;
+pub(super) const PICKER_GAP: f32 = 8.;
+const PICKER_MIN: f32 = 256.;
+const MAX_WIDTH: f32 = 960.;
+
+pub(super) fn strip_width(groups: usize) -> f32 {
+    let track = if groups == 0 {
+        EMPTY_WIDTH
+    } else {
+        BUTTON * groups as f32 + GAP * groups.saturating_sub(1) as f32
+    };
+    2. * (PAD + 1.) + LIBRARY + 1. + 2. * SEPARATOR_GAP + track
+}
+
+/// Use the same physical-pixel offset for paint and hit testing. The strip
+/// is centered first; widening the containing HWND must not center it again.
+pub(super) fn strip_offset_px(window_width: i32, strip_width: i32) -> i32 {
+    (window_width - strip_width).max(0) / 2
+}
+
+pub(super) fn dock_left_px(work_left: i32, work_width: i32, window_width: i32, strip_width: i32) -> i32 {
+    work_left + strip_offset_px(work_width, strip_width)
+        - strip_offset_px(window_width, strip_width)
+}
 
 /// A cheap foreground observation, independent of a running-window scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,23 +45,44 @@ pub(super) fn is_foreground(foreground: Option<WindowOwner>, target: WindowOwner
 }
 
 pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32, f32) {
-    let strip = if groups == 0 {
-        120.
+    let strip = strip_width(groups);
+    let width = if rows == 0 {
+        strip
     } else {
-        22. + BUTTON * groups as f32 + GAP * groups.saturating_sub(1) as f32
+        strip.max(PICKER_MIN)
     };
-    let width = if rows == 0 { strip } else { strip.max(200.) };
     let popup = if rows == 0 {
         0.
     } else {
-        (HEADER + ROW * rows as f32 + 8.)
+        (HEADER + ROW * rows as f32 + PICKER_PADDING + PICKER_GAP + 2.)
             .min((work_h - STRIP - 12.).max(0.))
             .min(work_h / 2.)
     };
     (
-        width.min(1200.).min((work_w - 12.).max(1.)),
+        width.min(MAX_WIDTH).min((work_w - 12.).max(1.)),
         (STRIP + popup).min((work_h - 6.).max(1.)),
     )
+}
+
+/// A delayed click can close the old picker, never its successor.
+pub(super) fn picker_should_dismiss(current: u64, dismissed: u64) -> bool {
+    current != 0 && current <= dismissed
+}
+
+/// Outside time is continuous. Crossing the click-through gap is fine
+/// provided the pointer reaches either surface within the grace period.
+#[derive(Default)]
+pub(super) struct PickerExit(Option<std::time::Instant>);
+
+impl PickerExit {
+    pub(super) fn expired(&mut self, now: std::time::Instant, inside: bool) -> bool {
+        if inside {
+            self.0 = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.0.get_or_insert(now))
+            >= std::time::Duration::from_millis(250)
+    }
 }
 
 /// Only a release on the same control, window identity, button and
@@ -72,19 +121,69 @@ mod tests {
 
     #[test]
     fn native_dock_strip_width_and_bottom_margin_are_dpi_independent() {
-        assert_eq!(size(1, 0, 1280., 720.), (62., 60.));
-        assert_eq!(size(3, 0, 1280., 720.), (148., 60.));
+        assert_eq!(size(1, 0, 1280., 720.), (117., 56.));
+        assert_eq!(size(3, 0, 1280., 720.), (209., 56.));
         for scale in [1., 1.25, 1.5] {
             let (w, h) = size(3, 0, 1920. / scale, 1080. / scale);
-            assert_eq!((w * scale, h * scale), (148. * scale, 60. * scale));
+            assert_eq!((w * scale, h * scale), (209. * scale, 56. * scale));
         }
     }
     #[test]
-    fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
-        assert_eq!(size(100, 0, 900., 600.), (888., 60.));
-        assert_eq!(size(2, 100, 800., 400.), (200., 260.));
-        assert_eq!(size(0, 0, 1280., 720.), (120., 60.));
+    fn chooser_never_repositions_the_physical_strip_on_fractional_displays() {
+        for scale in [1., 1.25, 1.5] {
+            for work_width in [601, 800, 1919, 1920] {
+                for groups in [0, 1, 2, 3, 4, 6, 100] {
+                    for rows in [1, 8, 100] {
+                        let left = -1919;
+                        let work_dip = work_width as f32 / scale;
+                        let strip = (size(groups, 0, work_dip, 600.).0 * scale).round() as i32;
+                        let wide = (size(groups, rows, work_dip, 600.).0 * scale).round() as i32;
+                        let raw = dock_left_px(left, work_width, wide, strip);
+                        let anchor = dock_left_px(left, work_width, strip, strip);
+                        assert_eq!(raw + strip_offset_px(wide, strip), anchor);
+                        assert!(raw >= left && raw + wide <= left + work_width);
+                    }
+                }
+            }
+        }
     }
+
+    #[test]
+    fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
+        assert_eq!(size(100, 0, 900., 600.), (888., 56.));
+        assert_eq!(size(2, 100, 800., 400.), (256., 256.));
+        assert_eq!(size(0, 0, 1280., 720.), (171., 56.));
+    }
+    #[test]
+    fn fixed_library_survives_horizontal_overflow_and_picker_has_room() {
+        assert_eq!(strip_width(2) - strip_width(1), BUTTON + GAP);
+        assert_eq!(size(100, 0, 1280. / 1.5, 720. / 1.5).0, 1280. / 1.5 - 12.);
+        let (w, h) = size(3, 1, 800., 600.);
+        assert_eq!(w, 256.);
+        assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + PICKER_GAP + 2.);
+    }
+    #[test]
+    fn outside_down_does_not_dismiss_newer_picker_or_empty_state() {
+        assert!(!picker_should_dismiss(0, 8));
+        assert!(picker_should_dismiss(8, 8));
+        assert!(!picker_should_dismiss(9, 8));
+    }
+
+    #[test]
+    fn picker_exit_waits_for_continuous_outside_time() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut exit = PickerExit::default();
+        assert!(!exit.expired(at(0), false));
+        assert!(!exit.expired(at(249), false));
+        assert!(!exit.expired(at(250), true));
+        assert!(!exit.expired(at(400), false));
+        assert!(!exit.expired(at(649), false));
+        assert!(exit.expired(at(650), false));
+        assert!(!exit.expired(at(700), true));
+    }
+
     #[test]
     fn native_dock_release_cannot_cross_target_button_or_presentation() {
         let mut p = Press::default();
@@ -111,13 +210,42 @@ impl<T: PartialEq> Press<T> {
     }
 }
 
-/// `replace` is owned solely by the verified WebView recovery renderer.
+/// The legacy comparison flag never grants Explorer ownership.
 pub(super) fn opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
     native_launcher && dock == Some("1") && matches!(shell, Some("1" | "true"))
 }
+/// Choose the renderer before a Dock/Explorer lease exists. Live theme
+/// changes may suspend a native lease but cannot convert it into WebView.
+pub(super) fn replacement_at_startup(
+    opaque: bool,
+    override_value: Option<&str>,
+    shell: Option<&str>,
+    launcher_comparison: bool,
+) -> bool {
+    !launcher_comparison
+        && !matches!(shell, Some("1" | "true" | "replace"))
+        && match override_value {
+            Some("0") => false,
+            Some("1") => true,
+            _ => opaque,
+        }
+}
+
 #[cfg(test)]
 mod opt_in_tests {
     use super::*;
+    #[test]
+    fn opaque_native_is_default_but_never_steals_legacy_or_comparison_modes() {
+        assert!(replacement_at_startup(true, None, None, false));
+        assert!(!replacement_at_startup(false, None, None, false));
+        assert!(!replacement_at_startup(true, Some("0"), None, false));
+        assert!(replacement_at_startup(true, Some("1"), None, false));
+        assert!(!replacement_at_startup(true, Some("1"), None, true));
+        for shell in ["1", "true", "replace"] {
+            assert!(!replacement_at_startup(true, Some("1"), Some(shell), false));
+        }
+    }
+
     #[test]
     fn default_legacy_and_replacement_never_use_the_native_dock() {
         for mode in [None, Some("0"), Some("replace"), Some("anything")] {
@@ -167,8 +295,12 @@ pub(super) struct HitArea {
     pub strip_width: i32,
     pub strip_height: i32,
     pub radius: i32,
+    pub picker_gap: i32,
 }
 impl HitArea {
+    pub fn picker_bottom(self) -> i32 {
+        (self.height - self.strip_height - self.picker_gap).max(0)
+    }
     pub fn contains(self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return false;
@@ -176,13 +308,13 @@ impl HitArea {
         let strip_top = (self.height - self.strip_height).max(0);
         let (left, top, w, h) = if y >= strip_top {
             (
-                (self.width - self.strip_width) / 2,
+                strip_offset_px(self.width, self.strip_width),
                 strip_top,
                 self.strip_width,
                 self.height - strip_top,
             )
         } else {
-            (0, 0, self.width, strip_top)
+            (0, 0, self.width, self.picker_bottom())
         };
         let (x, y) = (x - left, y - top);
         if x < 0 || y < 0 || x >= w || y >= h {
@@ -234,12 +366,17 @@ mod handoff_tests {
             strip_width: 62,
             strip_height: 60,
             radius: 8,
+            picker_gap: 8,
         };
         assert!(hit.contains(6, 48));
         assert!(hit.contains(100, 100));
         assert!(!hit.contains(6, 100));
         assert!(!hit.contains(69, 70));
         assert!(!hit.contains(0, 0));
+        assert!(hit.contains(100, 61));
+        assert!(!hit.contains(100, 62));
+        assert!(!hit.contains(100, 69));
+        assert!(hit.contains(100, 70));
         assert!(!hit.contains(200, 59));
     }
 }

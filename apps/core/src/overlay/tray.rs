@@ -102,6 +102,15 @@ pub(crate) fn menu_entries(game_mode_enabled: bool) -> Vec<MenuEntry> {
             on_bar: false,
         },
         MenuEntry {
+            id: "all-apps",
+            label: "All apps".to_string(),
+            code: 41012,
+            separator_before: false,
+            checked: false,
+            event: || OverlayEvent::OpenAppLibrary,
+            on_bar: true,
+        },
+        MenuEntry {
             id: "settings",
             label: "Nex settings".to_string(),
             code: 41011,

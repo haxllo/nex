@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+mod all_apps;
+#[cfg(target_os = "windows")]
 mod dock_inventory;
 #[cfg(any(target_os = "windows", test))]
 mod startup_registration;
@@ -183,6 +185,7 @@ pub(crate) fn run_windows_runtime(
         return Ok(());
     };
 
+    crate::overlay::host::configure_native_dock_startup(runtime_config.panel_background);
     let overlay_state = OverlayState::default();
     let overlay = NativeOverlayShell::create().map_err(RuntimeError::Overlay)?;
     overlay.observe_context_capabilities();
@@ -543,6 +546,7 @@ fn seeded_quick_launch_items(
         current_results: Vec::new(),
         current_rows: Vec::new(),
         current_rows_source: QueryRevision::default(),
+        library: all_apps::Library::default(),
         bar_update: None,
         last_tray_visible: None,
         dock: Default::default(),
@@ -582,6 +586,7 @@ fn seeded_quick_launch_items(
         quick_launch_loaded: false,
         apps_expanded: None,
         settings_open: false,
+        settings_opening: false,
         pending_show_all: None,
         bar,
         taskbar,
@@ -790,6 +795,7 @@ fn spawn_recent_documents_refresh(_service: &Arc<RwLock<CoreService>>) {
 struct DesktopHost<'a> {
     route: crate::overlay::shell_surface::recovery::Access,
     overlay: &'a NativeOverlayShell,
+    settings_opening: bool,
     worker: &'a mut Option<std::sync::mpsc::Sender<crate::overlay::taskbar::TaskbarGateConfig>>,
 }
 
@@ -806,11 +812,20 @@ impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
     fn launcher_open(&self) -> bool {
         self.overlay.is_visible()
     }
+    fn settings_opening(&self) -> bool {
+        self.settings_opening
+    }
     fn near_edge(&self, revealed: bool) -> bool {
         pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed)
     }
     fn recovery_fresh(&self) -> bool {
         crate::overlay::host::dock_recovery_fresh()
+    }
+    fn native_owner(&self, now: Instant) -> crate::overlay::shell_surface::recovery::Access {
+        self.overlay.native_dock_replacement_health(now)
+    }
+    fn native_painted(&self) -> bool {
+        crate::overlay::host::native_dock_replacement_painted()
     }
     fn escape_route(&self) -> crate::overlay::shell_surface::recovery::Access {
         self.route
@@ -853,6 +868,7 @@ struct RuntimeWorker {
     current_rows: Vec<crate::overlay::OverlayRow>,
     // Carried through derived views and asynchronous favicon/expansion refreshes.
     current_rows_source: QueryRevision,
+    library: all_apps::Library,
     /// The tray visibility last sent, so a config reload or the bar appearing is
     /// noticed once instead of on every tick.
     last_tray_visible: Option<bool>,
@@ -921,6 +937,7 @@ struct RuntimeWorker {
     pending_show_all: Option<(QueryRevision, Vec<crate::model::SearchItem>)>,
     /// Set while the settings window is open — hotkey toggles are ignored.
     settings_open: bool,
+    settings_opening: bool,
     /// The bar's channel. A settings save sends here rather than stopping and
     /// starting the thread, so turning the bar off hands the edge back at once.
     bar: std::sync::mpsc::Sender<crate::overlay::bar::BarConfig>,
@@ -1204,6 +1221,14 @@ impl RuntimeWorker {
             self.taskbar.is_some(),
             crate::overlay::taskbar::single_monitor,
         );
+        use crate::overlay::shell_surface::DockPlan;
+        let plan = if plan == DockPlan::Replace
+            && crate::overlay::host::native_dock_replacement_requested()
+        {
+            DockPlan::ReplaceNative
+        } else {
+            plan
+        };
         let tray_visible = self.shell_mode.keep_tray
             || requested
             || crate::overlay::tray::tray_should_show(
@@ -1227,6 +1252,7 @@ impl RuntimeWorker {
             &mut DesktopHost {
                 route,
                 overlay: &self.overlay,
+                settings_opening: self.settings_opening,
                 worker: &mut self.taskbar,
             },
         );
@@ -1286,8 +1312,21 @@ impl RuntimeWorker {
         if self.dock_inventory.is_none() {
             let icons = self.icon_cache.clone();
             let events = self.event_tx.clone();
+            #[cfg(feature = "gpui-panel")]
+            let native_artwork = crate::overlay::host::native_dock_artwork_requested();
+            #[cfg(feature = "gpui-panel")]
+            let mut artwork = crate::dock_snapshot::DockArtwork::default();
             match dock_inventory::Inventory::spawn(
-                move || crate::window_list::running(&|path| icons.data_uri_cached(path)),
+                move || {
+                    let groups = crate::window_list::running(&|path| icons.data_uri_cached(path));
+                    #[cfg(feature = "gpui-panel")]
+                    if native_artwork {
+                        let mut groups = groups;
+                        artwork.capture(&mut groups, |path| icons.png_bytes_cached(path));
+                        return groups;
+                    }
+                    groups
+                },
                 move || events.send(OverlayEvent::DockScanReady).is_ok(),
             ) {
                 Ok(worker) => self.dock_inventory = Some(worker),
@@ -1353,6 +1392,9 @@ impl RuntimeWorker {
     /// Load Quick Launch items from in-memory config (no disk read).
     /// Used after pin/unpin to avoid race with config reloader.
     fn load_quick_launch_items_from_config(&mut self) {
+        if let Some(page) = self.overlay.app_library() {
+            self.render_app_page(page.index);
+        }
         let max_items = self.runtime_config.quick_launch.max_items as usize;
         // Use the in-memory pinned list (already updated)
         let pinned = pins_that_still_resolve(&self.runtime_config.quick_launch.pinned);
@@ -1505,6 +1547,7 @@ impl RuntimeWorker {
 
     /// Show Quick Launch items in idle state if available.
     fn show_idle_or_quick_launch(&mut self) {
+        if self.overlay.app_library().is_some() { return; }
         if self.runtime_config.view_mode.shows_idle_feed()
             && !self.quick_launch_items.is_empty()
         {
@@ -2285,7 +2328,9 @@ impl RuntimeWorker {
             self.last_cache_generation = cache_generation;
             self.search_session.clear();
             self.search_worker.clear_session();
-            if self.overlay.is_visible() {
+            if self.overlay.app_library().is_some() {
+                self.request_app_library();
+            } else if self.overlay.is_visible() {
                 let active_query = self.overlay.query_text();
                 if !active_query.trim().is_empty() {
                     log_info(&format!(
@@ -2386,7 +2431,7 @@ impl RuntimeWorker {
                     "[nex::debug] Hotkey: shim_visible={} overlay_state_before={} overlay_state_after={}",
                     overlay_visible, state_before, state_after,
                 ));
-                if self.overlay.query_text().trim().starts_with('=') {
+                if self.overlay.app_library().is_none() && self.overlay.query_text().trim().starts_with('=') {
                     let query = self.overlay.query_text();
                     if let Some(expr) = query.trim().strip_prefix('=') {
                         let expr = expr.trim();
@@ -2542,7 +2587,18 @@ impl RuntimeWorker {
                 }
                 crate::overlay::hotkey::finish_bare_win_press();
             }
+            OverlayEvent::OpenAppLibrary => self.open_app_library(),
+            OverlayEvent::AppLibraryReady => self.app_library_ready(),
+            OverlayEvent::AppLibraryPage { revision, forward } => {
+                if let Some(next) = self.overlay.adjacent_app_page(revision, forward) {
+                    self.render_app_page(next);
+                }
+            }
             OverlayEvent::ExternalShow => {
+                if self.overlay.app_library().is_some() {
+                    self.overlay.focus_search_input();
+                    return;
+                }
                 // The scheduled check runs every 5 hours, so a release published
                 // just after one waited nearly the whole cycle before the Update
                 // button appeared - which is the complaint: the button should be
@@ -2694,18 +2750,27 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::OpenSettings => {
-                self.overlay.hide_now();
+                self.settings_opening = !self.settings_open || self.settings_opening;
                 self.settings_open = true;
+                let native = crate::overlay::host::native_dock_replacement_requested();
+                if native {
+                    // Queue Dock concealment before Hide can re-present it.
+                    // The cold Settings host and Dock acknowledgements share
+                    // a coordinator; its WebView build can take seconds.
+                    self.sync_desktop();
+                }
+                self.overlay.hide_now();
                 log_info("[nex] settings open — hotkey suppressed");
                 let theme = match crate::overlay::platform::detect_system_theme() {
                     crate::overlay::model::Theme::Light => "light",
                     _ => "dark",
                 };
-                self.sync_desktop();
+                if !native {
+                    self.sync_desktop();
+                }
                 let snap = crate::settings_snapshot::build(
                     &self.runtime_config, theme, self.dock_requested(), self.dock_status,
                 );
-                crate::runtime::log_info(&format!("[nex] settings snapshot: {snap}"));
                 self.overlay.open_settings(snap);
             }
             OverlayEvent::CheckUpdates => {
@@ -2962,8 +3027,20 @@ impl RuntimeWorker {
                     ),
                 }
             }
+            OverlayEvent::SettingsOpened => {
+                if std::mem::take(&mut self.settings_opening)
+                    && crate::overlay::host::native_dock_replacement_requested()
+                {
+                    self.sync_desktop();
+                }
+            }
             OverlayEvent::SettingsClosed => {
                 self.settings_open = false;
+                if std::mem::take(&mut self.settings_opening)
+                    && crate::overlay::host::native_dock_replacement_requested()
+                {
+                    self.sync_desktop();
+                }
                 log_info("[nex] settings closed — hotkey re-enabled");
             }
             OverlayEvent::HotkeyRecorded(combo) => {
@@ -3201,6 +3278,12 @@ impl RuntimeWorker {
                 self.dismiss_overlay();
             }
             OverlayEvent::QueryChanged(query) => {
+                if self.overlay.app_library().is_some() {
+                    if self.overlay.query_revision_for(&query).is_some() {
+                        self.render_app_page(0);
+                    }
+                    return;
+                }
                 let trimmed = query.trim();
                 if trimmed.is_empty() {
                     // An already superseded idle event must not reset a live search.
@@ -3245,7 +3328,7 @@ impl RuntimeWorker {
                 // A search queued for the command which opened clipboard
                 // history must not overwrite it. A later edit owns a new
                 // generation even if its final text is the same command.
-                if self.overlay.clipboard_owns_current_query() {
+                if self.overlay.app_library().is_some() || self.overlay.clipboard_owns_current_query() {
                     let _ = self.search_worker.try_recv();
                     return;
                 }
@@ -3307,6 +3390,14 @@ impl RuntimeWorker {
                     }
                     _ => (self.overlay.selected_index(), self.overlay.query_text(), None),
                 };
+                if self.overlay.app_library().is_some() {
+                    if let Some(index) = gpui_target.filter(|row| row.role == OverlayRowRole::Item)
+                        .and_then(|row| row.result_index)
+                    {
+                        self.launch_library_app(index);
+                    }
+                    return;
+                }
                 if let Some(path) = gpui_target.as_ref().and_then(|row| row.quick_launch_path.as_deref()) {
                     self.launch_quick_launch_item(path);
                     return;
@@ -3781,7 +3872,9 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::LaunchQuickLaunch(path) => {
-                self.launch_quick_launch_item(&path);
+                if self.overlay.app_library().is_none() {
+                    self.launch_quick_launch_item(&path);
+                }
             }
             OverlayEvent::SetGpuiResultPin { rows_revision, row_index, query, target, pinned } => {
                 // No selection change. Recheck the displayed identity on the

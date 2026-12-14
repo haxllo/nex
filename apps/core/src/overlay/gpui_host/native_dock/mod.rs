@@ -1,14 +1,16 @@
 //! Optional opaque running-app strip on the launcher's existing GPUI loop.
 //! Preparation is invisible. Only the Tao coordinator can reveal a painted
-//! presentation. Explorer recovery is deliberately *not* implemented here.
+//! presentation. The runtime owns Explorer and its independent recovery route.
 mod hwnd;
 mod model;
 pub(crate) use model::current_turn;
 mod view;
 
-use super::{IconCache, SharedState, ThemeMode};
+use super::{SharedState, ThemeMode};
 use crate::dock_snapshot::{DockAction, DockSnapshot, DockTarget};
 use crate::overlay::host::UiCommand;
+use crate::overlay::shell_surface::recovery::{Access, Challenge, Guard};
+use std::time::Instant;
 use gpui::{
     App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, prelude::*, px, size,
@@ -16,7 +18,7 @@ use gpui::{
 use raw_window_handle::HasWindowHandle;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
 };
 use tao::event_loop::EventLoopProxy;
 type Proxy = EventLoopProxy<UiCommand>;
@@ -25,6 +27,7 @@ pub(crate) enum Event {
     Failed(u32),
     Fallback(u32),
     Action(u32, DockTarget, DockAction),
+    Library(u32),
 }
 pub(crate) struct FrameReceipt {
     pub(super) viewport: (i32, i32),
@@ -53,6 +56,44 @@ static GRANTED: AtomicU32 = AtomicU32::new(0);
 static DESIRED: AtomicU32 = AtomicU32::new(0);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static HWND_NATIVE: AtomicIsize = AtomicIsize::new(0);
+static NEXT_PICKER: AtomicU64 = AtomicU64::new(1);
+static OPEN_PICKER: AtomicU64 = AtomicU64::new(0);
+static DISMISSED_PICKER: AtomicU64 = AtomicU64::new(0);
+
+fn new_picker() -> u64 {
+    let id = NEXT_PICKER.fetch_add(1, Ordering::Relaxed);
+    OPEN_PICKER.store(id, Ordering::Release);
+    id
+}
+
+fn forget_picker(id: u64) {
+    let _ = OPEN_PICKER.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+pub(crate) fn picker_open() -> bool {
+    OPEN_PICKER.load(Ordering::Acquire) != 0
+}
+
+/// Reuse the launcher mouse-down observation without consuming or replaying it.
+pub(crate) fn observe_pointer_down(point: windows_sys::Win32::Foundation::POINT) {
+    let id = OPEN_PICKER.load(Ordering::Acquire);
+    if id != 0
+        && let Some(raw) = visible_hwnd()
+        && hwnd::screen_click_outside(raw, point)
+        && DISMISSED_PICKER.fetch_max(id, Ordering::AcqRel) < id
+    {
+        wake_if_open();
+    }
+}
+
+pub(crate) fn observe_pointer_down_at_cursor() {
+    if picker_open() {
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } != 0 {
+            observe_pointer_down(point);
+        }
+    }
+}
 #[derive(Clone, Default)]
 struct Frame {
     epoch: u32,
@@ -81,9 +122,109 @@ fn bridge() -> &'static Bridge {
         }
     })
 }
-fn requested() -> bool {
+static REPLACEMENT: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn select_startup_material(background: crate::config::PanelBackground) {
+    REPLACEMENT.get_or_init(|| {
+        model::replacement_at_startup(
+            background.is_opaque(),
+            std::env::var("NEX_GPUI_NATIVE_DOCK_REPLACE").ok().as_deref(),
+            std::env::var("NEX_APPBAR_DOCK_PREVIEW").ok().as_deref(),
+            super::comparing() && !super::requested_only(),
+        )
+    });
+}
+
+pub(crate) fn replacement_requested() -> bool {
+    REPLACEMENT.get().copied().unwrap_or(false)
+}
+
+/// AppBar may start its loop before Tao has an event proxy. This bounded
+/// registration works in either order, without a second GPUI application.
+fn coordinator() -> &'static (async_channel::Sender<Proxy>, async_channel::Receiver<Proxy>) {
+    static PIPE: OnceLock<(async_channel::Sender<Proxy>, async_channel::Receiver<Proxy>)> = OnceLock::new();
+    PIPE.get_or_init(|| async_channel::bounded(1))
+}
+
+pub(crate) fn register_desktop_coordinator(proxy: Proxy) {
+    if replacement_requested() && !super::launcher_loop_requested() {
+        let _ = coordinator().0.try_send(proxy);
+    }
+}
+
+pub(crate) fn install_on_desktop_loop(cx: &mut App) {
+    if !replacement_requested() {
+        return;
+    }
+    let rx = coordinator().1.clone();
+    cx.spawn(async move |cx| {
+        if let Ok(proxy) = rx.recv().await {
+            rx.close();
+            let _ = cx.update(|cx| start(cx, proxy));
+        }
+    })
+    .detach();
+}
+
+#[derive(Default)]
+struct LeaseProbe {
+    guard: Guard,
+    pending: Mutex<Option<Challenge>>,
+    presented: Mutex<Option<hwnd::DisplayStamp>>,
+}
+
+fn lease_probe() -> &'static LeaseProbe {
+    static PROBE: OnceLock<LeaseProbe> = OnceLock::new();
+    PROBE.get_or_init(LeaseProbe::default)
+}
+
+pub(crate) fn reset_replacement() {
+    let probe = lease_probe();
+    let mut pending = probe.pending.lock().unwrap_or_else(|p| p.into_inner());
+    probe.guard.challenge(false, Instant::now());
+    *pending = None;
+    *probe.presented.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+pub(crate) fn replacement_health(state: &SharedState, now: Instant) -> Access {
+    if !replacement_requested() || !candidate(state) {
+        return Access::Lost;
+    }
+    let probe = lease_probe();
+    // Losing the verified window, its display, or its DPI must fail open,
+    // even while the strip is parked and cannot report visible frames.
+    {
+        let Ok(stamp) = probe.presented.lock() else { return Access::Lost };
+        if stamp.is_some() && *stamp != hwnd::display_stamp(HWND_NATIVE.load(Ordering::Acquire)) {
+            return Access::Lost;
+        }
+    }
+    if let Ok(mut pending) = probe.pending.lock()
+        && let Some(challenge) = probe.guard.challenge(true, now)
+    {
+        *pending = Some(challenge);
+        let _ = bridge().tx.try_send(());
+    }
+    probe.guard.access(now)
+}
+
+pub(crate) fn replacement_painted() -> bool {
+    can_dispatch(DESIRED.load(Ordering::Acquire))
+        && lease_probe().presented.lock().is_ok_and(|stamp| stamp.is_some())
+}
+
+/// Consumed on the GPUI owner, never by the coordinator or worker.
+fn answer_replacement_probe() {
+    let probe = lease_probe();
+    let challenge = probe.pending.lock().ok().and_then(|mut p| p.take());
+    if let Some(challenge) = challenge {
+        probe.guard.answer(challenge, Access::Ready);
+    }
+}
+
+pub(crate) fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    replacement_requested() || *ON.get_or_init(|| {
         model::opt_in(
             super::requested_only(),
             std::env::var("NEX_GPUI_NATIVE_DOCK").ok().as_deref(),
@@ -93,7 +234,8 @@ fn requested() -> bool {
 }
 pub(crate) fn candidate(state: &SharedState) -> bool {
     requested()
-        && super::only_mode()
+        && (super::only_mode()
+            || (replacement_requested() && !super::launcher_loop_requested()))
         && !FAILED.load(Ordering::Acquire)
         && state.lock().is_ok_and(|s| s.panel_background.is_opaque())
 }
@@ -181,6 +323,14 @@ pub(crate) fn reveal(epoch: u32) -> bool {
         return false;
     }
     if hwnd::cloak(raw, false) && crate::overlay::probe::cloaked(raw as _) == 0 {
+        if replacement_requested() {
+            let Some(stamp) = hwnd::display_stamp(raw) else {
+                GRANTED.store(0, Ordering::Release);
+                hwnd::conceal(raw);
+                return false;
+            };
+            *lease_probe().presented.lock().unwrap_or_else(|p| p.into_inner()) = Some(stamp);
+        }
         GRANTED.store(epoch, Ordering::Release);
         true
     } else {
@@ -208,6 +358,7 @@ pub(crate) fn expired() -> Option<u32> {
         .then_some(epoch)
 }
 pub(crate) fn cancel() {
+    OPEN_PICKER.store(0, Ordering::Release);
     let previous = DESIRED.swap(0, Ordering::AcqRel);
     PLACED.store(0, Ordering::Release);
     GRANTED.store(0, Ordering::Release);
@@ -236,9 +387,8 @@ fn send(proxy: &Proxy, event: Event) {
 fn create(
     cx: &mut App,
     proxy: &Proxy,
-    icons: &Arc<IconCache>,
 ) -> Option<(WindowHandle<view::Dock>, isize)> {
-    let bounds = Bounds::centered(None, size(px(120.), px(model::STRIP)), cx);
+    let bounds = Bounds::centered(None, size(px(model::strip_width(0)), px(model::STRIP)), cx);
     let handle = cx
         .open_window(
             WindowOptions {
@@ -257,7 +407,7 @@ fn create(
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| view::Dock::new(proxy.clone(), icons.clone())),
+            |_, cx| cx.new(|_| view::Dock::new(proxy.clone())),
         )
         .ok()?;
     let raw = handle
@@ -281,7 +431,7 @@ fn create(
     .detach();
     Some((handle, raw))
 }
-pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
+pub(super) fn start(cx: &mut App, proxy: Proxy) {
     if !requested() {
         return;
     }
@@ -289,6 +439,9 @@ pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
     cx.spawn(async move |cx| {
         let mut window = None;
         while rx.recv().await.is_ok() {
+            if replacement_requested() {
+                answer_replacement_probe();
+            }
             let frame = bridge()
                 .value
                 .lock()
@@ -303,7 +456,7 @@ pub(super) fn start(cx: &mut App, proxy: Proxy, icons: Arc<IconCache>) {
                 continue;
             }
             if window.is_none() {
-                let created = cx.update(|cx| create(cx, &proxy, &icons)).ok().flatten();
+                let created = cx.update(|cx| create(cx, &proxy)).ok().flatten();
                 let Some((handle, raw)) = created else {
                     send(&proxy, Event::Failed(epoch));
                     continue;

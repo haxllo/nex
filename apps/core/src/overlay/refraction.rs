@@ -6,9 +6,9 @@
 //! window: borderless, click-through, never activating, hidden from
 //! taskbar and Alt-Tab, kept pixel-aligned below the main panel.
 //!
-//! Step 3 feeds it live desktop pixels via DXGI Desktop Duplication
-//! (no picker, no OS border — WGC's interop helpers aren't projected
-//! in this windows version). All capture + render work runs on one
+//! The legacy host feeds it live pixels via DXGI Desktop Duplication.
+//! The opt-in GPUI launcher has a separate same-HWND WGC path in
+//! `launcher`. Legacy capture + render work runs on one
 //! worker thread; the UI thread only moves/shows the window. The host
 //! sends configs; the worker owns every D3D/D2D object.
 //!
@@ -19,6 +19,9 @@
 //! forced. Logs use the `[nex][refract]` prefix.
 
 #![cfg(target_os = "windows")]
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod launcher;
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -1453,6 +1456,12 @@ struct Presenter {
 
 impl Presenter {
     fn create(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+        Self::bind(device, hwnd, width, height, true)
+    }
+
+    // GPUI owns the topmost slot. Its independent material must use the
+    // lower DirectComposition tree on that same HWND, never a top-level twin.
+    fn bind(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32, topmost: bool) -> Result<Self, String> {
         let factory: IDXGIFactory2 =
             unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
                 .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
@@ -1480,7 +1489,7 @@ impl Presenter {
             .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
         let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
             .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
-        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
+        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, topmost) }
             .map_err(|e| format!("composition target failed: {e:?}"))?;
         let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
             .map_err(|e| format!("composition visual failed: {e:?}"))?;
@@ -2655,6 +2664,7 @@ impl Engine {
         };
         ps.draw(
             source,
+            None,
             (
                 self.panel_w + BLUR_PAD * 2,
                 self.panel_h + BLUR_PAD * 2,

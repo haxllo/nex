@@ -5,6 +5,7 @@
 //! in GPUI-only mode. Tao continues to dispatch raw input and auxiliary windows.
 
 pub(super) mod native_dock;
+mod owned_contour;
 mod owned_focus;
 mod owned_geometry;
 mod owned_window;
@@ -103,6 +104,23 @@ impl Drop for OwnerGuard {
 pub(super) fn owner_hwnd() -> Option<isize> {
     let hwnd = SPIKE_HWND.load(Ordering::Acquire);
     (only_mode() && hwnd != 0).then_some(hwnd)
+}
+
+/// Consult the installed input region only on a press in the owner's frame.
+/// No region (system corners/materials) retains the existing rectangle policy.
+pub(super) fn inside_region(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
+    };
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return true;
+        }
+        let inside = GetWindowRgn(hwnd, region) == RGN_ERROR || PtInRegion(region, x, y) != 0;
+        DeleteObject(region);
+        inside
+    }
 }
 
 const VISIBLE_MIRROR_TICK: Duration = Duration::from_millis(16);
@@ -792,6 +810,7 @@ struct PanelSpike {
     results_layout: Option<ResultsLayout>,
     results_repack: bool,
     grid_view: bool,
+    app_library: Option<super::model::AppPage>,
     bento_view: bool,
     active_tab: Tab,
     compact: bool,
@@ -805,6 +824,10 @@ struct PanelSpike {
 }
 
 impl PanelSpike {
+    fn panel_root(&self) -> gpui::Div {
+        owned_window::panel(self.theme)
+    }
+
     fn new(
         theme: Theme,
         comparison_theme: Option<ThemeMode>,
@@ -887,6 +910,7 @@ impl PanelSpike {
             results_layout: None,
             results_repack: false,
             grid_view: false,
+            app_library: None,
             bento_view: false,
             active_tab: Tab::All,
             compact: false,
@@ -906,6 +930,7 @@ impl PanelSpike {
             power_snapshot,
             rows_key,
             row_snapshot,
+            background,
             query,
             completion,
             placeholder_hint,
@@ -916,14 +941,17 @@ impl PanelSpike {
             visible,
             show_id,
             grid_view,
+            app_library,
             bento_view,
             mode,
         ) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let compact_view = state.compact_view
+                && state.app_library.is_none()
                 && !state.bento_view
                 && !state.rows.iter().any(|row| selectable(row.role));
-            let show_pins = state.compact_view && !state.bento_view && state.visible;
+            let show_pins = state.compact_view && state.app_library.is_none()
+                && !state.bento_view && state.visible;
             let items = if show_pins {
                 state.quick_launch_items.as_slice()
             } else {
@@ -941,6 +969,7 @@ impl PanelSpike {
                 only_mode().then(|| state.power_snapshot()).flatten(),
                 rows_key,
                 row_snapshot,
+                state.panel_background,
                 state.query.clone(),
                 state.completion().map(str::to_owned),
                 state.placeholder_hint.clone(),
@@ -951,6 +980,7 @@ impl PanelSpike {
                 state.visible,
                 state.show_id,
                 state.search_grid_view(),
+                state.app_library,
                 state.bento_view,
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
             )
@@ -958,6 +988,9 @@ impl PanelSpike {
         self.host_visible = visible;
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
+        if only_mode() {
+            owned_window::request_material(background);
+        }
         if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
         }
@@ -1033,6 +1066,7 @@ impl PanelSpike {
         self.search.update(cx, |input, cx| {
             input.sync_host_content(&query, completion, visible, cx);
             input.set_boxed(false, cx);
+            input.set_literal_query(app_library.is_some(), cx);
             input.set_placeholder(placeholder.into(), cx);
         });
         if rows_changed
@@ -1041,6 +1075,7 @@ impl PanelSpike {
             || rows_revision != self.rows_revision
             || compact_view != self.compact
             || grid_view != self.grid_view
+            || app_library != self.app_library
             || bento_view != self.bento_view
             || pins_changed
         {
@@ -1062,7 +1097,8 @@ impl PanelSpike {
                     self.rows.len()
                 ));
             }
-            if query_changed {
+            if query_changed || self.app_library != app_library {
+                self.app_library = app_library;
                 self.results_scroll.scroll_to(ListOffset::default());
             }
             cx.notify();
@@ -1072,6 +1108,11 @@ impl PanelSpike {
     // These sources can change without any ShimState write. Preserve their
     // original cadence without polling/cloning host text, pins or rows.
     fn maintain_frame(&mut self, cx: &mut Context<Self>) {
+        // A posted placement can switch frame ownership without changing size.
+        if owned_window::edge_changed() {
+            self.refresh_palette_from_host(cx);
+            cx.notify();
+        }
         if self.notes_open() && self.search.read(cx).is_composing() {
             self.close_notes(cx);
         }
@@ -1092,8 +1133,15 @@ impl PanelSpike {
     }
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        if self.theme.mode != mode {
-            self.theme = Theme::for_mode(mode);
+        let next = if super::refraction::launcher::live() {
+            // The optical renderer lifts the backdrop for dark ink.
+            // Keep opaque and failed-capture palettes tied to the host theme.
+            Theme::for_mode(ThemeMode::Light).with_glass_ink(1.0)
+        } else {
+            Theme::for_mode(mode)
+        };
+        if self.theme.mode != next.mode || self.theme.text != next.text {
+            self.theme = next;
             // Retheme the existing input, preserving selection, caret and IME.
             self.search
                 .update(cx, |input, cx| input.set_theme(self.theme, cx));
@@ -1101,7 +1149,7 @@ impl PanelSpike {
         }
     }
 
-    fn refresh_palette_before_show(&mut self, cx: &mut Context<Self>) {
+    fn refresh_palette_from_host(&mut self, cx: &mut Context<Self>) {
         let mode = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme)
@@ -1439,7 +1487,7 @@ impl PanelSpike {
         self.probe_on_render = false;
         self.pointer_probe = None;
         self.result_menu = None;
-        self.refresh_palette_before_show(cx);
+        self.refresh_palette_from_host(cx);
         cx.notify();
     }
 
@@ -1458,6 +1506,7 @@ impl PanelSpike {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.visible
             && state.compact_view
+            && state.app_library.is_none()
             && !state.bento_view
             && state
                 .quick_launch_items
@@ -1484,6 +1533,14 @@ impl PanelSpike {
             return;
         }
         let key = &event.keystroke;
+        if self.app_library.is_some() && !key.modifiers.modified()
+            && matches!(key.key.as_str(), "pageup" | "pagedown")
+        {
+            self.change_app_page(self.rows_revision, key.key == "pagedown");
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let Some(command) = results_capture_key(key.key.as_str(), key.modifiers, self.grid_view)
         else {
             return;
@@ -1585,6 +1642,7 @@ impl PanelSpike {
             && !event.keystroke.modifiers.modified()
             && !event.is_held
             && !self.bento_view
+            && self.app_library.is_none()
             && self.open_media(cx)
         {
             window.prevent_default();
@@ -2169,6 +2227,46 @@ impl PanelSpike {
             .into_any_element()
     }
 
+    fn change_app_page(&self, revision: u64, forward: bool) {
+        if self.rows_revision == revision && self.app_library.and_then(|p| p.adjacent(forward)).is_some() {
+            let _ = self.events.send(OverlayEvent::AppLibraryPage { revision, forward });
+        }
+    }
+
+    fn app_library_header(&self, page: super::model::AppPage, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let revision = self.rows_revision;
+        let button = |forward: bool, cx: &mut Context<Self>| {
+            let enabled = page.adjacent(forward).is_some();
+            let label = if forward { "Next" } else { "Previous" };
+            div()
+                .id(label)
+                .flex().items_center().h(px(26.)).px(px(10.)).rounded(theme.r_sm)
+                .when(enabled, |item| {
+                    item.text_color(theme.text).cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.change_app_page(revision, forward);
+                        }))
+                })
+                .when(!enabled, |item| item.opacity(0.5))
+                .child(label)
+        };
+        div()
+            .flex().items_center().gap(px(8.))
+            .flex_shrink_0().h(px(41.)).pt(px(3.)).pl(px(18.)).pr(px(9.))
+            .text_size(px(12.5)).text_color(theme.secondary_label())
+            .child(div().text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child("All apps"))
+            .when(page.pages > 0, |row| row.child(page.total.to_string()))
+            .when(page.pages > 1, |row| {
+                row.child(div().flex_1())
+                    .child(button(false, cx))
+                    .child(format!("{} / {}", page.index + 1, page.pages))
+                    .child(button(true, cx))
+            })
+            .into_any_element()
+    }
+
     fn render_notice(&self, message: impl Into<SharedString>, compact: bool) -> AnyElement {
         div()
             .flex()
@@ -2391,13 +2489,8 @@ impl Render for PanelSpike {
             }
             self.pointer_probe = None;
             self.probe_on_render = false;
-            return div()
-                .size_full()
-                .overflow_hidden()
-                .rounded(theme.radius)
-                .bg(theme.panel_surface)
-                .border_1()
-                .border_color(theme.border)
+            return self
+                .panel_root()
                 .text_color(theme.text)
                 .font_family(LauncherType::FAMILY)
                 .capture_key_down(cx.listener(Self::capture_result_key))
@@ -2410,23 +2503,18 @@ impl Render for PanelSpike {
             self.results_bar.update(cx, |bar, _| bar.reset());
         }
         let header = self.render_search_row(true, window, cx);
-        div()
+        self.panel_root()
             .flex()
             .flex_col()
-            .size_full()
-            .overflow_hidden()
-            .rounded(theme.radius)
-            .border_1()
-            .bg(theme.panel_surface)
-            .border_color(theme.border)
             .text_color(theme.text)
             .font_family(LauncherType::FAMILY)
             .capture_key_down(cx.listener(Self::capture_result_key))
             .on_mouse_move(cx.listener(Self::remember_pointer))
             .on_key_down(cx.listener(Self::handle_key))
             .child(header)
-            // Same tabs as the page; filtering follows `tabMatches`.
-            .child(
+            .child(if let Some(page) = self.app_library {
+                self.app_library_header(page, cx)
+            } else {
                 div()
                     .px(px(9.0)).pt(px(9.0)).pb(px(6.0))
                     .flex()
@@ -2452,8 +2540,9 @@ impl Render for PanelSpike {
                                     this.set_tab(tab, cx)
                                 },
                             ))
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             .child(match content {
                 LauncherContent::Status(message) => self.render_notice(message, true),
                 LauncherContent::Filtered => self.render_notice("Nothing in this tab", false),
@@ -2511,7 +2600,6 @@ pub(crate) fn spawn(
             register_launcher_fonts(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let host_state = state.clone();
-            let dock_icons = icon_cache.clone();
             let window = match cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2593,7 +2681,7 @@ pub(crate) fn spawn(
                 }
                 apply_panel_styles(hwnd as _);
                 SPIKE_HWND.store(hwnd, Ordering::SeqCst);
-                native_dock::start(cx, proxy.clone(), dock_icons);
+                native_dock::start(cx, proxy.clone());
                 super::bar::native::install(cx);
                 if only_mode() {
                     let tx = commands.clone();
@@ -2964,6 +3052,9 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
         } else {
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         };
+        if owner {
+            owned_window::set_capture_excluded(capture > 0);
+        }
         crate::logging::info(&format!(
             "[gpui] styles previous_ex=0x{previous:x} interactive={interactive} topmost={topmost} capture_exclusion={capture}"
         ));

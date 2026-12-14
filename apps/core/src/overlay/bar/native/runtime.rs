@@ -1,5 +1,5 @@
 //! A GPUI build need not have a GPUI launcher. Share the launcher's
-//! application when selected, or start the bar's loop on first demand.
+//! application when selected, or start the desktop loop on first demand.
 //! Never start a second GPUI application after a shared runtime fails.
 use super::{Prepare, bridge::Bridge, render};
 use crate::overlay::{gpui_chrome::LauncherAssets, gpui_host, gpui_theme::register_launcher_fonts};
@@ -32,7 +32,7 @@ fn serve(cx: &mut App, rx: Receiver<Prepare>, dedicated: bool) {
     .detach();
     BRIDGE.ready();
     crate::logging::info(if dedicated {
-        "[nex][bar] page-free GPUI bridge ready; AppBar-only loop"
+        "[nex][desktop] GPUI bridge ready; dedicated desktop loop"
     } else {
         "[nex][bar] page-free GPUI bridge ready; shared launcher loop"
     });
@@ -151,14 +151,14 @@ mod anchor {
 fn start_dedicated() -> Sender<Prepare> {
     let (tx, rx) = async_channel::bounded(1);
     let result = std::thread::Builder::new()
-        .name("nex-appbar-gpui".into())
+        .name("nex-desktop-gpui".into())
         .spawn(move || {
             // GPUI 0.2 requires DXGI 1.6 and shows a modal error if the
             // factory is unavailable. Older Windows builds should just keep
             // their existing desktop and launcher instead of losing the edge.
             use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIFactory6};
             if unsafe { CreateDXGIFactory2::<IDXGIFactory6>(Default::default()) }.is_err() {
-                crate::logging::warn("[nex][bar] DXGI 1.6 unavailable; AppBar disabled");
+                crate::logging::warn("[nex][desktop] DXGI 1.6 unavailable; desktop GPUI owner disabled");
                 return;
             }
             Application::new()
@@ -199,6 +199,7 @@ fn start_dedicated() -> Sender<Prepare> {
                         cx.quit();
                         return;
                     }
+                    gpui_host::native_dock::install_on_desktop_loop(cx);
                     serve(cx, rx, true);
                 });
         });
@@ -206,6 +207,14 @@ fn start_dedicated() -> Sender<Prepare> {
         crate::logging::warn("[nex][bar] GPUI thread unavailable");
     }
     tx
+}
+
+/// Settings can request a native Dock without opting into the Launcher.
+/// An enabled AppBar may have already started this same application.
+pub(in crate::overlay) fn ensure_desktop_loop() {
+    if !gpui_host::launcher_loop_requested() {
+        let _ = BRIDGE.get(false, start_dedicated);
+    }
 }
 
 pub(super) fn bridge() -> Result<&'static Sender<Prepare>, &'static str> {

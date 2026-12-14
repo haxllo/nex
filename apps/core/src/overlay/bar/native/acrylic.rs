@@ -1,0 +1,184 @@
+//! Windows owns the blur and its tint. Only a positive readback on the
+//! current GPUI window permits a transparent frame. The native solid face
+//! and all controls still work without DWM or with reduced transparency.
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(windows)]
+mod desktop;
+
+static SETTINGS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn revision() -> usize {
+    SETTINGS.load(Ordering::Relaxed)
+}
+
+pub(super) fn invalidate() {
+    SETTINGS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Material {
+    Solid,
+    Acrylic { dark: bool, settings: usize },
+}
+
+impl Material {
+    pub(super) fn requested(acrylic: bool, dark: bool) -> Self {
+        if acrylic {
+            Self::Acrylic {
+                dark,
+                settings: revision(),
+            }
+        } else {
+            Self::Solid
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn confirmed(self, hwnd: isize) -> bool {
+        matches!(self, Self::Acrylic { dark, .. } if desktop::Window(hwnd).matches(dark))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Face {
+    Solid,
+    // While switching, present one fully opaque frame before changing DWM.
+    Replacing(Material),
+    Acrylic,
+}
+
+trait Backdrop {
+    fn allowed(&self) -> bool;
+    fn install(&self, dark: bool) -> bool;
+    fn matches(&self, dark: bool) -> bool;
+    fn clear(&self);
+}
+
+impl Face {
+    pub(super) fn show_backdrop(self) -> bool {
+        self == Self::Acrylic
+    }
+
+    fn resolve(self, material: Material, window: &impl Backdrop) -> Self {
+        if let Material::Acrylic { dark, .. } = material
+            && window.allowed()
+        {
+            if window.install(dark) && window.matches(dark) {
+                return Self::Acrylic;
+            }
+            // A failed setup may already have extended the frame.
+            window.clear();
+            return Self::Solid;
+        }
+        if self != Self::Solid {
+            window.clear();
+        }
+        Self::Solid
+    }
+
+    #[cfg(windows)]
+    pub(super) fn prepare(self, hwnd: isize, material: Material, role: &str) -> Self {
+        let face = self.resolve(material, &desktop::Window(hwnd));
+        if !matches!(material, Material::Solid) {
+            let status = if face.show_backdrop() {
+                "DWM Desktop Acrylic accepted"
+            } else {
+                "Acrylic unavailable; solid native surface"
+            };
+            crate::logging::info(&format!("[nex][bar] {role}: {status}"));
+        }
+        face
+    }
+}
+
+#[cfg(test)]
+mod gpui_acrylic_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct Fake {
+        denied: bool,
+        reject: bool,
+        dark: Option<bool>,
+        calls: Cell<usize>,
+        resets: Cell<usize>,
+    }
+
+    impl Backdrop for Fake {
+        fn allowed(&self) -> bool {
+            !self.denied
+        }
+        fn install(&self, _: bool) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            !self.reject
+        }
+        fn matches(&self, dark: bool) -> bool {
+            self.dark == Some(dark)
+        }
+        fn clear(&self) {
+            self.resets.set(self.resets.get() + 1);
+        }
+    }
+
+    #[test]
+    fn every_window_needs_its_own_matching_readback() {
+        for dark in [true, false] {
+            let material = Material::requested(true, dark);
+            for actual in [None, Some(true), Some(false)] {
+                let w = Fake {
+                    dark: actual,
+                    ..Default::default()
+                };
+                let face = Face::Solid.resolve(material, &w);
+                assert_eq!(face.show_backdrop(), actual == Some(dark));
+                assert_eq!(w.resets.get(), usize::from(actual != Some(dark)));
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_transparency_and_partial_failure_leave_solid_pixels() {
+        let material = Material::requested(true, true);
+        for denied in [true, false] {
+            let w = Fake {
+                denied,
+                reject: true,
+                dark: Some(true),
+                ..Default::default()
+            };
+            assert_eq!(Face::Solid.resolve(material, &w), Face::Solid);
+            assert_eq!(w.calls.get(), usize::from(!denied));
+            assert_eq!(w.resets.get(), usize::from(!denied));
+        }
+    }
+
+    #[test]
+    fn switching_out_or_losing_permission_restores_an_opaque_face_before_teardown() {
+        let w = Fake {
+            denied: true,
+            ..Default::default()
+        };
+        assert_eq!(Face::Solid.resolve(Material::Solid, &w), Face::Solid);
+        assert_eq!(w.resets.get(), 0);
+        for material in [Material::Solid, Material::requested(true, true)] {
+            let switch = Face::Replacing(material);
+            assert!(!switch.show_backdrop());
+            assert_eq!(switch.resolve(material, &w), Face::Solid);
+        }
+        assert_eq!(w.resets.get(), 2);
+        assert_eq!(w.calls.get(), 0);
+    }
+
+    #[test]
+    fn palette_equality_cannot_hide_a_change_in_material_or_system_policy() {
+        let acrylic = Material::requested(true, false);
+        let solid = Material::requested(false, false);
+        assert_ne!(acrylic, solid);
+        assert_ne!(acrylic, Material::requested(true, true));
+        invalidate();
+        assert_ne!(acrylic, Material::requested(true, false));
+        assert_eq!(solid, Material::requested(false, false));
+    }
+}

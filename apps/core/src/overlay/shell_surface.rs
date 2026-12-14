@@ -77,14 +77,15 @@ pub(crate) enum DockPlan {
     Unsupported,
     Unavailable,
     Replace,
+    ReplaceNative,
 }
 
 impl DockPlan {
     pub(crate) fn enabled(self) -> bool {
-        matches!(self, Self::Compare | Self::Replace)
+        matches!(self, Self::Compare | Self::Replace | Self::ReplaceNative)
     }
     pub(crate) fn recovery(self) -> bool {
-        self == Self::Replace
+        matches!(self, Self::Replace | Self::ReplaceNative)
     }
 }
 
@@ -95,9 +96,18 @@ pub(crate) trait DockHost {
     fn show(&self, on: bool) -> bool;
     fn fullscreen(&self) -> bool;
     fn launcher_open(&self) -> bool;
+    fn settings_opening(&self) -> bool {
+        false
+    }
     fn near_edge(&self, revealed: bool) -> bool;
     fn recovery_fresh(&self) -> bool;
     fn escape_route(&self) -> Access;
+    fn native_owner(&self, _now: Instant) -> Access {
+        Access::Lost
+    }
+    fn native_painted(&self) -> bool {
+        false
+    }
     fn send_lease(&mut self, on: bool) -> bool;
 }
 
@@ -108,6 +118,7 @@ pub(crate) struct DockSession {
     shown: Option<bool>,
     pulse: Option<Instant>,
     health: PresentationHealth,
+    plan: Option<DockPlan>,
 }
 
 impl DockSession {
@@ -138,33 +149,49 @@ impl DockSession {
         now: Instant,
         host: &mut impl DockHost,
     ) -> &'static str {
+        if self.plan.replace(plan) != Some(plan) {
+            self.release(host);
+            self.health = PresentationHealth::default();
+        }
         if plan.recovery() && !self.recovery {
             self.recovery = host.configure_recovery(true);
         }
+        let native = plan == DockPlan::ReplaceNative;
+        let owner = if native && self.recovery {
+            host.native_owner(now)
+        } else {
+            Access::Lost
+        };
         let route = host.escape_route();
-        let active = plan.enabled() && (!plan.recovery() || route == Access::Ready);
+        let active = plan.enabled()
+            && (!plan.recovery() || route == Access::Ready)
+            && (!native || owner == Access::Ready);
         let fullscreen = active && host.fullscreen();
-        let launcher = host.launcher_open();
+        // Constructing Settings runs synchronously on the Tao coordinator.
+        // Don't start a first-frame deadline that it cannot service.
+        let launcher = host.launcher_open() || (native && host.settings_opening());
+        // A new native lease must prove a real painted, usable dock once.
+        // Present it normally on enable even with Auto-hide on; never pop it
+        // over Search or a fullscreen app just to acquire the lease.
+        let preparing_native = native && self.pulse.is_none() && !launcher;
         let show = self.peek.update(
             now,
             active && !fullscreen && self.recovery == plan.recovery(),
-            auto_hide,
+            auto_hide && !preparing_native,
             launcher,
             |revealed| host.near_edge(revealed),
         );
+        let show = show && (!native || !launcher);
         let hidden = launcher || fullscreen || (auto_hide && !show);
-        if !plan.recovery() {
-            self.health = PresentationHealth::default();
-        }
+        let painted = show
+            && self.shown()
+            && if native { host.native_painted() } else { host.recovery_fresh() };
         let ready = plan.recovery()
             && self.recovery
             && route == Access::Ready
-            && self.health.allows(
-                now,
-                hidden,
-                show && self.shown() && host.recovery_fresh(),
-                self.pulse.is_some(),
-            );
+            && (!native
+                || (owner == Access::Ready && (!hidden || self.pulse.is_some())))
+            && self.health.allows(now, hidden, painted, self.pulse.is_some());
         if !ready {
             self.release(host);
         } else if self
@@ -190,12 +217,14 @@ impl DockSession {
             DockPlan::Compare => "comparison",
             DockPlan::Unsupported => "monitors",
             DockPlan::Unavailable => "unavailable",
-            DockPlan::Replace if !self.recovery || self.shown() != show => "unavailable",
-            DockPlan::Replace if route == Access::Conflict => "conflict",
-            DockPlan::Replace if route == Access::Lost => "recoveryLost",
-            DockPlan::Replace if route == Access::Waiting => "checking",
-            DockPlan::Replace if !ready => "waiting",
-            DockPlan::Replace => "leased",
+            _ if !self.recovery || self.shown() != show => "unavailable",
+            _ if route == Access::Conflict => "conflict",
+            _ if route == Access::Lost => "recoveryLost",
+            _ if route == Access::Waiting => "checking",
+            DockPlan::ReplaceNative if owner == Access::Lost => "unavailable",
+            DockPlan::ReplaceNative if !ready => "waitingNative",
+            _ if !ready => "waiting",
+            DockPlan::Replace | DockPlan::ReplaceNative => "leased",
         }
     }
 }
@@ -254,6 +283,14 @@ impl DockBuildRetry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DockRenderer {
+    #[default]
+    WebView,
+    #[cfg(any(feature = "gpui-panel", test))]
+    NativeGpui,
+}
+
 /// A presentation is one continuous turn owning the resting window. A renderer
 /// reply describes *that turn*, not merely the dock being enabled. The current
 /// target snapshot can legitimately stay the same across multiple such turns.
@@ -261,6 +298,7 @@ impl DockBuildRetry {
 pub(crate) struct DockPresentation {
     generation: u32,
     active: bool,
+    renderer: DockRenderer,
     painted: bool,
     needs_sync_measure: bool,
     pub(crate) recovery_button: bool,
@@ -272,6 +310,7 @@ impl DockPresentation {
         // 400ms timer cannot survive 2^32 distinct native handoffs.
         self.generation = self.generation.wrapping_add(1).max(1);
         self.active = true;
+        self.renderer = DockRenderer::WebView;
         self.painted = false;
         self.needs_sync_measure = false;
         self.generation
@@ -285,22 +324,38 @@ impl DockPresentation {
         self.active.then_some(self.generation)
     }
 
-    pub(crate) fn accept_frame(&mut self, epoch: u32) -> bool {
-        if self.current() != Some(epoch) {
+    pub(crate) fn current_for(&self, renderer: DockRenderer) -> Option<u32> {
+        self.current().filter(|_| self.renderer == renderer)
+    }
+
+    #[cfg(any(feature = "gpui-panel", test))]
+    pub(crate) fn select_native(&mut self, epoch: u32) -> bool {
+        if self.current_for(DockRenderer::WebView) != Some(epoch)
+            || self.painted
+            || self.recovery_button
+        {
+            return false;
+        }
+        self.renderer = DockRenderer::NativeGpui;
+        true
+    }
+
+    pub(crate) fn accept_frame(&mut self, renderer: DockRenderer, epoch: u32) -> bool {
+        if self.current_for(renderer) != Some(epoch) {
             return false;
         }
         self.painted = true;
         true
     }
 
-    pub(crate) fn accepts_input(&self, epoch: u32) -> bool {
-        self.painted && self.current() == Some(epoch)
+    pub(crate) fn accepts_input(&self, renderer: DockRenderer, epoch: u32) -> bool {
+        self.painted && self.current_for(renderer) == Some(epoch)
     }
 
     /// A throttled WebView may not run its animation frame while cloaked.
     /// Request a synchronous measurement; never reveal an unconfirmed page.
     pub(crate) fn timeout(&mut self, epoch: u32) -> bool {
-        if self.current() != Some(epoch) || self.painted {
+        if self.current_for(DockRenderer::WebView) != Some(epoch) || self.painted {
             return false;
         }
         self.needs_sync_measure = true;
@@ -321,7 +376,7 @@ pub(crate) fn recent_recovery(last: Option<Instant>, now: Instant) -> bool {
 
 impl DockPresentation {
     pub(crate) fn accepts_recovery(&self, epoch: u32, hit_testable: bool) -> bool {
-        self.recovery_button && hit_testable && self.accepts_input(epoch)
+        self.recovery_button && hit_testable && self.accepts_input(DockRenderer::WebView, epoch)
     }
 }
 
@@ -370,10 +425,13 @@ mod tests {
 
     struct Desktop {
         launcher: bool,
+        settings_opening: bool,
         fullscreen: bool,
         edge: bool,
         clickable: bool,
         route: Access,
+        owner: Access,
+        native_frame: bool,
         changes: Vec<bool>,
     }
 
@@ -381,10 +439,13 @@ mod tests {
         fn default() -> Self {
             Self {
                 launcher: false,
+                settings_opening: false,
                 fullscreen: false,
                 edge: false,
                 clickable: false,
                 route: Access::Ready,
+                owner: Access::Lost,
+                native_frame: false,
                 changes: Vec::new(),
             }
         }
@@ -400,6 +461,9 @@ mod tests {
         fn launcher_open(&self) -> bool {
             self.launcher
         }
+        fn settings_opening(&self) -> bool {
+            self.settings_opening
+        }
         fn fullscreen(&self) -> bool {
             self.fullscreen
         }
@@ -411,6 +475,12 @@ mod tests {
         }
         fn escape_route(&self) -> Access {
             self.route
+        }
+        fn native_owner(&self, _: Instant) -> Access {
+            self.owner
+        }
+        fn native_painted(&self) -> bool {
+            self.native_frame
         }
         fn send_lease(&mut self, on: bool) -> bool {
             self.changes.push(on);
@@ -521,6 +591,173 @@ mod tests {
     }
 
     #[test]
+    fn native_dock_never_starts_its_frame_budget_before_the_desktop_owner_answers() {
+        let mut session = DockSession::default();
+        let mut host = Desktop {
+            owner: Access::Waiting,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let plan = DockPlan::ReplaceNative;
+        for now in [t, t + RECOVERY_TTL, t + 2 * RECOVERY_TTL] {
+            assert_eq!(session.sync(plan, false, now, &mut host), "waitingNative");
+            assert!(!session.shown());
+            assert!(host.changes.is_empty());
+        }
+        host.owner = Access::Ready;
+        let ready = t + 3 * RECOVERY_TTL;
+        assert_eq!(session.sync(plan, false, ready, &mut host), "waitingNative");
+        assert!(session.shown());
+        assert!(host.changes.is_empty());
+        host.native_frame = true;
+        assert_eq!(session.sync(plan, false, ready, &mut host), "leased");
+        assert_eq!(host.changes, [true]);
+    }
+
+    #[test]
+    fn native_cold_auto_hide_cannot_lease_from_conceal_or_webview_proof() {
+        let mut session = DockSession::default();
+        let mut host = Desktop {
+            launcher: true,
+            clickable: true,
+            owner: Access::Ready,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let plan = DockPlan::ReplaceNative;
+        assert_eq!(session.sync(plan, true, t, &mut host), "waitingNative");
+        assert!(!session.shown());
+        host.launcher = false;
+        host.fullscreen = true;
+        session.sync(plan, true, t, &mut host);
+        assert!(!session.shown());
+        host.fullscreen = false;
+        session.sync(plan, true, t, &mut host);
+        assert!(session.shown()); // Initial presentation, no pointer required.
+        session.sync(plan, true, t, &mut host);
+        assert!(host.changes.is_empty()); // A WebView frame still proves nothing.
+        host.native_frame = true;
+        host.owner = Access::Waiting;
+        session.sync(plan, true, t, &mut host);
+        assert!(host.changes.is_empty()); // GPUI owner must answer too.
+        host.owner = Access::Ready;
+        host.route = Access::Conflict;
+        session.sync(plan, true, t, &mut host);
+        assert!(host.changes.is_empty()); // Independent restore must answer.
+        host.route = Access::Ready;
+        session.sync(plan, true, t, &mut host);
+        session.sync(plan, true, t, &mut host);
+        assert_eq!(host.changes, [true]);
+    }
+
+    #[test]
+    fn native_concealed_lease_renews_only_until_owner_or_restore_is_lost() {
+        for (owner, route, next) in [
+            (Access::Lost, Access::Ready, DockPlan::ReplaceNative),
+            (Access::Ready, Access::Lost, DockPlan::ReplaceNative),
+            (Access::Ready, Access::Ready, DockPlan::Off),
+            (Access::Ready, Access::Ready, DockPlan::Unsupported),
+        ] {
+            let mut session = DockSession::default();
+            let mut host = Desktop {
+                native_frame: true,
+                owner: Access::Ready,
+                ..Default::default()
+            };
+            let t = Instant::now();
+            let plan = DockPlan::ReplaceNative;
+            session.sync(plan, true, t, &mut host);
+            assert_eq!(session.sync(plan, true, t, &mut host), "leased");
+            host.launcher = true;
+            host.native_frame = false;
+            assert_eq!(session.sync(plan, true, t + Duration::from_secs(2), &mut host), "leased");
+            assert!(!session.shown());
+            host.launcher = false;
+            host.fullscreen = true;
+            assert_eq!(session.sync(plan, true, t + Duration::from_secs(4), &mut host), "leased");
+            host.fullscreen = false;
+            // Auto-hide also retains a healthy lease without visible proof.
+            assert_eq!(session.sync(plan, true, t + Duration::from_secs(6), &mut host), "leased");
+            assert_eq!(session.sync(plan, true, t + Duration::from_secs(7), &mut host), "leased");
+            assert!(!session.shown());
+            host.owner = owner;
+            host.route = route;
+            session.sync(next, true, t + Duration::from_secs(8), &mut host);
+            assert_eq!(host.changes, [true, true, true, true, true, false]);
+            host.owner = Access::Ready;
+            host.route = Access::Ready;
+            host.fullscreen = true;
+            session.sync(plan, true, t + Duration::from_secs(10), &mut host);
+            assert_eq!(host.changes.last(), Some(&false)); // No hidden reacquire.
+        }
+    }
+
+    #[test]
+    fn all_apps_to_slow_settings_defers_the_native_dock_frame_deadline() {
+        for auto_hide in [false, true] {
+            let mut session = DockSession::default();
+            let mut host = Desktop {
+                native_frame: true,
+                owner: Access::Ready,
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let plan = DockPlan::ReplaceNative;
+            session.sync(plan, auto_hide, start, &mut host);
+            assert_eq!(session.sync(plan, auto_hide, start, &mut host), "leased");
+            host.launcher = true; // All Apps conceals the Dock.
+            host.native_frame = false;
+            session.sync(plan, auto_hide, start, &mut host);
+            assert!(!session.shown());
+
+            // Settings starts before the launcher is dismissed. Even after
+            // dismissal no frame can be requested during cold WebView creation.
+            host.settings_opening = true;
+            host.launcher = false;
+            session.sync(plan, auto_hide, start + Duration::from_secs(1), &mut host);
+            assert!(!session.shown());
+            host.route = Access::Lost; // Coordinator watchdog fails open.
+            let resumed = start + 2 * RECOVERY_TTL;
+            assert_eq!(session.sync(plan, auto_hide, resumed, &mut host), "recoveryLost");
+            assert_eq!(host.changes.last(), Some(&false));
+            host.route = Access::Ready;
+            session.sync(plan, auto_hide, resumed, &mut host);
+            assert!(!session.shown()); // Cannot re-acquire during opening.
+            assert_eq!(host.changes.last(), Some(&false));
+
+            // Shown or failed to open ends the handoff; no process restart or
+            // Settings save is required to start a fresh Dock turn.
+            host.settings_opening = false;
+            session.sync(plan, auto_hide, resumed, &mut host);
+            assert!(session.shown());
+            host.native_frame = true;
+            assert_eq!(session.sync(plan, auto_hide, resumed, &mut host), "leased");
+            assert_eq!(host.changes.last(), Some(&true));
+        }
+    }
+
+    #[test]
+    fn native_reveal_after_conceal_cannot_keep_a_lease_without_a_current_frame() {
+        let mut session = DockSession::default();
+        let mut host = Desktop {
+            native_frame: true,
+            owner: Access::Ready,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let plan = DockPlan::ReplaceNative;
+        session.sync(plan, false, t, &mut host);
+        assert_eq!(session.sync(plan, false, t, &mut host), "leased");
+        host.launcher = true;
+        host.native_frame = false;
+        session.sync(plan, false, t, &mut host);
+        host.launcher = false;
+        assert_eq!(session.sync(plan, false, t, &mut host), "leased");
+        assert_eq!(session.sync(plan, false, t + RECOVERY_TTL, &mut host), "waitingNative");
+        assert_eq!(host.changes, [true, false]);
+    }
+
+    #[test]
     fn short_and_tall_visible_docks_keep_the_pointer_without_inflating_the_reveal_zone() {
         let short = [-650, 700, -450, 760];
         let tall = [-650, 390, -450, 760];
@@ -541,21 +778,48 @@ mod tests {
     fn stale_frames_timers_and_input_cannot_cross_a_dock_launcher_dock_roundtrip() {
         let mut d = DockPresentation::default();
         let a = d.begin();
-        assert!(!d.accepts_input(a));
-        assert!(d.accept_frame(a));
-        assert!(d.accepts_input(a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
+        assert!(d.accept_frame(DockRenderer::WebView, a));
+        assert!(d.accepts_input(DockRenderer::WebView, a));
         d.end();
-        assert!(!d.accept_frame(a));
-        assert!(!d.accepts_input(a));
+        assert!(!d.accept_frame(DockRenderer::WebView, a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
         let b = d.begin();
         assert_ne!(a, b);
         assert!(!d.timeout(a));
-        assert!(!d.accept_frame(a));
-        assert!(!d.accepts_input(a));
-        assert!(!d.accepts_input(b));
-        assert!(d.accept_frame(b));
-        assert!(d.accepts_input(b));
+        assert!(!d.accept_frame(DockRenderer::WebView, a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
+        assert!(!d.accepts_input(DockRenderer::WebView, b));
+        assert!(d.accept_frame(DockRenderer::WebView, b));
+        assert!(d.accepts_input(DockRenderer::WebView, b));
         assert!(!d.timeout(b));
+    }
+
+    #[test]
+    fn native_preview_and_webview_cannot_consume_each_others_paint_or_actions() {
+        let mut d = DockPresentation::default();
+        let native = d.begin();
+        assert!(d.select_native(native));
+        assert_eq!(d.current_for(DockRenderer::WebView), None);
+        assert!(!d.timeout(native));
+        assert!(!d.accept_frame(DockRenderer::WebView, native));
+        assert!(!d.accepts_input(DockRenderer::NativeGpui, native));
+        assert!(d.accept_frame(DockRenderer::NativeGpui, native));
+        assert!(d.accepts_input(DockRenderer::NativeGpui, native));
+        assert!(!d.accepts_input(DockRenderer::WebView, native));
+        // Even a current, painted native preview cannot refresh the existing
+        // WebView taskbar recovery lease.
+        d.recovery_button = true;
+        assert!(!d.accepts_recovery(native, true));
+
+        // Failover uses a completely new presentation and proof.
+        let fallback = d.begin();
+        assert!(!d.select_native(fallback));
+        assert!(!d.accept_frame(DockRenderer::NativeGpui, fallback));
+        assert!(!d.accept_frame(DockRenderer::WebView, native));
+        assert!(!d.accepts_recovery(fallback, true));
+        assert!(d.accept_frame(DockRenderer::WebView, fallback));
+        assert!(d.accepts_recovery(fallback, true));
     }
 
     #[test]
@@ -564,12 +828,12 @@ mod tests {
         let a = d.begin();
         assert!(d.timeout(a));
         assert!(d.needs_sync_measure());
-        assert!(!d.accepts_input(a));
-        assert!(d.accept_frame(a));
+        assert!(!d.accepts_input(DockRenderer::WebView, a));
+        assert!(d.accept_frame(DockRenderer::WebView, a));
         assert!(!d.needs_sync_measure());
         let b = d.begin(); // a fresh show, even before the old page could hide
         assert!(!d.needs_sync_measure());
-        assert!(!d.accepts_input(b));
+        assert!(!d.accepts_input(DockRenderer::WebView, b));
         d.end(); // fullscreen, disable or launcher takes over
         assert!(!d.timeout(b));
         assert_eq!(d.current(), None);
@@ -581,7 +845,7 @@ mod tests {
         d.recovery_button = true;
         let epoch = d.begin();
         assert!(!d.accepts_recovery(epoch, true));
-        assert!(d.accept_frame(epoch));
+        assert!(d.accept_frame(DockRenderer::WebView, epoch));
         assert!(!d.accepts_recovery(epoch, false));
         assert!(d.accepts_recovery(epoch, true));
         let t = Instant::now();
@@ -591,8 +855,8 @@ mod tests {
         d.end();
         assert!(!d.accepts_recovery(epoch, true));
         let next = d.begin();
-        assert!(!d.accept_frame(epoch));
-        assert!(d.accept_frame(next));
+        assert!(!d.accept_frame(DockRenderer::WebView, epoch));
+        assert!(d.accept_frame(DockRenderer::WebView, next));
         d.recovery_button = false;
         assert!(!d.accepts_recovery(next, true));
     }

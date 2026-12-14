@@ -277,16 +277,11 @@ impl PanelSpike {
     pub(super) fn render_power(&self, s: Snapshot, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let confirm = matches!(s.page, Page::Confirm(_));
-        let mut panel = div()
+        let mut panel = self
+            .panel_root()
             .id("gpui-power-panel")
-            .size_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .bg(t.panel_surface)
-            .rounded(t.radius)
-            .border_1()
-            .border_color(t.border)
             .font_family(LauncherType::FAMILY)
             .px(px(15.))
             .pt(px(33.))

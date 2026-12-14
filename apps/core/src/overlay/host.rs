@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::shell_surface::DockRenderer;
+
 /// Debounce window for live resize requests. Only applied to growth
 /// requests — shrink requests bypass debounce to avoid exposing
 /// the acrylic fallback while the native window waits for the timer
@@ -73,6 +75,40 @@ fn native_dock_candidate(state: &SharedState) -> bool {
     #[cfg(not(feature = "gpui-panel"))]
     { let _ = state; false }
 }
+
+pub(crate) fn configure_native_dock_startup(background: crate::config::PanelBackground) {
+    #[cfg(feature = "gpui-panel")]
+    native_dock::select_startup_material(background);
+    #[cfg(not(feature = "gpui-panel"))]
+    let _ = background;
+}
+
+pub(crate) fn native_dock_replacement_requested() -> bool {
+    #[cfg(feature = "gpui-panel")]
+    { native_dock::replacement_requested() }
+    #[cfg(not(feature = "gpui-panel"))]
+    { false }
+}
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn native_dock_artwork_requested() -> bool {
+    native_dock::requested()
+}
+
+pub(super) fn native_dock_replacement_health(state: &SharedState, now: Instant) -> super::shell_surface::recovery::Access {
+    #[cfg(feature = "gpui-panel")]
+    { native_dock::replacement_health(state, now) }
+    #[cfg(not(feature = "gpui-panel"))]
+    { let _ = (state, now); super::shell_surface::recovery::Access::Lost }
+}
+
+pub(crate) fn native_dock_replacement_painted() -> bool {
+    #[cfg(feature = "gpui-panel")]
+    { native_dock::replacement_painted() }
+    #[cfg(not(feature = "gpui-panel"))]
+    { false }
+}
+
 fn native_dock_active() -> bool {
     #[cfg(feature = "gpui-panel")]
     { native_dock::active() }
@@ -487,6 +523,7 @@ pub(crate) enum UiCommand {
     DockWorkAreaChanged,
     DockRecoveryAlive(u32),
     DockRestoreTaskbar(u32),
+    DockAllApps(u32),
     /// Enter or leave the dock resting mode.
     DockMode { on: bool, retry_generation: Option<u64> },
     DockGroups(DockPublication),
@@ -503,6 +540,8 @@ pub(crate) enum UiCommand {
     OpenSettings {
         snapshot: String,
     },
+    /// WebView finished loading; refresh the page without opening it again.
+    SettingsPageReady,
     /// Result of a settings save attempt, pushed into the settings page.
     SettingsSaveResult {
         json: String,
@@ -569,6 +608,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
 
     let mut event_loop = EventLoopBuilder::<UiCommand>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    #[cfg(feature = "gpui-panel")]
+    native_dock::register_desktop_coordinator(proxy.clone());
     if let Ok(mut slot) = proxy_slot.lock() {
         *slot = Some(proxy.clone());
     }
@@ -861,7 +902,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             #[cfg(feature = "gpui-panel")]
             let event = match event {
                 Event::UserEvent(UiCommand::NativeDock(native_dock::Event::Fallback(epoch)))
-                    if native_dock::current_turn(dock_presentation.current(), epoch, dock_mode, launcher_active, state.lock().is_ok_and(|s| !s.visible)) =>
+                    if !native_dock_replacement_requested() && native_dock::current_turn(dock_presentation.current_for(DockRenderer::NativeGpui), epoch, dock_mode, launcher_active, state.lock().is_ok_and(|s| !s.visible)) =>
                     Event::UserEvent(UiCommand::DockMode { on: true, retry_generation: None }),
                 other => other,
             };
@@ -1070,7 +1111,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     #[cfg(feature = "gpui-panel")]
                     if let Some(epoch) = native_dock::expired() {
                         native_dock::disable();
-                        crate::logging::warn("[gpui] no current dock frame before deadline; restoring WebView dock");
+                        crate::logging::warn("[gpui] no current dock frame before deadline");
                         try_send_ui(&proxy, UiCommand::NativeDock(native_dock::Event::Fallback(epoch)));
                     }
                 }
@@ -1543,7 +1584,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     #[cfg(feature = "gpui-panel")]
                     if super::gpui_host::requested_only() && !state.lock().is_ok_and(|s| s.visible) { return; }
                     if dock_presentation.current().is_some() {
-                        if dock_presentation.recovery_button {
+                        if dock_presentation.recovery_button || native_dock_replacement_requested() {
                             set_dock_recovery(None);
                             let _ = event_tx.send(OverlayEvent::YieldDockTaskbar);
                         }
@@ -1629,6 +1670,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 let _ = set_overlay_cloaked(hwnd, false);
                                 if let Ok(mut s) = state.lock() {
                                     s.visible = false;
+                                    s.app_library = None;
                                 }
                                 let _ = event_tx.send(OverlayEvent::UpdateStatus(
                                     "The panel could not be drawn. Quit and start Nex again.".to_string(),
@@ -2070,12 +2112,29 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 UiCommand::ConfigureDockRecovery(enabled) => {
+                    #[cfg(feature = "gpui-panel")]
+                    if native_dock_replacement_requested() {
+                        if enabled {
+                            super::bar::native::ensure_desktop_loop();
+                        } else {
+                            native_dock::reset_replacement();
+                        }
+                        return;
+                    }
                     if dock_presentation.recovery_button == enabled { return; }
                     set_dock_recovery(None);
                     dock_presentation.recovery_button = enabled;
                     if dock_presentation.current().is_some() {
                         begin_dock_presentation(&mut dock_presentation, &proxy, &window,
                             webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                    }
+                }
+                UiCommand::DockAllApps(epoch) => {
+                    if dock_mode && !launcher_active && dock_presentation.accepts_input(DockRenderer::WebView, epoch)
+                        && dock_accepts_pointer(hwnd) && super::probe::cloaked(hwnd) == 0
+                        && state.lock().is_ok_and(|s| !s.visible)
+                    {
+                        let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
                     }
                 }
                 UiCommand::DockRecoveryAlive(epoch) | UiCommand::DockRestoreTaskbar(epoch) => {
@@ -2099,9 +2158,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     use native_dock::Event;
                     match event {
                         Event::Fallback(_) => {} // expired before dispatch
+                        Event::Library(epoch) => {
+                            if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
+                                && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
+                                && state.lock().is_ok_and(|s| !s.visible)
+                            {
+                                let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
+                            }
+                        }
                         Event::Action(epoch, target, action) => {
                             if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
-                                && dock_presentation.accepts_input(epoch)
+                                && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
                                 && state.lock().is_ok_and(|s| !s.visible)
                                 && let Some(update) = &last_dock {
                                 crate::window_list::apply_dock_action(&update.snapshot, target, action);
@@ -2110,7 +2177,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         Event::Painted(proof) => {
                             let epoch = proof.epoch;
                             if !native_dock::owns(epoch)
-                                || !native_dock::current_turn(dock_presentation.current(), epoch, dock_mode,
+                                || !native_dock::current_turn(dock_presentation.current_for(DockRenderer::NativeGpui), epoch, dock_mode,
                                     launcher_active, state.lock().is_ok_and(|s| !s.visible)) {
                                 return;
                             }
@@ -2122,10 +2189,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 return;
                             }
                             if native_dock::reveal(epoch) {
-                                dock_presentation.accept_frame(epoch);
+                                dock_presentation.accept_frame(DockRenderer::NativeGpui, epoch);
                                 note_dock_renderer(true);
                             } else {
-                                crate::logging::warn("[gpui] native dock could not be unveiled; restoring WebView dock");
+                                crate::logging::warn("[gpui] native dock could not be unveiled");
                                 native_dock::disable();
                                 try_send_ui(&proxy, UiCommand::NativeDock(Event::Fallback(epoch)));
                             }
@@ -2133,7 +2200,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         Event::Failed(epoch) => {
                             if native_dock::owns(epoch) && dock_presentation.current() == Some(epoch) {
                                 native_dock::disable();
-                                crate::logging::warn("[gpui] native dock unavailable; restoring WebView dock");
+                                crate::logging::warn("[gpui] native dock unavailable");
                                 try_send_ui(&proxy, UiCommand::NativeDock(Event::Fallback(epoch)));
                             }
                         }
@@ -2144,8 +2211,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // Geometry and readiness are one message. The last size is
                     // not even cached for a superseded renderer turn.
                     let measured = (frame.w.clamp(1., 4096.), frame.h.clamp(DOCK_HEIGHT, MAX_HEIGHT));
-                    if dock_presentation.accepts_input(frame.epoch) && dock_size == measured { return; }
-                    if !dock_presentation.accept_frame(frame.epoch) { return; }
+                    if dock_presentation.accepts_input(DockRenderer::WebView, frame.epoch) && dock_size == measured { return; }
+                    if !dock_presentation.accept_frame(DockRenderer::WebView, frame.epoch) { return; }
                     dock_size = measured;
                     layout_dock(&window, webview.as_ref(), &mut glass_layer, &state, hwnd, dock_size, true);
                     let _ = set_overlay_cloaked(hwnd, false);
@@ -2170,7 +2237,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     ));
                     // The dock is a separate, optional WebView consumer. Never
                     // build one merely to measure/reveal the native launcher.
-                    if on && webview.is_none() && (!native_dock_candidate(&state) || dock_presentation.recovery_button) {
+                    if on && !native_dock_replacement_requested() && webview.is_none()
+                        && (!native_dock_candidate(&state) || dock_presentation.recovery_button) {
                         ready = false;
                         match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {
                             Ok(wv) => {
@@ -2239,7 +2307,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 UiCommand::DockAction(input, action) => {
                     // The same UI thread that received the click owns foreground.
                     // Never act from a hidden dock or an old launcher transition.
-                    if !native_dock_active() && dock_presentation.accepts_input(input.epoch) && dock_accepts_pointer(hwnd)
+                    if !native_dock_active() && dock_presentation.accepts_input(DockRenderer::WebView, input.epoch) && dock_accepts_pointer(hwnd)
                         && state.lock().is_ok_and(|s| !s.visible)
                         && let Some(update) = &last_dock {
                         crate::window_list::apply_dock_action(&update.snapshot, input.target, action);
@@ -2675,6 +2743,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 crate::logging::warn(&format!(
                                     "[nex] settings window build failed: {error}; Settings stays closed"
                                 ));
+                                let _ = event_tx.send(OverlayEvent::SettingsClosed);
                                 return;
                             }
                         };
@@ -2683,7 +2752,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let settings_hwnd_for_ipc: Arc<Mutex<Option<HWND>>> = Arc::new(Mutex::new(Some(sw.hwnd() as HWND)));
                         let save_tx = event_tx.clone();
                         let record_hwnd = hwnd;
-                        let snapshot_for_ipc = last_settings_snapshot.clone();
                         let proxy_for_ipc = proxy.clone();
                         // One environment creation at a time, process-wide: see
                         // `overlay::lock_webview_build`. The page is built on this
@@ -2718,15 +2786,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                         }
                                     }
                                     Ok(SettingsMessage::Ready(_)) => {
-                                        let snap = snapshot_for_ipc
-                                            .lock()
-                                            .unwrap_or_else(|error| error.into_inner())
-                                            .clone();
-                                        if let Some(snap) = snap {
-                                            let _ = proxy_for_ipc.send_event(UiCommand::OpenSettings {
-                                                snapshot: snap,
-                                            });
-                                        };
+                                        let _ = proxy_for_ipc.send_event(UiCommand::SettingsPageReady);
                                     }
                                     Ok(SettingsMessage::RecordHotkey(_)) => {
                                         RECORDING_HOTKEY.store(true, Ordering::SeqCst);
@@ -2808,11 +2868,24 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 ));
                                 let _ = sw.set_visible(false);
                                 settings_window_id = None;
+                                let _ = event_tx.send(OverlayEvent::SettingsClosed);
                             }
                         }
                     }
                     // push config into the page (works for both fresh and warm opens)
                     if let Some((_, wv)) = &settings_ui {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.applySettings && window.applySettings({snapshot})"
+                        ));
+                        let _ = event_tx.send(OverlayEvent::SettingsOpened);
+                    }
+                }
+                UiCommand::SettingsPageReady => {
+                    let snapshot = last_settings_snapshot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    if let (Some((_, wv)), Some(snapshot)) = (&settings_ui, snapshot) {
                         let _ = wv.evaluate_script(&format!(
                             "window.applySettings && window.applySettings({snapshot})"
                         ));
@@ -3348,6 +3421,13 @@ fn handle_ipc(
         }
         OverlayMessage::DockFrame(p) => try_send_ui(proxy, UiCommand::DockFrame(p.v)),
         OverlayMessage::DockRecoveryAlive(p) => try_send_ui(proxy, UiCommand::DockRecoveryAlive(p.v.get())),
+        OverlayMessage::DockAllApps(p) => try_send_ui(proxy, UiCommand::DockAllApps(p.v.get())),
+        OverlayMessage::AppsNext(p) => {
+            let _ = event_tx.send(OverlayEvent::AppLibraryPage { revision: p.v, forward: true });
+        }
+        OverlayMessage::AppsPrevious(p) => {
+            let _ = event_tx.send(OverlayEvent::AppLibraryPage { revision: p.v, forward: false });
+        }
         OverlayMessage::DockRestoreTaskbar(p) => try_send_ui(proxy, UiCommand::DockRestoreTaskbar(p.v.get())),
         OverlayMessage::DockActivate(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Activate)),
         OverlayMessage::DockMinimize(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Minimize)),
@@ -4270,6 +4350,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
         "theme": theme,
         "accent": s.accent_color,
         "gridView": s.search_grid_view(),
+        "appLibrary": s.app_library,
         "bentoView": s.bento_view,
         "completion": s.completion(),
         "showPending": show_pending,
@@ -4294,7 +4375,7 @@ fn snapshot_state_with_transparency(s: &ShimState, show_pending: bool, transpare
         "glassInk": if transparent && s.glass_native { s.glass_ink } else { 0 },
         "glassClip": &*LENS_CLIP,
         "glassRadius": crate::overlay::refraction::CORNER_RADIUS,
-        "compactView": s.compact_view,
+        "compactView": s.compact_view && s.app_library.is_none(),
     })
     .to_string()
 }
@@ -4349,7 +4430,7 @@ fn snapshot_icons_json(s: &ShimState, icons: &Arc<IconCache>, show_pending: bool
         .iter()
         .map(|row| row.icon_path.as_str())
         .collect();
-    if show_pending && s.compact_view {
+    if show_pending && s.compact_view && s.app_library.is_none() {
         paths.extend(
             s.quick_launch_items
                 .iter()
@@ -4872,7 +4953,11 @@ fn begin_dock_presentation(
     set_dock_recovery(None);
     let epoch = dock.begin();
     #[cfg(feature = "gpui-panel")]
-    if !dock.recovery_button && native_dock::begin(state, hwnd as isize, epoch) {
+    // The owner loop has not dispatched a native frame yet; select its
+    // presenter before any reply can be accepted. Failure falls through.
+    if !dock.recovery_button && native_dock::begin(state, hwnd as isize, epoch)
+        && dock.select_native(epoch)
+    {
         // Cloak/hide synchronously before processing any first-frame event.
         // The fallback retains its view and can be reseeded on recovery.
         let _ = set_overlay_cloaked(hwnd, true);
@@ -4882,6 +4967,14 @@ fn begin_dock_presentation(
     }
     #[cfg(feature = "gpui-panel")]
     native_dock::cancel();
+    if native_dock_replacement_requested() {
+        // Do not silently swap to a page without its own recovery proof.
+        // The runtime stops renewing Explorer's lease if GPUI is unavailable.
+        dock.end();
+        window.set_visible(false);
+        if let Some(layer) = glass.as_ref() { layer.set_visible(false); }
+        return;
+    }
     // Never expose the old launcher or group menu when DWM cannot cloak.
     let cloaked = set_overlay_cloaked(hwnd, true);
     if !cloaked {
@@ -4903,7 +4996,7 @@ fn post_dock_mode(
     dock: &super::shell_surface::DockPresentation,
     state: &Arc<SharedState>,
 ) {
-    let epoch = dock.current();
+    let epoch = dock.current_for(DockRenderer::WebView);
     post_json(wv, serde_json::json!({
         "dockMode": epoch.is_some(),
         "dockEpoch": epoch,

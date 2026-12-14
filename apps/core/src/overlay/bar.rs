@@ -209,7 +209,7 @@ pub fn bar_should_show(config: &BarConfig, fullscreen: bool) -> bool {
 /// black panel is a choice, and a bar beside it that went light with the system
 /// would read as two different apps.
 ///
-/// Both builds use this decision; Glass and Acrylic use the solid system palette in GPUI.
+/// Both builds use this decision. In GPUI this is also Acrylic's opaque fallback.
 pub fn bar_colour(config: &BarConfig) -> u32 {
     use crate::config::PanelBackground as B;
     use crate::overlay::model::Theme as T;

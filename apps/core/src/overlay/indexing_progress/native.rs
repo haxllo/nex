@@ -327,7 +327,7 @@ mod gpui_indexing_progress_tests {
         let preview = detail(PASS);
         assert!(preview.ends_with(" files · 0:42"));
         let next = detail(FullPassSnapshot { discovered: 1, elapsed_ms: 3_605_999, ..PASS });
-        assert_eq!(&*next, "1 file · 60:05");
+        assert_eq!(next.to_string(), "1 file · 60:05");
         let (x, width) = segment(300., 0.7, false);
         assert!((x - 93.).abs() < 0.01 && (width - 114.).abs() < 0.01);
         assert_eq!(segment(300., 0.7, true), (0., 300.));

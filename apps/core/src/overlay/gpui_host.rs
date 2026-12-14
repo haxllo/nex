@@ -72,25 +72,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[path = "gpui_result_menu.rs"]
 mod result_menu;
 
-/// A reused HWND can disappear without a pointer leave. GPUI 0.2.2
-/// retains its cached position even for MouseExited. A local, button-free
-/// move outside the client cancels pending Div tooltip tasks; prepaint
-/// then clears visible tips as well. This does not move the OS pointer.
-fn hover_exit(modifiers: Modifiers) -> MouseMoveEvent {
-    MouseMoveEvent {
-        position: gpui::point(px(-1.), px(-1.)),
-        pressed_button: None,
-        modifiers,
-    }
-}
+// Packed signed client coordinates (-1, -1). This is not a screen position.
+const HOVER_EXIT: isize = u32::MAX as isize;
 
-fn reset_hover(handle: gpui::AnyWindowHandle, cx: &mut impl gpui::AppContext) {
-    // Dispatch without borrowing the root entity: listeners may re-enter it.
-    let _ = handle.update(cx, |_, window, cx| {
-        let event = hover_exit(window.modifiers());
-        window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
-        window.refresh();
+/// A reused HWND can disappear without a pointer leave. GPUI retains the
+/// cached pointer for MouseExited; route a button-free off-client move
+/// through this window's own event handler instead. No cursor movement,
+/// global input injection, or posted input that could race the next hover.
+fn reset_hover(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
+
+    let raw = handle.update(cx, |_, window, _| match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
     });
+    let Ok(Some(raw)) = raw else { return };
+
+    // The Win32 handler can re-enter GPUI synchronously. Dispatch only
+    // after the lookup has released all App and Window borrows.
+    unsafe { SendMessageW(raw as _, WM_MOUSEMOVE, 0, HOVER_EXIT); }
+    let _ = handle.update(cx, |_, window, _| window.refresh());
 }
 
 /// The GPUI window's HWND, published once the window exists.
@@ -3127,12 +3128,10 @@ fn switch_enabled(value: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn gpui_hover_exit_cancels_hits_without_modifying_buttons_or_keys() {
-        let modifiers = gpui::Modifiers { shift: true, ..Default::default() };
-        let event = super::hover_exit(modifiers);
-        assert!(event.position.x < gpui::px(0.) && event.position.y < gpui::px(0.));
-        assert!(event.pressed_button.is_none());
-        assert_eq!(event.modifiers, modifiers);
+    fn gpui_hover_exit_uses_signed_off_client_coordinates() {
+        let packed = super::HOVER_EXIT as u32;
+        assert_eq!(packed as i16, -1);
+        assert_eq!((packed >> 16) as i16, -1);
     }
 
     #[test]

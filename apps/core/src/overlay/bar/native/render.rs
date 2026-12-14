@@ -1,7 +1,7 @@
 //! GPUI painter and input only. Popup commands and machine actions stay with the owner.
 pub(super) mod appearance;
 mod center;
-use super::{Control, Events, Hit, Model, Prepare, Reply, window as win};
+use super::{Control, Events, Hit, Model, Prepare, Reply, acrylic::Face, window as win};
 use crate::overlay::{gpui_chrome::glyph, gpui_theme::LauncherType};
 use appearance::{CONTROL, HOVER, PRESSED, RADIUS, Tones};
 use gpui::{prelude::*, *};
@@ -23,6 +23,7 @@ static STATUS_FONT: LazyLock<Font> = LazyLock::new(|| Font {
 });
 
 struct Strip {
+    face: Face,
     model: Model,
     band: win::Band,
     hwnd: isize,
@@ -71,6 +72,7 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         },
         |_, cx| {
             cx.new(|_| Strip {
+                face: Face::Solid,
                 band: p.band,
                 token: p.token,
                 hwnd: 0,
@@ -103,6 +105,9 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                 return false;
             }
             v.hwnd = hwnd;
+            // The HWND is still cloaked. Keep the first frame opaque unless
+            // Windows has accepted the material on this exact renderer.
+            v.face = v.face.prepare(hwnd, v.model.material, "strip");
             cx.notify();
             true
         })
@@ -126,6 +131,9 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             let Ok(redraw) = handle.update(cx, |v, w, cx| {
                 match msg {
                     Control::Model(m) => {
+                        if v.model.material != m.material {
+                            v.face = Face::Replacing(m.material);
+                        }
                         v.model = m;
                         cx.notify();
                     }
@@ -138,6 +146,12 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
                         {
                             let _ = p.events.send(Reply::LostViewport);
                             return None;
+                        }
+                        if v.face == Face::Acrylic && !v.model.material.confirmed(v.hwnd) {
+                            // Re-negotiate over a solid frame without giving
+                            // up the shell edge or opening a fallback renderer.
+                            v.face = Face::Replacing(v.model.material);
+                            cx.notify();
                         }
                         let _ = p.events.send(Reply::Pong(std::time::Instant::now()));
                         if v.first.get() != FirstFrame::Reported {
@@ -242,7 +256,26 @@ impl Strip {
     }
 }
 impl Render for Strip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Face::Replacing(next) = self.face {
+            // A live theme switch must present solid pixels *before* removing
+            // or retinting DWM behind the previous transparent swap chain.
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |v, cx| {
+                    if v.face == Face::Replacing(next)
+                        && v.alive.load(Ordering::Acquire)
+                        && win::owned(v.hwnd, v.token)
+                        && win::placed(v.hwnd, v.band)
+                    {
+                        v.face = v.face.prepare(v.hwnd, next, "strip");
+                        cx.notify();
+                    }
+                });
+            });
+            window.request_animation_frame();
+            win::finish_paint(self.hwnd);
+        }
         // Like the native dock, acknowledge only on a subsequent platform
         // frame. Startup may be cloaked, so explicitly queue that next turn.
         if self.first.get() == FirstFrame::Waiting

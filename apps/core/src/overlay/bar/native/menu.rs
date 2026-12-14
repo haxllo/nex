@@ -3,6 +3,7 @@
 //! to the underlying app. No browser, shell reservation or global key hook here.
 use super::{
     Band, Events, Hit, Reply,
+    acrylic::{Face, Material},
     center::Page,
     menu_model::{self, Choice, Panel, Rail},
     menu_policy::{self, Rect},
@@ -91,7 +92,7 @@ pub(super) struct Lease {
     projected: Panel,
     pub(super) due: Option<Instant>,
     previous: Option<Foreground>,
-    palette: (u32, bool),
+    palette: (u32, bool, Material),
 }
 impl Lease {
     pub(super) fn root(&self) -> Hit {
@@ -207,7 +208,7 @@ impl Lease {
     }
 
     pub(super) fn changed(&self, model: &super::Model, game_mode: bool) -> bool {
-        self.palette != (model.surface, game_mode)
+        self.palette != (model.surface, game_mode, model.material)
     }
     pub(super) fn close_from_strip(self) {
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
@@ -234,6 +235,7 @@ impl Drop for Lease {
 }
 
 pub(super) struct Request {
+    material: Material,
     calendar: bool,
     lifetime: Arc<Lifetime>,
     close: async_channel::Receiver<View>,
@@ -353,7 +355,7 @@ pub(super) fn request(
             projected: panel.clone(),
             due: Some(now + Duration::from_secs(3)),
             previous,
-            palette: (model.surface, game_mode),
+            palette: (model.surface, game_mode, model.material),
         },
         Request {
             calendar: hit == Hit::Clock,
@@ -368,6 +370,7 @@ pub(super) fn request(
                 dpi: strip.dpi,
             },
             panel,
+            material: model.material,
             surface: model.surface,
             ink: model.ink,
             light: model.light_surface,
@@ -378,6 +381,7 @@ pub(super) fn request(
 }
 
 struct Menu {
+    face: Face,
     page: Option<Page>,
     calendar: Option<super::calendar::Calendar>,
     confirming: bool,
@@ -831,7 +835,7 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .bg(rgb(self.surface))
+            .when(!self.face.show_backdrop(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
             .font_family(LauncherType::FAMILY)
             .text_size(px(13.))
@@ -889,6 +893,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     last_set: None,
                     focus: cx.focus_handle(),
                     scroll: ScrollHandle::new(),
+                    face: Face::Solid,
                     surface: req.surface,
                     ink: req.ink,
                     light: req.light,
@@ -928,6 +933,9 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     4,
                 )
             };
+            // Each dropdown is an independent HWND. Never trust the strip's
+            // result or replace the system's antialiased contour with a region.
+            v.face = v.face.prepare(hwnd, req.material, "dropdown");
             cx.notify();
             Some(hwnd)
         })
@@ -1043,10 +1051,47 @@ mod gpui_controls_lease_tests {
             projected: Page::Home.panel(machine, false),
             due: Some(Instant::now()),
             previous: None,
-            palette: (0, false),
+            palette: (0, false, super::Material::Solid),
         };
         (lease, rx)
     }
+    #[test]
+    fn switching_acrylic_and_glass_invalidates_the_popup_even_when_rgb_is_identical() {
+        use super::super::{BarConfig, Clock, Model};
+        use crate::{config::PanelBackground as B, overlay::model::Theme};
+        let machine = crate::status::Status::default();
+        let (mut lease, _) = fixture(&machine);
+        for theme in [Theme::Dark, Theme::Light] {
+            let sample = |background| {
+                Model::capture(
+                    &BarConfig {
+                        enabled: true,
+                        game_mode: false,
+                        dock_auto_hide: false,
+                        update: None,
+                        background,
+                        theme,
+                    },
+                    &machine,
+                    Clock::default(),
+                )
+            };
+            let acrylic = sample(B::Acrylic);
+            let glass = sample(B::Glass);
+            assert_eq!(acrylic.surface, glass.surface);
+            assert!(
+                matches!(acrylic.material, super::Material::Acrylic { dark, .. }
+                if dark == (theme == Theme::Dark))
+            );
+            lease.palette = (acrylic.surface, false, acrylic.material);
+            assert!(!lease.changed(&acrylic, false));
+            assert!(lease.changed(&glass, false));
+            for mode in [B::Black, B::White, B::Glass] {
+                assert_eq!(sample(mode).material, super::Material::Solid);
+            }
+        }
+    }
+
     #[test]
     fn unplugging_an_output_does_not_move_keyboard_focus_to_the_next_device() {
         use crate::{

@@ -10,9 +10,21 @@ The launcher, Settings and dock can still use WebView2. The feature-off
 build, including the current packaging path, keeps its compatibility page
 in `bar/legacy.rs`; it cannot be selected as a runtime fallback in GPUI.
 
-Black and White use their normal colors. Acrylic and Glass intentionally
-keep solid native chrome in the current system theme. Optical materials
-are separate work.
+**Acrylic (CIQ-394 / CIQ-396).** Choose Acrylic in Settings. On Windows 11
+22H2 or newer, the strip and each dropdown independently request
+[Desktop Acrylic](https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)
+on their own HWND. No material flag or restart is required. GPUI removes
+its opaque fill only after checking DirectComposition, Windows transparency
+and contrast settings, and reading back the transient backdrop and light/dark
+mode on the same window. Windows controls the actual blur. If setup fails
+Nex keeps native controls on a solid surface. No screen capture or second
+renderer is involved.
+
+A live material switch first paints an opaque strip, then changes the
+backdrop on the next frame. Existing menus close on a material or system
+policy change, even when the fallback colors are identical. The existing
+heartbeat checks the live strip's DWM attributes. Black and White remain
+opaque. Glass on the native AppBar is still solid, not an Acrylic substitute.
 
 **Runtime ownership.** Without launcher flags, the launcher stays on its
 usual WebView. The AppBar starts GPUI only on demand, never while disabled
@@ -105,8 +117,20 @@ $env:NEX_SKIP_STARTUP_SYNC = '1'
 - [ ] Navigate with arrows, Home and End. Escape returns typing to the
       editor and the first outside click lands. Re-clicking the status group
       when a detail is open closes the popup; no focus-stealing second window.
-- [ ] White/Black and, optionally, Glass/Acrylic all keep native menus, not
-      the old bar. Optical materials are deliberately not being tested.
+- [ ] Over a patterned background select Acrylic. Look for both
+      `strip: DWM Desktop Acrylic accepted` and (after opening a menu)
+      `dropdown: DWM Desktop Acrylic accepted`. These lines establish setup,
+      not appearance. Check live frost with sharp text/icons on the strip,
+      Nex, Calendar, Controls and its detail pages. No opaque inner panel,
+      jagged corners, repeated foreground icons, or stray rectangle.
+- [ ] Without restarting, try Acrylic → Glass → Black → White → Acrylic,
+      including while a menu is open. Glass and the opaque choices are solid
+      on the AppBar. Old menus close and reopen in the new style. At 100%,
+      125% and 150% check the first outside click and keyboard navigation.
+- [ ] If practical test light/dark changes and Windows transparency off/on.
+      With transparency off, high contrast, or unsupported hardware expect
+      `Acrylic unavailable; solid native surface` and legible controls. No
+      WebView fallback, restart, or new shell reservation.
 - [ ] Fullscreen and exit twice. Each time the bar disappears and returns
       once. A normal maximized window stays below the strip. Disable/re-enable,
       then quit normally: no invisible click target, gap or extra reservation.

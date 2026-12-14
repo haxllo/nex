@@ -5,6 +5,8 @@ mod chrome;
 pub(super) use chrome::{changed as edge_changed, panel};
 
 use super::owned_geometry::{self as geometry, Rect};
+use crate::config::PanelBackground;
+use crate::overlay::refraction::launcher;
 use std::cell::Cell;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -34,15 +36,23 @@ struct Session {
 }
 thread_local! {
     static ACTIVE: Cell<Option<Session>> = const { Cell::new(None) };
-    static OPAQUE: Cell<bool> = const { Cell::new(false) };
+    static STYLE: Cell<PanelBackground> = const { Cell::new(PanelBackground::Black) };
+    static EXCLUDED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn set_capture_excluded(excluded: bool) {
+    EXCLUDED.set(excluded);
 }
 
 // A live material change may preserve both palette and height. Coalesce with
 // placement instead of changing the window region inside GPUI's state update.
-pub(super) fn request_opaque(opaque: bool) {
-    if OPAQUE.replace(opaque) != opaque
+pub(super) fn request_material(background: PanelBackground) {
+    if STYLE.replace(background) != background
         && let Some(mut s) = ACTIVE.get()
     {
+        if background.is_opaque() {
+            launcher::stop();
+        }
         s.applied = None;
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
@@ -59,9 +69,14 @@ unsafe extern "system" fn geometry_proc(
 ) -> LRESULT {
     if msg == RELAYOUT {
         if let Some(s) = ACTIVE.get().filter(|s| s.hwnd == hwnd as isize) {
-            apply(s, false);
+            if !apply(s, false) {
+                launcher::stop();
+            }
         }
         return 0;
+    }
+    if matches!(msg, WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED) {
+        launcher::stop();
     }
     let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
     if matches!(
@@ -84,6 +99,7 @@ pub(super) fn install(hwnd: isize) -> bool {
     unsafe { SetWindowSubclass(hwnd as _, Some(geometry_proc), 0x357, 0) != 0 }
 }
 pub(super) fn hide() {
+    launcher::stop();
     ACTIVE.set(None);
 }
 
@@ -192,8 +208,10 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         let Some((frame, client)) = measured_rects(hwnd) else {
             return false;
         };
+        let background = STYLE.get();
+        let material = launcher::requested(background, EXCLUDED.get());
         if client != target
-            || !chrome::apply(hwnd, OPAQUE.get(), frame, client, dpi)
+            || !chrome::apply(hwnd, background.is_opaque() || material, frame, client, dpi)
             || !measured_rects(hwnd).is_some_and(|(_, after)| after == target)
         {
             crate::logging::warn(
@@ -220,6 +238,18 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 "[gpui] native client={}x{}px dpi={dpi}",
                 target.width, target.height
             ));
+        }
+        if material && chrome::custom() {
+            launcher::present(
+                s.hwnd,
+                s.monitor,
+                info.rcMonitor,
+                (client.left, client.top, client.width, client.height),
+                dpi,
+                background,
+            );
+        } else {
+            launcher::stop();
         }
         s.applied = Some(target);
         ACTIVE.set(Some(s));

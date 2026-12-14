@@ -182,7 +182,9 @@ checks continue to apply throughout.
   Dock on unsupported materials still use WebView2; a WebView2 process alone is not evidence
   that the launcher uses it. If native creation or initial placement fails,
   the host falls back to the WebView launcher for the rest of that run.
-  The separate glass presenter and acrylic appearance are not migrated here.
+  Glass and Acrylic are solid unless the separate, explicitly consented
+  [native launcher material preview](overlay-and-glass.md#gpui-launcher-preview)
+  is active. This does not opt the Dock or the AppBar into monitor capture.
 
 For the opaque native Launcher, the edge follows the same 16-DIP contour
 as the native Dock: 16/20/24 physical pixels at 100/125/150%. GPUI paints the

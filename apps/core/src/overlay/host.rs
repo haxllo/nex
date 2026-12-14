@@ -700,8 +700,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // was cached, so settle the capture flag now that both are known.
     sync_capture_exclusion(&state);
 
-    // GPUI migration spike (#528): a second, GPUI-owned panel window beside
-    // the WebView2 one. Opt-in only, so the normal overlay path is untouched.
+    // Native builds normally share one GPUI loop with Dock and AppBar.
+    // Only comparison mode needs two launcher windows.
     #[cfg(feature = "gpui-panel")]
     if crate::overlay::gpui_host::enabled() {
         crate::overlay::gpui_host::spawn(
@@ -718,9 +718,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // only so registered system hotkeys keep working while nex is
     // focused.
 
-    // Build the WebView eagerly at startup so the page is fully
-    // rendered in the background before the first show.  The WebView
-    // stays resident; only the icon cache is released on idle.
+    // Only WebView launchers need a prewarmed page. The native owner queues
+    // an early Show until its HWND is ready; a later failure builds on demand.
     let mut webview = if native_owner() {
         crate::logging::info("[gpui] native launcher selected: no launcher WebView created");
         None
@@ -2956,6 +2955,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // dismissal arrives as an outside click instead.
                     let foreground = unsafe { GetForegroundWindow() };
                     let progress_took_focus = progress_window_visible
+                        && !foreground.is_null()
                         && progress_window
                             .as_ref()
                             .is_some_and(|window| window.hwnd() == foreground);

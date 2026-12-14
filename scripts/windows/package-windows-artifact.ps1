@@ -7,13 +7,22 @@ param(
   [string]$CertPath,
   [string]$CertPassword,
   [string]$TimestampUrl = "http://timestamp.digicert.com",
-  [string]$SignTool = "signtool.exe"
+  [string]$SignTool = "signtool.exe",
+  [switch]$GpuiPreview
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-$targetRoot = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+if ($GpuiPreview) {
+  if ($Sign) { throw "A GPUI verification package cannot be signed for release." }
+  $OutputRoot = Join-Path $OutputRoot "gpui-preview"
+}
+$targetRoot = if ($GpuiPreview) {
+  # Keep the preview objects out of the normal release target, even when
+  # CARGO_TARGET_DIR points at a shared release cache.
+  Join-Path $repoRoot "target/gpui-package-preview"
+} elseif ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
   Join-Path $repoRoot "target"
 } else {
   [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
@@ -63,10 +72,17 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "docs") | Out-Nul
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-Null
 
 $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
-cargo build --manifest-path $workspaceManifest --release --quiet --bin NexUIProcess --bin NexIndexerProcess
-if ($LASTEXITCODE -ne 0) { throw "Failed to build Nex (exit code $LASTEXITCODE)." }
-cargo build --manifest-path $workspaceManifest -p nex-helper --release --quiet
-if ($LASTEXITCODE -ne 0) { throw "Failed to build NexHelper (exit code $LASTEXITCODE)." }
+if ($GpuiPreview) {
+  cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI release candidate (exit code $LASTEXITCODE)." }
+  cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot --bin NexIndexerProcess --bin NexHelper
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build the preview helper processes (exit code $LASTEXITCODE)." }
+} else {
+  cargo build --manifest-path $workspaceManifest --release --quiet --bin NexUIProcess --bin NexIndexerProcess
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build Nex (exit code $LASTEXITCODE)." }
+  cargo build --manifest-path $workspaceManifest -p nex-helper --release --quiet
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build NexHelper (exit code $LASTEXITCODE)." }
+}
 
 $coreExe = Join-Path $targetRoot "release/NexUIProcess.exe"
 if (-not (Test-Path $coreExe)) {
@@ -212,6 +228,7 @@ $manifest = [ordered]@{
   files = $stageFiles
 }
 
+if ($GpuiPreview) { $manifest["gpui_preview"] = $true }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $manifestPath
 
 Write-Host "Created artifact: $zipPath" -ForegroundColor Green

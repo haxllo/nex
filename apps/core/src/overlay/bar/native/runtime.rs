@@ -21,6 +21,7 @@ pub(in crate::overlay) fn install(cx: &mut App) {
 }
 
 fn serve(cx: &mut App, rx: Receiver<Prepare>, dedicated: bool) {
+    crate::overlay::indexing_progress::install(cx);
     cx.spawn(async move |cx| {
         while let Ok(p) = rx.recv().await {
             let _ = cx.update(|cx| render::start(p, cx));
@@ -153,11 +154,7 @@ fn start_dedicated() -> Sender<Prepare> {
     let result = std::thread::Builder::new()
         .name("nex-desktop-gpui".into())
         .spawn(move || {
-            // GPUI 0.2 requires DXGI 1.6 and shows a modal error if the
-            // factory is unavailable. Older Windows builds should just keep
-            // their existing desktop and launcher instead of losing the edge.
-            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIFactory6};
-            if unsafe { CreateDXGIFactory2::<IDXGIFactory6>(Default::default()) }.is_err() {
+            if !gpui_host::runtime_available() {
                 crate::logging::warn("[nex][desktop] DXGI 1.6 unavailable; desktop GPUI owner disabled");
                 return;
             }
@@ -209,7 +206,7 @@ fn start_dedicated() -> Sender<Prepare> {
     tx
 }
 
-/// Settings can request a native Dock without opting into the Launcher.
+/// A WebView rollback may still need a native Dock without a GPUI launcher.
 /// An enabled AppBar may have already started this same application.
 pub(in crate::overlay) fn ensure_desktop_loop() {
     if !gpui_host::launcher_loop_requested() {

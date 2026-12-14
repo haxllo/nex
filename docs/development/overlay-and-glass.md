@@ -21,9 +21,11 @@ HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
 Glass and wider, flat frost for Acrylic. The GPUI text and controls stay on
 top. No second window, work-area change, new focus target or wallpaper
 substitute. Neither the AppBar nor the Dock is an input to this feature.
-Dark Launcher materials use a lighter wash and let more of the backdrop
-through than the initial preview. The wash is still bounded for readable
-white text; it does not reuse the legacy Dock's scene-adaptive tint.
+Live Glass and Acrylic use a bright neutral wash with dark GPUI controls,
+independent of the Windows theme. This avoids tinting the whole backdrop
+dark to support white text. It is not the legacy Dock's scene-adaptive tint.
+Black, White, and a failed material capture still use their normal opaque
+palette.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
 and checks the setting before starting. A presentation needs a matching

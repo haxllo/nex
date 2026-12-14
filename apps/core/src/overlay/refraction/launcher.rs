@@ -29,7 +29,6 @@ struct View {
     crop: Crop,
     dpi: u32,
     background: PanelBackground,
-    light: bool,
 }
 
 #[derive(Clone)]
@@ -103,7 +102,6 @@ pub(crate) fn present(
     client: (i32, i32, i32, i32),
     dpi: u32,
     background: PanelBackground,
-    light: bool,
 ) {
     let display = (bounds.left, bounds.top, bounds.right, bounds.bottom);
     let Some(crop) = Crop::measure(display, client, BLUR_PAD) else {
@@ -118,7 +116,6 @@ pub(crate) fn present(
         crop,
         dpi,
         background,
-        light,
     };
     BRIDGE.with_borrow_mut(|slot| {
         if slot.is_none() {
@@ -290,7 +287,7 @@ fn render(
             .CreateRenderTargetView(&back, None, Some(&mut target))
     }
     .map_err(|e| format!("target: {e}"))?;
-    let look = launcher_look(view.background, view.light).ok_or("opaque style")?;
+    let look = launcher_look(view.background).ok_or("opaque style")?;
     let draw = shader.draw(
         source,
         Some(&region),
@@ -308,17 +305,13 @@ fn render(
     draw
 }
 
-fn launcher_look(background: PanelBackground, light: bool) -> Option<glass_ps::Look> {
-    // The label palette is the user's GPUI theme, not a sample of desktop
-    // contents. Keep text readable even when the desktop is the opposite.
-    // A near-black wash at 65–76% hid too much of a mid-tone backdrop,
-    // especially in Acrylic. Preserve more of the actual scene and lift the
-    // dark wash without exceeding the white-ink contrast ceiling.
-    let mut look = match (background, light) {
-        (PanelBackground::Glass, false) => glass_ps::Look::clear([0.10, 0.10, 0.10, 0.60]),
-        (PanelBackground::Acrylic, false) => glass_ps::Look::acrylic([0.16, 0.16, 0.16, 0.70]),
-        (PanelBackground::Glass, true) => glass_ps::Look::clear([0.98, 0.98, 0.98, 0.65]),
-        (PanelBackground::Acrylic, true) => glass_ps::Look::acrylic([0.98, 0.98, 0.98, 0.76]),
+fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
+    // Dark ink lets the material lift dark pixels instead of darkening the
+    // entire scene for white ink. The neutral wash keeps a readable floor
+    // on black while allowing the real backdrop to color and move the sheet.
+    let mut look = match background {
+        PanelBackground::Glass => glass_ps::Look::clear([0.94, 0.94, 0.94, 0.56]),
+        PanelBackground::Acrylic => glass_ps::Look::acrylic([0.94, 0.94, 0.94, 0.63]),
         _ => return None,
     };
     look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
@@ -330,44 +323,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_materials_retain_more_backdrop_than_the_original_wash() {
-        for (background, old_alpha) in [
-            (PanelBackground::Glass, 0.65),
-            (PanelBackground::Acrylic, 0.76),
-        ] {
-            let [wash, _, _, alpha] = launcher_look(background, false).unwrap().tint;
-            assert!(alpha < old_alpha);
-            for backdrop in [0.25, 0.5, 0.75] {
-                let original = 0.04 * old_alpha + backdrop * (1.0 - old_alpha);
-                let new = wash * alpha + backdrop * (1.0 - alpha);
-                assert!(new - original > 0.045);
-            }
-        }
-    }
-
-    #[test]
-    fn optical_and_frosted_modes_keep_distinct_optics_and_legible_tint() {
-        for light in [false, true] {
-            assert!(launcher_look(PanelBackground::Black, light).is_none());
-            assert!(launcher_look(PanelBackground::White, light).is_none());
-            let lens = launcher_look(PanelBackground::Glass, light).unwrap();
-            let frost = launcher_look(PanelBackground::Acrylic, light).unwrap();
-            assert!(lens.depth > 0. && lens.zoom > 1. && lens.dispersion > 0.);
-            assert!(frost.depth == 0. && frost.zoom == 1. && frost.dispersion == 0.);
-            assert!(frost.blur > 4. * lens.blur);
-            // Worst neutral backdrop under the body, away from the optical rim.
-            // The live foreground uses maximum ink, white on dark and vice versa.
-            for [wash, _, _, alpha] in [lens.tint, frost.tint] {
-                assert!(alpha < 0.9); // never substitute a solid
-                let value = wash * alpha + if light { 0. } else { 1. - alpha };
-                let luminance = ((value + 0.055) / 1.055).powf(2.4);
-                let contrast = if light {
-                    (luminance + 0.05) / 0.05
-                } else {
-                    1.05 / (luminance + 0.05)
-                };
-                assert!(contrast >= 4.5);
-            }
+    fn gpui_neutral_materials_brighten_midtones_and_keep_dark_ink_legible() {
+        assert!(launcher_look(PanelBackground::Black).is_none());
+        assert!(launcher_look(PanelBackground::White).is_none());
+        let lens = launcher_look(PanelBackground::Glass).unwrap();
+        let frost = launcher_look(PanelBackground::Acrylic).unwrap();
+        assert!(lens.depth > 0. && lens.zoom > 1. && lens.dispersion > 0.);
+        assert!(frost.depth == 0. && frost.zoom == 1. && frost.dispersion == 0.);
+        assert!(frost.blur > 4. * lens.blur);
+        for [wash, _, _, alpha] in [lens.tint, frost.tint] {
+            let output = |sample| wash * alpha + sample * (1. - alpha);
+            assert!(output(0.5) > 0.73);
+            assert!(output(1.) - output(0.) > 0.35);
+            // The darkest possible body sample still reads with black ink.
+            let lum = ((output(0.) + 0.055) / 1.055_f32).powf(2.4);
+            assert!((lum + 0.05) / 0.05 >= 4.5);
         }
     }
 }

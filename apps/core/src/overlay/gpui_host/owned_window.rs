@@ -4,7 +4,6 @@
 mod chrome;
 pub(super) use chrome::{changed as edge_changed, panel};
 
-use super::ThemeMode;
 use super::owned_geometry::{self as geometry, Rect};
 use crate::config::PanelBackground;
 use crate::overlay::refraction::launcher;
@@ -37,8 +36,7 @@ struct Session {
 }
 thread_local! {
     static ACTIVE: Cell<Option<Session>> = const { Cell::new(None) };
-    static STYLE: Cell<(PanelBackground, ThemeMode)> =
-        const { Cell::new((PanelBackground::Black, ThemeMode::Dark)) };
+    static STYLE: Cell<PanelBackground> = const { Cell::new(PanelBackground::Black) };
     static EXCLUDED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -48,9 +46,8 @@ pub(super) fn set_capture_excluded(excluded: bool) {
 
 // A live material change may preserve both palette and height. Coalesce with
 // placement instead of changing the window region inside GPUI's state update.
-pub(super) fn request_material(background: PanelBackground, mode: ThemeMode) {
-    let next = (background, mode);
-    if STYLE.replace(next) != next
+pub(super) fn request_material(background: PanelBackground) {
+    if STYLE.replace(background) != background
         && let Some(mut s) = ACTIVE.get()
     {
         if background.is_opaque() {
@@ -211,7 +208,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         let Some((frame, client)) = measured_rects(hwnd) else {
             return false;
         };
-        let (background, mode) = STYLE.get();
+        let background = STYLE.get();
         let material = launcher::requested(background, EXCLUDED.get());
         if client != target
             || !chrome::apply(hwnd, background.is_opaque() || material, frame, client, dpi)
@@ -250,7 +247,6 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 (client.left, client.top, client.width, client.height),
                 dpi,
                 background,
-                mode == ThemeMode::Light,
             );
         } else {
             launcher::stop();

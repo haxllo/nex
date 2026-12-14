@@ -989,7 +989,7 @@ impl PanelSpike {
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
         if only_mode() {
-            owned_window::request_material(background, mode);
+            owned_window::request_material(background);
         }
         if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
@@ -1110,7 +1110,7 @@ impl PanelSpike {
     fn maintain_frame(&mut self, cx: &mut Context<Self>) {
         // A posted placement can switch frame ownership without changing size.
         if owned_window::edge_changed() {
-            self.apply_palette(self.theme.mode, cx);
+            self.refresh_palette_from_host(cx);
             cx.notify();
         }
         if self.notes_open() && self.search.read(cx).is_composing() {
@@ -1133,11 +1133,14 @@ impl PanelSpike {
     }
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        let mut next = Theme::for_mode(mode);
-        if super::refraction::launcher::live() {
-            next = next.with_glass_ink(1.0);
-        }
-        if self.theme.mode != mode || self.theme.text != next.text {
+        let next = if super::refraction::launcher::live() {
+            // The optical renderer lifts the backdrop for dark ink.
+            // Keep opaque and failed-capture palettes tied to the host theme.
+            Theme::for_mode(ThemeMode::Light).with_glass_ink(1.0)
+        } else {
+            Theme::for_mode(mode)
+        };
+        if self.theme.mode != next.mode || self.theme.text != next.text {
             self.theme = next;
             // Retheme the existing input, preserving selection, caret and IME.
             self.search
@@ -1146,7 +1149,7 @@ impl PanelSpike {
         }
     }
 
-    fn refresh_palette_before_show(&mut self, cx: &mut Context<Self>) {
+    fn refresh_palette_from_host(&mut self, cx: &mut Context<Self>) {
         let mode = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme)
@@ -1484,7 +1487,7 @@ impl PanelSpike {
         self.probe_on_render = false;
         self.pointer_probe = None;
         self.result_menu = None;
-        self.refresh_palette_before_show(cx);
+        self.refresh_palette_from_host(cx);
         cx.notify();
     }
 

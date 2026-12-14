@@ -23,6 +23,37 @@ enum Action {
     Discard,
 }
 
+/// Raw input and the focused GPUI window run on separate threads. Whichever
+/// receives a shortcut first, the recording gesture itself must never save
+/// the draft (Ctrl+S) or close the window (Escape).
+#[derive(Default)]
+struct CaptureEcho {
+    saw_save: bool,
+    pending: Option<&'static str>,
+}
+
+impl CaptureEcho {
+    fn recorded(&mut self, combo: &str) {
+        self.pending = match combo {
+            "" => Some("escape"),
+            "Ctrl+S" | "Ctrl+Shift+S" if !self.saw_save => Some("s"),
+            _ => None,
+        };
+    }
+
+    fn consume(&mut self, recording: bool, key: &str, ctrl: bool) -> bool {
+        if recording {
+            self.saw_save |= ctrl && key == "s";
+            return true;
+        }
+        match self.pending.take() {
+            Some("s") => ctrl && key == "s",
+            Some("escape") => key == "escape",
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Settings {
     draft: Draft,
     system: SystemTheme,
@@ -37,6 +68,7 @@ pub(super) struct Settings {
     picking: bool,
     recording: Option<Lease>,
     gesture: u64,
+    echo: CaptureEcho,
     index: Option<watch::State>,
     index_task: Option<Task<()>>,
 }
@@ -62,8 +94,9 @@ impl Settings {
         let focus = cx.focus_handle();
         window.focus(&focus);
         cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() && view.recording.take().is_some() {
-                cx.notify();
+            if !window.is_window_active() {
+                view.echo = CaptureEcho::default();
+                if view.recording.take().is_some() { cx.notify(); }
             }
         }).detach();
         let editor = cx.weak_entity();
@@ -81,6 +114,7 @@ impl Settings {
             picking: false,
             recording: None,
             gesture: 0,
+            echo: CaptureEcho::default(),
             index: None,
             index_task: None,
         }
@@ -119,13 +153,17 @@ impl Settings {
         self.draft.error = None;
         self.selected = None;
         self.recording = Some(lease);
+        self.echo = CaptureEcho::default();
         self.gesture = self.gesture.wrapping_add(1);
         let gesture = self.gesture;
         cx.spawn(async move |this, cx| {
-            let combo = result.recv().await.unwrap_or_default();
+            let combo = result.recv().await;
             let _ = this.update(cx, |view, cx| {
                 if view.gesture == gesture && view.recording.take().is_some() {
-                    view.draft.set_shortcut(&combo);
+                    if let Ok(combo) = combo {
+                        view.echo.recorded(&combo);
+                        view.draft.set_shortcut(&combo);
+                    }
                     cx.notify();
                 }
             });
@@ -273,7 +311,7 @@ impl Settings {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if self.picking { return; }
-        if self.recording.is_some() {
+        if self.echo.consume(self.recording.is_some(), key.key.as_str(), key.modifiers.control) {
             if key.key == "escape" {
                 self.recording = None;
                 cx.notify();
@@ -480,6 +518,7 @@ impl Render for Settings {
         div().size_full().flex().flex_col().px(px(22.)).bg(t.bg_opaque)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(|view, _, _, _| view.echo.pending = None))
             .font_family(LauncherType::FAMILY).text_size(px(13.)).text_color(t.text)
             .child(tabs)
             .child(rows)
@@ -488,5 +527,27 @@ impl Render for Settings {
                 .text_color(if self.draft.error.is_some() { t.danger } else { t.text_dim })
                 .child(self.status()))
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod gpui_capture_echo_tests {
+    use super::CaptureEcho;
+
+    #[test]
+    fn both_delivery_orders_consume_exactly_the_recording_key() {
+        let mut echo = CaptureEcho::default();
+        assert!(echo.consume(true, "s", true));
+        echo.recorded("Ctrl+S");
+        assert!(!echo.consume(false, "s", true)); // a new intentional Save
+
+        let mut echo = CaptureEcho::default();
+        echo.recorded("Ctrl+S");
+        assert!(echo.consume(false, "s", true));
+        assert!(!echo.consume(false, "s", true));
+
+        echo.recorded("");
+        assert!(echo.consume(false, "escape", false));
+        assert!(!echo.consume(false, "escape", false));
     }
 }

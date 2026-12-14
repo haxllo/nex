@@ -2,15 +2,7 @@
 //! composition; its permission check never hands an HWND to page content.
 use std::sync::{Mutex, atomic::Ordering};
 static CLICK_AREA: Mutex<Option<super::model::HitArea>> = Mutex::new(None);
-thread_local! {
-    static HIT: std::cell::Cell<Option<super::model::HitArea>> = const { std::cell::Cell::new(None) };
-    static MASK_DPI: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-    static POLICY_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(super) fn take_policy_change() -> bool {
-    POLICY_CHANGED.replace(false)
-}
+thread_local! { static HIT:std::cell::Cell<Option<super::model::HitArea>>=const {std::cell::Cell::new(None)};}
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::{
@@ -55,7 +47,6 @@ unsafe extern "system" fn proc(
         }
         WM_NCDESTROY => {
             HIT.set(None);
-            MASK_DPI.set(None);
             *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = None;
             let _ = super::HWND_NATIVE.compare_exchange(
                 hwnd as isize,
@@ -65,12 +56,7 @@ unsafe extern "system" fn proc(
             );
             unsafe { DefSubclassProc(hwnd, msg, w, l) }
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_DWMCOMPOSITIONCHANGED
-        | WM_THEMECHANGED => {
-            // Never negotiate DWM or touch the registry inside a window procedure.
-            if msg != WM_SETTINGCHANGE || w != SPI_SETWORKAREA as usize {
-                POLICY_CHANGED.set(true);
-            }
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             let r = unsafe { DefSubclassProc(hwnd, msg, w, l) };
             super::wake_if_open();
             r
@@ -174,38 +160,20 @@ pub(super) fn configure(raw: isize) -> bool {
 }
 /// HTTRANSPARENT only routes reliably between HWNDs on the same input
 /// thread. Exclude the wide popup’s empty *side bands* from the HWND itself
-/// and the transparent gap so clicks go straight to other applications.
-/// A system backdrop fills the entire HWND, even behind zero-alpha GPUI
-/// pixels. Limit it to the two optical contours while Acrylic is requested.
-fn apply_input_region(raw: isize, area: super::model::HitArea, mask_dpi: Option<u32>) -> bool {
+/// and the transparent gap so clicks go straight to other applications. Keep the rectangular
+/// outer mask outside GPUI's antialiased corners, not a jagged rounded GDI mask.
+fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
+        CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     };
     let previous = HIT.get();
-    if previous == Some(area) && MASK_DPI.get() == mask_dpi {
+    if previous == Some(area) {
         return true;
     }
     let has_picker = area.height > area.strip_height;
-    let had_mask = MASK_DPI.get().is_some() || previous.is_some_and(|p| p.height > p.strip_height);
+    let had_picker = previous.is_some_and(|p| p.height > p.strip_height);
     unsafe {
-        if let Some(dpi) = mask_dpi {
-            let region = CreateRectRgn(0, 0, 0, 0);
-            if region.is_null() {
-                return false;
-            }
-            let band = CreateRectRgn(0, 0, 0, 0);
-            let ok = !band.is_null() && contour_bands(area, dpi, |l, t, r, b| {
-                SetRectRgn(band, l, t, r, b) != 0
-                    && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR
-            });
-            if !band.is_null() {
-                DeleteObject(band);
-            }
-            if !ok || SetWindowRgn(raw as _, region, 1) == 0 {
-                DeleteObject(region);
-                return false;
-            }
-        } else if has_picker {
+        if has_picker {
             let top = area.height - area.strip_height;
             let x = super::model::strip_offset_px(area.width, area.strip_width);
             let region = CreateRectRgn(0, 0, area.width, area.picker_bottom());
@@ -222,40 +190,15 @@ fn apply_input_region(raw: isize, area: super::model::HitArea, mask_dpi: Option<
                 DeleteObject(region);
                 return false;
             }
-        } else if had_mask && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
+        } else if had_picker && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
             return false;
         }
     }
     HIT.set(Some(area));
-    MASK_DPI.set(mask_dpi);
     *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = Some(area);
     true
 }
-
-/// Preserve every partially covered pixel of the same 16-DIP quad the
-/// launcher uses. Work in physical window coordinates, including the offset
-/// of a narrow strip within a wider chooser. Neither surface fills the gap.
-fn contour_bands(
-    area: super::model::HitArea,
-    dpi: u32,
-    mut include: impl FnMut(i32, i32, i32, i32) -> bool,
-) -> bool {
-    use super::super::{owned_contour::Contour, owned_geometry::Rect};
-    let window = Rect { left: 0, top: 0, width: area.width, height: area.height };
-    let strip = Rect {
-        left: super::model::strip_offset_px(area.width, area.strip_width),
-        top: (area.height - area.strip_height).max(0),
-        width: area.strip_width,
-        height: area.height.min(area.strip_height),
-    };
-    let picker = Rect { height: area.picker_bottom(), ..window };
-    let mut append = |bounds| {
-        Contour::measured(window, bounds, dpi).is_some_and(|shape| shape.bands(&mut include))
-    };
-    append(strip) && (picker.height == 0 || append(picker))
-}
-
-pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize, contour: bool) -> bool {
+pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
     }
@@ -323,7 +266,7 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize, conto
                 return false;
             }
         }
-        apply_input_region(raw, area, contour.then_some(dpi))
+        apply_input_region(raw, area)
             && GetWindowRect(raw as _, &mut curr) != 0
             && curr.left == x
             && curr.top == y
@@ -421,7 +364,7 @@ mod desktop_tests {
         let _guard = TestWindow(hwnd);
         let raw = hwnd as isize;
         assert!(configure(raw));
-        assert!(place(raw, raw, 3, 0, false));
+        assert!(place(raw, raw, 3, 0));
         assert!(revealable(raw)); // correct real client bounds and nonactivating style
         assert_ne!(crate::overlay::probe::cloaked(hwnd), 0);
         unsafe {
@@ -445,98 +388,5 @@ mod desktop_tests {
             );
             assert_ne!(GetForegroundWindow(), hwnd);
         }
-    }
-}
-
-#[cfg(test)]
-mod gpui_dock_acrylic_region_tests {
-    use super::contour_bands;
-    use super::super::model::{HitArea, RADIUS, strip_offset_px};
-
-    #[test]
-    fn rounded_union_preserves_the_strip_anchor_gap_and_clear_corners() {
-        for dpi in [96u32, 120, 144, 192] {
-            let px = |dip: f32| (dip * dpi as f32 / 96.).round() as i32;
-            for picker in [false, true] {
-                let area = HitArea {
-                    width: px(if picker { 256. } else { 117. }),
-                    height: px(if picker { 146. } else { 56. }),
-                    strip_height: px(56.),
-                    strip_width: px(117.),
-                    picker_gap: px(8.),
-                    radius: px(RADIUS),
-                };
-                let left = strip_offset_px(area.width, area.strip_width);
-                let top = area.height - area.strip_height;
-                let mut rows = vec![None; area.height as usize];
-                assert!(contour_bands(area, dpi, |l, t, r, b| {
-                    assert!(0 <= l && l < r && r <= area.width);
-                    assert!(0 <= t && t < b && b <= area.height);
-                    for y in t..b {
-                        assert_eq!(rows[y as usize].replace((l, r)), None);
-                    }
-                    true
-                }));
-                for (y, row) in rows.iter().enumerate() {
-                    let y = y as i32;
-                    if y >= area.picker_bottom() && y < top {
-                        assert!(row.is_none());
-                        continue;
-                    }
-                    let (l, r) = row.unwrap();
-                    let (x, width, local, h) = if y < top {
-                        (0, area.width, y, area.picker_bottom())
-                    } else {
-                        (left, area.strip_width, y - top, area.strip_height)
-                    };
-                    assert_eq!(l - x, x + width - r);
-                    assert!(l >= x && l < x + width / 2);
-                    if local == 0 || local == h - 1 {
-                        assert!(l > x);
-                    }
-                    if local == h / 2 {
-                        assert_eq!((l, r), (x, x + width));
-                    }
-                }
-                assert!(!contour_bands(area, dpi, |_, _, _, _| false));
-            }
-        }
-    }
-
-    #[test]
-    fn real_window_region_follows_shape_changes_and_releases_the_old_mask() {
-        use crate::overlay::gpui_host::inside_region;
-        use std::ptr::null_mut;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
-        // Hidden STATIC only; never show, activate, or touch Explorer.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0, windows_sys::w!("STATIC"), null_mut(), WS_POPUP, 0, 0, 256, 146,
-                null_mut(), null_mut(), null_mut(), null_mut(),
-            )
-        };
-        assert!(!hwnd.is_null());
-        let raw = hwnd as isize;
-        let picker = HitArea {
-            width: 256, height: 146, strip_width: 117, strip_height: 56,
-            radius: 16, picker_gap: 8,
-        };
-        let resting = HitArea { width: 117, height: 56, ..picker };
-        assert!(super::apply_input_region(raw, picker, Some(96)));
-        assert!(!inside_region(hwnd, 0, 0));
-        assert!(inside_region(hwnd, 128, 20));
-        assert!(!inside_region(hwnd, 128, 85));
-        assert!(!inside_region(hwnd, 3, 110));
-        assert!(inside_region(hwnd, 128, 110));
-        assert!(super::apply_input_region(raw, resting, Some(96)));
-        assert!(!inside_region(hwnd, 0, 0));
-        assert!(inside_region(hwnd, 58, 27));
-        assert!(!inside_region(hwnd, 128, 110));
-        // Same measurables, different material: the cache cannot skip this.
-        assert!(super::apply_input_region(raw, resting, None));
-        assert!(inside_region(hwnd, 0, 0));
-        super::HIT.set(None);
-        *super::CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        unsafe { DestroyWindow(hwnd) };
     }
 }

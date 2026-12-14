@@ -1,7 +1,6 @@
 //! Native running-app strip on the shared desktop GPUI loop.
 //! Preparation is invisible. Only the Tao coordinator can reveal a painted
 //! presentation. The runtime owns Explorer and its independent recovery route.
-mod coating;
 mod hwnd;
 mod model;
 pub(crate) use model::current_turn;
@@ -102,7 +101,7 @@ struct Frame {
     epoch: u32,
     anchor: isize,
     mode: Option<ThemeMode>,
-    acrylic: bool,
+    background: Option<PanelBackground>,
     style_revision: u64,
     snapshot: Option<Arc<DockSnapshot>>,
     foreground: Option<model::WindowOwner>,
@@ -114,12 +113,12 @@ struct Frame {
 impl Frame {
     // A Black -> dark Acrylic transition doesn't change ThemeMode. A
     // coalesced A -> B -> A must also retire the old first-frame receipt.
-    fn set_style(&mut self, mode: ThemeMode, acrylic: bool) -> bool {
-        if self.mode == Some(mode) && self.acrylic == acrylic {
+    fn set_style(&mut self, mode: ThemeMode, background: PanelBackground) -> bool {
+        if self.mode == Some(mode) && self.background == Some(background) {
             return false;
         }
         self.mode = Some(mode);
-        self.acrylic = acrylic;
+        self.background = Some(background);
         self.style_revision = self.style_revision.wrapping_add(1);
         true
     }
@@ -143,11 +142,11 @@ fn bridge() -> &'static Bridge {
 }
 static REPLACEMENT: OnceLock<bool> = OnceLock::new();
 
-// A rejected Acrylic backdrop leaves the same native controls on a
-// solid surface. Glass still lacks a native Dock renderer. The comparison
-// preview retains its opaque-only contract and never owns Explorer.
+// Every Settings theme can use the same solid GPUI surface. A material
+// selection is never a renderer switch. The non-owning comparison stays
+// opaque-only so it cannot alter the explicit legacy preview contract.
 fn supported(background: PanelBackground, replacement: bool) -> bool {
-    background.is_opaque() || (replacement && background == PanelBackground::Acrylic)
+    replacement || background.is_opaque()
 }
 
 pub(crate) fn select_startup_material(background: PanelBackground) {
@@ -282,7 +281,7 @@ pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
     f.deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(1500));
     f.set_style(
         ThemeMode::for_panel(s.panel_background, s.theme, None),
-        s.panel_background == PanelBackground::Acrylic,
+        s.panel_background,
     );
     DESIRED.store(epoch, Ordering::Release);
     drop(f);
@@ -297,7 +296,7 @@ pub(crate) fn refresh(state: &SharedState) {
         let mut f = bridge().value.lock().unwrap_or_else(|p| p.into_inner());
         if !f.set_style(
             ThemeMode::for_panel(s.panel_background, s.theme, None),
-            s.panel_background == PanelBackground::Acrylic,
+            s.panel_background,
         ) {
             return;
         }
@@ -469,7 +468,6 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
     cx.spawn(async move |cx| {
         let mut window: Option<WindowHandle<view::Dock>> = None;
         let mut hover_epoch = 0;
-        let mut surface = coating::Surface::default();
         while rx.recv().await.is_ok() {
             if replacement_requested() {
                 answer_replacement_probe();
@@ -509,19 +507,14 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
                 window = Some(handle);
             }
             let Some(handle) = window else { continue };
-            // DWM can synchronously dispatch window messages. Do not hold
-            // a GPUI entity or bridge borrow while negotiating the backdrop.
-            let raw = HWND_NATIVE.load(Ordering::Acquire);
-            let finish = surface.prepare(raw, &frame);
-            let contour = frame.acrylic || finish.cover.is_some();
-            let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, finish, cx)) else {
+            let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             };
             if !owns(epoch) {
                 continue;
             }
-            if !hwnd::place(raw, anchor, groups, rows, contour) {
+            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows) {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             }
@@ -546,28 +539,30 @@ mod gpui_dock_material_tests {
     use super::*;
 
     #[test]
-    fn native_settings_support_acrylic_but_not_glass_or_comparison_takeover() {
+    fn every_settings_theme_keeps_native_ownership_but_honours_explicit_rollback() {
         use PanelBackground::*;
-        for background in [Black, White, Acrylic] {
-            assert!(supported(background, true));
-            assert!(model::replacement_at_startup(supported(background, true), None, None, false));
-            assert!(!model::replacement_at_startup(supported(background, true), Some("0"), None, false));
-            assert!(!model::replacement_at_startup(supported(background, true), None, Some("1"), false));
+        for background in [Black, White, Acrylic, Glass] {
+            let native = supported(background, true);
+            assert!(native);
+            assert!(model::replacement_at_startup(native, None, None, false));
+            assert!(!model::replacement_at_startup(native, Some("0"), None, false));
+            assert!(!model::replacement_at_startup(native, None, Some("1"), false));
+            assert!(!model::replacement_at_startup(native, None, None, true));
+            assert_eq!(supported(background, false), background.is_opaque());
         }
-        assert!(!supported(Acrylic, false));
-        assert!(!supported(Glass, true));
-        assert!(!supported(Glass, false));
     }
 
     #[test]
     fn same_palette_switches_and_round_trips_invalidate_old_frame_proof() {
+        use PanelBackground::*;
         let mut f = Frame::default();
-        assert!(f.set_style(ThemeMode::Dark, false));
+        assert!(f.set_style(ThemeMode::Dark, Black));
         let start = f.style_revision;
-        assert!(f.set_style(ThemeMode::Dark, true));
-        assert!(!f.set_style(ThemeMode::Dark, true));
-        assert!(f.set_style(ThemeMode::Dark, false));
-        assert_eq!(f.style_revision, start + 2);
-        assert!(f.set_style(ThemeMode::Light, false));
+        assert!(f.set_style(ThemeMode::Dark, Acrylic));
+        assert!(!f.set_style(ThemeMode::Dark, Acrylic));
+        assert!(f.set_style(ThemeMode::Dark, Glass));
+        assert!(f.set_style(ThemeMode::Dark, Black));
+        assert_eq!(f.style_revision, start + 3);
+        assert!(f.set_style(ThemeMode::Light, White));
     }
 }

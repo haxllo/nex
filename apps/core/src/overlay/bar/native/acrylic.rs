@@ -17,13 +17,13 @@ pub(super) fn invalidate() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Material {
+pub(super) enum Material {
     Solid,
     Acrylic { dark: bool, settings: usize },
 }
 
 impl Material {
-    pub(crate) fn requested(acrylic: bool, dark: bool) -> Self {
+    pub(super) fn requested(acrylic: bool, dark: bool) -> Self {
         if acrylic {
             Self::Acrylic {
                 dark,
@@ -35,13 +35,13 @@ impl Material {
     }
 
     #[cfg(windows)]
-    pub(crate) fn confirmed(self, hwnd: isize) -> bool {
+    pub(super) fn confirmed(self, hwnd: isize) -> bool {
         matches!(self, Self::Acrylic { dark, .. } if desktop::Window(hwnd).matches(dark))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Face {
+pub(super) enum Face {
     Solid,
     // While switching, present one fully opaque frame before changing DWM.
     Replacing(Material),
@@ -56,7 +56,7 @@ trait Backdrop {
 }
 
 impl Face {
-    pub(crate) fn show_backdrop(self) -> bool {
+    pub(super) fn show_backdrop(self) -> bool {
         self == Self::Acrylic
     }
 
@@ -78,7 +78,7 @@ impl Face {
     }
 
     #[cfg(windows)]
-    pub(crate) fn prepare(self, hwnd: isize, material: Material, role: &str) -> Self {
+    pub(super) fn prepare(self, hwnd: isize, material: Material, role: &str) -> Self {
         let face = self.resolve(material, &desktop::Window(hwnd));
         if !matches!(material, Material::Solid) {
             let status = if face.show_backdrop() {
@@ -86,11 +86,7 @@ impl Face {
             } else {
                 "Acrylic unavailable; solid native surface"
             };
-            if role == "dock" {
-                crate::logging::info(&format!("[nex][dock] {status}"));
-            } else {
-                crate::logging::info(&format!("[nex][bar] {role}: {status}"));
-            }
+            crate::logging::info(&format!("[nex][bar] {role}: {status}"));
         }
         face
     }

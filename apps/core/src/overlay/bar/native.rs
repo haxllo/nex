@@ -6,7 +6,7 @@ pub(in crate::overlay) use runtime::{ensure_desktop_loop, install};
 mod lifetime;
 mod owner;
 pub(super) use owner::run;
-pub(in crate::overlay) mod acrylic;
+mod acrylic;
 mod calendar;
 mod center;
 mod clock;

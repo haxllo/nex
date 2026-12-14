@@ -1,5 +1,5 @@
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
-use super::{Event, Frame, Proxy, coating::Finish, model, send};
+use super::{Event, Frame, Proxy, model, send};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
     AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
@@ -22,7 +22,6 @@ pub(super) struct Dock {
     proxy: Proxy,
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
-    finish: Finish,
     menu: Option<String>,
     menu_explicit: bool,
     picker_id: u64,
@@ -36,7 +35,6 @@ impl Dock {
             proxy,
             icons: HashMap::new(),
             frame: Frame::default(),
-            finish: Finish::default(),
             menu: None,
             menu_explicit: false,
             picker_id: 0,
@@ -45,16 +43,10 @@ impl Dock {
             announced: None,
         }
     }
-    pub(super) fn update(
-        &mut self,
-        f: Frame,
-        finish: Finish,
-        cx: &mut Context<Self>,
-    ) -> (usize, usize) {
-        if self.frame.style_revision != f.style_revision || self.finish.acrylic != finish.acrylic {
+    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
+        if self.frame.style_revision != f.style_revision {
             self.announced = None;
         }
-        self.finish = finish;
         let new_epoch = self.frame.epoch != f.epoch;
         let new_foreground = self.frame.foreground_revision != f.foreground_revision;
         let clicked_outside = model::picker_should_dismiss(
@@ -458,27 +450,17 @@ impl Dock {
             .into_any_element()
     }
 }
+// The HWND is transparent only outside the rounded strip and chooser.
+// Until a real compositor blur is verified, neither surface can expose
+// the desktop through its content, even if the palette changes.
+fn solid_surface(theme: Theme) -> gpui::Rgba {
+    gpui::Rgba { a: 1., ..theme.bg_raised }
+}
+
 impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut t = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
+        let t = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
         let epoch = self.frame.epoch;
-        if let Some(cover) = self.finish.cover.clone() {
-            // This frame paints an opaque face before the owner replaces
-            // the material. Never tear DWM down from inside a GPUI borrow.
-            window.on_next_frame(move |_, _| {
-                if super::owns(epoch) && !cover.swap(true, Ordering::AcqRel) {
-                    super::wake_if_open();
-                }
-            });
-            window.request_animation_frame();
-        }
-        let mut surface = t.bg_raised;
-        if self.finish.acrylic {
-            // DWM supplies the actual tint and frost. Keep the GPUI outline
-            // and controls, with a light veil over the native backdrop.
-            surface.a = 0.12;
-            t = t.with_glass_ink(1.0);
-        }
         // This callback is registered DURING draw. The next display tick can
         // acknowledge this scene only after the current draw/present turn.
         let viewport = window.viewport_size();
@@ -543,7 +525,7 @@ impl Render for Dock {
                     .min_h_0()
                     .flex_1()
                     .rounded(px(model::RADIUS))
-                    .bg(surface)
+                    .bg(solid_surface(t))
                     .border_1()
                     .border_color(t.border)
                     .child(self.chooser(g, t, cx)),
@@ -580,7 +562,7 @@ impl Render for Dock {
             .rounded(px(model::RADIUS))
             .border_1()
             .border_color(t.border)
-            .bg(surface)
+            .bg(solid_surface(t))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),
@@ -617,5 +599,20 @@ impl Render for Dock {
                 |s| s.child(items),
             );
         root.child(div().w_full().flex().child(strip))
+    }
+}
+
+#[cfg(test)]
+mod gpui_dock_surface_tests {
+    use super::*;
+
+    #[test]
+    fn strip_and_chooser_keep_an_opaque_fill_for_either_palette() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut theme = Theme::for_mode(mode);
+            let expected = theme.bg_raised;
+            theme.bg_raised.a = 0.;
+            assert_eq!(solid_surface(theme), expected);
+        }
     }
 }

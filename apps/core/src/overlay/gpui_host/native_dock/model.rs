@@ -214,8 +214,8 @@ impl<T: PartialEq> Press<T> {
 pub(super) fn opt_in(native_launcher: bool, dock: Option<&str>, shell: Option<&str>) -> bool {
     native_launcher && dock == Some("1") && matches!(shell, Some("1" | "true"))
 }
-/// Choose the renderer before a Dock/Explorer lease exists. Live theme
-/// changes may suspend a native lease but cannot convert it into WebView.
+/// Choose the renderer before a Dock/Explorer lease exists. Changing
+/// themes does not transfer the lease or change the renderer.
 pub(super) fn replacement_at_startup(
     native_material: bool,
     override_value: Option<&str>,

@@ -21,9 +21,9 @@ unsigned preview ZIP and manifest under `artifacts/windows/gpui-preview`. It
 does not change the regular Windows package or publish a release. The
 **Verify GPUI Windows package** workflow checks the extracted binaries against
 their manifest, then smoke-tests the extracted UI executable's CLI entry.
-It does not install or launch the tray. Compiling/installing the installer,
-verifying visual surfaces and work-area recovery, and measuring startup and
-package-size changes remain separate release gates.
+It compiles the installer from the same verified GPUI stage but does not
+install it or launch the tray. Actual install/uninstall, visual surfaces,
+work-area recovery, and startup/size comparisons remain release gates.
 
 ## Preconditions
 

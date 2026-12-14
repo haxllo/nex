@@ -165,3 +165,8 @@ does not show it. The same page is always available from Settings.
 - [search-syntax.md](search-syntax.md) for operators and filters
 - [assistant.md](assistant.md) for the assistant and its approval cards
 - [settings.md](settings.md) for every setting
+
+### Closing a result menu
+
+Click outside a search-result context menu to close it. The same click still
+reaches the control or result you selected. Escape closes only the menu.

@@ -13,14 +13,15 @@ function section(start: string, end: string) {
 
 function fixture() {
   const listeners: Record<string, (e: any) => void> = {};
+  const docListeners: Record<string, (e: any) => void> = {};
   const globals = {
     currentRows: [{ title: "Clicked", contextActions: ["open", "pin"] }, { title: "Hovered", contextActions: ["open"] }],
     selected: 1, paintedRowsRevision: 10, paintedQuery: "query", inCommandMode: false,
     ctxTarget: null as null | { index: number, revision: number, query: string, actions: string[], pinned: boolean },
     input: { value: "query", focus: vi.fn() }, post: vi.fn(),
-    contextMenu: { addEventListener: (k: string, fn: (e: any) => void) => { listeners[k] = fn; } },
+    contextMenu: { contains: (target: any) => target?.inside === true, addEventListener: (k: string, fn: (e: any) => void) => { listeners[k] = fn; } },
     window: { addEventListener: (k: string, fn: (e: any) => void) => { listeners[k] = fn; } },
-    document: { addEventListener: (k: string, fn: (e: any) => void) => { listeners[k] = fn; } },
+    document: { addEventListener: (k: string, fn: (e: any) => void) => { docListeners[k] = fn; } },
     setSelected: vi.fn(), hideContextMenu() { globals.ctxTarget = null; },
     showContextMenu(_x: number, _y: number, row: { contextActions: string[] }, target: any) {
       globals.ctxTarget = { ...target, actions: row.contextActions, pinned: true };
@@ -29,20 +30,38 @@ function fixture() {
   const names = ["captureResultAction", "menuMatchesInput", "chosenResultAction"];
   const handlers = [
     section('  document.addEventListener("contextmenu", (e) => {', '\n  }, true);'),
+    section('  function dismissContextMenuOutside(', 'document.addEventListener("click", dismissContextMenuOutside, true);'),
     section('  contextMenu.addEventListener("click", (e) => {', '\n  });'),
     section('  // Register before the launcher', '\n  }, true);'),
   ];
   runInNewContext([...names.map(n => section('  function ' + n + '(', '\n  }')), ...handlers].join("\n"), globals);
   function rightClick() {
-    listeners.contextmenu({ target: { closest: () => ({ dataset: { index: "0" } }) }, preventDefault() {}, stopPropagation() {} });
+    docListeners.contextmenu({ target: { closest: () => ({ dataset: { index: "0" } }) }, preventDefault() {}, stopPropagation() {} });
   }
   function choose(action: string) {
     listeners.click({ target: { closest: () => ({ dataset: { action } }) } });
   }
-  return { globals, listeners, rightClick, choose };
+  return { globals, listeners, docListeners, rightClick, choose };
 }
 
 describe("captured result menu", () => {
+  it("dismisses on outside press without consuming it or stealing focus", () => {
+    const { globals, docListeners, rightClick } = fixture();
+    const event = { target: { inside: true }, preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() };
+    rightClick();
+    docListeners.pointerdown(event);
+    expect(globals.ctxTarget).not.toBeNull();
+    docListeners.pointerdown({ ...event, target: { inside: false } });
+    expect(globals.ctxTarget).toBeNull();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(event.stopImmediatePropagation).not.toHaveBeenCalled();
+    expect(globals.input.focus).not.toHaveBeenCalled();
+    expect(globals.post).not.toHaveBeenCalled();
+    rightClick();
+    docListeners.click({ ...event, target: { inside: false } });
+    expect(globals.ctxTarget).toBeNull();
+  });
+
   it("opens the right-clicked result, not the highlighted one, and opening the menu dispatches nothing", () => {
     const { globals, rightClick, choose } = fixture();
     rightClick();

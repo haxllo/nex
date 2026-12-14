@@ -72,6 +72,28 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[path = "gpui_result_menu.rs"]
 mod result_menu;
 
+// Packed signed client coordinates (-1, -1). This is not a screen position.
+const HOVER_EXIT: isize = u32::MAX as isize;
+
+/// A reused HWND can disappear without a pointer leave. GPUI retains the
+/// cached pointer for MouseExited; route a button-free off-client move
+/// through this window's own event handler instead. No cursor movement,
+/// global input injection, or posted input that could race the next hover.
+fn reset_hover(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
+
+    let raw = handle.update(cx, |_, window, _| match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
+    });
+    let Ok(Some(raw)) = raw else { return };
+
+    // The Win32 handler can re-enter GPUI synchronously. Dispatch only
+    // after the lookup has released all App and Window borrows.
+    unsafe { SendMessageW(raw as _, WM_MOUSEMOVE, 0, HOVER_EXIT); }
+    let _ = handle.update(cx, |_, window, _| window.refresh());
+}
+
 /// The GPUI window's HWND, published once the window exists.
 static SPIKE_HWND: AtomicIsize = AtomicIsize::new(0);
 /// The WebView2 panel HWND, used to mirror its position and size.
@@ -2727,6 +2749,9 @@ pub(crate) fn spawn(
                             ack = barrier;
                             Some(command)
                         }));
+                        if action.resets_hover() {
+                            reset_hover(window.into(), cx);
+                        }
                         match action {
                             PanelAction::None => {}
                             PanelAction::Hide => {
@@ -3102,6 +3127,13 @@ fn switch_enabled(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpui_hover_exit_uses_signed_off_client_coordinates() {
+        let packed = super::HOVER_EXIT as u32;
+        assert_eq!(packed as i16, -1);
+        assert_eq!((packed >> 16) as i16, -1);
+    }
+
     #[test]
     fn gpui_grid_tiles_match_the_webview_result_roles() {
         use super::{OverlayRowRole as Role, is_grid_tile};

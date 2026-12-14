@@ -75,10 +75,9 @@ choice exists and the original launch mode allowed that key: a feature-off
 legacy launch with AppBar already enabled, or the old explicit `=replace`
 preview without conflicting native flags. Neither AppBar availability nor
 the act of saving a setting can grant Explorer takeover. The Dock choice
-uses the native Dock in a GPUI build launched with Black or White, without
-Dock or Launcher preview flags. A GPUI build launched with Liquid Glass or
-Acrylic, or a build without GPUI, continues to use its recoverable WebView
-Dock. The non-owning comparison mode is unchanged. Check the live status under **Settings → General → Desktop**:
+uses the native Dock on a normal GPUI launch with **any** panel background,
+without Dock or Launcher preview flags. A build without GPUI keeps its
+recoverable WebView Dock. The non-owning comparison mode is unchanged. Check the live status under **Settings → General → Desktop**:
 a lease request is not reported as hidden until Explorer visibility agrees.
 
 Windows checklist: Win opens focused search from the dock; Escape or outside
@@ -140,7 +139,7 @@ The preview launcher flags and solid panel requirement still apply.
 
 ### Native taskbar replacement (CIQ-423)
 
-Save **Black** or **White**, then launch the GPUI build in a disposable
+Choose any panel background, then launch the GPUI build in a disposable
 single-display Windows profile. Clear the Launcher and Dock preview flags;
 enable **Dock** in Settings → General → Desktop. The launcher renderer is
 unchanged. The Dock and AppBar share their existing desktop GPUI application,
@@ -154,15 +153,26 @@ With Auto-hide on, the first show can appear briefly to verify the Dock;
 subsequent reveals must not bring the Windows taskbar back. Native owner
 replies use the existing GPUI message loop, including when the Dock is
 concealed. The shared lease still requires the tray shortcut response and
-UI watchdog. A lost native owner, moved display or DPI, unsupported material,
-or missing returning frame restores Explorer rather than handing a native
-lease to WebView. After changing the display or DPI, turn Dock off and on
-to start a fresh session. A change to an unsupported material while native
-is selected returns the taskbar rather than handing an active lease to a
-different renderer. Restart on Glass/Acrylic (or set
-`NEX_GPUI_NATIVE_DOCK_REPLACE=0` before launching) to explicitly use the
-existing WebView replacement path. Starting on an unsupported material and
-then choosing Black/White takes a restart to select the native Dock.
+UI watchdog. A lost native owner, moved display or DPI, or missing returning
+frame restores Explorer rather than handing a native lease to WebView. After
+changing the display or DPI, turn Dock off and on to start a fresh session.
+Only an explicit rollback (`NEX_GPUI_NATIVE_DOCK_REPLACE=0` before launch)
+or a legacy mode selects the older replacement path in GPUI builds.
+
+**Material-independent Dock.** Check the current-run line
+`native dock shown after current frame`, not just the Settings choice.
+The GPUI strip and window picker use a solid, theme-aware fill on all
+backgrounds, including Acrylic and Liquid Glass. The clear area outside
+their rounded faces is intentional. There is no Dock capture, Acrylic
+blur or Glass refraction here. A positive DWM attribute readback did not
+establish working blur on the live Dock; track that separately in #690.
+
+Start on Acrylic or Glass with the AppBar off, then switch Black → Acrylic →
+White → Glass without restarting. Both faces must remain readable and solid.
+Check that focus, menu placement and taskbar ownership stay intact. Check
+the 16-DIP corners and the clear, click-through 8-DIP gap over an editor at
+100%, 125% and 150%. Auto-hide and reveal the Dock, then verify Dock Off
+and emergency recovery separately.
 
 Opening Nex Settings from All Apps pauses native Dock presentation only
 during the window handoff. The first-frame timeout starts after Settings

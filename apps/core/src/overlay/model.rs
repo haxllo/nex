@@ -145,6 +145,8 @@ pub enum OverlayEvent {
     SetDockAutoHide(bool),
     RestoreWindowsTaskbar,
     YieldDockTaskbar,
+    #[cfg(feature = "gpui-panel")]
+    NativeLauncherUnavailable,
     TrayCheckForUpdates,
     /// Status text result from a background updater run (shown in overlay).
     UpdateStatus(String),

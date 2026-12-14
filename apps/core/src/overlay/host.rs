@@ -520,6 +520,8 @@ pub(crate) enum UiCommand {
     #[cfg(feature = "gpui-panel")]
     NativeShown(u64),
     #[cfg(feature = "gpui-panel")]
+    NativeShowRejected(u64),
+    #[cfg(feature = "gpui-panel")]
     NativeFailed,
     #[cfg(feature = "gpui-panel")]
     NativeDock(native_dock::Event),
@@ -961,6 +963,35 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             // newer presentation can all supersede a pending rebuild.
             #[cfg(feature = "gpui-panel")]
             let event = match event {
+                Event::UserEvent(UiCommand::NativeShowRejected(id))
+                    if native_owner() && show_pending && state.lock().is_ok_and(|mut s| cancel_native_show(&mut s, id)) => {
+                        show_cmd_at = None;
+                        super::hotkey::set_overlay_visible(false);
+                        Event::UserEvent(UiCommand::Hide)
+                    }
+                Event::UserEvent(UiCommand::NativeShowRejected(_)) => return,
+                Event::UserEvent(UiCommand::NativeFailed) => {
+                    native_dock::disable();
+                    set_dock_recovery(None);
+                    dock_presentation.end();
+                    dock_mode = false;
+                    let _ = event_tx.send(OverlayEvent::NativeLauncherUnavailable);
+                    super::hotkey::set_overlay_hwnd(hwnd as isize);
+                    let had_request = state.lock().is_ok_and(|mut s| {
+                        let id = s.show_id;
+                        s.hwnd = hwnd as isize;
+                        cancel_native_show(&mut s, id)
+                    });
+                    super::hotkey::set_overlay_visible(false);
+                    super::hotkey::set_overlay_focus(false);
+                    show_cmd_at = None;
+                    crate::logging::warn("[gpui] native launcher unavailable; no WebView recovery");
+                    if had_request || launcher_active || show_pending {
+                        Event::UserEvent(UiCommand::Hide)
+                    } else {
+                        return;
+                    }
+                }
                 Event::UserEvent(UiCommand::NativeDock(native_dock::Event::Fallback(epoch)))
                     if !native_dock_replacement_requested() && native_dock::current_turn(dock_presentation.current_for(DockRenderer::NativeGpui), epoch, dock_mode, launcher_active, state.lock().is_ok_and(|s| !s.visible)) =>
                     Event::UserEvent(UiCommand::DockMode { on: true, retry_generation: None }),
@@ -968,6 +999,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             };
             match event {
                 Event::UserEvent(cmd) => match cmd {
+                #[cfg(feature = "gpui-panel")]
+                UiCommand::NativeShowRejected(_) => unreachable!("rejection normalized at dispatch"),
                 #[cfg(feature = "gpui-panel")]
                 UiCommand::NativeShown(id) => {
                     if native_owner() && show_pending &&
@@ -981,25 +1014,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
                 #[cfg(feature = "gpui-panel")]
-                UiCommand::NativeFailed => {
-                    let retry_dock = native_dock_active() && dock_mode && !launcher_active;
-                    native_dock::disable();
-                    if retry_dock && let Some(epoch) = dock_presentation.current() {
-                        try_send_ui(&proxy, UiCommand::NativeDock(native_dock::Event::Fallback(epoch)));
-                    }
-                    crate::logging::warn("[gpui] native launcher unavailable; restoring WebView launcher");
-                    crate::overlay::hotkey::set_overlay_hwnd(hwnd as isize);
-                    let visible = state.lock().is_ok_and(|mut s| {
-                        s.hwnd = hwnd as isize;
-                        s.power_menu.reset();
-                        s.has_focus = false;
-                        s.visible
-                    });
-                    crate::overlay::hotkey::set_overlay_focus(false);
-                    OVERLAY_VISIBLE.store(false, Ordering::Release);
-                    show_pending = false;
-                    if visible { try_send_ui(&proxy, UiCommand::Show); }
-                }
+                UiCommand::NativeFailed => unreachable!("owner loss normalized at dispatch"),
                 // An optional dock still uses its own page. Its late launcher
                 // measurements or glass acknowledgements cannot resize/reveal
                 // the hidden coordinator while GPUI owns the visible launcher.
@@ -1643,6 +1658,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // cold/fallback replay must not undo a subsequent hide.
                     #[cfg(feature = "gpui-panel")]
                     if super::gpui_host::requested_only() && !state.lock().is_ok_and(|s| s.visible) { return; }
+                    #[cfg(feature = "gpui-panel")]
+                    if super::gpui_host::launcher_unavailable() {
+                        if let Ok(mut s) = state.lock() {
+                            let id = s.show_id;
+                            cancel_native_show(&mut s, id);
+                        }
+                        super::hotkey::set_overlay_visible(false);
+                        super::hotkey::set_overlay_focus(false);
+                        crate::overlay_state::OverlayState::notify_show_painted();
+                        return;
+                    }
                     if dock_presentation.current().is_some() {
                         if dock_presentation.recovery_button || native_dock_replacement_requested() {
                             set_dock_recovery(None);
@@ -3943,6 +3969,40 @@ fn mark_show_start() -> Instant {
 
 /// Start one logical show cycle and invalidate any previous frame/fallback
 /// result. The identifier makes delayed page acknowledgements harmless.
+#[cfg(feature = "gpui-panel")]
+fn cancel_native_show(s: &mut ShimState, id: u64) -> bool {
+    if !s.visible || s.show_id != id {
+        return false;
+    }
+    s.visible = false;
+    s.power_menu.reset();
+    s.has_focus = false;
+    s.set_query("");
+    s.clear_rows();
+    s.selected = 0;
+    s.bento_view = false;
+    s.placeholder_hint = None;
+    s.status_text.clear();
+    s.clear_completion();
+    true
+}
+
+#[cfg(all(test, feature = "gpui-panel"))]
+#[test]
+fn gpui_placement_rejection_only_cancels_the_current_visible_generation() {
+    let mut state = ShimState { show_id: 5, visible: true, ..ShimState::default() };
+    state.set_query("test");
+    assert!(!cancel_native_show(&mut state, 4));
+    assert!(state.visible);
+    assert!(cancel_native_show(&mut state, 5));
+    assert!(!state.visible);
+    assert!(!cancel_native_show(&mut state, 5));
+    state.show_id = 6;
+    state.visible = true;
+    assert!(!cancel_native_show(&mut state, 5));
+    assert!(state.visible);
+}
+
 fn begin_pending_show(
     state: &Arc<SharedState>,
     show_pending: &mut bool,

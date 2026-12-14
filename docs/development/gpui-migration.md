@@ -242,8 +242,10 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   wait for a page-ready/painted message. The hidden Tao HWND is still required
   for raw input, instance messages and auxiliary windows. Explicit legacy Dock paths can still
   use WebView2; a WebView2 process alone is not evidence
-  that the launcher uses it. Only a failed owner or unusable placement can
-  trigger automatic recovery to the WebView launcher. In GPUI builds all
+  that the launcher uses it. A rejected placement cancels only that open;
+  the next hotkey retries in GPUI. Terminal owner loss keeps the tray available
+  and restores the Windows taskbar without changing the saved Dock setting.
+  It never switches renderers. Restart Nex to try the native owner again. In GPUI builds all
   compatibility pages, including explicit rollback, use solid fills and do
   not start the legacy desktop capture worker. The native launcher also
   paints Glass and Acrylic solid unless the explicitly consented

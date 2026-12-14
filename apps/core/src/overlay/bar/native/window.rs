@@ -30,6 +30,18 @@ unsafe extern "system" fn no_activate(
     _: usize,
     interactive: usize,
 ) -> LRESULT {
+    // Listen only on the permanent strip, not again for every popup.
+    // SPI_SETWORKAREA includes our own shell reservation; it is not a
+    // material switch. Never call DWM or read the registry inside this proc.
+    if interactive == 0
+        && ((msg == WM_SETTINGCHANGE && w != SPI_SETWORKAREA as usize)
+            || matches!(
+                msg,
+                WM_DWMCOMPOSITIONCHANGED | WM_THEMECHANGED | WM_DISPLAYCHANGE
+            ))
+    {
+        super::acrylic::invalidate();
+    }
     // The AppBar is a fixed edge strip, not a normal titleless GPUI window.
     // GPUI adds its own non-client insets even after the style is WS_POPUP.
     // The full outer rectangle must be drawable and hit-testable.

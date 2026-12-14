@@ -1,11 +1,45 @@
 # The overlay and the glass material
 
-The panel is a native window hosting a WebView2 control. Everything visible inside
+The legacy panel is a native window hosting a WebView2 control. Everything visible inside
 it is HTML, CSS, and JavaScript. The glass material behind it is drawn separately,
 by a GPU renderer. The relevant modules are `overlay::host`, `overlay::glass_ps`,
 `overlay::refraction`, `overlay::icons`, and `overlay::platform`.
 
-## What renders what
+## GPUI launcher preview
+
+Only in a GPUI build with `NEX_GPUI_SPIKE_ONLY=1` and an explicit process-local
+`NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
+Windows desktop without private content. This grants the preview access to
+**the whole monitor** containing the launcher while it is visible in Glass
+or Acrylic. Windows' capture indicator stays enabled. No frames are saved,
+read back to the CPU or transmitted by this path. Remove the opt-in and
+restart to disable it. This does not change the legacy host's DXGI worker.
+
+GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
+The shader owns the lower tree of the **same** capture-excluded launcher
+HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
+Glass and wider, flat frost for Acrylic. The GPUI text and controls stay on
+top. No second window, work-area change, new focus target or wallpaper
+substitute. Neither the AppBar nor the Dock is an input to this feature.
+
+The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
+and checks the setting before starting. A presentation needs a matching
+monitor-sized source, a compositor timestamp after the current placement,
+and a successful swap-chain present and composition commit. Hiding, changing
+the request or losing the native owner invalidates old acknowledgements.
+Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE`),
+High Contrast, disabled transparency, a missing shader or a failed source
+keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
+presented` or `material=Acrylic presented`, not the legacy worker's log.
+
+A present proves the renderer ran, **not** that a particular driver returned
+live pixels behind the excluded window. Check a moving pattern, no reflected
+pointer or text, no black rectangle, switching in and out of both materials,
+and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
+the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
+visual pass.
+
+## What renders what (legacy launcher)
 
 Two surfaces are stacked and kept aligned:
 

@@ -930,7 +930,7 @@ impl PanelSpike {
             power_snapshot,
             rows_key,
             row_snapshot,
-            opaque,
+            background,
             query,
             completion,
             placeholder_hint,
@@ -969,7 +969,7 @@ impl PanelSpike {
                 only_mode().then(|| state.power_snapshot()).flatten(),
                 rows_key,
                 row_snapshot,
-                state.panel_background.is_opaque(),
+                state.panel_background,
                 state.query.clone(),
                 state.completion().map(str::to_owned),
                 state.placeholder_hint.clone(),
@@ -989,7 +989,7 @@ impl PanelSpike {
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
         if only_mode() {
-            owned_window::request_opaque(opaque);
+            owned_window::request_material(background, mode);
         }
         if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
@@ -1110,6 +1110,7 @@ impl PanelSpike {
     fn maintain_frame(&mut self, cx: &mut Context<Self>) {
         // A posted placement can switch frame ownership without changing size.
         if owned_window::edge_changed() {
+            self.apply_palette(self.theme.mode, cx);
             cx.notify();
         }
         if self.notes_open() && self.search.read(cx).is_composing() {
@@ -1132,8 +1133,12 @@ impl PanelSpike {
     }
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        if self.theme.mode != mode {
-            self.theme = Theme::for_mode(mode);
+        let mut next = Theme::for_mode(mode);
+        if super::refraction::launcher::live() {
+            next = next.with_glass_ink(1.0);
+        }
+        if self.theme.mode != mode || self.theme.text != next.text {
+            self.theme = next;
             // Retheme the existing input, preserving selection, caret and IME.
             self.search
                 .update(cx, |input, cx| input.set_theme(self.theme, cx));
@@ -3044,6 +3049,9 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
         } else {
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         };
+        if owner {
+            owned_window::set_capture_excluded(capture > 0);
+        }
         crate::logging::info(&format!(
             "[gpui] styles previous_ex=0x{previous:x} interactive={interactive} topmost={topmost} capture_exclusion={capture}"
         ));

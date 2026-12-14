@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOWNOACTIVATE
 
 struct Owner {
     config: BarConfig,
+    settings_revision: usize,
     actions: crossbeam_channel::Sender<OverlayEvent>,
     window: Option<BarWindow>,
 }
@@ -39,6 +40,13 @@ impl Desktop for Owner {
             Err(_) if self.window.is_none() => return Ok(Frame::Waiting),
             result => result?,
         };
+        // BarConfig carries the startup/settings-save theme. Windows can
+        // switch light/dark independently, including while the bar is parked.
+        let revision = super::acrylic::revision();
+        if self.window.is_none() || self.settings_revision != revision {
+            self.config.theme = crate::overlay::platform::detect_system_theme();
+            self.settings_revision = revision;
+        }
         let dirty = DISPLAY_DIRTY.swap(false, Ordering::AcqRel);
         let shell_dirty = reservation::take_callback();
         if self.window.is_none() {
@@ -227,11 +235,10 @@ pub(in crate::overlay::bar) fn run(
     unavailable();
     // Establish the monotonic epoch before the first paint timestamp.
     let _ = bar::now_ms();
-    crate::logging::info(
-        "[nex][bar] page-free GPUI mode selected; no AppBar WebView; solid surface",
-    );
+    crate::logging::info("[nex][bar] page-free GPUI mode selected; no AppBar WebView");
     let mut owner = Owner {
         config,
+        settings_revision: super::acrylic::revision(),
         actions,
         window: None,
     };

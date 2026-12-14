@@ -412,8 +412,8 @@ impl GlassPs {
 
     /// Draw the material into `target` (the composition swap chain's buffer).
     ///
-    /// `source` is the panel's crop of the live desktop, already on the GPU at
-    /// `source_size` with the panel inset by `pad` px (its blur padding).
+    /// `source` is a pre-cropped texture or a live GPU surface with a
+    /// `source_box`. In both cases `source_size` is the crop, including pad.
     ///
     /// `buffer` is the swap chain's size, which the window keeps at the largest
     /// panel it has shown, and `panel` is the size drawn now; both device px.
@@ -425,6 +425,7 @@ impl GlassPs {
     pub fn draw(
         &self,
         source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
         source_size: (u32, u32),
         buffer: (u32, u32),
         panel: (u32, u32),
@@ -450,9 +451,11 @@ impl GlassPs {
         let region = slot.as_ref().ok_or("no region")?;
 
         unsafe {
-            // The panel's crop arrives in `source` already, one-to-one.
+            // One GPU copy into the pyramid. Do not retain a desktop mirror.
             let ctx = &self.ctx;
-            ctx.CopySubresourceRegion(&region.tex, 0, 0, 0, 0, source, 0, None);
+            ctx.CopySubresourceRegion(
+                &region.tex, 0, 0, 0, 0, source, 0, source_box.map(std::ptr::from_ref),
+            );
             // Frost pyramid.
             let mut w = rw;
             let mut h = rh;

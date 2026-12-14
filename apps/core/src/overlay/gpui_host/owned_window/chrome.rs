@@ -1,5 +1,5 @@
 //! Exactly one edge owner for the independent GPUI launcher. Compare and
-//! material modes retain their original chrome. Only the owner thread touches
+//! non-preview materials retain original chrome. Only the owner thread touches
 //! the HWND, after measuring its final client rect and before showing it.
 use super::super::{
     Theme,
@@ -42,7 +42,13 @@ thread_local! {
 }
 
 pub(in crate::overlay::gpui_host) fn changed() -> bool {
-    DIRTY.replace(false)
+    // Poll once on the existing visible maintenance tick, even when both
+    // change together. No new timer or capture-thread window calls.
+    DIRTY.replace(false) | crate::overlay::refraction::launcher::changed()
+}
+
+pub(super) fn custom() -> bool {
+    matches!(EDGE.get(), Edge::Custom(_))
 }
 
 /// The 1-DIP layout inset stays put (e.g. the compact query still has 58
@@ -50,6 +56,11 @@ pub(in crate::overlay::gpui_host) fn changed() -> bool {
 /// composites the stroke over the fill, then covers the rounded edge once.
 pub(in crate::overlay::gpui_host) fn panel(t: Theme) -> Div {
     let root = div().size_full().overflow_hidden().border_1();
+    if custom() && crate::overlay::refraction::launcher::live() {
+        // Both the tint and the antialiased edge are on the lower tree.
+        // Painting a second edge here would double its fractional coverage.
+        return root;
+    }
     match EDGE.get() {
         Edge::Original => root
             .rounded(t.radius)

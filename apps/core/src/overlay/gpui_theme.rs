@@ -514,51 +514,11 @@ impl Theme {
     }
 }
 
-// Keeps the Rust tokens honest against the CSS they were ported from: if
-// style.css changes a value, this test fails until the theme follows.
+// Literal palette baselines recorded from the last verified design. The
+// native theme tests do not need the retired WebView stylesheet.
 #[cfg(test)]
-mod parity {
-    use std::collections::HashMap;
-
+mod palette_tests {
     use super::*;
-
-    const CSS: &str = include_str!("../../assets/style.css");
-
-    fn blocks(css: &str) -> HashMap<String, HashMap<String, String>> {
-        let mut out: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let mut selector: Option<String> = None;
-        let mut depth = 0usize;
-        for raw in css.lines() {
-            let line = raw.trim();
-            match &selector {
-                None => {
-                    if let Some(rest) = line.strip_suffix('{') {
-                        selector = Some(rest.trim().to_string());
-                        depth = 1;
-                    }
-                }
-                Some(name) => {
-                    if line.starts_with('}') {
-                        depth -= 1;
-                        if depth == 0 {
-                            selector = None;
-                        }
-                    } else if line.ends_with('{') {
-                        depth += 1;
-                    } else if depth == 1
-                        && let Some((prop, value)) = line.split_once(':')
-                        && prop.trim().starts_with("--")
-                    {
-                        out.entry(name.clone()).or_default().insert(
-                            prop.trim().to_string(),
-                            value.trim().trim_end_matches(';').trim().to_string(),
-                        );
-                    }
-                }
-            }
-        }
-        out
-    }
 
     fn color(value: &str) -> Option<Rgba> {
         let value = value.trim();
@@ -589,74 +549,51 @@ mod parity {
         None
     }
 
-    fn assert_token(vars: &HashMap<String, String>, token: &str, actual: Rgba) {
-        let Some(value) = vars.get(token) else {
-            return;
-        };
-        // var()/color-mix() entries are dynamic or aliases; not compared here.
-        let Some(expected) = color(value) else {
-            return;
-        };
-        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        assert!(
-            close(expected.r, actual.r)
-                && close(expected.g, actual.g)
-                && close(expected.b, actual.b)
-                && close(expected.a, actual.a),
-            "{token}: style.css has {value}, Rust theme has {actual:?}"
-        );
-    }
-
-    fn compare(vars: &HashMap<String, String>, theme: Theme) {
-        for (token, actual) in [
-            ("--bg", theme.bg),
-            ("--bg-raised", theme.bg_raised),
-            ("--text", theme.text),
-            ("--text-dim", theme.text_dim),
-            ("--text-faint", theme.text_faint),
-            ("--text-select", theme.text_select),
-            ("--accent", theme.accent),
-            ("--accent-fg", theme.accent_fg),
-            ("--border", theme.border),
-            ("--border-strong", theme.border_strong),
-            ("--divider", theme.divider),
-            ("--panel-edge", theme.panel_edge),
-            ("--panel-glint", theme.panel_glint),
-            ("--panel-highlight", theme.panel_highlight),
-            ("--panel-reflection", theme.panel_reflection),
-            ("--hover", theme.hover),
-            ("--hover-strong", theme.hover_strong),
-            ("--pressed", theme.pressed),
-            ("--sel", theme.sel),
-            ("--sel-border", theme.sel_border),
-            ("--focus", theme.focus),
-            ("--danger", theme.danger),
-            ("--danger-border", theme.danger_border),
-            ("--danger-wash", theme.danger_wash),
-            ("--icon-bg", theme.icon_bg),
-            ("--kbd-bg", theme.kbd_bg),
-            ("--track", theme.track),
-            ("--scrollbar-thumb", theme.scrollbar_thumb),
-        ] {
-            assert_token(vars, token, actual);
+    #[test]
+    fn light_and_dark_palette_match_the_baseline() {
+        for dark in [true, false] {
+            let theme = Theme::for_mode(if dark { ThemeMode::Dark } else { ThemeMode::Light });
+            for (token, actual, dark_value, light_value) in [
+                ("--bg", theme.bg, "#121212", "#fafafa"),
+                ("--bg-raised", theme.bg_raised, "#1b1b1b", "#ffffff"),
+                ("--text", theme.text, "#c8c8c8", "#373737"),
+                ("--text-dim", theme.text_dim, "#b0b0b0", "#525252"),
+                ("--text-faint", theme.text_faint, "#888888", "#737373"),
+                ("--text-select", theme.text_select, "rgba(255, 255, 255, 0.22)", "rgba(0, 0, 0, 0.14)"),
+                ("--accent", theme.accent, "#ededed", "#171717"),
+                ("--accent-fg", theme.accent_fg, "#121212", "#fafafa"),
+                ("--border", theme.border, "rgba(255, 255, 255, 0.08)", "rgba(0, 0, 0, 0.08)"),
+                ("--border-strong", theme.border_strong, "rgba(255, 255, 255, 0.13)", "rgba(0, 0, 0, 0.12)"),
+                ("--divider", theme.divider, "rgba(255, 255, 255, 0.07)", "rgba(0, 0, 0, 0.065)"),
+                ("--panel-edge", theme.panel_edge, "rgba(255, 255, 255, 0.1)", "rgba(0, 0, 0, 0.09)"),
+                ("--panel-glint", theme.panel_glint, "rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.25)"),
+                ("--panel-highlight", theme.panel_highlight, "rgba(255, 255, 255, 0.1)", "rgba(255, 255, 255, 0.65)"),
+                ("--panel-reflection", theme.panel_reflection, "rgba(255, 255, 255, 0.03)", "rgba(255, 255, 255, 0.03)"),
+                ("--hover", theme.hover, "rgba(255, 255, 255, 0.045)", "rgba(0, 0, 0, 0.035)"),
+                ("--hover-strong", theme.hover_strong, "rgba(255, 255, 255, 0.075)", "rgba(0, 0, 0, 0.055)"),
+                ("--pressed", theme.pressed, "rgba(255, 255, 255, 0.12)", "rgba(0, 0, 0, 0.09)"),
+                ("--sel", theme.sel, "rgba(255, 255, 255, 0.085)", "rgba(0, 0, 0, 0.06)"),
+                ("--sel-border", theme.sel_border, "rgba(255, 255, 255, 0.035)", "rgba(0, 0, 0, 0.04)"),
+                ("--focus", theme.focus, "rgba(255, 255, 255, 0.38)", "rgba(0, 0, 0, 0.32)"),
+                ("--danger", theme.danger, "#e06a6a", "#b4342f"),
+                ("--danger-border", theme.danger_border, "rgba(224, 106, 106, 0.30)", "rgba(180, 52, 47, 0.24)"),
+                ("--danger-wash", theme.danger_wash, "rgba(224, 106, 106, 0.09)", "rgba(180, 52, 47, 0.07)"),
+                ("--icon-bg", theme.icon_bg, "rgba(255, 255, 255, 0.06)", "rgba(0, 0, 0, 0.045)"),
+                ("--kbd-bg", theme.kbd_bg, "rgba(255, 255, 255, 0.06)", "rgba(0, 0, 0, 0.045)"),
+                ("--track", theme.track, "rgba(255, 255, 255, 0.12)", "rgba(0, 0, 0, 0.1)"),
+                ("--scrollbar-thumb", theme.scrollbar_thumb, "rgba(255, 255, 255, 0.2)", "rgba(0, 0, 0, 0.2)"),
+            ] {
+                let expected = color(if dark { dark_value } else { light_value })
+                    .expect("valid native palette fixture");
+                let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+                assert!(
+                    close(expected.r, actual.r)
+                        && close(expected.g, actual.g)
+                        && close(expected.b, actual.b)
+                        && close(expected.a, actual.a),
+                    "{token}: expected {expected:?}, got {actual:?} (dark = {dark})",
+                );
+            }
         }
-    }
-
-    #[test]
-    fn dark_theme_matches_style_css() {
-        let vars = blocks(CSS).remove(":root").expect(":root block");
-        compare(&vars, Theme::for_mode(ThemeMode::Dark));
-    }
-
-    #[test]
-    fn light_theme_matches_style_css() {
-        let all = blocks(CSS);
-        let mut vars = all.get(":root").cloned().expect(":root block");
-        vars.extend(
-            all.get("html[data-theme=\"light\"]")
-                .cloned()
-                .expect("light block"),
-        );
-        compare(&vars, Theme::for_mode(ThemeMode::Light));
     }
 }

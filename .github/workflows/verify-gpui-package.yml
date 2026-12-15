@@ -6,8 +6,9 @@ on:
   pull_request:
     paths:
       - '.github/workflows/verify-gpui-package.yml'
-      # Launcher ownership changes need a signed-in, exact-head portable preview for Windows review.
+      # Verify the exact portable package when Launcher ownership or the host changes.
       - 'apps/core/src/overlay/gpui_host.rs'
+      - 'apps/core/src/overlay/host.rs'
       - 'scripts/windows/package-windows-artifact.ps1'
       - 'scripts/windows/package-windows-installer.ps1'
 

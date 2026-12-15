@@ -242,7 +242,9 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   size, focus and hit testing. The host does not create a launcher WebView or
   wait for a page-ready/painted message. The hidden Tao HWND is still required
   for raw input, instance messages and auxiliary windows. The GPUI Dock
-  also stays native. A rejected placement cancels only that open;
+  also stays native. GPUI builds exclude the legacy page constructor and embedded
+  HTML, CSS, and scripts; feature-off builds still include their full legacy UI.
+  A rejected placement cancels only that open;
   the next hotkey retries in GPUI. Terminal owner loss keeps the tray available
   and restores the Windows taskbar without changing the saved Dock setting.
   It never switches renderers. Restart Nex to try the native owner again.

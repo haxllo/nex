@@ -1,8 +1,10 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [string]$ProbeExecutable,
+    [string]$ProbeExecutable,
     [string]$CandidateSetup,
-    [string]$CandidateManifest
+    [string]$CandidateManifest,
+    [string]$CandidateSeedDb,
+    [string]$CandidateRecoveryProfile
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -10,15 +12,21 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'Only run on a disposable Windows GitHub runner.'
 }
 Import-Module (Join-Path $PSScriptRoot 'legacy-local-storage.psm1') -Force
-$probe = (Resolve-Path -LiteralPath $ProbeExecutable).Path
 $testInstaller = -not [string]::IsNullOrWhiteSpace($CandidateSetup)
 if ($testInstaller) {
+    if (-not $CandidateSeedDb -or -not $CandidateRecoveryProfile -or
+        (Test-Path -LiteralPath $CandidateRecoveryProfile)) {
+        throw 'Expected the closed seed database and a fresh recovery destination.'
+    }
     $CandidateSetup = (Resolve-Path -LiteralPath $CandidateSetup).Path
     $manifest = Get-Content -LiteralPath $CandidateManifest -Raw | ConvertFrom-Json
     if ($manifest.ui_renderer -ne 'gpui' -or $manifest.version -ne '3.5.3' -or $manifest.signed -or
         (Get-FileHash -LiteralPath $CandidateSetup -Algorithm SHA256).Hash -ne $manifest.artifacts.setup.sha256) {
         throw 'Expected the matching unsigned version-advanced GPUI fixture.'
     }
+} else {
+    if (-not $ProbeExecutable) { throw 'The standalone archive check requires the WebView2 probe.' }
+    $probe = (Resolve-Path -LiteralPath $ProbeExecutable).Path
 }
 $root = Join-Path $env:RUNNER_TEMP ("nex-chat-recovery-" + [guid]::NewGuid().ToString('N'))
 if ($testInstaller) {
@@ -64,8 +72,16 @@ function Invoke-StorageProbe([string]$Mode, [string]$Directory) {
 }
 
 New-Item -ItemType Directory -Path $profile,$work,(Split-Path -Parent $backup) -Force | Out-Null
-Invoke-StorageProbe 'seed' $profile
-Invoke-StorageProbe 'verify' $profile
+if ($testInstaller) {
+    $fixtureDb = Join-Path $profile $subpath
+    New-Item -ItemType Directory -Path $fixtureDb -Force | Out-Null
+    Get-ChildItem -LiteralPath $CandidateSeedDb -File |
+        Where-Object { $_.Name -ne 'LOCK' } |
+        Copy-Item -Destination $fixtureDb
+} else {
+    Invoke-StorageProbe 'seed' $profile
+    Invoke-StorageProbe 'verify' $profile
+}
 if (-not (Test-Path -LiteralPath (Join-Path $profile "$subpath\CURRENT") -PathType Leaf)) {
     throw 'WebView2 did not use the expected default-profile LevelDB layout.'
 }
@@ -130,12 +146,13 @@ Remove-Item -LiteralPath $backup -Recurse -Force
 if (Test-Path -LiteralPath $backup) { throw 'Backup still present.' }
 
 $archive = Join-Path $env:LOCALAPPDATA "Nex\legacy-local-storage\$stamp"
-$restoredProfile = Join-Path $root 'restored-fixture-profile'
+$restoredProfile = if ($testInstaller) { $CandidateRecoveryProfile } else { Join-Path $root 'restored-fixture-profile' }
 $restoredDb = Join-Path $restoredProfile $subpath
 New-Item -ItemType Directory -Path (Split-Path -Parent $restoredDb) -Force | Out-Null
 Copy-Item -LiteralPath $archive -Destination $restoredDb -Recurse
-Invoke-StorageProbe 'verify' $restoredProfile
-Write-Host 'Recovered the exact synthetic Chat transcript from archived WebView2 Local Storage after removing the fixture updater backup.'
 if ($testInstaller) {
     Write-Host 'Unpublished GPUI installer confirmed preservation before install; mismatched transaction was blocked. Backup cleanup was simulated.'
+} else {
+    Invoke-StorageProbe 'verify' $restoredProfile
+    Write-Host 'Recovered the exact synthetic Chat transcript from archived WebView2 Local Storage after removing the fixture updater backup.'
 }

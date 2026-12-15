@@ -22,6 +22,23 @@ $name = "Nexa$tag"
 $base = Join-Path $env:PUBLIC "Documents\NexArchive-$tag"
 $pw = ConvertTo-SecureString ("T9!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
 $account = $null
+$probe = (Resolve-Path -LiteralPath $ProbeExecutable).Path
+function Invoke-StorageProbe([string]$Mode, [string]$Directory) {
+    $info = [System.Diagnostics.ProcessStartInfo]::new($probe)
+    $info.UseShellExecute = $false
+    $info.ArgumentList.Add($Mode)
+    $info.ArgumentList.Add($Directory)
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        if (-not $process.WaitForExit(45000)) {
+            $process.Kill($true)
+            throw "WebView2 probe timed out: $Mode"
+        }
+        if ($process.ExitCode -ne 0) { throw "WebView2 probe failed: $Mode, exit $($process.ExitCode)." }
+    } finally {
+        $process.Dispose()
+    }
+}
 try {
     $account = New-LocalUser -Name $name -Password $pw -Description 'Disposable Nex archive CI fixture'
     Add-LocalGroupMember -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')) -Member $account
@@ -46,7 +63,16 @@ public static class NexArchiveFixtureProfile {
     if ($LASTEXITCODE -ne 0) { throw 'Could not authorize the fixture account for its own test tree.' }
     Copy-Item -LiteralPath $driver -Destination (Join-Path $base 'driver.ps1')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'legacy-local-storage.psm1') -Destination $base
-    Copy-Item -LiteralPath $ProbeExecutable -Destination (Join-Path $base 'probe.exe')
+    # WebView2 launches on the hosted runner desktop. The standard-user
+    # child gets only a closed synthetic LevelDB and performs the real Setup.
+    $seedProfile = Join-Path $base 'seed-profile'
+    Invoke-StorageProbe 'seed' $seedProfile
+    Invoke-StorageProbe 'verify' $seedProfile
+    $seedDb = Join-Path $seedProfile 'EBWebView\Default\Local Storage\leveldb'
+    if (-not (Test-Path -LiteralPath (Join-Path $seedDb 'CURRENT') -PathType Leaf)) {
+        throw 'The seed missed the expected WebView2 database layout.'
+    }
+    Write-Host 'Seeded and verified the exact synthetic transcript on the runner desktop.'
     Copy-Item -LiteralPath $CandidateSetup -Destination (Join-Path $base 'candidate.exe')
     Copy-Item -LiteralPath $CandidateManifest -Destination (Join-Path $base 'manifest.json')
     $entry = Join-Path $base 'entry.ps1'
@@ -78,7 +104,7 @@ try {
         }
         $env:NEX_ARCHIVE_FIXTURE_SID = $ExpectedSid
         Write-Host 'Verified Windows shell folders for the disposable standard user.'
-        & (Join-Path $PSScriptRoot 'driver.ps1') -ProbeExecutable (Join-Path $PSScriptRoot 'probe.exe') -CandidateSetup (Join-Path $PSScriptRoot 'candidate.exe') -CandidateManifest (Join-Path $PSScriptRoot 'manifest.json')
+        & (Join-Path $PSScriptRoot 'driver.ps1') -CandidateSeedDb (Join-Path $PSScriptRoot 'seed-profile\EBWebView\Default\Local Storage\leveldb') -CandidateRecoveryProfile (Join-Path $PSScriptRoot 'recovered-profile') -CandidateSetup (Join-Path $PSScriptRoot 'candidate.exe') -CandidateManifest (Join-Path $PSScriptRoot 'manifest.json')
     } finally { Stop-Transcript | Out-Null }
 } catch {
     Add-Content -LiteralPath (Join-Path $PSScriptRoot 'result.log') -Value $_.ToString()
@@ -96,6 +122,8 @@ try {
             throw "Standard-user installer handoff test failed (exit $($process.ExitCode))."
         }
     } finally { $process.Dispose() }
+    Invoke-StorageProbe 'verify' (Join-Path $base 'recovered-profile')
+    Write-Host 'Recovered the exact synthetic Chat transcript from the installer archive after removing the fixture updater backup.'
 } finally {
     if ($null -ne $account) {
         $sid = $account.SID.Value

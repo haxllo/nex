@@ -8,12 +8,15 @@ param(
   [string]$CertPassword,
   [string]$TimestampUrl = "http://timestamp.digicert.com",
   [string]$SignTool = "signtool.exe",
-  [switch]$GpuiPreview
+  [switch]$GpuiPreview,
+  [switch]$LegacyWebView
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+if ($GpuiPreview -and $LegacyWebView) { throw "Choose either GPUI preview or legacy WebView packaging, not both." }
+$useGpui = -not $LegacyWebView
 if ($GpuiPreview) {
   if ($Sign) { throw "A GPUI verification package cannot be signed for release." }
   $OutputRoot = Join-Path $OutputRoot "gpui-preview"
@@ -22,6 +25,8 @@ $targetRoot = if ($GpuiPreview) {
   # Keep the preview objects out of the normal release target, even when
   # CARGO_TARGET_DIR points at a shared release cache.
   Join-Path $repoRoot "target/gpui-package-preview"
+} elseif ($useGpui) {
+  Join-Path $repoRoot "target/gpui-package"
 } elseif ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
   Join-Path $repoRoot "target"
 } else {
@@ -60,7 +65,8 @@ $stageDir = Join-Path $OutputRoot "$artifactName-stage"
 $zipPath = Join-Path $OutputRoot "$artifactName.zip"
 $manifestPath = Join-Path $OutputRoot "$artifactName-manifest.json"
 
-Write-Host "== Packaging $artifactName ==" -ForegroundColor Cyan
+$renderer = if ($useGpui) { "gpui" } else { "webview" }
+Write-Host "== Packaging $artifactName ($renderer) ==" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
@@ -72,11 +78,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "docs") | Out-Nul
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-Null
 
 $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
-if ($GpuiPreview) {
+if ($useGpui) {
   cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot -p nex-ui --bin NexUIProcess --features nex/gpui-panel
   if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI release candidate (exit code $LASTEXITCODE)." }
   cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot --bin NexIndexerProcess --bin NexHelper
-  if ($LASTEXITCODE -ne 0) { throw "Failed to build the preview helper processes (exit code $LASTEXITCODE)." }
+  if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI companion processes (exit code $LASTEXITCODE)." }
 } else {
   cargo build --manifest-path $workspaceManifest --release --quiet --bin NexUIProcess --bin NexIndexerProcess
   if ($LASTEXITCODE -ne 0) { throw "Failed to build Nex (exit code $LASTEXITCODE)." }
@@ -207,6 +213,7 @@ $manifest = [ordered]@{
   built_utc = (Get-Date).ToUniversalTime().ToString('o')
   build_stamp = $stamp
   os = "windows-x64"
+  ui_renderer = $renderer
   signed = [bool]$Sign
   artifacts = [ordered]@{
     zip = [ordered]@{

@@ -124,8 +124,9 @@ jobs:
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
+      # Public tag releases keep WebView until the GPUI release cutover is approved.
       - name: Package the zip and manifest
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package-windows-artifact.ps1 -Channel stable
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package-windows-artifact.ps1 -Channel stable -LegacyWebView
 
       # Pinned, not whatever a runner image ships: the wizard directives this
       # script uses need a recent Inno, and a drifting compiler would change the
@@ -145,7 +146,7 @@ jobs:
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Package the installer
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package-windows-installer.ps1 -Channel stable
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package-windows-installer.ps1 -Channel stable -LegacyWebView
 
       - name: Open the release
         env:

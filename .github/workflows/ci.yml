@@ -162,8 +162,8 @@ jobs:
       - name: Check the Windows renderer dependency split
         run: |
           set -euo pipefail
-          gpui_tree=$(cargo tree --locked --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/gpui-panel --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
-          legacy_tree=$(cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
+          gpui_tree=$(cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
+          legacy_tree=$(cargo tree --locked --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/legacy-webview --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
           grep -Eq '^gpui v' <<< "$gpui_tree"
           if grep -Eq '^(wry|webview2-com(-[[:alnum:]_-]+)?) v' <<< "$gpui_tree"; then
             echo "::error::GPUI package unexpectedly pulls in Wry or WebView2"
@@ -190,7 +190,7 @@ jobs:
         shell: pwsh
         run: ./scripts/windows/test-gpui-entry-point.ps1 -Executable ./target/debug/NexUIProcess.exe
 
-      # The feature-gated tests never run in the default suite. Filter to the
+      # Exercise the native modules early. Filter to the
       # gpui modules so this stays a small, targeted run.
       - name: Test GPUI panel helpers
         timeout-minutes: 60

@@ -80,11 +80,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-
 $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
 if ($useGpui) {
   # Resolve UI and indexer together against the same GPUI-only core.
-  # The wrapper crates' defaults would otherwise activate legacy-webview.
+  # Keep the normal package's renderer explicit.
   cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/gpui-panel --bin NexUIProcess --bin NexIndexerProcess --bin NexHelper
   if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI package binaries (exit code $LASTEXITCODE)." }
 } else {
-  cargo build --manifest-path $workspaceManifest --release --quiet --bin NexUIProcess --bin NexIndexerProcess
+  cargo build --manifest-path $workspaceManifest --release --quiet --no-default-features -p nex-ui -p nex-indexer --features nex/legacy-webview --bin NexUIProcess --bin NexIndexerProcess
   if ($LASTEXITCODE -ne 0) { throw "Failed to build Nex (exit code $LASTEXITCODE)." }
   cargo build --manifest-path $workspaceManifest -p nex-helper --release --quiet
   if ($LASTEXITCODE -ne 0) { throw "Failed to build NexHelper (exit code $LASTEXITCODE)." }

@@ -32,11 +32,18 @@ Set-Content -LiteralPath (Join-Path $env:NEX_OFFLINE_UPDATER_FIXTURE 'setup.exe'
 # default install root, never infer a target from a build directory.
 $copy = Join-Path $root 'NexUIProcess.exe'
 Copy-Item -LiteralPath $exe -Destination $copy
-$p = Start-Process -FilePath $copy -ArgumentList '--update','--foreground' -PassThru
+$stdout = Join-Path $root 'updater.stdout.log'
+$stderr = Join-Path $root 'updater.stderr.log'
+$p = Start-Process -FilePath $copy -ArgumentList '--update','--foreground' -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
 try {
     if (-not $p.WaitForExit(45000)) { $p.Kill($true); throw 'The offline preflight hung.' }
     if ($p.ExitCode -eq 0) { throw 'Invalid installer checksum was accepted.' }
 } finally { $p.Dispose() }
+$output = (@($stderr, $stdout) | ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n"
+if ($output -notmatch 'installer checksum mismatch: manifest says 0{64}, file is [0-9a-f]{64}') {
+    Write-Host $output
+    throw 'The updater did not report the expected exact checksum rejection.'
+}
 $logs = @(Get-ChildItem -LiteralPath $cache -Filter updater.log -Recurse -File)
 if ($logs.Count -ne 1) { throw 'Expected a single updater log.' }
 $log = Get-Content -LiteralPath $logs[0].FullName -Raw

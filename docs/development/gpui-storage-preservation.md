@@ -19,3 +19,9 @@ connect and verify the real installer handoff, failure rollback and retry. On a
 disposable Windows VM, seed a conversation using the shipped legacy Chat UI and
 confirm it can be recovered through a direct update to an unpublished native
 build. Do not delete the raw store until a usable export or restore is proved.
+
+The recovery fixture separately seeds the legacy origin and Chat storage key
+using real WebView2, archives its Local Storage database, deletes the moved
+fixture installation, and opens the archive in a fresh WebView2 profile to
+compare the exact transcript bytes. The file move and cleanup are a simulation:
+the fixture does not launch GPUI, wire the installer, or install a release.

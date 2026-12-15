@@ -6,13 +6,15 @@ on:
       - '.github/workflows/verify-legacy-storage-preservation.yml'
       - 'scripts/windows/*preserve-legacy-local-storage.ps1'
       - 'scripts/windows/legacy-local-storage.psm1'
+      - 'apps/core/examples/legacy_chat_storage_probe.rs'
+      - 'scripts/windows/test-recover-legacy-chat.ps1'
 permissions:
   contents: read
 jobs:
   fixture:
     if: github.repository == 'haxllo/nex'
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,3 +22,10 @@ jobs:
       - name: Rehearse preservation before backup cleanup
         shell: pwsh
         run: ./scripts/windows/test-preserve-legacy-local-storage.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the legacy-only WebView2 storage fixture
+        shell: pwsh
+        run: cargo build --locked -p nex --example legacy_chat_storage_probe
+      - name: Recover a WebView2 transcript after simulated backup cleanup
+        shell: pwsh
+        run: ./scripts/windows/test-recover-legacy-chat.ps1 -ProbeExecutable ./target/debug/examples/legacy_chat_storage_probe.exe

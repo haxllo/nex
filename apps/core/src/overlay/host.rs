@@ -333,9 +333,13 @@ const SETTINGS_HTML: &str = include_str!("../../assets/settings.html");
 const SETTINGS_JS: &str = include_str!("../../assets/settings.js");
 
 /// Embedded web UI assets (premium dark cmdk UI).
+#[cfg(not(feature = "gpui-panel"))]
 const INDEX_HTML: &str = include_str!("../../assets/index.html");
+#[cfg(not(feature = "gpui-panel"))]
 pub(crate) const STYLE_CSS: &str = include_str!("../../assets/style.css");
+#[cfg(not(feature = "gpui-panel"))]
 const APP_JS: &str = include_str!("../../assets/app.js");
+#[cfg(not(feature = "gpui-panel"))]
 const MEDIA_CLOCK_JS: &str = include_str!("../../assets/media_clock.js");
 
 // The AppBar page is absent from GPUI binaries, not just hidden at runtime.
@@ -769,18 +773,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // only so registered system hotkeys keep working while nex is
     // focused.
 
-    // Only WebView launchers need a prewarmed page. The native owner queues
-    // an early Show until its HWND is ready; a later failure builds on demand.
-    let mut webview = if native_owner() {
+    #[cfg(feature = "gpui-panel")]
+    let mut webview: Option<WebView> = {
         crate::logging::info("[gpui] native launcher selected: no launcher WebView created");
         None
-    } else {
-        match build_webview(&window, &state, &proxy, &event_tx, acrylic_available) {
-            Ok(wv) => Some(wv),
-            Err(e) => {
-                crate::logging::warn(&format!("[nex] webview build failed: {e}"));
-                None
-            }
+    };
+    #[cfg(not(feature = "gpui-panel"))]
+    let mut webview = match build_webview(&window, &state, &proxy, &event_tx, acrylic_available) {
+        Ok(wv) => Some(wv),
+        Err(e) => {
+            crate::logging::warn(&format!("[nex] webview build failed: {e}"));
+            None
         }
     };
     #[cfg(not(feature = "gpui-panel"))]
@@ -1709,6 +1712,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                     show_cmd_at = Some(mark_show_start());
                     push_fg_stack(&mut fg_stack, hwnd);
+                    #[cfg(not(feature = "gpui-panel"))]
                     if webview.is_none() {
                         ready = false;
                         // Mark the show as pending before building the
@@ -2334,7 +2338,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         OVERLAY_VISIBLE.load(Ordering::SeqCst)
                     ));
                     // The WebView Dock is reachable only in a feature-off build.
-                    if !cfg!(feature = "gpui-panel") && on && webview.is_none()
+                    #[cfg(not(feature = "gpui-panel"))]
+                    if on && webview.is_none()
                         && (!native_dock_candidate(&state) || dock_presentation.recovery_button) {
                         ready = false;
                         match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {
@@ -3316,6 +3321,7 @@ fn webview_transparency_enabled() -> bool {
     LEGACY_MATERIALS && crate::overlay::platform::transparency_enabled()
 }
 
+#[cfg(any(test, not(feature = "gpui-panel")))]
 fn initial_page_color(s: &ShimState) -> Option<wry::RGBA> {
     use crate::config::PanelBackground::*;
     match s.panel_background {
@@ -3328,6 +3334,7 @@ fn initial_page_color(s: &ShimState) -> Option<wry::RGBA> {
 }
 
 /// Build a WebView on `window` with the custom protocol + IPC handler.
+#[cfg(not(feature = "gpui-panel"))]
 fn build_webview(
     window: &Window,
     state: &Arc<SharedState>,
@@ -3394,7 +3401,8 @@ pub(crate) fn serve_asset(
         crate::logging::info(&format!("[nex][asset] {path}"));
     }
 
-    let (content_type, body): (&str, std::borrow::Cow<'static, [u8]>) = match path.as_str() {
+    let asset: Option<(&str, std::borrow::Cow<'static, [u8]>)> = match path.as_str() {
+        #[cfg(not(feature = "gpui-panel"))]
         "/" | "/index.html" => {
             if acrylic_available {
                 // Set the glass theme before the linked stylesheet can paint.
@@ -3403,30 +3411,34 @@ pub(crate) fn serve_asset(
                     "<html lang=\"en\" data-theme=\"dark\" data-native-material=\"acrylic\">",
                     1,
                 );
-                ("text/html", html.into_bytes().into())
+                Some(("text/html", html.into_bytes().into()))
             } else {
-                ("text/html", INDEX_HTML.as_bytes().into())
+                Some(("text/html", INDEX_HTML.as_bytes().into()))
             }
         }
-        "/style.css" => ("text/css", STYLE_CSS.as_bytes().into()),
-        "/app.js" => ("text/javascript", APP_JS.as_bytes().into()),
-        "/media_clock.js" => ("text/javascript", MEDIA_CLOCK_JS.as_bytes().into()),
         #[cfg(not(feature = "gpui-panel"))]
-        "/settings.html" => ("text/html", SETTINGS_HTML.as_bytes().into()),
+        "/style.css" => Some(("text/css", STYLE_CSS.as_bytes().into())),
         #[cfg(not(feature = "gpui-panel"))]
-        "/settings.js" => ("text/javascript", SETTINGS_JS.as_bytes().into()),
+        "/app.js" => Some(("text/javascript", APP_JS.as_bytes().into())),
+        #[cfg(not(feature = "gpui-panel"))]
+        "/media_clock.js" => Some(("text/javascript", MEDIA_CLOCK_JS.as_bytes().into())),
+        #[cfg(not(feature = "gpui-panel"))]
+        "/settings.html" => Some(("text/html", SETTINGS_HTML.as_bytes().into())),
+        #[cfg(not(feature = "gpui-panel"))]
+        "/settings.js" => Some(("text/javascript", SETTINGS_JS.as_bytes().into())),
         // The bar is a separate page in the same environment: a path filter on
         // the page name, not a second registration. Sharing the environment is
         // what keeps environment creation off the bar thread (it is not
         // concurrency-safe across threads sharing a user-data folder).
         #[cfg(not(feature = "gpui-panel"))]
-        "/bar.html" => ("text/html", BAR_HTML.as_bytes().into()),
+        "/bar.html" => Some(("text/html", BAR_HTML.as_bytes().into())),
         #[cfg(not(feature = "gpui-panel"))]
-        "/bar.css" => ("text/css", BAR_CSS.as_bytes().into()),
+        "/bar.css" => Some(("text/css", BAR_CSS.as_bytes().into())),
         #[cfg(not(feature = "gpui-panel"))]
-        "/bar.js" => ("text/javascript", BAR_JS.as_bytes().into()),
-        _ => return not_found(),
+        "/bar.js" => Some(("text/javascript", BAR_JS.as_bytes().into())),
+        _ => None,
     };
+    let Some((content_type, body)) = asset else { return not_found() };
     Response::builder()
         .header(CONTENT_TYPE, content_type)
         .header("Access-Control-Allow-Origin", "*")
@@ -3454,6 +3466,7 @@ fn empty_response() -> Response<std::borrow::Cow<'static, [u8]>> {
 /// strictly deserialized into [`crate::overlay::ipc::OverlayMessage`]:
 /// malformed JSON, unknown message types, and unknown fields are
 /// rejected with a log line instead of being silently coerced.
+#[cfg(not(feature = "gpui-panel"))]
 fn handle_ipc(
     body: &str,
     state: &Arc<SharedState>,
@@ -6247,18 +6260,17 @@ mod launcher_height_tests {
 #[cfg(test)]
 mod page_assets {
     #[test]
-    fn gpui_build_serves_neither_settings_nor_appbar_assets() {
+    fn gpui_build_excludes_embedded_legacy_pages() {
         for path in [
             "bar.html", "bar.js", "bar.css", "settings.html", "settings.js",
-            "index.html", "style.css", "app.js", "media_clock.js",
+            "", "index.html", "style.css", "app.js", "media_clock.js",
         ] {
             let request = wry::http::Request::builder()
                 .uri(format!("nexasset://localhost/{path}"))
                 .body(Vec::new())
                 .unwrap();
             let response = super::serve_asset(request, false);
-            let absent = cfg!(feature = "gpui-panel")
-                && (path.starts_with("bar.") || path.starts_with("settings."));
+            let absent = cfg!(feature = "gpui-panel");
             assert_eq!(response.status().as_u16(), if absent { 404 } else { 200 }, "{path}");
         }
     }

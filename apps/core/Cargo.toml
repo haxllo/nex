@@ -28,7 +28,6 @@ sha2 = "0.10"
 getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-webview2-com-sys = { version = "0.38.2", optional = true }
 windows-core = "0.61"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
@@ -79,7 +78,6 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 once_cell = "1.20"
 crossbeam-channel = "0.5"
 lru = "0.12"
-wry = { version = "0.55.1", default-features = false, features = ["os-webview", "protocol"], optional = true }
 tao = "0.35.3"
 window-vibrancy = "0.7.1"
 windows-numerics = "0.2"
@@ -94,9 +92,7 @@ tempfile = "3.12.0"
 
 [features]
 default = ["gpui-panel"]
-legacy-webview = ["dep:wry", "dep:webview2-com-sys"]
 # GPUI builds use the native launcher without a WebView renderer fallback.
-# The migration branch uses GPUI by default; legacy tag builds request WebView explicitly.
 gpui-panel = [
     "windows-sys/Win32_UI_Accessibility", "dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation",
     "windows-sys/Win32_System_Performance", "windows/Graphics_Capture", "windows/Graphics_DirectX_Direct3D11",

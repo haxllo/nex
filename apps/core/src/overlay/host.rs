@@ -334,13 +334,6 @@ const GLASS_SHOW_TIMEOUT_MS: u64 = 350;
 /// still feeling snappy on a real outside click.
 const POST_SHOW_QUIESCENCE_MS: u64 = 2000;
 
-// The shared host only imports the protocol in a legacy build. The
-// native test checks that no embedded pages are available.
-#[cfg(any(test, not(feature = "gpui-panel")))]
-mod legacy_pages;
-#[cfg(not(feature = "gpui-panel"))]
-pub(crate) use legacy_pages::{serve_asset, STYLE_CSS};
-
 /// Opaque WebView surfaces. Must equal `--bg-opaque` in style.css (dark and
 /// light palettes) so the native surface and the painted panel never differ
 /// at the rounded corners.

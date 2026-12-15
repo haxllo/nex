@@ -159,22 +159,21 @@ jobs:
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
-      - name: Check the Windows renderer dependency split
+      - name: Verify the native Windows build has no legacy page payload
         run: |
           set -euo pipefail
           gpui_tree=$(cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
-          legacy_tree=$(cargo tree --locked --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/legacy-webview --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
           grep -Eq '^gpui v' <<< "$gpui_tree"
           if grep -Eq '^(wry|webview2-com(-[[:alnum:]_-]+)?) v' <<< "$gpui_tree"; then
-            echo "::error::GPUI package unexpectedly pulls in Wry or WebView2"
+            echo "::error::Native package unexpectedly pulls in Wry or WebView2"
             exit 1
           fi
-          grep -Eq '^wry v' <<< "$legacy_tree"
-          grep -Eq '^webview2-com v' <<< "$legacy_tree"
-          if grep -Eq '^gpui v' <<< "$legacy_tree"; then
-            echo "::error::Legacy package unexpectedly pulls in GPUI"
-            exit 1
-          fi
+          for page in apps/core/assets/app.js apps/core/assets/bar.css apps/core/assets/bar.html apps/core/assets/bar.js apps/core/assets/index.html apps/core/assets/media_clock.js apps/core/assets/settings.html apps/core/assets/settings.js apps/core/assets/style.css apps/core/src/overlay/host/legacy_pages.rs; do
+            if test -e "$page"; then
+              echo "::error::Legacy web source reappeared: $page"
+              exit 1
+            fi
+          done
 
       # Build and link the actual Windows UI executable with GPUI enabled.
       # The debug artifact exercises the feature without replacing the default
@@ -210,9 +209,6 @@ jobs:
       - name: Run Rust test gate
         timeout-minutes: 60
         run: cargo test --locked -p nex
-
-      - name: Verify the existing legacy page routes on Windows
-        run: cargo test --locked -p nex --lib --no-default-features --features legacy-webview overlay::host::legacy_pages::tests::gpui_build_excludes_embedded_legacy_pages -- --exact
 
       - name: Run Rust perf exact gate
         timeout-minutes: 20

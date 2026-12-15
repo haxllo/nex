@@ -1,0 +1,26 @@
+name: Verify legacy updater data boundary
+
+# Diagnostic only: a disposable runner, published v3.5.2 fixture, no release writes.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [gpui-migration]
+    paths:
+      - '.github/workflows/verify-legacy-updater-data.yml'
+      - 'scripts/windows/test-legacy-updater-data.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  legacy-updater-reinstall:
+    if: github.repository == 'haxllo/nex'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the published updater with a synthetic WebView profile marker
+        shell: pwsh
+        run: ./scripts/windows/test-legacy-updater-data.ps1

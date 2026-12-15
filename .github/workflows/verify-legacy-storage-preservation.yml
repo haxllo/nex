@@ -1,0 +1,22 @@
+name: Verify legacy storage preservation
+on:
+  pull_request:
+    branches: [gpui-migration]
+    paths:
+      - '.github/workflows/verify-legacy-storage-preservation.yml'
+      - 'scripts/windows/*preserve-legacy-local-storage.ps1'
+      - 'scripts/windows/legacy-local-storage.psm1'
+permissions:
+  contents: read
+jobs:
+  fixture:
+    if: github.repository == 'haxllo/nex'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rehearse preservation before backup cleanup
+        shell: pwsh
+        run: ./scripts/windows/test-preserve-legacy-local-storage.ps1

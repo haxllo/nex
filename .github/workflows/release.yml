@@ -122,7 +122,7 @@ jobs:
 
       - name: Build the release binaries
         timeout-minutes: 60
-        run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
+        run: cargo build --locked --release --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/legacy-webview --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
       # Public tag releases keep WebView until the GPUI release cutover is approved.
       - name: Package the zip and manifest

@@ -5,7 +5,7 @@ on:
     paths:
       - '.github/workflows/verify-offline-updater-fixture.yml'
       - 'scripts/windows/*updater-fixture.ps1'
-      - 'scripts/windows/test-offline-updater-preflight.ps1'
+      - 'scripts/windows/test-offline-updater-*.ps1'
 permissions:
   contents: read
 jobs:
@@ -34,3 +34,5 @@ jobs:
         run: cargo build --locked -p nex-ui --bin NexUIProcess
       - name: Verify that fixture assets still need a valid checksum
         run: ./scripts/windows/test-offline-updater-preflight.ps1 -Updater ./legacy-tag-fixture/target/debug/NexUIProcess.exe
+      - name: Verify rollback after a valid installer fails mid-install
+        run: ./scripts/windows/test-offline-updater-rollback.ps1 -Updater ./legacy-tag-fixture/target/debug/NexUIProcess.exe

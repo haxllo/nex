@@ -12,8 +12,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 $driver = Join-Path $PSScriptRoot 'test-recover-legacy-chat.ps1'
 $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    & $driver @PSBoundParameters
-    return
+    throw 'The hosted runner must be able to create a disposable standard-user profile.'
 }
 
 # Do not bypass the archive entry point's real token check. Give the
@@ -26,6 +25,22 @@ $account = $null
 try {
     $account = New-LocalUser -Name $name -Password $pw -Description 'Disposable Nex archive CI fixture'
     Add-LocalGroupMember -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')) -Member $account
+    # A credential launch alone may leave Windows shell folders uninitialized.
+    # Use the real Windows profile service before launching the standard user.
+    Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using System.Text;
+public static class NexArchiveFixtureProfile {
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern int CreateProfile(string sid, string userName, StringBuilder profilePath, uint size);
+}
+"@
+    $profileBuffer = [Text.StringBuilder]::new(260)
+    $hr = [NexArchiveFixtureProfile]::CreateProfile($account.SID.Value, $name, $profileBuffer, $profileBuffer.Capacity)
+    if ($hr -ne 0 -or $profileBuffer.Length -eq 0) {
+        throw ('Could not prepare disposable Windows profile (HRESULT 0x{0:X8}).' -f $hr)
+    }
+    $profilePath = $profileBuffer.ToString()
     New-Item -ItemType Directory -Path $base | Out-Null
     & icacls $base /grant ("*" + $account.SID.Value + ':(OI)(CI)M') | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not authorize the fixture account for its own test tree.' }
@@ -36,6 +51,7 @@ try {
     Copy-Item -LiteralPath $CandidateManifest -Destination (Join-Path $base 'manifest.json')
     $entry = Join-Path $base 'entry.ps1'
     @'
+param([Parameter(Mandatory)][string]$ExpectedSid, [Parameter(Mandatory)][string]$ProfilePath)
 $ErrorActionPreference = 'Stop'
 $env:GITHUB_ACTIONS = 'true'
 $env:RUNNER_ENVIRONMENT = 'github-hosted'
@@ -45,6 +61,23 @@ $env:RUNNER_TEMP = $PSScriptRoot
 try {
     Start-Transcript -Path (Join-Path $PSScriptRoot 'result.log') | Out-Null
     try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if ($identity.User.Value -ne $ExpectedSid -or
+            $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Expected only the disposable standard-user identity.'
+        }
+        $env:USERPROFILE = $ProfilePath
+        $env:LOCALAPPDATA = Join-Path $ProfilePath 'AppData\Local'
+        $env:APPDATA = Join-Path $ProfilePath 'AppData\Roaming'
+        New-Item -ItemType Directory -Path $env:LOCALAPPDATA,$env:APPDATA -Force | Out-Null
+        $actualLocal = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+        $actualRoaming = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+        if ($actualLocal -ne $env:LOCALAPPDATA -or $actualRoaming -ne $env:APPDATA) {
+            throw 'Windows did not resolve the disposable profile shell folders.'
+        }
+        $env:NEX_ARCHIVE_FIXTURE_SID = $ExpectedSid
+        Write-Host 'Verified Windows shell folders for the disposable standard user.'
         & (Join-Path $PSScriptRoot 'driver.ps1') -ProbeExecutable (Join-Path $PSScriptRoot 'probe.exe') -CandidateSetup (Join-Path $PSScriptRoot 'candidate.exe') -CandidateManifest (Join-Path $PSScriptRoot 'manifest.json')
     } finally { Stop-Transcript | Out-Null }
 } catch {
@@ -53,7 +86,7 @@ try {
 }
 '@ | Set-Content -LiteralPath $entry
     $cred = [pscredential]::new("$env:COMPUTERNAME\$name", $pw)
-    $process = Start-Process -FilePath (Get-Command pwsh).Source -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $entry) -PassThru
+    $process = Start-Process -FilePath (Get-Command pwsh).Source -Credential $cred -LoadUserProfile -WorkingDirectory $base -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $entry),'-ExpectedSid',$account.SID.Value,'-ProfilePath',('"{0}"' -f $profilePath) -PassThru
     try {
         if (-not $process.WaitForExit(300000)) { $process.Kill($true); throw 'Standard-user fixture timed out.' }
         $result = Join-Path $base 'result.log'
@@ -64,6 +97,12 @@ try {
         }
     } finally { $process.Dispose() }
 } finally {
-    if ($null -ne $account) { Remove-LocalUser -SID $account.SID -ErrorAction SilentlyContinue }
+    if ($null -ne $account) {
+        $sid = $account.SID.Value
+        Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.SID -eq $sid -and -not $_.Loaded } |
+            Remove-CimInstance -ErrorAction SilentlyContinue
+        Remove-LocalUser -SID $account.SID -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
 }

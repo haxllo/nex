@@ -21,13 +21,21 @@ if ($testInstaller) {
     }
 }
 $root = Join-Path $env:RUNNER_TEMP ("nex-chat-recovery-" + [guid]::NewGuid().ToString('N'))
-$env:LOCALAPPDATA = Join-Path $root 'local'
 if ($testInstaller) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($env:NEX_ARCHIVE_FIXTURE_SID -ne $identity.User.Value -or
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Nex'))) {
+        throw 'The installer fixture requires a fresh disposable standard-user profile.'
+    }
     # The credential-launched driver must not depend on runneradmin's temp
     # directory when the Inno loader extracts and starts its child process.
     $env:TEMP = Join-Path $root 'temp'
     $env:TMP = $env:TEMP
     New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+} else {
+    $env:LOCALAPPDATA = Join-Path $root 'local'
 }
 $install = Join-Path $root 'installed'
 $profile = Join-Path $install 'bin\NexUIProcess.exe.WebView2'

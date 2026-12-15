@@ -26,6 +26,7 @@ $probe = (Resolve-Path -LiteralPath $ProbeExecutable).Path
 function Invoke-StorageProbe([string]$Mode, [string]$Directory) {
     $info = [System.Diagnostics.ProcessStartInfo]::new($probe)
     $info.UseShellExecute = $false
+    $info.Environment['RUNNER_TEMP'] = $base
     $info.ArgumentList.Add($Mode)
     $info.ArgumentList.Add($Directory)
     $process = [System.Diagnostics.Process]::Start($info)

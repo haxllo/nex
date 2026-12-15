@@ -22,6 +22,13 @@ if ($testInstaller) {
 }
 $root = Join-Path $env:RUNNER_TEMP ("nex-chat-recovery-" + [guid]::NewGuid().ToString('N'))
 $env:LOCALAPPDATA = Join-Path $root 'local'
+if ($testInstaller) {
+    # The credential-launched driver must not depend on runneradmin's temp
+    # directory when the Inno loader extracts and starts its child process.
+    $env:TEMP = Join-Path $root 'temp'
+    $env:TMP = $env:TEMP
+    New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
+}
 $install = Join-Path $root 'installed'
 $profile = Join-Path $install 'bin\NexUIProcess.exe.WebView2'
 $subpath = 'EBWebView\Default\Local Storage\leveldb'
@@ -75,16 +82,26 @@ if ($testInstaller) {
     $registeredLog = Get-Content -LiteralPath (Join-Path $work 'updater.log') -Raw
     Set-Content -LiteralPath (Join-Path $work 'updater.log') -Value ($registeredLog.Replace("target=$install version=", "target=$root version="))
     function Invoke-Candidate([string]$SetupLog) {
-        $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER','/NEXUPDATER',"/DIR=""$install""","/LOG=""$SetupLog""",'/TASKS=""' -PassThru
+        # Wait for the loader and its children; the outer disposable job
+        # enforces the timeout. Keep the original updater's setup.exe path.
+        $arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CURRENTUSER /NEXUPDATER /DIR="{0}" /LOG="{1}" /TASKS=""' -f $install,$SetupLog
+        $p = Start-Process -FilePath $setup -WorkingDirectory $work -ArgumentList $arguments -Wait -PassThru
         try {
-            if (-not $p.WaitForExit(90000)) { $p.Kill($true); throw 'Candidate Setup timed out.' }
-            return $p.ExitCode
+            $code = $p.ExitCode
+            Write-Host ('Candidate Setup returned {0} (0x{0:X8}).' -f $code)
+            if (-not (Test-Path -LiteralPath $SetupLog -PathType Leaf)) {
+                throw "Candidate Setup exited before writing its log (exit $code)."
+            }
+            return $code
         } finally { $p.Dispose() }
     }
     $installed = Join-Path $install 'bin\NexUIProcess.exe'
     $negativeLog = Join-Path $root 'candidate-rejected.log'
-    if ((Invoke-Candidate $negativeLog) -eq 0 -or (Test-Path -LiteralPath $installed) -or
-        (Get-Content -LiteralPath $negativeLog -Raw) -notmatch 'Could not archive legacy Local Storage') {
+    $negativeCode = Invoke-Candidate $negativeLog
+    $negativeTrace = Get-Content -LiteralPath $negativeLog -Raw
+    if ($negativeCode -ne 7 -or (Test-Path -LiteralPath $installed) -or
+        $negativeTrace -notmatch 'Could not archive legacy Local Storage') {
+        Write-Host $negativeTrace
         throw 'The installer did not reject the mismatched transaction before copying files.'
     }
     Set-Content -LiteralPath (Join-Path $work 'updater.log') -Value $registeredLog.TrimEnd()
@@ -92,6 +109,7 @@ if ($testInstaller) {
     $code = Invoke-Candidate $setupLog
     $setupTrace = Get-Content -LiteralPath $setupLog -Raw
     if ($code -ne 0 -or $setupTrace -notmatch 'Legacy Local Storage archive confirmed before installation' -or
+        -not (Test-Path -LiteralPath $installed -PathType Leaf) -or
         (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $manifest.artifacts.core_exe.sha256) {
         Write-Host $setupTrace
         throw "The version-advanced installer did not honor the handoff (exit $code)."

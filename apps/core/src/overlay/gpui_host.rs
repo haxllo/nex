@@ -57,14 +57,12 @@ use super::model::{
 };
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::RECT;
-#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWLP_HWNDPARENT, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
@@ -97,7 +95,6 @@ fn reset_hover(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) {
 /// The GPUI window's HWND, published once the window exists.
 static SPIKE_HWND: AtomicIsize = AtomicIsize::new(0);
 /// The WebView2 panel HWND, used to mirror its position and size.
-static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Only the GPUI owner thread applies native window commands. The sender is
 /// installed before window creation, so a cold show can be queued safely.
@@ -874,20 +871,13 @@ impl PanelSpike {
                 .wait(cx.background_executor().timer(tick.interval()))
                 .await
             {
-                let Ok(surface_height) = this.update(cx, |this, cx| {
+                if this.update(cx, |this, cx| {
                     if step.needs_state(&changes) {
                         this.sync_host(cx);
                     }
                     this.maintain_frame(cx);
-                    this.secondary_surface().map(|(_, height)| height)
-                }) else {
+                }).is_err() {
                     break;
-                };
-                // Only compare mode follows the Tao window (with a dedicated-page override).
-                // SetWindowPos dispatches WM_SIZE synchronously: never call it while
-                // GPUI is borrowed by the update above. Native-only uses owned_window.
-                if tick.visible.get() && !only_mode() {
-                    mirror_panel_rect(surface_height);
                 }
             }
         })
@@ -2596,7 +2586,6 @@ pub(super) fn runtime_available() -> bool {
 /// Start after the Tao coordinator exists. OwnerGuard also handles an early
 /// return or a failed thread spawn, before any native window is available.
 pub(crate) fn spawn(
-    panel_hwnd: isize,
     proxy: tao::event_loop::EventLoopProxy<super::host::UiCommand>,
     state: Arc<SharedState>,
     icon_cache: Arc<IconCache>,
@@ -2606,7 +2595,6 @@ pub(crate) fn spawn(
     if PANEL_COMMANDS.set(commands.clone()).is_err() {
         return;
     }
-    PANEL_HWND.store(panel_hwnd, Ordering::SeqCst);
     let mut guard = OwnerGuard(only_mode().then(|| proxy.clone()));
     let settings = settings::Service::new();
     let thread = std::thread::Builder::new().name("nex-launcher-gpui".into());
@@ -2732,11 +2720,8 @@ pub(crate) fn spawn(
                 }
                 // Once installed the receiver owns fallback for its whole lifetime.
                 let owner_guard = OwnerGuard(guard.0.take());
-                let mirror_input = (!only_mode() && interactive_mode())
-                    .then(|| mirror_input::Registration::new(hwnd));
                 cx.spawn(async move |cx| {
                     let _owner_guard = owner_guard;
-                    let _mirror_input = mirror_input;
                     let mut visibility = PanelVisibility::default();
                     while let Ok(command) = incoming.recv().await {
                         // close() leaves buffered commands readable. Never run
@@ -2770,10 +2755,9 @@ pub(crate) fn spawn(
                                 mirror_wake.set_visible(false);
                             }
                             PanelAction::Focus => {
-                                if !only_mode()
-                                    || host_state.lock().is_ok_and(|s| {
-                                        visibility.accepts_native(s.visible, s.show_id)
-                                    })
+                                if host_state.lock().is_ok_and(|s| {
+                                    visibility.accepts_native(s.visible, s.show_id)
+                                })
                                 {
                                     focus_native_panel(hwnd);
                                 }
@@ -2845,10 +2829,6 @@ pub(crate) fn spawn(
                                     } else {
                                         continue;
                                     }
-                                } else {
-                                    let _ =
-                                        window.update(cx, |panel, _, cx| panel.prepare_show(cx));
-                                    show_native_panel(hwnd);
                                 }
                                 mirror_wake.set_visible(true);
                                 if only_mode() {
@@ -2885,58 +2865,6 @@ pub(crate) fn spawn(
     }
 }
 
-/// Mirrors the visible panel's rect as it grows and shrinks with the query.
-/// The owner positions the window once on show, so no Win32 position work
-/// is needed between shows.
-#[cfg(target_os = "windows")]
-fn mirror_panel_rect(surface_height: Option<f64>) {
-    thread_local! { static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) }; }
-
-    let spike = SPIKE_HWND.load(Ordering::SeqCst);
-    let panel = PANEL_HWND.load(Ordering::SeqCst);
-    if spike == 0 || panel == 0 {
-        return;
-    }
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(panel as _, &mut rect) } == 0 {
-        return;
-    }
-    let height = surface_height.map_or(rect.bottom - rect.top, |height| {
-        use windows_sys::Win32::{
-            Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
-            UI::HiDpi::GetDpiForWindow,
-        };
-        let scale = (unsafe { GetDpiForWindow(panel as _) } as f64 / 96.).max(1.);
-        let monitor = unsafe { MonitorFromWindow(panel as _, MONITOR_DEFAULTTONEAREST) };
-        let logical = super::host::monitor_work_area(monitor).map_or(height, |work| {
-            height.min(super::host::launcher_height_budget(work.bottom, rect.top.max(work.top), scale))
-        });
-        (logical * scale).round() as i32
-    });
-    let current = (
-        rect.left,
-        rect.top,
-        rect.right - rect.left,
-        height,
-    );
-    if LAST.get() == Some(current) {
-        return;
-    }
-    if unsafe {
-        SetWindowPos(
-            spike as _,
-            HWND_TOPMOST,
-            current.0,
-            current.1,
-            current.2,
-            current.3,
-            SWP_NOACTIVATE,
-        )
-    } != 0 {
-        LAST.set(Some(current));
-    }
-}
-
 fn send_panel_command(command: PanelCommand) {
     if let Some(tx) = PANEL_COMMANDS.get() {
         let _ = tx.try_send((command, None));
@@ -2965,42 +2893,10 @@ pub(crate) fn focus_visible() {
 }
 
 #[cfg(target_os = "windows")]
-fn show_native_panel(spike: isize) {
-    let panel = PANEL_HWND.load(Ordering::SeqCst);
-    let mut rect = RECT::default();
-    unsafe {
-        if panel != 0 && GetWindowRect(panel as _, &mut rect) != 0 {
-            SetWindowPos(
-                spike as _,
-                HWND_TOPMOST,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        } else {
-            ShowWindow(spike as _, SW_SHOWNA);
-        }
-        if only_mode() {
-            focus_native_panel(spike);
-        } else if interactive_mode() {
-            SetForegroundWindow(spike as _);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn focus_native_panel(spike: isize) {
-    if only_mode() {
-        let mut target = OwnerKeyboard(spike as _);
-        if !owned_focus::acquire(&mut target) {
-            crate::logging::info("[gpui] native keyboard focus not acquired");
-        }
-        return;
-    }
-    if unsafe { IsWindowVisible(spike as _) != 0 && GetForegroundWindow() != spike as _ } {
-        force_foreground(spike);
+    let mut target = OwnerKeyboard(spike as _);
+    if !owned_focus::acquire(&mut target) {
+        crate::logging::info("[gpui] native keyboard focus not acquired");
     }
 }
 
@@ -3058,34 +2954,16 @@ fn force_foreground(hwnd: isize) {
 
 #[cfg(target_os = "windows")]
 fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
-    let interactive = interactive_mode();
     unsafe {
-        // Own it: an owned window always stays above its owner, so the panel
-        // can re-assert topmost without burying the GPUI surface.
-        let panel = PANEL_HWND.load(Ordering::SeqCst);
-        if !only_mode() {
-            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, panel);
-        }
-        let mut ex_style = WS_EX_TOOLWINDOW as isize | WS_EX_TOPMOST as isize;
-        if !interactive {
-            // Placeholder only: click-through and never activating, so the
-            // WebView panel underneath keeps owning mouse and focus until
-            // GPUI actually replaces it.
-            ex_style |= WS_EX_TRANSPARENT as isize | WS_EX_NOACTIVATE as isize;
-        }
-        let owner = only_mode();
-        if owner {
-            // GPUI sets its own composition flags. Only override the flags
-            // controlling popup activation/hit-testing.
-            use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
-            ex_style |= GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-                & !((WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as isize);
-        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
+        // Keep the renderer's composition flags while making the owner
+        // interactive. Nothing follows or attaches to the Tao HWND.
+        let ex_style = (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize
+            | (GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                & !((WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as isize));
         let previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-        let mut flags = SWP_NOMOVE | SWP_NOSIZE;
-        if owner {
-            flags |= SWP_NOACTIVATE | windows_sys::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED;
-        }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            | windows_sys::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED;
         let topmost = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         // Capture exclusion is the shipping behaviour; the spike opt-out is
         // what lets a screenshot of the GPUI window be taken for UI debugging.
@@ -3095,19 +2973,15 @@ fn apply_panel_styles(hwnd: windows_sys::Win32::Foundation::HWND) {
         } else {
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         };
-        if owner {
-            owned_window::set_capture_excluded(capture > 0);
-        }
+        owned_window::set_capture_excluded(capture > 0);
         crate::logging::info(&format!(
-            "[gpui] styles previous_ex=0x{previous:x} interactive={interactive} topmost={topmost} capture_exclusion={capture}"
+            "[gpui] styles previous_ex=0x{previous:x} interactive=true topmost={topmost} capture_exclusion={capture}"
         ));
     }
 }
 
 // The GPUI-enabled binary has a single Launcher owner. Keeping this static
 // across failures prevents the Tao coordinator from becoming a WebView host.
-fn interactive_mode() -> bool { true }
-
 pub(crate) fn launcher_unavailable() -> bool {
     NATIVE_FAILED.load(Ordering::Acquire)
 }

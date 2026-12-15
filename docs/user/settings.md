@@ -2,7 +2,8 @@
 
 Settings live in `%APPDATA%\Nex\config.toml`. Nex writes the file with comments on
 first launch. Most keys also appear in the in-app Settings view, which writes the
-same file.
+same file. On the GPUI migration branch, the Settings window is native; removing
+its old WebView page does not change the configuration file or its location.
 
 ## How changes take effect
 

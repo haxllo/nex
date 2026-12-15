@@ -155,6 +155,16 @@ jobs:
         timeout-minutes: 10
         run: pnpm exec vitest --run
 
+      - name: Verify the Windows lockfile before compiling
+        run: |
+          if ! cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc > /dev/null; then
+            # Show the resolver's required lockfile delta, but do not let
+            # an unlocked dependency resolution satisfy the build gate.
+            cargo tree -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc > /dev/null || true
+            git diff -- Cargo.lock
+            exit 1
+          fi
+
       - name: Run release build gate
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess

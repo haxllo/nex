@@ -89,6 +89,10 @@ FinishedLabel=Nex runs in the background. Press Win to search everything on this
 ClickFinish=Finish
 
 [Files]
+#ifdef LegacyArchiveHandoffTest
+Source: "preserve-legacy-local-storage.ps1"; Flags: dontcopy
+Source: "legacy-local-storage.psm1"; Flags: dontcopy
+#endif
 Source: "{#StageDir}\bin\NexUIProcess.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#StageDir}\bin\NexIndexerProcess.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#StageDir}\bin\NexHelper.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
@@ -840,8 +844,45 @@ begin
   end;
 end;
 
+#ifdef LegacyArchiveHandoffTest
+function RunLegacyArchiveTestHandoff(): String;
+var
+  ArchiveResult: Integer;
+  Params: String;
+begin
+  Result := '';
+  if ShouldLaunchNexAfterInstall() then
+    exit;
+  if IsAdminInstallMode then begin
+    Result := 'The legacy archive handoff requires a per-user install.';
+    exit;
+  end;
+  try
+    ExtractTemporaryFile('preserve-legacy-local-storage.ps1');
+    ExtractTemporaryFile('legacy-local-storage.psm1');
+    Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+      ExpandConstant('{tmp}\preserve-legacy-local-storage.ps1') + '" -InstallerPath "' +
+      ExpandConstant('{srcexe}') + '" -InstallRoot "' + ExpandConstant('{app}') + '" -RequireArchive';
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ArchiveResult) then
+      Result := 'Could not start the legacy archive handoff.'
+    else if ArchiveResult <> 0 then
+      Result := 'Could not archive legacy Local Storage. The old updater must restore its backup.';
+    if Result = '' then
+      Log('Legacy Local Storage archive confirmed before installation.');
+  except
+    Result := 'Could not prepare the legacy archive handoff.';
+  end;
+end;
+#endif
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+#ifdef LegacyArchiveHandoffTest
+  Result := RunLegacyArchiveTestHandoff();
+  if Result <> '' then
+    exit;
+#endif
   Result := PrepareOppositeScopeInstall();
   if Result <> '' then
     exit;

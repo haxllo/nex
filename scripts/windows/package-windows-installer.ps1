@@ -4,7 +4,8 @@ param(
   [string]$Channel = "stable",
   [string]$OutputRoot = "artifacts/windows",
   [string]$InnoCompiler = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-  [switch]$LegacyWebView
+  [switch]$LegacyWebView,
+  [switch]$TestLegacyArchiveHandoff
 )
 
 $ErrorActionPreference = "Stop"
@@ -108,8 +109,18 @@ if ((Get-FileHash -LiteralPath $stageExe -Algorithm SHA256).Hash -ne $manifest.a
   throw "Staged UI executable does not match the package manifest. Rebuild the package first."
 }
 
+$testArgs = @()
+if ($TestLegacyArchiveHandoff) {
+  if ($LegacyWebView -or $manifest.signed -or $Version -ne '3.5.3' -or
+      $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+      $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'haxllo/nex' -or
+      $env:GITHUB_EVENT_NAME -ne 'pull_request') {
+    throw "The archive handoff installer is an unsigned 3.5.3 PR fixture only."
+  }
+  $testArgs += '/DLegacyArchiveHandoffTest'
+}
 New-Item -ItemType Directory -Force -Path $outputRootAbs | Out-Null
-& $InnoCompiler "/DAppVersion=$Version" "/DStageDir=$stageDir" "/DSetupIconPath=$setupIconPath" "/DWizardBackLightPath=$backLightPath" "/DWizardBackDarkPath=$backDarkPath" "/O$outputRootAbs" $issPath
+& $InnoCompiler @testArgs "/DAppVersion=$Version" "/DStageDir=$stageDir" "/DSetupIconPath=$setupIconPath" "/DWizardBackLightPath=$backLightPath" "/DWizardBackDarkPath=$backDarkPath" "/O$outputRootAbs" $issPath
 if ($LASTEXITCODE -ne 0) {
   throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
 }

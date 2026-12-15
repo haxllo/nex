@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$InstallerPath,
-    [Parameter(Mandatory)] [string]$InstallRoot
+    [Parameter(Mandatory)] [string]$InstallRoot,
+    [switch]$RequireArchive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,4 +14,8 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 }
 
 Import-Module (Join-Path $PSScriptRoot 'legacy-local-storage.psm1') -Force
-Save-NexLegacyLocalStorage -InstallerPath $InstallerPath -InstallRoot $InstallRoot
+$result = Save-NexLegacyLocalStorage -InstallerPath $InstallerPath -InstallRoot $InstallRoot
+if ($RequireArchive -and $result.Status -ne 'Archived') {
+    throw 'No default legacy store was archived; refusing this test installation.'
+}
+$result

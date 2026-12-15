@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string]$ProbeExecutable)
+param(
+    [Parameter(Mandatory)] [string]$ProbeExecutable,
+    [string]$CandidateSetup,
+    [string]$CandidateManifest
+)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'haxllo/nex') {
@@ -7,6 +11,15 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 Import-Module (Join-Path $PSScriptRoot 'legacy-local-storage.psm1') -Force
 $probe = (Resolve-Path -LiteralPath $ProbeExecutable).Path
+$testInstaller = -not [string]::IsNullOrWhiteSpace($CandidateSetup)
+if ($testInstaller) {
+    $CandidateSetup = (Resolve-Path -LiteralPath $CandidateSetup).Path
+    $manifest = Get-Content -LiteralPath $CandidateManifest -Raw | ConvertFrom-Json
+    if ($manifest.ui_renderer -ne 'gpui' -or $manifest.version -ne '3.5.3' -or $manifest.signed -or
+        (Get-FileHash -LiteralPath $CandidateSetup -Algorithm SHA256).Hash -ne $manifest.artifacts.setup.sha256) {
+        throw 'Expected the matching unsigned version-advanced GPUI fixture.'
+    }
+}
 $root = Join-Path $env:RUNNER_TEMP ("nex-chat-recovery-" + [guid]::NewGuid().ToString('N'))
 $env:LOCALAPPDATA = Join-Path $root 'local'
 $install = Join-Path $root 'installed'
@@ -51,14 +64,42 @@ for ($attempt=1; ; $attempt++) {
         Start-Sleep -Seconds 2
     }
 }
-Set-Content -LiteralPath $setup -Value 'fixture, not executed'
+if ($testInstaller) { Copy-Item -LiteralPath $CandidateSetup -Destination $setup }
+else { Set-Content -LiteralPath $setup -Value 'fixture, not executed' }
 Set-Content -LiteralPath (Join-Path $work 'updater.log') -Value @(
     "2026-12-15 22:00:00 channel=stable target=$install version=3.5.3 source=hkcu elevate=false",
     "2026-12-15 22:00:00 [3/5] backup at $backup",
     '2026-12-15 22:00:00 [4/5] running the installer'
 )
-$result = Save-NexLegacyLocalStorage -InstallerPath $setup -InstallRoot $install
-if ($result.Status -ne 'Archived') { throw 'Real WebView2 database did not archive.' }
+if ($testInstaller) {
+    $registeredLog = Get-Content -LiteralPath (Join-Path $work 'updater.log') -Raw
+    Set-Content -LiteralPath (Join-Path $work 'updater.log') -Value ($registeredLog.Replace("target=$install version=", "target=$root version="))
+    function Invoke-Candidate([string]$SetupLog) {
+        $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER','/NEXUPDATER',"/DIR=""$install""","/LOG=""$SetupLog""",'/TASKS=""' -PassThru
+        try {
+            if (-not $p.WaitForExit(90000)) { $p.Kill($true); throw 'Candidate Setup timed out.' }
+            return $p.ExitCode
+        } finally { $p.Dispose() }
+    }
+    $installed = Join-Path $install 'bin\NexUIProcess.exe'
+    $negativeLog = Join-Path $root 'candidate-rejected.log'
+    if ((Invoke-Candidate $negativeLog) -eq 0 -or (Test-Path -LiteralPath $installed) -or
+        (Get-Content -LiteralPath $negativeLog -Raw) -notmatch 'Could not archive legacy Local Storage') {
+        throw 'The installer did not reject the mismatched transaction before copying files.'
+    }
+    Set-Content -LiteralPath (Join-Path $work 'updater.log') -Value $registeredLog.TrimEnd()
+    $setupLog = Join-Path $root 'candidate-ok.log'
+    $code = Invoke-Candidate $setupLog
+    $setupTrace = Get-Content -LiteralPath $setupLog -Raw
+    if ($code -ne 0 -or $setupTrace -notmatch 'Legacy Local Storage archive confirmed before installation' -or
+        (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $manifest.artifacts.core_exe.sha256) {
+        Write-Host $setupTrace
+        throw "The version-advanced installer did not honor the handoff (exit $code)."
+    }
+} else {
+    $result = Save-NexLegacyLocalStorage -InstallerPath $setup -InstallRoot $install
+    if ($result.Status -ne 'Archived') { throw 'Real WebView2 database did not archive.' }
+}
 Remove-Item -LiteralPath $backup -Recurse -Force
 if (Test-Path -LiteralPath $backup) { throw 'Backup still present.' }
 
@@ -69,3 +110,6 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $restoredDb) -Force | Out
 Copy-Item -LiteralPath $archive -Destination $restoredDb -Recurse
 Invoke-StorageProbe 'verify' $restoredProfile
 Write-Host 'Recovered the exact synthetic Chat transcript from archived WebView2 Local Storage after removing the fixture updater backup.'
+if ($testInstaller) {
+    Write-Host 'Unpublished GPUI installer confirmed preservation before install; mismatched transaction was blocked. Backup cleanup was simulated.'
+}

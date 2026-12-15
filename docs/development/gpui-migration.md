@@ -1,8 +1,25 @@
 # GPUI migration
 
-Status: in progress. The feature-off package still ships WebView2. Builds
-with `gpui-panel` now use the native Launcher by default. Tracking issues are
+Status: in progress. On the migration branch, the Windows ZIP and installer
+scripts now default to GPUI. Public tag releases still explicitly package
+WebView2. Builds with `gpui-panel` use the native Launcher by default. Tracking issues are
 GitHub #526-#538 (Linear CIQ-355-CIQ-367) in the **GPUI migration** milestone.
+
+## Packaging on the migration branch
+
+From the repository root, run `scripts/windows/package-windows-artifact.ps1`
+and then `scripts/windows/package-windows-installer.ps1`. No GPUI flag is
+needed. The installer consumes the matching stage and checks its renderer,
+version, channel and executable hash before compiling. Use `-LegacyWebView`
+on both scripts only when building a legacy package; build it in a separate
+output directory to keep it away from the GPUI stage.
+
+The Windows verification workflow builds the ordinary GPUI ZIP and installer,
+checks the three extracted executables against the manifest, and runs the UI
+executable's CLI smoke test. It uploads verification artifacts only. No change
+to the public release renderer, signing, installation or publication is made by
+that workflow. The GPUI binary still has WebView2-related dependencies at this
+stage; legacy Chat is not moved to GPUI.
 
 ## Why
 

@@ -40,15 +40,15 @@ jobs:
             throw "Preview source mismatch: expected $env:PREVIEW_SHA, got $actual."
           }
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and archive the GPUI release binary
-        run: ./scripts/windows/package-windows-artifact.ps1 -GpuiPreview
+      - name: Build the default Windows package without renderer flags
+        run: ./scripts/windows/package-windows-artifact.ps1 -OutputRoot artifacts/windows/gpui-verification
       - name: Verify the extracted binary and companion processes
         run: |
-          $root = 'artifacts/windows/gpui-preview'
+          $root = 'artifacts/windows/gpui-verification'
           $manifests = @(Get-ChildItem -LiteralPath $root -Filter '*-manifest.json' -File)
           if ($manifests.Count -ne 1) { throw "Expected one preview manifest." }
           $manifest = Get-Content -LiteralPath $manifests[0].FullName -Raw | ConvertFrom-Json
-          if ($manifest.gpui_preview -ne $true -or $manifest.signed) { throw "Expected an unsigned GPUI verification package." }
+          if ($manifest.ui_renderer -ne 'gpui' -or $manifest.gpui_preview -or $manifest.signed) { throw "Expected an unsigned GPUI verification package." }
           $extract = Join-Path $env:RUNNER_TEMP 'nex-gpui-unpacked'
           $zip = Join-Path $root $manifest.artifacts.zip.name
           if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $manifest.artifacts.zip.sha256) {
@@ -63,7 +63,7 @@ jobs:
             }
           }
           $exe = Join-Path $extract 'bin/NexUIProcess.exe'
-          $built = 'target/gpui-package-preview/release/NexUIProcess.exe'
+          $built = 'target/gpui-package/release/NexUIProcess.exe'
           if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
             throw "The archive does not contain the GPUI release build."
           }
@@ -84,21 +84,29 @@ jobs:
 
       - name: Compile and verify the preview installer
         run: |
-          $root = 'artifacts/windows/gpui-preview'
+          $root = 'artifacts/windows/gpui-verification'
           $manifests = @(Get-ChildItem -LiteralPath $root -Filter '*-manifest.json' -File)
           if ($manifests.Count -ne 1) { throw "Expected one preview manifest." }
           $path = $manifests[0].FullName
           $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
           $stage = Join-Path $root ($manifest.artifact + '-stage')
           $stageExe = Join-Path $stage 'bin/NexUIProcess.exe'
-          $built = 'target/gpui-package-preview/release/NexUIProcess.exe'
+          $built = 'target/gpui-package/release/NexUIProcess.exe'
           if ((Get-FileHash -LiteralPath $stageExe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
             throw "Preview installer input is not the GPUI release build."
           }
+          $rejected = $false
+          try {
+            ./scripts/windows/package-windows-installer.ps1 -Version $manifest.version -OutputRoot $root -InnoCompiler $env:ISCC -LegacyWebView
+          } catch {
+            if ($_.Exception.Message -notlike 'Staged package does not match*') { throw }
+            $rejected = $true
+          }
+          if (-not $rejected) { throw "The installer accepted a GPUI stage for legacy WebView packaging." }
           ./scripts/windows/package-windows-installer.ps1 -Version $manifest.version -OutputRoot $root -InnoCompiler $env:ISCC
           $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
           $setup = Join-Path $root $manifest.artifacts.setup.name
-          if ($manifest.gpui_preview -ne $true -or $manifest.artifacts.setup.size_bytes -le 0 -or
+          if ($manifest.ui_renderer -ne 'gpui' -or $manifest.artifacts.setup.size_bytes -le 0 -or
               (Get-FileHash -LiteralPath $setup).Hash -ne $manifest.artifacts.setup.sha256) {
             throw "Preview installer does not match its manifest."
           }
@@ -107,8 +115,8 @@ jobs:
         with:
           name: gpui-windows-preview-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
-            artifacts/windows/gpui-preview/*.zip
-            artifacts/windows/gpui-preview/*-manifest.json
-            artifacts/windows/gpui-preview/*-setup.exe
+            artifacts/windows/gpui-verification/*.zip
+            artifacts/windows/gpui-verification/*-manifest.json
+            artifacts/windows/gpui-verification/*-setup.exe
           if-no-files-found: error
           retention-days: 5

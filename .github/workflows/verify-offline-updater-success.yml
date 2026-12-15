@@ -26,6 +26,13 @@ jobs:
           ref: b70a733103f2b59615cc775d5079d28535a95a9a
           path: legacy-tag-fixture
           persist-credentials: false
+      - name: Parse PowerShell fixture scripts before compiling
+        run: |
+          foreach ($file in @('scripts/windows/test-recover-legacy-chat.ps1', 'scripts/windows/test-installer-archive-handoff.ps1', 'scripts/windows/build-pinned-updater-fixture.ps1')) {
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref] $null, [ref] $parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw ($parseErrors -join [Environment]::NewLine) }
+          }
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the pinned legacy updater with local assets only
         run: ./scripts/windows/build-pinned-updater-fixture.ps1 -LegacyCheckout ./legacy-tag-fixture

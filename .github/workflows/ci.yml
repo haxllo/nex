@@ -211,6 +211,9 @@ jobs:
         timeout-minutes: 60
         run: cargo test --locked -p nex
 
+      - name: Verify the existing legacy page routes on Windows
+        run: cargo test --locked -p nex --lib --no-default-features --features legacy-webview overlay::host::legacy_pages::tests::gpui_build_excludes_embedded_legacy_pages -- --exact
+
       - name: Run Rust perf exact gate
         timeout-minutes: 20
         run: cargo test --locked -p nex --test perf_query_latency_test -- --exact warm_query_p95_under_15ms

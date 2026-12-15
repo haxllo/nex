@@ -1,0 +1,38 @@
+name: Verify pinned legacy updater offline fixture
+on:
+  pull_request:
+    branches: [gpui-preserve-legacy-local-storage]
+    paths:
+      - '.github/workflows/verify-offline-updater-fixture.yml'
+      - 'scripts/windows/*updater-fixture.ps1'
+      - 'scripts/windows/test-offline-updater-*.ps1'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.repository == 'haxllo/nex'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: haxllo/nex
+          ref: b70a733103f2b59615cc775d5079d28535a95a9a
+          path: legacy-tag-fixture
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare pinned v3.5.2 source with local assets only
+        run: ./scripts/windows/build-pinned-updater-fixture.ps1 -LegacyCheckout ./legacy-tag-fixture
+      - name: Compile the unpublished updater fixture
+        working-directory: legacy-tag-fixture
+        run: cargo build --locked -p nex-ui --bin NexUIProcess
+      - name: Verify that fixture assets still need a valid checksum
+        run: ./scripts/windows/test-offline-updater-preflight.ps1 -Updater ./legacy-tag-fixture/target/debug/NexUIProcess.exe
+      - name: Verify rollback after a valid installer fails mid-install
+        run: ./scripts/windows/test-offline-updater-rollback.ps1 -Updater ./legacy-tag-fixture/target/debug/NexUIProcess.exe

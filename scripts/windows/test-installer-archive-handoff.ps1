@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)] [string]$ProbeExecutable,
     [Parameter(Mandatory)] [string]$CandidateSetup,
-    [Parameter(Mandatory)] [string]$CandidateManifest
+    [Parameter(Mandatory)] [string]$CandidateManifest,
+    [string]$OfflineUpdater
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -76,6 +77,7 @@ public static class NexArchiveFixtureProfile {
     Write-Host 'Seeded and verified the exact synthetic transcript on the runner desktop.'
     Copy-Item -LiteralPath $CandidateSetup -Destination (Join-Path $base 'candidate.exe')
     Copy-Item -LiteralPath $CandidateManifest -Destination (Join-Path $base 'manifest.json')
+    if ($OfflineUpdater) { Copy-Item -LiteralPath $OfflineUpdater -Destination (Join-Path $base 'offline-updater.exe') }
     $entry = Join-Path $base 'entry.ps1'
     @'
 param([Parameter(Mandatory)][string]$ExpectedSid, [Parameter(Mandatory)][string]$ProfilePath)
@@ -105,7 +107,10 @@ try {
         }
         $env:NEX_ARCHIVE_FIXTURE_SID = $ExpectedSid
         Write-Host 'Verified Windows shell folders for the disposable standard user.'
-        & (Join-Path $PSScriptRoot 'driver.ps1') -CandidateSeedDb (Join-Path $PSScriptRoot 'seed-profile\EBWebView\Default\Local Storage\leveldb') -CandidateRecoveryProfile (Join-Path $PSScriptRoot 'recovered-profile') -CandidateSetup (Join-Path $PSScriptRoot 'candidate.exe') -CandidateManifest (Join-Path $PSScriptRoot 'manifest.json')
+        $fixtureArgs = @{}
+        $offlineUpdater = Join-Path $PSScriptRoot 'offline-updater.exe'
+        if (Test-Path -LiteralPath $offlineUpdater -PathType Leaf) { $fixtureArgs.OfflineUpdater = $offlineUpdater }
+        & (Join-Path $PSScriptRoot 'driver.ps1') @fixtureArgs -CandidateSeedDb (Join-Path $PSScriptRoot 'seed-profile\EBWebView\Default\Local Storage\leveldb') -CandidateRecoveryProfile (Join-Path $PSScriptRoot 'recovered-profile') -CandidateSetup (Join-Path $PSScriptRoot 'candidate.exe') -CandidateManifest (Join-Path $PSScriptRoot 'manifest.json')
     } finally { Stop-Transcript | Out-Null }
 } catch {
     Add-Content -LiteralPath (Join-Path $PSScriptRoot 'result.log') -Value $_.ToString()
@@ -124,7 +129,11 @@ try {
         }
     } finally { $process.Dispose() }
     Invoke-StorageProbe 'verify' (Join-Path $base 'recovered-profile')
-    Write-Host 'Recovered the exact synthetic Chat transcript from the installer archive after removing the fixture updater backup.'
+    if ($OfflineUpdater) {
+        Write-Host 'Recovered the exact synthetic Chat transcript after the v3.5.2 updater performed its own backup cleanup.'
+    } else {
+        Write-Host 'Recovered the exact synthetic Chat transcript from the installer archive after removing the fixture updater backup.'
+    }
 } finally {
     if ($null -ne $account) {
         $sid = $account.SID.Value

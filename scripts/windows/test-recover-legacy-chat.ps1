@@ -4,7 +4,8 @@ param(
     [string]$CandidateSetup,
     [string]$CandidateManifest,
     [string]$CandidateSeedDb,
-    [string]$CandidateRecoveryProfile
+    [string]$CandidateRecoveryProfile,
+    [string]$OfflineUpdater
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -45,7 +46,9 @@ if ($testInstaller) {
 } else {
     $env:LOCALAPPDATA = Join-Path $root 'local'
 }
-$install = Join-Path $root 'installed'
+if ($OfflineUpdater -and -not $testInstaller) { throw 'The offline updater requires a real candidate Setup.' }
+$install = if ($OfflineUpdater) { Join-Path $env:LOCALAPPDATA 'Programs\Nex' } else { Join-Path $root 'installed' }
+if (Test-Path -LiteralPath $install) { throw 'Expected a fresh disposable install target.' }
 $profile = Join-Path $install 'bin\NexUIProcess.exe.WebView2'
 $subpath = 'EBWebView\Default\Local Storage\leveldb'
 $cache = Join-Path $env:LOCALAPPDATA 'Nex\updates'
@@ -84,6 +87,60 @@ if ($testInstaller) {
 }
 if (-not (Test-Path -LiteralPath (Join-Path $profile "$subpath\CURRENT") -PathType Leaf)) {
     throw 'WebView2 did not use the expected default-profile LevelDB layout.'
+}
+
+if ($OfflineUpdater) {
+    if (Get-Process NexUIProcess,NexHelper,NexIndexerProcess -ErrorAction SilentlyContinue) {
+        throw 'Expected an idle runner with no Nex processes.'
+    }
+    $installed = Join-Path $install 'bin\NexUIProcess.exe'
+    Copy-Item -LiteralPath $OfflineUpdater -Destination $installed
+    $oldDigest = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+    if ($oldDigest -eq $manifest.artifacts.core_exe.sha256) { throw 'The old and new runtime must be different.' }
+    $env:NEX_OFFLINE_UPDATER_FIXTURE = Join-Path $root 'assets'
+    $env:NEX_SUPPRESS_STDIO = '0'
+    New-Item -ItemType Directory -Path $env:NEX_OFFLINE_UPDATER_FIXTURE -Force | Out-Null
+    Copy-Item -LiteralPath $CandidateSetup -Destination (Join-Path $env:NEX_OFFLINE_UPDATER_FIXTURE 'setup.exe')
+    Copy-Item -LiteralPath $CandidateManifest -Destination (Join-Path $env:NEX_OFFLINE_UPDATER_FIXTURE 'manifest.json')
+    $copy = Join-Path $root 'NexUIProcess.exe'
+    Copy-Item -LiteralPath $OfflineUpdater -Destination $copy
+    # Direct start matches the pinned fixture's foreground transaction, with
+    # no synthetic log, directory move, restart or cleanup in this branch.
+    $ps = Start-Process -FilePath $copy -WorkingDirectory $root -ArgumentList '--update','--foreground' -PassThru
+    try {
+        if (-not $ps.WaitForExit(180000)) { $ps.Kill($true); throw 'The offline upgrade timed out.' }
+        $exitCode = $ps.ExitCode
+    } finally { $ps.Dispose() }
+    $logs = @(Get-ChildItem -LiteralPath $cache -Filter updater.log -File -Recurse)
+    if ($logs.Count -ne 1) { throw 'Expected one transaction log created by the updater engine.' }
+    $trace = Get-Content -LiteralPath $logs[0].FullName -Raw
+    Write-Host $trace
+    if ($exitCode -ne 0 -or
+        $trace -notmatch ('target=' + [regex]::Escape($install) + ' version=3\.5\.3 source=\S+ elevate=false') -or
+        $trace -notmatch '\[3/5\] backup at ' -or $trace -notmatch '\[5/5\] restarting' -or
+        $trace -notmatch 'update complete: 3\.5\.3' -or $trace -match 'update failed|could not remove backup' -or
+        -not (Test-Path -LiteralPath $installed -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $manifest.artifacts.core_exe.sha256) {
+        throw 'The real updater did not install and restart the verified new runtime.'
+    }
+    $running = $null
+    for ($i=0; $i -lt 40 -and -not $running; $i++) {
+        $running = @(Get-Process NexUIProcess -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $installed })
+        if (-not $running) { Start-Sleep -Milliseconds 250 }
+    }
+    if (-not $running) { throw 'The new runtime was not observed running at the install path.' }
+    $running | Stop-Process -ErrorAction SilentlyContinue
+    if (@(Get-ChildItem -LiteralPath (Join-Path $cache 'backups') -Force).Count -ne 0) {
+        throw 'The updater did not remove its own backup.'
+    }
+    $workName = Split-Path -Leaf $logs[0].DirectoryName
+    if ($workName -notmatch '^nex-3\.5\.3-windows-x64-update-(?<stamp>[0-9]{8}-[0-9]{6})$') { throw 'Unexpected updater transaction name.' }
+    $archive = Join-Path $env:LOCALAPPDATA ("Nex\legacy-local-storage\" + $Matches.stamp)
+    $restoredDb = Join-Path $CandidateRecoveryProfile $subpath
+    New-Item -ItemType Directory -Path (Split-Path -Parent $restoredDb) -Force | Out-Null
+    Copy-Item -LiteralPath $archive -Destination $restoredDb -Recurse
+    Write-Host 'Unpublished GPUI installer confirmed preservation before install; v3.5.2 updater verified, installed, restarted, and cleaned up.'
+    return
 }
 
 # Emulate the published updater's already reproduced move/cleanup sequence.

@@ -18,8 +18,12 @@ The Windows verification workflow builds the ordinary GPUI ZIP and installer,
 checks the three extracted executables against the manifest, and runs the UI
 executable's CLI smoke test. It uploads verification artifacts only. No change
 to the public release renderer, signing, installation or publication is made by
-that workflow. The GPUI binary still has WebView2-related dependencies at this
-stage; legacy Chat is not moved to GPUI.
+that workflow. The GPUI package builds the UI and indexer against the same
+native core with `--no-default-features --features nex/gpui-panel`. Wry and
+WebView2 bindings are optional dependencies selected by the legacy build only.
+CI checks both Windows dependency graphs before compilation. The legacy assets
+and Chat remain available in the explicit WebView build; Chat is not moved to
+GPUI.
 
 ## Why
 
@@ -612,7 +616,7 @@ rows, and the pixel count confirmed no text below it.
 - The GPUI dependency tree needs `opt-level = 2` on this 7.9 GB machine;
   opt-level 3 OOMs rustc on the `windows` crate
   (`CARGO_PROFILE_RELEASE_OPT_LEVEL=2`).
-- CI checks the feature with `cargo check -p nex --features gpui-panel`.
+- CI checks the feature with `cargo check -p nex --no-default-features --features gpui-panel`.
 
 ## Cutover
 

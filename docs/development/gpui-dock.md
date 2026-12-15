@@ -5,7 +5,7 @@ This opt-in moves the running-app strip and grouped-window chooser to a nonactiv
 ```powershell
 git fetch origin
 # Switch to the PR branch and stop any running NexUIProcess before starting this build.
-cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+cargo build --locked --release --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 $env:NEX_GPUI_SPIKE_ONLY = '1'
 $env:NEX_APPBAR_DOCK_PREVIEW = '1'
 $env:NEX_GPUI_NATIVE_DOCK = '1'
@@ -32,6 +32,6 @@ The host validates both the current dock presentation and exact window identity.
 
 The optional Windows DWM smoke test exercises a disposable **cloaked** tool window (no user apps or taskbar are changed):
 ```powershell
-cargo test --locked -p nex --lib --features gpui-panel prepared_tool_is_not_foreground_hit_testable_or_in_the_taskbar -- --ignored
+cargo test --locked -p nex --lib --no-default-features --features gpui-panel prepared_tool_is_not_foreground_hit_testable_or_in_the_taskbar -- --ignored
 ```
 A successful smoke test or cross-compile does not establish live visual or focus parity.

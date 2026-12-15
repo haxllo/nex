@@ -12,7 +12,10 @@ name = "NexIndexerProcess"
 path = "src/main.rs"
 
 [dependencies]
-nex = { path = "../core" }
+nex = { path = "../core", default-features = false }
+
+[features]
+default = ["nex/legacy-webview"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

@@ -159,12 +159,29 @@ jobs:
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
+      - name: Check the Windows renderer dependency split
+        run: |
+          set -euo pipefail
+          gpui_tree=$(cargo tree --locked --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/gpui-panel --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
+          legacy_tree=$(cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
+          grep -Eq '^gpui v' <<< "$gpui_tree"
+          if grep -Eq '^(wry|webview2-com(-[[:alnum:]_-]+)?) v' <<< "$gpui_tree"; then
+            echo "::error::GPUI package unexpectedly pulls in Wry or WebView2"
+            exit 1
+          fi
+          grep -Eq '^wry v' <<< "$legacy_tree"
+          grep -Eq '^webview2-com v' <<< "$legacy_tree"
+          if grep -Eq '^gpui v' <<< "$legacy_tree"; then
+            echo "::error::Legacy package unexpectedly pulls in GPUI"
+            exit 1
+          fi
+
       # Build and link the actual Windows UI executable with GPUI enabled.
       # The debug artifact exercises the feature without replacing the default
       # release build or requiring the release-only FXC shader compiler.
       - name: Build GPUI-enabled UI executable
         timeout-minutes: 60
-        run: cargo build --locked --target-dir target -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+        run: cargo build --locked --target-dir target --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 
       # Exercise process startup and CLI dispatch without starting the tray,
       # touching the active launcher, or depending on an interactive desktop.
@@ -177,12 +194,12 @@ jobs:
       # gpui modules so this stays a small, targeted run.
       - name: Test GPUI panel helpers
         timeout-minutes: 60
-        run: cargo test --locked -p nex --lib --features gpui-panel gpui
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui
 
       # This test writes synthetic data to the disposable runner clipboard.
       - name: Test clipboard history restore on Windows
         timeout-minutes: 10
-        run: cargo test --locked -p nex --lib --features gpui-panel clipboard_history::tests::restored_text_and_images_do_not_reenter_history -- --ignored --exact
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel clipboard_history::tests::restored_text_and_images_do_not_reenter_history -- --ignored --exact
 
       - name: Verify release binaries
         run: |

@@ -261,9 +261,16 @@ use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use wry::http::{header::CONTENT_TYPE, Request, Response};
-use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
-use wry::{WebView, WebViewBuilder};
+#[cfg(not(feature = "gpui-panel"))]
+use wry::{
+    WebView as LegacyLauncherPage, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
+    http::{Request, Response, header::CONTENT_TYPE},
+};
+
+// Shared coordinator code accepts an optional legacy page. Native builds have
+// no way to construct one, even if the native owner fails or restarts.
+#[cfg(feature = "gpui-panel")]
+enum LegacyLauncherPage {}
 
 /// Browser switches every Nex webview must share.
 ///
@@ -279,6 +286,7 @@ use wry::{WebView, WebViewBuilder};
 /// wry replaces its own defaults when this is set, so they are repeated here:
 /// the mini-menu and SmartScreen switches it adds for every webview, and
 /// autoplay, which wry sets by default.
+#[cfg(not(feature = "gpui-panel"))]
 pub(crate) const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows";
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -355,6 +363,7 @@ const BAR_JS: &str = include_str!("../../assets/bar.js");
 /// at the rounded corners.
 const OPAQUE_DARK_RGBA: (u8, u8, u8, u8) = (0x12, 0x12, 0x12, 255);
 const OPAQUE_LIGHT_RGBA: (u8, u8, u8, u8) = (0xfa, 0xfa, 0xfa, 255);
+#[cfg(not(feature = "gpui-panel"))]
 pub(crate) const DISABLE_NATIVE_CONTEXT_MENU: &str = r#"
 document.addEventListener('contextmenu', function (event) {
   event.preventDefault();
@@ -410,7 +419,7 @@ impl DockPublication {
     fn json(&self) -> Option<&str> {
         self.web_json.get_or_init(|| serde_json::to_string(self.snapshot.as_ref()).ok()).as_deref()
     }
-    fn post_to(&self, webview: &WebView) {
+    fn post_to(&self, webview: &LegacyLauncherPage) {
         if let Some(json) = self.json() { post_json(webview, json); }
     }
 }
@@ -774,7 +783,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // focused.
 
     #[cfg(feature = "gpui-panel")]
-    let mut webview: Option<WebView> = {
+    let webview: Option<LegacyLauncherPage> = {
         crate::logging::info("[gpui] native launcher selected: no launcher WebView created");
         None
     };
@@ -800,6 +809,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     let last_settings_snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
 
+    #[cfg(not(feature = "gpui-panel"))]
     if let Some(ref wv) = webview {
         subscribe_webview2_diagnostics(wv);
         // Oversize the viewport up front so the first show/grow has
@@ -3322,7 +3332,7 @@ fn webview_transparency_enabled() -> bool {
 }
 
 #[cfg(any(test, not(feature = "gpui-panel")))]
-fn initial_page_color(s: &ShimState) -> Option<wry::RGBA> {
+fn initial_page_color(s: &ShimState) -> Option<(u8, u8, u8, u8)> {
     use crate::config::PanelBackground::*;
     match s.panel_background {
         Black => Some(OPAQUE_DARK_RGBA),
@@ -3341,7 +3351,7 @@ fn build_webview(
     proxy: &EventLoopProxy<UiCommand>,
     event_tx: &Sender<OverlayEvent>,
     acrylic_available: bool,
-) -> Result<WebView, String> {
+) -> Result<LegacyLauncherPage, String> {
     let ipc_state = state.clone();
     let ipc_proxy = proxy.clone();
     let ipc_tx = event_tx.clone();
@@ -3387,6 +3397,7 @@ fn build_webview(
 }
 
 /// Serve embedded UI assets.
+#[cfg(not(feature = "gpui-panel"))]
 pub(crate) fn serve_asset(
     request: Request<Vec<u8>>,
     acrylic_available: bool,
@@ -3401,10 +3412,29 @@ pub(crate) fn serve_asset(
         crate::logging::info(&format!("[nex][asset] {path}"));
     }
 
-    let asset: Option<(&str, std::borrow::Cow<'static, [u8]>)> = match path.as_str() {
+    let Some((content_type, body)) = embedded_page_asset(&path, acrylic_available) else {
+        return not_found();
+    };
+    Response::builder()
+        .header(CONTENT_TYPE, content_type)
+        .header("Access-Control-Allow-Origin", "*")
+        // A client must not reuse assets from an older running build.
+        .header("Cache-Control", "no-store, must-revalidate")
+        .body(body)
+        .unwrap_or_else(|_| empty_response())
+}
+
+// Keep the asset mapping independently testable without importing Wry in a
+// native build. In that build no legacy asset path is present.
+#[cfg(any(test, not(feature = "gpui-panel")))]
+fn embedded_page_asset(
+    path: &str,
+    _acrylic_available: bool,
+) -> Option<(&'static str, std::borrow::Cow<'static, [u8]>)> {
+    match path {
         #[cfg(not(feature = "gpui-panel"))]
         "/" | "/index.html" => {
-            if acrylic_available {
+            if _acrylic_available {
                 // Set the glass theme before the linked stylesheet can paint.
                 let html = INDEX_HTML.replacen(
                     "<html lang=\"en\" data-theme=\"dark\">",
@@ -3437,20 +3467,10 @@ pub(crate) fn serve_asset(
         #[cfg(not(feature = "gpui-panel"))]
         "/bar.js" => Some(("text/javascript", BAR_JS.as_bytes().into())),
         _ => None,
-    };
-    let Some((content_type, body)) = asset else { return not_found() };
-    Response::builder()
-        .header(CONTENT_TYPE, content_type)
-        .header("Access-Control-Allow-Origin", "*")
-        // No store, always. These assets are compiled into the binary, so a cached
-        // copy can only ever be older than the running build - and it silently
-        // hides every change to the page behind a page that looks current. This is
-        // how a bar.js edit appeared to do nothing at all.
-        .header("Cache-Control", "no-store, must-revalidate")
-        .body(body)
-        .unwrap_or_else(|_| empty_response())
+    }
 }
 
+#[cfg(not(feature = "gpui-panel"))]
 fn not_found() -> Response<std::borrow::Cow<'static, [u8]>> {
     Response::builder()
         .status(404)
@@ -3458,6 +3478,7 @@ fn not_found() -> Response<std::borrow::Cow<'static, [u8]>> {
         .unwrap_or_else(|_| empty_response())
 }
 
+#[cfg(not(feature = "gpui-panel"))]
 fn empty_response() -> Response<std::borrow::Cow<'static, [u8]>> {
     Response::new(std::borrow::Cow::Borrowed(&b""[..]))
 }
@@ -3772,7 +3793,8 @@ fn handle_ipc(
 /// Logs `[nex:webview2] process_failed kind=<N>` when the WebView2
 /// renderer, GPU, or utility process crashes or is killed. Never
 /// propagates — subscription failure is logged and forgotten.
-fn subscribe_webview2_diagnostics(webview: &WebView) {
+#[cfg(not(feature = "gpui-panel"))]
+fn subscribe_webview2_diagnostics(webview: &LegacyLauncherPage) {
     use std::sync::atomic::{AtomicU32, Ordering};
     use webview2_com_sys::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2ProcessFailedEventArgs, ICoreWebView2ProcessFailedEventHandler,
@@ -3910,7 +3932,13 @@ fn subscribe_webview2_diagnostics(webview: &WebView) {
 
 /// Fire-and-forget: send a JSON string to the WebView page via
 /// `ICoreWebView2::PostWebMessageAsJson`.
-fn post_json(webview: &WebView, json: impl std::fmt::Display) {
+#[cfg(feature = "gpui-panel")]
+fn post_json(page: &LegacyLauncherPage, _: impl std::fmt::Display) {
+    match *page {}
+}
+
+#[cfg(not(feature = "gpui-panel"))]
+fn post_json(webview: &LegacyLauncherPage, json: impl std::fmt::Display) {
     let json = json.to_string();
     let wv2 = webview.webview();
     let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
@@ -4270,14 +4298,25 @@ fn sync_capture_exclusion(
 /// cannot re-enable ClearType anyway (creation-time only), and this runs
 /// on every Show and Apply — including per keystroke.
 fn sync_webview_background(
-    webview: Option<&wry::WebView>,
+    webview: Option<&LegacyLauncherPage>,
     state: &Arc<SharedState>,
 ) {
     // Capture visibility tracks the material, not the window (see
     // sync_capture_exclusion). Before the early return so a live mode switch
     // also updates the flag.
     sync_capture_exclusion(state);
-    let Some(wv) = webview else { return };
+    if let Some(page) = webview {
+        set_legacy_page_background(page, state);
+    }
+}
+
+#[cfg(feature = "gpui-panel")]
+fn set_legacy_page_background(page: &LegacyLauncherPage, _: &Arc<SharedState>) {
+    match *page {}
+}
+
+#[cfg(not(feature = "gpui-panel"))]
+fn set_legacy_page_background(wv: &LegacyLauncherPage, state: &Arc<SharedState>) {
     let mode = effective_panel_mode(state);
     static LAST_MODE: std::sync::Mutex<Option<crate::config::PanelBackground>> =
         std::sync::Mutex::new(None);
@@ -4305,7 +4344,7 @@ fn sync_webview_background(
 }
 
 fn push_state(
-    webview: &Option<WebView>,
+    webview: &Option<LegacyLauncherPage>,
     state: &Arc<SharedState>,
     icons: &Arc<IconCache>,
     show_pending: bool,
@@ -4340,7 +4379,7 @@ fn push_state(
 /// Push only a selection change to the page (lightweight, no full
 /// re-render). The JS side detects the missing `rows` field and
 /// applies the selection incrementally.
-fn push_selected(webview: &Option<WebView>, selected: usize) {
+fn push_selected(webview: &Option<LegacyLauncherPage>, selected: usize) {
     let Some(wv) = webview else { return };
     let json = serde_json::json!({ "selected": selected }).to_string();
     post_json(&wv, &json);
@@ -4348,7 +4387,7 @@ fn push_selected(webview: &Option<WebView>, selected: usize) {
 
 /// Push only the adaptive glass ink (lightweight, no full re-render).
 /// The page applies it as `--glass-ink` without touching rows.
-fn push_glass_ink(webview: &Option<WebView>, ink: u8) {
+fn push_glass_ink(webview: &Option<LegacyLauncherPage>, ink: u8) {
     let Some(wv) = webview else { return };
     let json = serde_json::json!({ "glassInk": ink }).to_string();
     post_json(&wv, &json);
@@ -4357,7 +4396,7 @@ fn push_glass_ink(webview: &Option<WebView>, ink: u8) {
 /// Push only a status text change (lightweight, no full re-render).
 /// Mirrors push_selected: the JS side detects the missing `rows` field
 /// and applies the status without rebuilding the result list.
-fn push_status(webview: &Option<WebView>, state: &Arc<SharedState>) {
+fn push_status(webview: &Option<LegacyLauncherPage>, state: &Arc<SharedState>) {
     let Some(wv) = webview else { return };
     let status = state
         .lock()
@@ -4368,7 +4407,15 @@ fn push_status(webview: &Option<WebView>, state: &Arc<SharedState>) {
     post_json(&wv, &json);
 }
 
-fn focus_input(webview: &Option<WebView>) {
+#[cfg(feature = "gpui-panel")]
+fn focus_input(page: &Option<LegacyLauncherPage>) {
+    if let Some(page) = page {
+        match *page {}
+    }
+}
+
+#[cfg(not(feature = "gpui-panel"))]
+fn focus_input(webview: &Option<LegacyLauncherPage>) {
     if let Some(wv) = webview {
         // DOM focus alone (`input.focus()`) does not move WebView2's native
         // controller focus. On a fresh show, Windows can therefore deliver
@@ -5015,7 +5062,7 @@ pub(super) fn restore_caption_frame(hwnd: HWND) {
 /// beyond the window edge is always rasterized. Window growth then just
 /// reveals already-painted pixels — no blank webview frame, no acrylic
 /// flash; shrink requires no WebView work at all (the window clips it).
-fn keep_webview_viewport_max(window: &Window, webview: &WebView) {
+fn keep_webview_viewport_max(window: &Window, webview: &LegacyLauncherPage) {
     keep_webview_viewport(webview, WINDOW_WIDTH, launcher_height_limit(window));
 }
 
@@ -5055,7 +5102,13 @@ fn launcher_height_limit(window: &Window) -> f64 {
 /// The launcher wants the maximum height (it grows into already-painted
 /// pixels); the dock is only as tall as itself, so its viewport height is the
 /// dock height or the page lays out against a screen it does not have.
-fn keep_webview_viewport(webview: &WebView, width: f64, height: f64) {
+#[cfg(feature = "gpui-panel")]
+fn keep_webview_viewport(page: &LegacyLauncherPage, _: f64, _: f64) {
+    match *page {}
+}
+
+#[cfg(not(feature = "gpui-panel"))]
+fn keep_webview_viewport(webview: &LegacyLauncherPage, width: f64, height: f64) {
     use wry::dpi::{LogicalPosition, LogicalSize};
     let _ = webview.set_bounds(wry::Rect {
         position: LogicalPosition::new(0.0, 0.0).into(),
@@ -5068,7 +5121,7 @@ fn keep_webview_viewport(webview: &WebView, width: f64, height: f64) {
 /// glass re-aligns to the main window rect (size follows for free).
 fn apply_window_height(
     window: &Window,
-    webview: Option<&WebView>,
+    webview: Option<&LegacyLauncherPage>,
     glass: &mut Option<crate::overlay::refraction::GlassLayer>,
     h: f64,
     state: &Arc<SharedState>,
@@ -5105,7 +5158,7 @@ fn begin_dock_presentation(
     dock: &mut super::shell_surface::DockPresentation,
     proxy: &tao::event_loop::EventLoopProxy<UiCommand>,
     window: &Window,
-    webview: Option<&WebView>,
+    webview: Option<&LegacyLauncherPage>,
     glass: &mut Option<crate::overlay::refraction::GlassLayer>,
     state: &Arc<SharedState>,
     previous_width: f64,
@@ -5153,7 +5206,7 @@ fn begin_dock_presentation(
 }
 
 fn post_dock_mode(
-    wv: &WebView,
+    wv: &LegacyLauncherPage,
     dock: &super::shell_surface::DockPresentation,
     state: &Arc<SharedState>,
 ) {
@@ -5174,7 +5227,7 @@ fn post_dock_mode(
 /// page's view change.
 fn layout_dock(
     window: &Window,
-    webview: Option<&WebView>,
+    webview: Option<&LegacyLauncherPage>,
     glass: &mut Option<crate::overlay::refraction::GlassLayer>,
     state: &Arc<SharedState>,
     hwnd: HWND,
@@ -6265,13 +6318,17 @@ mod page_assets {
             "bar.html", "bar.js", "bar.css", "settings.html", "settings.js",
             "", "index.html", "style.css", "app.js", "media_clock.js",
         ] {
-            let request = wry::http::Request::builder()
-                .uri(format!("nexasset://localhost/{path}"))
-                .body(Vec::new())
-                .unwrap();
-            let response = super::serve_asset(request, false);
-            let absent = cfg!(feature = "gpui-panel");
-            assert_eq!(response.status().as_u16(), if absent { 404 } else { 200 }, "{path}");
+            let path = format!("/{path}");
+            let available = !cfg!(feature = "gpui-panel");
+            assert_eq!(super::embedded_page_asset(&path, false).is_some(), available, "{path}");
+            #[cfg(not(feature = "gpui-panel"))]
+            {
+                let request = wry::http::Request::builder()
+                    .uri(format!("nexasset://localhost{path}"))
+                    .body(Vec::new())
+                    .unwrap();
+                assert_eq!(super::serve_asset(request, false).status().as_u16(), 200, "{path}");
+            }
         }
     }
 }

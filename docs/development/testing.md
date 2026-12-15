@@ -119,7 +119,7 @@ For a foreground test build from this revision or later, set the opt-out **in
 that process only**. Build first, then run from PowerShell:
 
 ```powershell
-cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+cargo build --locked --release --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 $exe = (Resolve-Path (Join-Path $target 'release\NexUIProcess.exe')).Path
 $start = [System.Diagnostics.ProcessStartInfo]::new()

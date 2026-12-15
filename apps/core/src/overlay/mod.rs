@@ -99,6 +99,7 @@ pub use shim::NativeOverlayShell;
 ///
 /// Held across the whole `build()`, not just the environment call: the controller
 /// and the page load are part of the same creation.
+#[cfg(all(windows, not(feature = "gpui-panel")))]
 pub(crate) fn lock_webview_build() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -124,10 +124,13 @@ if ($testInstaller) {
     $negativeCode = Invoke-Candidate $negativeLog
     $negativeTrace = Get-Content -LiteralPath $negativeLog -Raw
     if ($negativeCode -ne 7 -or (Test-Path -LiteralPath $installed) -or
-        $negativeTrace -notmatch 'Could not archive legacy Local Storage') {
+        $negativeTrace -notmatch 'Could not archive legacy Local Storage' -or
+        $negativeTrace -notmatch 'The updater log does not match the active per-user transaction' -or
+        (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA "Nex\legacy-local-storage\$stamp"))) {
         Write-Host $negativeTrace
         throw 'The installer did not reject the mismatched transaction before copying files.'
     }
+    Write-Host 'The installer refused the mismatched updater log before writing an archive or application files.'
     Set-Content -LiteralPath (Join-Path $work 'updater.log') -Value $registeredLog.TrimEnd()
     $setupLog = Join-Path $root 'candidate-ok.log'
     $code = Invoke-Candidate $setupLog

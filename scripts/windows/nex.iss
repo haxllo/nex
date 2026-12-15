@@ -863,8 +863,9 @@ begin
     Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
       ExpandConstant('{tmp}\preserve-legacy-local-storage.ps1') + '" -InstallerPath "' +
       ExpandConstant('{srcexe}') + '" -InstallRoot "' + ExpandConstant('{app}') + '" -RequireArchive';
-    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
-      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ArchiveResult) then
+    { Synthetic fixture only: keep the helper's failure reason in the setup log. }
+    if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
+      ExpandConstant('{tmp}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ArchiveResult, nil) then
       Result := 'Could not start the legacy archive handoff.'
     else if ArchiveResult <> 0 then
       Result := 'Could not archive legacy Local Storage. The old updater must restore its backup.';

@@ -19,6 +19,22 @@ function Assert-PlainPath([string]$Path) {
     }
 }
 
+function Get-LegacyFileDigest([string]$Path) {
+    # Setup launches Windows PowerShell in a clean profile where
+    # the Utility module may not be discoverable. Use its installed .NET.
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha.ComputeHash($stream))
+        } finally {
+            $sha.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Save-NexLegacyLocalStorage {
     [CmdletBinding()]
     param(
@@ -103,10 +119,10 @@ function Save-NexLegacyLocalStorage {
     try {
         foreach ($file in $files) {
             $copy = Join-Path $staging $file.Name
-            $before = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            $before = (Get-LegacyFileDigest $file.FullName)
             Copy-Item -LiteralPath $file.FullName -Destination $copy -ErrorAction Stop
-            if ($before -ne (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -or
-                $before -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) {
+            if ($before -ne (Get-LegacyFileDigest $copy) -or
+                $before -ne (Get-LegacyFileDigest $file.FullName)) {
                 throw 'Legacy storage changed during the archive copy.'
             }
         }

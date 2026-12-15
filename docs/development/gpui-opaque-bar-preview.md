@@ -94,7 +94,7 @@ use an account without private notifications. In a fresh PowerShell:
 ```powershell
 $env:CARGO_TARGET_DIR = 'G:\nex-target'
 $env:CARGO_BUILD_JOBS = '1'
-cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+cargo build --locked --release --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 if ($LASTEXITCODE) { throw 'Build failed' }
 $env:NEX_SKIP_STARTUP_SYNC = '1'
 'NEX_GPUI_SPIKE_ONLY','NEX_GPUI_SPIKE','NEX_GPUI_NATIVE_BAR','NEX_GPUI_OPAQUE_BAR',

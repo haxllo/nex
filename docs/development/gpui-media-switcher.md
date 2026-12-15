@@ -17,7 +17,7 @@ $env:CARGO_TARGET_DIR = 'G:\nex-target'
 $env:CARGO_BUILD_JOBS = '1'
 $env:NEX_SKIP_STARTUP_SYNC = '1'
 Remove-Item Env:NEX_GPUI_SPIKE_ONLY,Env:NEX_GPUI_SPIKE -ErrorAction SilentlyContinue
-cargo build --locked --release -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+cargo build --locked --release --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
 & 'G:\nex-target\release\NexUIProcess.exe' --foreground
 ```
 

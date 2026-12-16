@@ -4329,6 +4329,10 @@ fn apply_search_results(
     };
     overlay.set_completion_for(source, completion.or(mode_completion));
     *last_applied_generation = result.generation;
+    // Trace only accepted replies, never stale searches or user-provided text.
+    if let Some(timing) = result.timing {
+        log_info(&timing.published_line(result.generation, Instant::now()));
+    }
 }
 
 /// True when a result is a concrete named command (built-in action or

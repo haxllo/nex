@@ -226,7 +226,7 @@ jobs:
 
       - name: Run Rust perf exact gate
         timeout-minutes: 20
-        run: cargo test --locked -p nex --test perf_query_latency_test -- --exact warm_query_p95_under_15ms
+        run: cargo test --locked -p nex --test perf_query_latency_test -- --exact warm_query_p95_under_15ms --nocapture
 
       - name: Run runtime smoke harness gate
         timeout-minutes: 20

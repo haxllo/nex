@@ -109,6 +109,24 @@ pub enum OverlayRowRole {
     ClipboardHistory,
 }
 
+/// A one-shot acknowledgement for a single optimistic pin request.
+#[derive(Debug, Clone)]
+pub struct PinSaveReply(pub(crate) crossbeam_channel::Sender<bool>);
+
+impl PartialEq for PinSaveReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for PinSaveReply {}
+
+impl PinSaveReply {
+    pub(crate) fn complete(self, saved: bool) {
+        let _ = self.0.try_send(saved);
+    }
+}
+
 /// Events the runtime callback receives on the worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayEvent {
@@ -134,7 +152,7 @@ pub enum OverlayEvent {
         query: std::sync::Arc<str>,
         target: std::sync::Arc<str>,
         pinned: bool,
-        saved: Option<crossbeam_channel::Sender<bool>>,
+        saved: Option<PinSaveReply>,
     },
     Escape,
     /// Genuine mouse click outside the overlay rect. Unlike keyboard

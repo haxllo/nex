@@ -3889,7 +3889,7 @@ impl RuntimeWorker {
                 // worker, because new results may land after the mouse click.
                 if !self.overlay.gpui_result_pin_is_current(rows_revision, row_index, &query, &target) {
                     if let Some(reply) = saved {
-                        let _ = reply.try_send(false);
+                        reply.complete(false);
                     }
                     return;
                 }
@@ -3918,7 +3918,7 @@ impl RuntimeWorker {
                     }
                 }
                 if let Some(reply) = saved {
-                    let _ = reply.try_send(committed);
+                    reply.complete(committed);
                 }
             }
             OverlayEvent::PinApp(title) => {

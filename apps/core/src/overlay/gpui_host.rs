@@ -2079,7 +2079,7 @@ impl PanelSpike {
                     query: query.clone(),
                     target: target.clone(),
                     pinned: desired,
-                    saved: Some(reply),
+                    saved: Some(super::model::PinSaveReply(reply)),
                 }).is_ok() {
                     this.pending_pins.insert(index, PendingPin {
                         target: target.clone(),

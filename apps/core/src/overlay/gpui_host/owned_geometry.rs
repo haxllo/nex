@@ -73,6 +73,12 @@ pub(super) fn grid_height(
     CHROME + body.min(MAX_GRID_BODY) + 6. // list bottom margin
 }
 
+/// The app library owns a scrollable viewport; loading, filtering and
+/// paging replace its contents, not the height of the window.
+pub(super) fn app_library_height() -> f64 {
+    CHROME + MAX_GRID_BODY + 6.
+}
+
 pub(super) fn list_height() -> f64 {
     CHROME + 6. * f64::from(RESULT_ROW_HEIGHT) + 12.
 }
@@ -216,6 +222,28 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn app_library_reserves_the_full_grid_viewport_without_losing_the_bottom_gap() {
+        let large_grid = grid_height(6, 100., std::iter::repeat_n(BandHeight::Tile, 48));
+        assert_eq!(app_library_height(), large_grid);
+        assert!(app_library_height() > status_height(1));
+
+        let work = Rect {
+            left: -1280,
+            top: -40,
+            width: 1280,
+            height: 680,
+        };
+        for dpi in [96, 120, 144] {
+            let panel = placement(work, dpi, app_library_height()).unwrap();
+            let search = placement(work, dpi, SEARCH).unwrap();
+            let gap = (LAUNCHER_BOTTOM_GAP_DIP * f64::from(dpi) / 96.).round() as i32 + 2;
+            assert_eq!((panel.left, panel.top, panel.width), (search.left, search.top, search.width));
+            assert!(panel.height > search.height);
+            assert!(panel.top + panel.height <= work.top + work.height - gap);
+        }
+    }
+
     #[test]
     fn gpui_owned_short_work_area_clips_inside_and_grid_grows_to_its_cap() {
         use BandHeight::*;

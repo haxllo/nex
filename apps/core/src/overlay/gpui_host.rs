@@ -1476,6 +1476,11 @@ impl PanelSpike {
     /// one value; monitor anchoring, clipping, focus and hide remain shared.
     fn owned_height_dip(&self, content: &LauncherContent, visible: &[usize], width: f32) -> f64 {
         use owned_geometry::{BandHeight, SEARCH, grid_height, list_height, status_height};
+        if self.app_library.is_some() {
+            // The catalog arrives asynchronously. Give the dedicated grid its
+            // final viewport even when the first frame has only a notice.
+            return owned_geometry::app_library_height();
+        }
         match content {
             LauncherContent::Bare | LauncherContent::Waiting if !self.bento_view => SEARCH,
             LauncherContent::Status(text) => status_height(text.lines().count()),

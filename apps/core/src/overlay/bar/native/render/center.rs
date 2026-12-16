@@ -182,7 +182,7 @@ impl Strip {
             .overflow_hidden()
             .border_b_1()
             .border_color(alpha(ink, 0.13))
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .text_size(px(13.))
             .line_height(px(17.))
             .text_color(ink)

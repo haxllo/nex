@@ -510,7 +510,7 @@ impl PanelSpike {
             .flex()
             .flex_col()
             .text_color(t.text)
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .capture_key_down(cx.listener(Self::clip_keys))
             .on_mouse_move(cx.listener(Self::remember_pointer))
             .child(self.render_search_row(true, w, cx))

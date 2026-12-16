@@ -511,7 +511,7 @@ impl Render for Dock {
             .flex()
             .flex_col()
             .justify_end()
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .text_color(t.text);
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             root = root.child(

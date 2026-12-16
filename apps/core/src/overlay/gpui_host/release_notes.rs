@@ -380,7 +380,7 @@ impl PanelSpike {
             .flex()
             .flex_col()
             .text_color(t.text)
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .capture_key_down(cx.listener(Self::notes_key))
             .child(
                 div()

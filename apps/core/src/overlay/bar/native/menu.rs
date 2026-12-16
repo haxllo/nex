@@ -837,7 +837,7 @@ impl Render for Menu {
             .on_key_down(cx.listener(Self::key))
             .when(!self.face.show_backdrop(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .text_size(px(13.))
             .line_height(px(18.))
             .child(self.header(cx))

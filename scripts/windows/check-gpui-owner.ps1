@@ -63,8 +63,8 @@ do {
 if (!$sample) { throw 'No visible native Nex launcher found.' }
 if (!$sample[3]) { throw 'Native Nex windows are visible but none owns keyboard focus.' }
 $dpi = $sample[2]
-$width = [Math]::Min([int][Math]::Round(760 * $dpi / 96), $sample[4])
-$height = [int][Math]::Round(60 * $dpi / 96)
+$width = [Math]::Min([int][Math]::Round(784 * $dpi / 96), $sample[4])
+$height = [int][Math]::Round(64 * $dpi / 96)
 if ($sample[0] -ne $width -or $sample[1] -ne $height) {
     throw "Compact client is $($sample[0])x$($sample[1])px; expected ${width}x${height}px at $dpi DPI."
 }

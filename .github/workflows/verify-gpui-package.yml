@@ -66,6 +66,9 @@ jobs:
               throw "Packaged $name does not match its manifest."
             }
           }
+          $fontNotice = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter OFL.txt |
+            Where-Object { $_.Directory.Name -eq 'DM-Sans' }
+          if (-not $fontNotice) { throw 'The package is missing the DM Sans font license.' }
           $exe = Join-Path $extract 'bin/NexUIProcess.exe'
           $built = 'target/gpui-package/release/NexUIProcess.exe'
           if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {

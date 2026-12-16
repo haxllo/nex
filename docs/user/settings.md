@@ -189,3 +189,11 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 - [troubleshooting.md](troubleshooting.md) when a setting does not seem to take
 - [../development/configuration.md](../development/configuration.md) for how
   migrations and live reload work internally
+
+### Native Settings navigation
+
+The GPUI Settings window keeps Desktop, Launcher, Search, and Folders in the
+left rail. Each page scrolls independently of the Save and Revert controls at
+the bottom. The existing shortcut recording, folder actions, and save confirmation
+still work as before. Settings and the other native Nex views use bundled DM Sans.
+Nex does not install the font system-wide.

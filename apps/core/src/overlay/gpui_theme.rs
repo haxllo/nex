@@ -10,6 +10,7 @@
 //! Keep every value traceable to its CSS name in the field docs.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{App, Pixels, Rgba, px};
@@ -18,39 +19,47 @@ use crate::config::PanelBackground;
 
 use super::model::Theme as SystemTheme;
 
-/// Launcher type metrics in logical pixels. See style.css's #query,
-/// .row .title/.subtitle, and .grid-view .row.row-grid .title.
+/// Typography family shared by native surfaces, plus launcher metrics in DIPs.
 pub(super) struct LauncherType;
 
 impl LauncherType {
-    pub(super) const FAMILY: &'static str = "Inter";
-    pub(super) const QUERY_SIZE: f32 = 21.0;
-    pub(super) const ROW_TITLE_SIZE: f32 = 13.0;
-    pub(super) const ROW_TITLE_LINE: f32 = 16.0;
-    pub(super) const ROW_SUBTITLE_SIZE: f32 = 11.5;
-    pub(super) const ROW_SUBTITLE_LINE: f32 = 14.0;
-    pub(super) const TILE_SIZE: f32 = 12.0;
-    pub(super) const TILE_LINE: f32 = 15.6;
+    pub(super) fn family() -> &'static str {
+        if DM_SANS_AVAILABLE.load(Ordering::Relaxed) { "DM Sans" } else { "Segoe UI" }
+    }
+    pub(super) const QUERY_SIZE: f32 = 22.0;
+    pub(super) const QUERY_LINE: f32 = 28.0;
+    pub(super) const ROW_TITLE_SIZE: f32 = 14.0;
+    pub(super) const ROW_TITLE_LINE: f32 = 20.0;
+    pub(super) const ROW_SUBTITLE_SIZE: f32 = 12.0;
+    pub(super) const ROW_SUBTITLE_LINE: f32 = 16.0;
+    pub(super) const TILE_SIZE: f32 = 13.0;
+    pub(super) const TILE_LINE: f32 = 16.0;
 }
 
-/// Register the existing static Inter faces once, before any GPUI window
-/// resolves a font. A CSS fallback stack or a WOFF2 can't be passed as a
-/// DirectWrite family. Keep the borrowed buffers alive for DirectWrite.
-pub(super) fn register_launcher_fonts(cx: &App) {
+static DM_SANS_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Register real static weights on each GPUI text system before creating windows.
+/// DirectWrite borrows these buffers; keep them in the executable.
+pub(super) fn initialize_launcher_typography(cx: &App) {
     const FACES: [&[u8]; 4] = [
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Regular.ttf"),
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Medium.ttf"),
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-SemiBold.ttf"),
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Bold.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-Regular.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-Medium.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-SemiBold.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-Bold.ttf"),
     ];
-    if let Err(error) = cx
-        .text_system()
-        .add_fonts(FACES.into_iter().map(Cow::Borrowed).collect())
-    {
-        eprintln!(
-            "Could not register the GPUI launcher font; using the Windows fallback: {error}"
-        );
+    let text = cx.text_system();
+    let registered = match text.add_fonts(FACES.into_iter().map(Cow::Borrowed).collect()) {
+        Ok(()) => text.all_font_names().iter().any(|name| name.eq_ignore_ascii_case("DM Sans")),
+        Err(error) => {
+            eprintln!("Could not register DM Sans with GPUI: {error}");
+            false
+        }
+    };
+    if registered {
+        DM_SANS_AVAILABLE.store(true, Ordering::Relaxed);
     }
+    let family = if registered { "DM Sans" } else { "Segoe UI" };
+    crate::logging::info(&format!("[gpui] UI font: {family}"));
 }
 
 const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Rgba {

@@ -144,10 +144,10 @@ Copy-Item $helperExe (Join-Path $stageDir "bin/NexHelper.exe") -Force
 if (Test-Path "apps/assets/nex.svg") {
   Copy-Item "apps/assets/nex.svg" (Join-Path $stageDir "assets/nex.svg") -Force
 }
-if (Test-Path "apps/assets/fonts/Inter") {
-  New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets/fonts") | Out-Null
-  Copy-Item "apps/assets/fonts/Inter" (Join-Path $stageDir "assets/fonts/Inter") -Recurse -Force
-}
+# Font binaries are embedded. Distribute their OFL notice with the executable.
+$fontNotices = Join-Path $stageDir "assets/fonts/DM-Sans"
+New-Item -ItemType Directory -Force -Path $fontNotices | Out-Null
+Copy-Item "apps/assets/fonts/DM-Sans/OFL.txt" (Join-Path $fontNotices "OFL.txt") -Force
 Copy-Item "docs/development/validation-checklist.md" (Join-Path $stageDir "docs/validation-checklist.md") -Force
 Copy-Item "docs/releases/windows-milestone-release-notes-template.md" (Join-Path $stageDir "docs/release-notes-template.md") -Force
 Copy-Item "scripts/windows/install-nex.ps1" (Join-Path $stageDir "scripts/install-nex.ps1") -Force

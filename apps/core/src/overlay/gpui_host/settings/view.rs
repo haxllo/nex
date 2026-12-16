@@ -396,6 +396,7 @@ impl Settings {
             .id(("settings-action", id))
             .h(px(30.)).min_w(px(34.)).px(px(11.))
             .flex().items_center().justify_center().flex_shrink_0()
+            .when(matches!(action, Action::Page(_)), |b| b.w_full().h(px(34.)).justify_start())
             .rounded(t.r_md).border_1()
             .border_color(if self.selected == Some(action) { t.accent } else { t.border_strong })
             .bg(if strong { t.accent } else { t.bg_raised })
@@ -418,8 +419,8 @@ impl Settings {
     fn row(&self, field: Field, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let value = field.value(self.draft.edit);
         let mut row = div().flex().items_center().justify_between().flex_shrink_0()
-            .h(px(53.)).w_full().border_b_1().border_color(t.divider)
-            .child(div().flex().flex_col().gap(px(2.))
+            .min_h(px(53.)).w_full().py(px(9.)).gap(px(12.)).border_b_1().border_color(t.divider)
+            .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
                 .when(field == Field::Dock, |b| {
                     b.child(div().text_size(px(11.5)).text_color(t.text_dim).child(self.draft.dock_hint()))
@@ -494,10 +495,24 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::for_mode(ThemeMode::for_panel(self.draft.edit.panel_background, self.system, None));
-        let mut tabs = div().flex().items_center().gap(px(6.)).h(px(62.)).flex_shrink_0();
+        let mut navigation = div().w(px(140.)).flex_shrink_0().h_full()
+            .flex().flex_col().gap(px(6.)).px(px(12.)).pt(px(18.))
+            .border_r_1().border_color(t.divider).bg(t.bg_raised)
+            .child(div().px(px(10.)).pb(px(10.)).font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(15.)).child("Settings"));
         for p in Page::ALL {
-            tabs = tabs.child(self.button(Action::Page(p), p.label(), self.page == p, t, cx));
+            navigation = navigation.child(self.button(Action::Page(p), p.label(), self.page == p, t, cx));
         }
+        let description = match self.page {
+            Page::Desktop => "Set up the AppBar, Dock, and launcher shortcut.",
+            Page::Launcher => "Choose how the launcher looks and how results are arranged.",
+            Page::Search => "Choose what Nex searches and how many results it shows.",
+            Page::Folders => "Choose which folders appear in file search.",
+        };
+        let heading = div().flex().flex_col().gap(px(4.)).flex_shrink_0()
+            .pt(px(18.)).pb(px(12.)).border_b_1().border_color(t.divider)
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(22.)).child(self.page.label()))
+            .child(div().text_size(px(12.)).text_color(t.text_dim).child(description));
         let mut rows = div().id(("settings-rows", self.page as usize))
             .flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().track_scroll(&self.scroll);
         for &field in self.page.fields() {
@@ -517,18 +532,21 @@ impl Render for Settings {
                 .child(self.button(Action::Revert, "Revert", false, t, cx))
                 .child(self.button(Action::Save, "Save changes", true, t, cx))
         };
-        div().size_full().flex().flex_col().px(px(22.)).bg(t.bg_opaque)
+        div().size_full().flex().bg(t.bg_opaque)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|view, _, _, _| view.echo.pending = None))
-            .font_family(LauncherType::FAMILY).text_size(px(13.)).text_color(t.text)
-            .child(tabs)
-            .child(rows)
-            .child(div().id("settings-status").max_h(px(52.)).overflow_y_scroll().pt(px(8.))
-                .flex_shrink_0().text_size(px(12.))
-                .text_color(if self.draft.error.is_some() { t.danger } else { t.text_dim })
-                .child(self.status()))
-            .child(footer)
+            .font_family(LauncherType::family()).text_size(px(13.)).text_color(t.text)
+            .child(navigation)
+            .child(div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).h_full().px(px(18.))
+                .child(heading)
+                .child(rows)
+                .child(div().id("settings-status").max_h(px(52.)).overflow_y_scroll().pt(px(8.))
+                    .border_t_1().border_color(t.divider)
+                    .flex_shrink_0().text_size(px(12.))
+                    .text_color(if self.draft.error.is_some() { t.danger } else { t.text_dim })
+                    .child(self.status()))
+                .child(footer))
     }
 }
 

@@ -95,7 +95,7 @@ impl Render for TooltipView {
             .border_1()
             .border_color(self.theme.border_strong)
             .text_xs()
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .text_color(self.theme.text_dim)
             .child(self.label.clone())
     }
@@ -188,7 +188,11 @@ pub(crate) enum ResultRowLayout {
 
 impl ResultRowLayout {
     pub(super) fn height(self) -> f32 {
-        if matches!(self, Self::GridCalculator) { 64.0 } else { 44.0 }
+        match self {
+            Self::List => 44.0,
+            Self::GridCalculator => 64.0,
+            _ => super::launcher_metrics::RESULT_ROW_HEIGHT,
+        }
     }
 }
 
@@ -270,7 +274,7 @@ pub(crate) fn result_row_with_icon(
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
-                .when(list, |text| text.gap(px(1.0)))
+                .when(list, |text| text.gap(px(2.0)))
                 .child(
                     div()
                         .text_sm()
@@ -729,7 +733,7 @@ impl Render for SearchInput {
                 field
                     .h_full()
                     .text_size(px(LauncherType::QUERY_SIZE))
-                    .line_height(px(26.0))
+                    .line_height(px(LauncherType::QUERY_LINE))
             })
             .key_context("SearchInput")
             .track_focus(&self.focus_handle)

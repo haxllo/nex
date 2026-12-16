@@ -326,7 +326,7 @@ For a read-only measurement on Windows, run
 Open it via the hotkey, then type a known app name when prompted. The probe
 checks the **client** (not the outer HWND), keyboard focus, and expansion; it
 does not send input or read the query. At 100%, 125% and 150%, compact should
-measure 760×60, 950×75 and 1140×90 physical pixels, respectively, unless the
+measure 784×64, 980×80 and 1176×96 physical pixels, respectively, unless the
 work area is narrower. Repeat once by typing immediately on cold open without
 the probe, and confirm Escape or clicking outside does not steal focus back.
 
@@ -450,14 +450,14 @@ with an ellipsis on overflow. Full-width detail rows are flat until selection
 or hover; their paths are available on hover rather than as a second line.
 Switching layouts or DPI keeps the selected host result index.
 
-Launcher typography follows WebView's Inter family. WebView uses its
-embedded InterVariable WOFF2; GPUI registers the repository's static Inter
-faces once at startup and retains Windows glyph fallback for unsupported
-scripts. The launcher uses 21 px query text, 13/16 px full-width result
-titles, 11.5/14 px list subtitles, and 12/15.6 px app-tile labels (font size /
-line box). These are logical pixels; the search field retains its taller
-caret/IME line box. In either renderer, full-width results in grid view
-are single-line and ellipsize; only app tiles wrap to two lines.
+Nex bundles static DM Sans Regular, Medium, SemiBold and Bold faces under
+the SIL Open Font License. GPUI registers the faces in memory before the
+first window and keeps Windows glyph fallback for other scripts. DirectWrite
+in this GPUI version uses grayscale text; desktop ClearType tuning does
+not switch these glyphs to an RGB mask. The launcher uses 22/28 DIP query text,
+14/20 DIP result titles, 12/16 DIP list subtitles and 13/16 DIP tile labels
+(font size / line box). Full-width titles ellipsize; only app tiles wrap to
+two lines.
 
 The compact and expanded headers share the same control center; the
 expanded separator is outside the control row. Both renderers limit

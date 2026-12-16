@@ -2,7 +2,7 @@
 //! application when selected, or start the desktop loop on first demand.
 //! Never start a second GPUI application after a shared runtime fails.
 use super::{Prepare, bridge::Bridge, render};
-use crate::overlay::{gpui_chrome::LauncherAssets, gpui_host, gpui_theme::register_launcher_fonts};
+use crate::overlay::{gpui_chrome::LauncherAssets, gpui_host, gpui_theme::initialize_launcher_typography};
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, Application, Bounds, Context, Render, Window, WindowBounds, WindowKind, WindowOptions,
@@ -166,7 +166,7 @@ fn start_dedicated() -> Sender<Prepare> {
                         cx.quit();
                         return;
                     }
-                    register_launcher_fonts(cx);
+                    initialize_launcher_typography(cx);
                     let bounds = Bounds::centered(None, size(px(1.), px(1.)), cx);
                     let anchor = cx.open_window(
                         WindowOptions {

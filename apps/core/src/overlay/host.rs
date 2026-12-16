@@ -278,7 +278,7 @@ use super::launcher_metrics::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGH
 /// The dock rests at the launcher's compact height; its width is the page's to
 /// decide, measured from the icons it drew.
 const DOCK_WIDTH: f64 = 320.0;
-const DOCK_HEIGHT: f64 = INITIAL_HEIGHT;
+const DOCK_HEIGHT: f64 = 60.0;
 /// Space between the dock and the bottom of the work area, in DIPs.
 ///
 /// Outside the window, so it is neither glass nor clickable: a dock that
@@ -589,7 +589,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // Chrome must wait for the glass_native latch above. Applied before it,
     // the hidden host sat with DWMWA_BORDER_COLOR=DEFAULT + rounded corners +
     // a TRANSIENTWINDOW backdrop — and DWM composed that default frame as a
-    // ~2px ring around the never-shown 760x60 window (the boot ghost). With
+    // ~2px ring around the never-shown launcher bootstrap window (the boot ghost). With
     // the latch first, glass sessions start border-NONE + DONOTROUND.
     // Keep the border suppressed while hidden; the visible show path applies
     // the selected native or CSS frame after the final window geometry lands.

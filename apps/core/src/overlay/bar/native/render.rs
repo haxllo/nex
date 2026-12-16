@@ -15,11 +15,11 @@ use std::{
     },
 };
 
-// DirectWrite can shape the bundled Inter figures with the same "tnum" feature
+// Request tabular figures from the installed UI face with the "tnum" feature
 // as the WebView clock. Share the descriptor instead of allocating it each tick.
 static STATUS_FONT: LazyLock<Font> = LazyLock::new(|| Font {
     features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
-    ..font(LauncherType::FAMILY)
+    ..font(LauncherType::family())
 });
 
 struct Strip {

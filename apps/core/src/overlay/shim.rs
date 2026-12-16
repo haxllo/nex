@@ -74,7 +74,7 @@ struct Inner {
     is_running: Arc<AtomicBool>,
     /// Filled in by [`crate::overlay::host::run`] once the event loop
     /// is built. `None` until then — setters degrade to state-only
-    /// updates (the host pushes the full snapshot on `WebviewReady`).
+    /// updates from the shared launcher model.
     proxy: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>>,
     /// Send a stop signal to the message pump. When the host event loop
     /// exits, the runtime calls `stop()` so the worker thread unblocks

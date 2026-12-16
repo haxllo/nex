@@ -30,17 +30,6 @@ use std::time::{Duration, Instant};
 
 use super::shell_surface::DockRenderer;
 
-/// Debounce window for live resize requests. Only applied to growth
-/// requests — shrink requests bypass debounce to avoid exposing
-/// the acrylic fallback while the native window waits for the timer
-/// to fire.
-const RESIZE_DEBOUNCE_MS: u64 = 100;
-
-/// Growth jumps larger than this bypass the debounce and apply at once —
-/// a big expansion (e.g. Show-all-apps) painting before the debounced
-/// grow lands reads as laggy. Small per-keystroke growth stays debounced.
-const RESIZE_IMMEDIATE_GROWTH: f64 = 80.0;
-
 /// Tracks whether the overlay window is currently visible.
 /// Used by the WM_INPUT handler to decide whether to toggle the overlay
 /// on Win key-down (only toggle when visible; hook handles first press).
@@ -395,8 +384,6 @@ mod gpui_settings_handoff_tests {
 }
 
 pub(crate) enum UiCommand {
-    /// The web page finished loading and registered `window.nex`.
-    WebviewReady,
     /// Re-push the current [`ShimState`] snapshot to the page.
     Apply,
     /// Watchdog tick carrying the microsecond stamp of when it was sent
@@ -466,8 +453,6 @@ pub(crate) enum UiCommand {
     /// generation matches, clears the icon cache while keeping the
     /// WebView warm for consistent re-open timing.
     Teardown(u64),
-    /// The page painted after a push_state — trigger deferred show.
-    Painted(crate::overlay::ipc::PaintedState),
     /// The native glass layer did not produce a current-size frame before
     /// the per-show deadline. Switch this show to the opaque theme fallback.
     GlassShowTimeout {
@@ -486,15 +471,6 @@ pub(crate) enum UiCommand {
     /// Adaptive text ink for the current glass surface: 0 keeps the
     /// palette base, 100 pushes body text to pure white/black.
     GlassInk(u8),
-    /// The page measured its content height (CSS px); resize to hug it.
-    Resize {
-        h: f64,
-        immediate: bool,
-        /// Which page path asked for the resize (see the resize log).
-        src: &'static str,
-    },
-    /// Measured box and readiness belong to the same renderer turn.
-    DockFrame(super::ipc::DockFrame),
     ConfigureDockRecovery(bool),
     DockWorkAreaChanged,
     DockRecoveryAlive(u32),
@@ -508,12 +484,10 @@ pub(crate) enum UiCommand {
     DockFrameTimeout(u32),
     /// Exit the event loop (clean shutdown).
     Quit,
-    /// Debounce timer fired — apply the coalesced resize height.
-    ApplyResize,
     /// Delayed keyboard state check (posted ~200ms after hide).
     CheckKeyboardState(Instant),
     /// Delayed focus re-assertion after show (fights Explorer focus theft
-    /// on Win key hotkeys).  Spawned ~250ms after Painted.
+    /// on Win key hotkeys).
     FocusReassert,
     /// Drive the indexing progress window (CIQ-79).
     IndexingProgress(crate::indexing_progress::ProgressWindowAction),
@@ -686,7 +660,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // it does not read the hand-off as the user dismissing the overlay.
     let mut progress_window_visible = false;
 
-    let mut ready = false;
+    let ready = false;
     // The dock is the launcher window at rest: same window, same glass, same
     // radius, compact height, width measured by the page.
     let mut dock_mode = false;
@@ -696,9 +670,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // surface currently owns the window. OVERLAY_VISIBLE is only set after the
     // first paint, which is too late for the launcher's first measurement.
     let mut launcher_active = false;
-    let mut dock_size = (DOCK_WIDTH, DOCK_HEIGHT);
-    // The last dock payload, re-posted when the page becomes ready. Kept so a
-    // startup message cannot be lost without repeating it every second.
+    let dock_size = (DOCK_WIDTH, DOCK_HEIGHT);
+    // Current snapshot for native frame proofs and identity-checked actions.
     let mut last_dock: Option<Arc<crate::dock_snapshot::DockSnapshot>> = None;
     let mut warm_gen: u64 = 0;
     let mut was_focused = false;
@@ -708,14 +681,8 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     let mut last_show = Instant::now();
     let mut show_pending = false;
     let mut glass_timeout_armed_for: Option<u64> = None;
-    // Show-path latency telemetry: stamped on UiCommand::Show receipt,
-    // reported when Painted reveals the window.
+    // Show-path latency telemetry: reported by the native owner acknowledgement.
     let mut show_cmd_at: Option<Instant> = None;
-    // CIQ-236: per-step cost of the reveal tail, which runs on the UI thread.
-    let mut reveal_push_us = 0_u64;
-    let mut reveal_focus_us = 0_u64;
-    let mut reveal_input_us = 0_u64;
-    let mut show_arm_at: Option<Instant> = None;
     // Previously-foregrounded windows, newest last (capped). Pushed on
     // Show and on every genuine focus loss; drained (dead pruned) on
     // hide. A single slot restores stale windows after multi-window
@@ -726,47 +693,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // threads from a previous cycle can detect they are outdated and
     // skip firing Escape.
     let deferred_hide_epoch = Arc::new(AtomicU64::new(0));
-
-    // Resize debounce state. Growth requests go through a debounce
-    // timer (UiCommand::Resize stores the target height and arms the
-    // timer; UiCommand::ApplyResize fires after the quiet period and
-    // calls set_inner_size). Shrink requests and immediate-flagged
-    // resizes bypass debounce entirely and apply immediately.
-    let mut pending_resize: Option<f64> = None;
-    let mut last_applied_height: f64 = INITIAL_HEIGHT;
-    // First resize after show bypasses debounce so content appears
-    // immediately instead of showing search bar → 100ms wait → items.
-    let mut first_resize_after_show = false;
-    let (resize_debounce_tx, resize_debounce_rx) =
-        crossbeam_channel::unbounded::<Option<Duration>>();
-    let resize_debounce_proxy = proxy.clone();
-    std::thread::Builder::new()
-        .name("nex-ui-resize-debounce".into())
-        .spawn(move || {
-            let mut armed: Option<Instant> = None;
-            loop {
-                let timeout = armed.map(|when| when.saturating_duration_since(Instant::now()));
-                let result = match timeout {
-                    Some(d) => resize_debounce_rx.recv_timeout(d),
-                    None => resize_debounce_rx
-                        .recv()
-                        .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
-                };
-                match result {
-                    Ok(Some(delay)) => {
-                        armed = Some(Instant::now() + delay);
-                    }
-                    Ok(None) => break,
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                        armed = None;
-                        try_send_ui(&resize_debounce_proxy, UiCommand::ApplyResize);
-                    }
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        })
-        .ok();
-    let resize_debounce_arm = resize_debounce_tx.clone();
 
     // Single warm-release timer thread. Hide arms it with (gen, delay);
     // it sends Teardown(gen) when the deadline passes. Teardown clears
@@ -889,54 +815,10 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 }
                 #[cfg(feature = "gpui-panel")]
                 UiCommand::NativeFailed => unreachable!("owner loss normalized at dispatch"),
-                // An optional dock still uses its own page. Its late launcher
-                // measurements or glass acknowledgements cannot resize/reveal
-                // the hidden coordinator while GPUI owns the visible launcher.
-                // Dock dimensions use DockFrame exclusively; Resize/ApplyResize
-                // are always launcher page messages, even when a dock exists.
-                UiCommand::Painted(_) | UiCommand::Resize {..} | UiCommand::ApplyResize
-                    if native_owner() => {}
                 UiCommand::Apply | UiCommand::GlassShowTimeout {..} |
                 UiCommand::GlassPresented {..} | UiCommand::GlassPalette(_) | UiCommand::GlassInk(_)
                     if native_owner() && (!dock_mode || launcher_active) => {}
 
-                    UiCommand::WebviewReady => {
-                        let _slow = SlowCmd::new("WebviewReady");
-                        crate::runtime::log_info(&format!("[nex] host UiCommand::WebviewReady received"));
-                        ready = true;
-                        // A dock message posted before the page loaded was lost;
-                        // say it again now that there is a listener.
-                        if dock_presentation.current().is_some() && !native_dock_active()
-                            && let Some(wv) = webview.as_ref() {
-                            // Seed even an immediately measured page with the current groups.
-                            post_dock_mode(wv, &dock_presentation, &state);
-                        }
-                        if !native_owner() && state.lock().map(|s| s.visible).unwrap_or(false) {
-                            begin_pending_show(&state, &mut show_pending);
-                            position_window(&window, hwnd);
-                            apply_window_height(
-                                &window,
-                                webview.as_ref(),
-                                &mut glass_layer,
-                                INITIAL_HEIGHT,
-                                &state,
-                            );
-                            last_applied_height = INITIAL_HEIGHT;
-                            pending_resize = None;
-                            first_resize_after_show = true;
-                            refresh_pointer_over_panel(hwnd, &state);
-                            prepare_glass_show(&glass_layer, &state);
-                            sync_webview_background(webview.as_ref(), &state);
-                            arm_glass_show_timeout(
-                                &proxy,
-                                &state,
-                                show_pending,
-                                ready,
-                                &mut glass_timeout_armed_for,
-                            );
-                            push_state(&webview, &state, &icon_cache, true);
-                        }
-                    }
                     UiCommand::GlassPresented { w, h } => {
                         if let Some(layer) = glass_layer.as_ref() {
                             layer.note_frame(w, h);
@@ -1552,151 +1434,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         super::gpui_host::show_owned(id);
                         return;
                     }
-                    // The launcher takes the window back from the dock.
-                    let from_dock = dock_mode && !launcher_active;
-                    launcher_active = true;
-                    if from_dock {
-                        // The dock is already visible and uncloaked. Hold it
-                        // cloaked through the switch so the first thing seen is
-                        // the launcher at its own size, revealed on Painted -
-                        // otherwise the launcher paints inside the dock's box.
-                        let _ = set_overlay_cloaked(hwnd, true);
-                    }
-                    show_cmd_at = Some(mark_show_start());
-                    push_fg_stack(&mut fg_stack, hwnd);
-                    if !ready {
-                        // WebView exists but the page hasn't loaded yet
-                        // (e.g. Show raced the eager build's WebviewReady
-                        // across threads). Do NOT destroy and rebuild —
-                        // WebviewReady is already queued and completes the
-                        // show via show_pending.
-                        begin_pending_show(&state, &mut show_pending);
-
-                        return;
-                    }
-                    // Already up: don't replay the full show pipeline
-                    // (position, push, Painted roundtrip can flash). The
-                    // page is current (Apply pushes while visible), so
-                    // just re-assert foreground + input and disarm any
-                    // stale deferred-hide.
-                    if !show_pending
-                        && OVERLAY_VISIBLE.load(Ordering::SeqCst)
-                        && state.lock().map(|s| s.visible).unwrap_or(false)
-                    {
-                        deferred_hide_armed.store(false, Ordering::SeqCst);
-                        deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
-                        #[cfg(feature = "gpui-panel")]
-                        if crate::overlay::gpui_host::only_mode() {
-                            crate::overlay::gpui_host::focus_visible();
-                            return;
-                        }
-                        request_foreground(hwnd);
-                        window.set_focus();
-                        focus_input(&webview);
-                        return;
-                    }
-                    // Set show_pending FIRST so spurious Focused(false) during
-                    // position_window / set_inner_size / push_state cannot
-                    // trigger Escape (which would desync OverlayState from
-                    // the actual window state).
-                    begin_pending_show(&state, &mut show_pending);
-
-                    // Cancel any pending deferred-hide from a previous
-                    // focus-loss — the user意图 is to show, not hide.
-                    // Bump the epoch so any in-flight deferred-hide thread
-                    // from the previous cycle detects it is stale.
-                    deferred_hide_armed.store(false, Ordering::SeqCst);
-                    deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
-                    position_window(&window, hwnd);
-                    // The dock left this window at the dock's width. The page
-                    // always lays out at WINDOW_WIDTH, so a narrow window clips
-                    // it to the dock's length - the first show read
-                    // "Type to se...". Height is the page's to measure; width
-                    // is not.
-                    let scale = window.scale_factor();
-                    let current = window.inner_size().to_logical::<f64>(scale);
-                    if (current.width - WINDOW_WIDTH).abs() > 0.5 {
-                        window.set_inner_size(LogicalSize::new(WINDOW_WIDTH, current.height));
-                    }
-                    // The dock pins the viewport to its own height; the launcher
-                    // needs the full-height viewport back or it lays out in a
-                    // 60 px strip and clips everything below the search row.
-                    if let Some(wv) = webview.as_ref() {
-                        keep_webview_viewport_max(&window, wv);
-                    }
-                    // No forced height resize here: the page's first
-                    // measurement drives it. Still re-sync the glass so a
-                    // monitor/DPI move while hidden is reflected.
-                    let current_h = current.height;
-                    last_applied_height = current_h;
-                    if let Some(layer) = glass_layer.as_mut() {
-                        layer.sync_to_main(
-                            hwnd as isize,
-                            scale,
-                            WINDOW_WIDTH,
-                            current_h,
-                            crate::overlay::refraction::physical_px(WINDOW_WIDTH, scale),
-                            crate::overlay::refraction::physical_px(MAX_HEIGHT, scale),
-                        );
-                    }
-                    pending_resize = None;
-                    first_resize_after_show = true;
-                    // Re-detect platform look on show - accent color and
-                    // theme may have changed in Windows settings while nex
-                    // was hidden. Cached between shows and invalidated on
-                    // WM_SETTINGCHANGE, so this is a plain field copy unless
-                    // Windows actually said something changed.
-                    if let Ok(mut s) = state.lock() {
-                        let (accent, theme) = crate::overlay::platform::detect_look();
-                        s.accent_color = accent;
-                        s.theme = theme;
-                        // Deliberately not re-seeding the glass palette
-                        // from the theme here. While hidden the worker
-                        // keeps the material current from the desktop and
-                        // reports it, so the show push already carries
-                        // the right one. Seeding it from the theme handed
-                        // the page white text on a dark Windows theme and
-                        // only flipped it a frame later - invisible over a
-                        // dark backdrop, a flash over a bright one.
-                    }
-                    // Theme may have flipped while hidden: the tint
-                    // direction has to follow it.
-                    if let Some(layer) = glass_layer.as_ref() {
-                        let dark = state
-                            .lock()
-                            .map(|s| s.theme == Theme::Dark)
-                            .unwrap_or(true);
-                        layer.set_theme(dark);
-                    }
-                    apply_window_chrome(&window, &state, false);
-                    // Wake the renderer before the page paints: its present
-                    // lands while the glass window is still cloaked, so the
-                    // reveal carries this desktop, not the last session's.
-                    refresh_pointer_over_panel(hwnd, &state);
-                    prepare_glass_show(&glass_layer, &state);
-                    // Apply the native WebView surface before the first
-                    // snapshot can make the page transparent.
-                    sync_webview_background(webview.as_ref(), &state);
-                    arm_glass_show_timeout(
-                        &proxy,
-                        &state,
-                        show_pending,
-                        ready,
-                        &mut glass_timeout_armed_for,
-                    );
-                    // Push state with show_pending so the JS side sends
-                    // post("painted") to trigger the deferred show.
-                    push_state(&webview, &state, &icon_cache, true);
-                    show_arm_at = Some(Instant::now());
-                    // CIQ-236: one line per show with everything the idle
-                    // freeze could be blamed on, so the next guess is testable.
-                    crate::overlay::probe::log("show", hwnd as *mut core::ffi::c_void, "");
-                    if let Some(t0) = show_cmd_at {
-                        crate::runtime::log_info(&format!(
-                            "[nex] show_latency show_arm_ms={}",
-                            t0.elapsed().as_millis()
-                        ));
-                    }
                 }
                 UiCommand::FocusInput => {
                     #[cfg(feature = "gpui-panel")]
@@ -1775,9 +1512,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         std::thread::sleep(Duration::from_millis(200));
                         try_send_ui(&proxy_delay, UiCommand::CheckKeyboardState(Instant::now()));
                     });
-                    // Clear any pending resize so stale height doesn't
-                    // apply after next Show.
-                    pending_resize = None;
                     // Push cleared state while hidden so next Show has
                     // a fresh page ready to render.
                     if ready {
@@ -1852,7 +1586,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = window.set_visible(false);
                     }
                     crate::overlay::hotkey::release_mask_after_hide();
-                    pending_resize = None;
                     if ready {
                         push_state(&webview, &state, &icon_cache, false);
                     }
@@ -1910,100 +1643,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                 }
 
-                UiCommand::Resize { h, immediate, src } => {
-                    if dock_mode && !launcher_active {
-                        // While the dock is the surface on screen it sizes itself
-                        // with DockFrame. Once the launcher is shown its own
-                        // measurement owns the window again.
-                        return;
-                    }
-                    let _slow = SlowCmd::new("Resize");
-                    let h = h.clamp(INITIAL_HEIGHT, launcher_height_limit(&window));
-                    // A view-to-view Tab press can produce more than one of
-                    // these per keypress, and a second one that lands after
-                    // the first is what makes the growth look like a step
-                    // rather than a resize. Record what arrived and what it
-                    // did to the window.
-                    crate::logging::info(&format!(
-                        "[nex][resize] request h={h:.0} last={last_applied_height:.0} immediate={immediate} after_show={first_resize_after_show} src={src}"
-                    ));
-                    if immediate || h < last_applied_height {
-                        // Immediate flag, shrink request, or first resize
-                        // after show: apply right away. Immediate skips the
-                        // growth debounce so QL→results transitions don't
-                        // leak into the quick-launch area.
-                        first_resize_after_show = false;
-                        pending_resize = None;
-                        if (h - last_applied_height).abs() > 0.5 {
-                            last_applied_height = h;
-                            apply_window_height(
-                                &window,
-                                webview.as_ref(),
-                                &mut glass_layer,
-                                h,
-                                &state,
-                            );
-                        }
-                    } else if first_resize_after_show {
-                        // First resize after show: apply immediately to
-                        // prevent the "search bar first, items pop in
-                        // 100ms later" visual flash.
-                        first_resize_after_show = false;
-                        pending_resize = None;
-                        if (h - last_applied_height).abs() > 0.5 {
-                            last_applied_height = h;
-                            apply_window_height(
-                                &window,
-                                webview.as_ref(),
-                                &mut glass_layer,
-                                h,
-                                &state,
-                            );
-                        }
-                    } else if h - last_applied_height >= RESIZE_IMMEDIATE_GROWTH {
-                        // Large growth: apply immediately so the window is
-                        // already full-size when the new rows paint.
-                        first_resize_after_show = false;
-                        pending_resize = None;
-                        last_applied_height = h;
-                        apply_window_height(
-                            &window,
-                            webview.as_ref(),
-                            &mut glass_layer,
-                            h,
-                            &state,
-                        );
-                    } else {
-                        // Growth request: debounce to coalesce rapid
-                        // resize requests and prevent DWM acrylic flash
-                        // when the user is typing quickly.
-                        pending_resize = Some(h);
-                        let _ = resize_debounce_arm
-                            .send(Some(Duration::from_millis(RESIZE_DEBOUNCE_MS)));
-                    }
-                }
-                UiCommand::ApplyResize => {
-                    if dock_mode && !launcher_active {
-                        pending_resize = None;
-                        return;
-                    }
-                    // Debounce timer fired — apply the pending resize if the
-                    // height actually changed. Skip redundant set_inner_size
-                    // calls (same height as last applied) to avoid unnecessary
-                    // DWM recomposition and potential flash.
-                    if let Some(h) = pending_resize.take() {
-                        if (h - last_applied_height).abs() > 0.5 {
-                            last_applied_height = h;
-                            apply_window_height(
-                                &window,
-                                webview.as_ref(),
-                                &mut glass_layer,
-                                h,
-                                &state,
-                            );
-                        }
-                    }
-                }
                 UiCommand::DockWorkAreaChanged => {
                     #[cfg(feature = "gpui-panel")]
                     if native_dock_active() {
@@ -2109,20 +1748,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
-                UiCommand::DockFrame(frame) => {
-                    if native_dock_active() { return; }
-                    // Geometry and readiness are one message. The last size is
-                    // not even cached for a superseded renderer turn.
-                    let measured = (frame.w.clamp(1., 4096.), frame.h.clamp(DOCK_HEIGHT, MAX_HEIGHT));
-                    if dock_presentation.accepts_input(DockRenderer::WebView, frame.epoch) && dock_size == measured { return; }
-                    if !dock_presentation.accept_frame(DockRenderer::WebView, frame.epoch) { return; }
-                    dock_size = measured;
-                    layout_dock(&window, webview.as_ref(), &mut glass_layer, &state, hwnd, dock_size, true);
-                    let _ = set_overlay_cloaked(hwnd, false);
-                    if dock_accepts_pointer(hwnd) && super::probe::cloaked(hwnd) == 0 {
-                        note_dock_renderer(false);
-                    }
-                }
                 UiCommand::DockFrameTimeout(epoch) => {
                     if native_dock_active() { return; }
                     if dock_presentation.timeout(epoch) && ready
@@ -2140,7 +1765,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     ));
                     dock_mode = on;
                     if on {
-                        pending_resize = None;
                         // Invalidate any warm-release teardown armed before the
                         // dock came back: it checks state.visible (false here)
                         // and would destroy the WebView under a visible dock.
@@ -2197,257 +1821,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         "[nex::debug] CheckKeyboardState(+{}ms): fg={:?} win_down={} rwin_down={}",
                         elapsed, fg_now, win_down_now, win_down_raw_now,
                     ));
-                }
-                UiCommand::Painted(painted) => {
-                    let _slow = SlowCmd::new("Painted");
-                    let snapshot = match state.lock() {
-                        Ok(s) => s.clone(),
-                        Err(_) => return,
-                    };
-                    if !show_pending || painted.show_id != snapshot.show_id {
-                        crate::runtime::log_info(&format!(
-                            "[nex] host Painted: stale acknowledgement show_id={} current={} pending={}",
-                            painted.show_id, snapshot.show_id, show_pending
-                        ));
-                        return;
-                    }
-                    let wants_glass = native_glass_expected(&state);
-                    let current_glass_frame = glass_layer
-                        .as_ref()
-                        .is_some_and(|layer| layer.has_current_frame());
-                    if !snapshot.visible {
-                        show_pending = false;
-                        return;
-                    }
-                    if (wants_glass
-                        && (!snapshot.glass_frame_ready
-                            || !current_glass_frame
-                            || !painted.glass_native))
-                        || (!wants_glass && painted.glass_native)
-                    {
-                        if wants_glass && !current_glass_frame {
-                            if let Ok(mut s) = state.lock() {
-                                s.glass_frame_ready = false;
-                            }
-                            glass_timeout_armed_for = None;
-                            arm_glass_show_timeout(
-                                &proxy,
-                                &state,
-                                show_pending,
-                                ready,
-                                &mut glass_timeout_armed_for,
-                            );
-                        }
-                        push_state(&webview, &state, &icon_cache, false);
-                        return;
-                    }
-                    crate::runtime::log_info(&format!("[nex] host UiCommand::Painted received show_pending={}", show_pending));
-                    if show_pending {
-                        if let Some(t0) = show_arm_at.take() {
-                            crate::runtime::log_info(&format!(
-                                "[nex] show_latency painted_wait_ms={}",
-                                t0.elapsed().as_millis()
-                            ));
-                        }
-                        // CIQ-236: the page says how long it took from
-                        // receiving the show state to painting it, which
-                        // separates "the page never woke" from "the page ran
-                        // and the compositor was late".
-                        let page_side = format!(
-                            " since_recv_ms={} painted_gap_ms={}",
-                            painted.since_recv_ms, painted.painted_gap_ms
-                        );
-                        crate::overlay::probe::log("painted", hwnd as *mut core::ffi::c_void, &page_side);
-                        // Gate on live state: an outside-click Escape during
-                        // the show window (between Show and first paint)
-                        // already hid the overlay — do NOT resurrect it.
-                        // Empty rows are valid for a fresh config with no
-                        // Quick Launch pins. Visibility is the stale-paint
-                        // guard; row count must not block the empty state.
-                        let should_show = state.lock().map(|s| s.visible).unwrap_or(false);
-                        if !should_show {
-                            crate::runtime::log_info("[nex] host Painted: stale (visible=false), skipping show");
-                            show_pending = false;
-
-                            return;
-                        }
-                        if glass_active(&state)
-                            && glass_layer.as_ref().is_some_and(|layer| !layer.is_ready())
-                        {
-                            // Glass frame not ready yet: show the panel now
-                            // anyway (its opaque surface covers the gap, the
-                            // page only goes transparent once the renderer
-                            // acks a frame) and let that ack reveal the layer
-                            // - blocking the whole panel on first capture
-                            // reads as a hung show.
-                            crate::runtime::log_info(
-                                "[nex] host Painted: glass frame pending, showing panel opaque",
-                            );
-                        }
-                        show_pending = false;
-
-                        last_show = Instant::now();
-                        was_focused = false;
-                        focus_reassert_used = false;
-                        // Always register raw input sink so the overlay
-                        // receives WM_INPUT for all keyboard events while
-                        // foreground.  This works around Chromium/WebView2
-                        // installing its own WH_KEYBOARD_LL hook when focused
-                        // (installed after ours, so Chromium eats the events
-                        // before our hook can process them).  RIDEV_INPUTSINK
-                        // only — system hotkeys stay functional.
-                        register_raw_input_sink(hwnd);
-                        // Prime DOM focus before revealing the window. Once
-                        // visible, there must not be a gap where the overlay
-                        // can receive WM_CHAR while no editable element owns
-                        // WebView focus (Windows beeps for those unhandled
-                        // characters).
-                        #[cfg(feature = "gpui-panel")]
-                        let gpui_only = crate::overlay::gpui_host::only_mode();
-                        if !gpui_only {
-                            focus_input(&webview);
-                        }
-                        // The first Tao set_visible(true) does more than show
-                        // the HWND: it reapplies native styles and sends a
-                        // frame change. Wry handles the resulting parent size
-                        // message by snapping its child to the client size.
-                        // Keep the host cloaked while that one-time transition
-                        // and foreground handoff run, then restore the maximum
-                        // viewport and the native frame or fallback regions
-                        // against final geometry before DWM composes the panel.
-                        let _ = set_overlay_cloaked(hwnd, true);
-                        set_webview_child_visible(&window, false);
-                        window.set_visible(true);
-                        let _ = set_overlay_cloaked(hwnd, true);
-                        // Single activation path (helper owns foreground;
-                        // local force only without helper). Request activation
-                        // before uncloaking so DWM does not show acrylic's
-                        // inactive fallback on the first visible frame.
-                        // Compare mode (#529): GPUI owns the foreground, so
-                        // the panel must not take it back.
-                        if !gpui_only {
-                            request_foreground(hwnd);
-                        }
-                        if let Some(wv) = webview.as_ref() {
-                            keep_webview_viewport_max(&window, wv);
-                        }
-                        sync_window_frame(&window, &state, false);
-                        set_webview_child_visible(&window, !gpui_only);
-                        // Uncloaking can rebuild the non-client frame. Restore
-                        // the DWM attributes after the region is applied, and
-                        // leave this as the last geometry operation before
-                        // composition.
-                        set_overlay_cloaked(hwnd, false);
-                        sync_window_frame(&window, &state, false);
-                        // GPUI migration spike (#528): mirror the panel's final
-                        // geometry, not its first-visible one.
-                        #[cfg(feature = "gpui-panel")]
-                        crate::overlay::gpui_host::set_visible(true);
-                        OVERLAY_VISIBLE.store(true, Ordering::SeqCst);
-                        // The window is really on screen now; further hotkey
-                        // presses toggle/refocus through the normal paths.
-                        crate::overlay_state::OverlayState::notify_show_painted();
-                        // Reveal the glass before the focus work: the page is
-                        // on screen now, so this only shortens the gap where
-                        // the panel has no backdrop, and nothing here can put
-                        // glass on screen without the page under it. Its HWND
-                        // is revealed by the layer's own ack — a frame at the
-                        // size the page just settled on — or right here if
-                        // one for this size already landed.
-                        // Parked in opaque panel modes (solid CSS covers it).
-                        if glass_active(&state) {
-                            if let Some(layer) = glass_layer.as_ref() {
-                                layer.set_visible(true);
-                                if layer.reveal() {
-                                    if let Ok(mut s) = state.lock() {
-                                        s.glass_frame_ready = true;
-                                    }
-                                    let t = std::time::Instant::now();
-                                    push_state(&webview, &state, &icon_cache, false);
-                                    reveal_push_us = t.elapsed().as_micros() as u64;
-                                }
-                            }
-                        }
-                        // Set focus on the native host after activation, then
-                        // restore DOM focus to the WebView's search control.
-                        // Foreground activation alone can leave focus on the
-                        // previous window or the host HWND during first show.
-                        let t_focus = std::time::Instant::now();
-                        if !gpui_only {
-                            let _ = window.set_focus();
-                        }
-                        reveal_focus_us = t_focus.elapsed().as_micros() as u64;
-                        // Re-assert topmost Z-position. When the overlay
-                        // Explorer from exposing the taskbar. Depending on
-                        // WebView2/tao focus notifications, the next show can
-                        // otherwise remain marked unfocused even though the
-                        // overlay has been foregrounded and its input focused.
-                        crate::overlay::hotkey::set_overlay_focus(true);
-                        if let Ok(mut s) = state.lock() {
-                            s.has_focus = true;
-                        }
-                        // Helper was already signaled by request_foreground
-                        // above; no second signal needed.
-                        // Re-assert topmost Z-position. When the overlay
-                        // hides while focused, the focus-sink window
-                        // (activated before hide to prevent Explorer
-                        // activation) may cause the overlay to appear
-                        // below other topmost windows (e.g. Start menu)
-                        // on the next show.  HWND_TOPMOST ensures we
-                        // rise above any competing topmost window.
-                        unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                            );
-                        }
-                        if !gpui_only {
-                            let t_input = std::time::Instant::now();
-                            focus_input(&webview);
-                            reveal_input_us = t_input.elapsed().as_micros() as u64;
-                        }
-                        // CIQ-236: the reveal tail runs on the UI thread, and a
-                        // WebView2 call that waits on the renderer blocks the
-                        // whole loop - including the low-level hook, which
-                        // Windows calls on this thread's pump. That is how a
-                        // 470 ms block here becomes a seconds-late Win press.
-                        let tail_ms = reveal_push_us / 1_000
-                            + reveal_focus_us / 1_000
-                            + reveal_input_us / 1_000;
-                        if tail_ms >= 25 {
-                            crate::runtime::log_info(&format!(
-                                "[nex][probe] reveal_tail push_state_ms={} set_focus_ms={} focus_input_ms={}",
-                                reveal_push_us / 1_000,
-                                reveal_focus_us / 1_000,
-                                reveal_input_us / 1_000
-                            ));
-                        }
-                        if let Some(t0) = show_cmd_at.take() {
-                            let fg_owned = unsafe { GetForegroundWindow() == hwnd };
-                            crate::runtime::log_info(&format!(
-                                "[nex] show_latency host_ms={} fg_owned_at_reveal={}",
-                                t0.elapsed().as_millis(),
-                                fg_owned
-                            ));
-                        }
-                        // Delayed re-assertion: Explorer re-asserts foreground
-                        // ~100-200ms after Win key-down reaches the OS.  The
-                        // initial force_foreground above often loses that race.
-                        // A second attempt after 250ms catches Explorer once
-                        // it has settled.
-                        if !gpui_only {
-                            let proxy_reassert = proxy.clone();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(Duration::from_millis(250));
-                                try_send_ui(&proxy_reassert, UiCommand::FocusReassert);
-                            });
-                        }
-                    }
                 }
                 UiCommand::FocusReassert => {
                     #[cfg(feature = "gpui-panel")]
@@ -3119,45 +2492,6 @@ fn sync_glass_layer(
     // here would run it at full rate behind a cloaked panel.
     if state.lock().map(|s| s.visible).unwrap_or(false) {
         layer.set_visible(true);
-    }
-}
-
-/// Wake the renderer a beat before the panel is revealed so its next
-/// present lands while the glass window is still cloaked. Revealing
-/// first would uncloak whatever the last session left presented.
-fn prepare_glass_show(
-    glass_layer: &Option<crate::overlay::refraction::GlassLayer>,
-    state: &Arc<SharedState>,
-) {
-    if glass_active(state) {
-        // Keep the transition memo in sync with the show path. In particular,
-        // a previous show's timeout parks glass outside the normal Apply path.
-        sync_glass_layer(glass_layer, state);
-        if let Some(layer) = glass_layer.as_ref() {
-            layer.prepare_show();
-        }
-    }
-}
-
-/// Record whether the cursor is over the panel right now. The page holds
-/// the pointer position from the last session so a re-render keeps the
-/// selection under a stationary mouse; that memory is only the truth if
-/// the pointer never left the panel, and the page cannot ask the OS.
-fn refresh_pointer_over_panel(
-    hwnd: HWND,
-    state: &Arc<SharedState>,
-) {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
-    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    let mut pt = POINT { x: 0, y: 0 };
-    let inside = unsafe { GetWindowRect(hwnd, &mut rect) != 0 && GetCursorPos(&mut pt) != 0 }
-        && pt.x >= rect.left
-        && pt.x < rect.right
-        && pt.y >= rect.top
-        && pt.y < rect.bottom;
-    if let Ok(mut s) = state.lock() {
-        s.pointer_over_panel = inside;
     }
 }
 
@@ -3946,14 +3280,6 @@ pub(super) fn restore_caption_frame(hwnd: HWND) {
     }
 }
 
-/// Keep the WebView viewport pinned to the maximum panel size so content
-/// beyond the window edge is always rasterized. Window growth then just
-/// reveals already-painted pixels — no blank webview frame, no acrylic
-/// flash; shrink requires no WebView work at all (the window clips it).
-fn keep_webview_viewport_max(window: &Window, webview: &LegacyLauncherPage) {
-    keep_webview_viewport(webview, WINDOW_WIDTH, launcher_height_limit(window));
-}
-
 /// The launcher's top stays anchored as results arrive. Budget against the
 /// actual screen work area below that anchor, not the full monitor or a
 /// fixed DIP height. Keep a logical gutter and two physical pixels of slack
@@ -3968,23 +3294,6 @@ pub(super) fn launcher_height_budget(work_bottom: i32, panel_top: i32, scale: f6
         .clamp(INITIAL_HEIGHT, MAX_HEIGHT)
 }
 
-fn launcher_height_limit(window: &Window) -> f64 {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    let hwnd = window.hwnd() as HWND;
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-        return MAX_HEIGHT;
-    }
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let Some(work) = monitor_work_area(monitor) else {
-        return MAX_HEIGHT;
-    };
-    launcher_height_budget(work.bottom, rect.top.max(work.top), window.scale_factor())
-}
-
 /// Pin the WebView viewport to an exact size.
 ///
 /// The launcher wants the maximum height (it grows into already-painted
@@ -3993,43 +3302,6 @@ fn launcher_height_limit(window: &Window) -> f64 {
 #[cfg(feature = "gpui-panel")]
 fn keep_webview_viewport(page: &LegacyLauncherPage, _: f64, _: f64) {
     match *page {}
-}
-
-/// Resize the window and immediately re-assert the oversized WebView
-/// viewport (wry snaps it to the window size on WM_SIZE). The spike
-/// glass re-aligns to the main window rect (size follows for free).
-fn apply_window_height(
-    window: &Window,
-    webview: Option<&LegacyLauncherPage>,
-    glass: &mut Option<crate::overlay::refraction::GlassLayer>,
-    h: f64,
-    state: &Arc<SharedState>,
-) {
-    let limit = launcher_height_limit(window);
-    let h = h.min(limit);
-    crate::logging::info(&format!("[nex][resize] apply h={h:.0}"));
-    // Second candidate for the stall: resizing the window while the renderer is
-    // busy with the same expansion, then re-aligning two native surfaces to it.
-    crate::overlay::probe::phase("resize apply", || {
-        window.set_inner_size(LogicalSize::new(WINDOW_WIDTH, h));
-        if let Some(wv) = webview {
-            keep_webview_viewport(wv, WINDOW_WIDTH, limit);
-        }
-        // Apply the native frame or fallback regions after Wry has restored its
-        // maximum viewport; this leaves both native surfaces in final geometry.
-        sync_window_frame(window, state, false);
-        if let Some(layer) = glass {
-            let scale = window.scale_factor();
-            layer.sync_to_main(
-                window.hwnd() as isize,
-                scale,
-                WINDOW_WIDTH,
-                h,
-                crate::overlay::refraction::physical_px(WINDOW_WIDTH, scale),
-                crate::overlay::refraction::physical_px(MAX_HEIGHT, scale),
-            );
-        }
-    });
 }
 
 /// A single entry point for cold enable, dismiss and synchronous dismiss.
@@ -4189,20 +3461,6 @@ fn position_dock_window(window: &Window, hwnd: HWND, w: f64, h: f64) {
     }
 }
 
-/// Center the window horizontally on the monitor under the cursor and
-/// anchor it in the upper third (launcher placement).
-fn position_window(window: &Window, _hwnd: HWND) {
-    let Some((left, top, right, bottom)) = cursor_monitor_work_area() else {
-        return;
-    };
-    let scale = window.scale_factor();
-    let width_phys = (WINDOW_WIDTH * scale) as i32;
-    let work_w = right - left;
-    let work_h = bottom - top;
-    let x = left + (work_w - width_phys) / 2;
-    let y = top + (work_h as f32 * 0.25) as i32;
-    window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
-}
 fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};

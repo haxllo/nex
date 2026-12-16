@@ -30,6 +30,10 @@ presentation plumbing to keep the native shell behavior unchanged.
 Media refresh and Dock snapshots now reach GPUI without encoding payloads
 for the old page. App action validation and native Dock identity checks remain.
 
+The old page can no longer acknowledge readiness, paint or geometry. The
+launcher keeps its native show acknowledgement, and the Dock still validates
+its native frame before reveal. The old page resize timer is gone.
+
 Remaining work before closing #538: remove that shared-host plumbing and
 audit native tests for behavior previously covered
 by the retired page tests. An automated build is not a live Windows check of

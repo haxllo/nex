@@ -57,7 +57,7 @@ These are the keys people change first.
 | `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
-In **Settings → General → Desktop**, choose AppBar and Dock independently,
+In **Settings → Desktop**, choose AppBar and Dock independently,
 then select **Save changes**. Neither needs a restart. The Dock hint reports
 when Windows still has the taskbar, for example while waiting for the dock
 or when a second display is connected.
@@ -192,8 +192,15 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 
 ### Native Settings navigation
 
-The GPUI Settings window keeps Desktop, Launcher, Search, and Folders in the
-left rail. Each page scrolls independently of the Save and Revert controls at
-the bottom. The existing shortcut recording, folder actions, and save confirmation
-still work as before. Settings and the other native Nex views use bundled DM Sans.
-Nex does not install the font system-wide.
+Use the tabs at the top to move between Desktop, Launcher, Search and Folders.
+The Desktop illustration shows the proposed AppBar and Dock layout, not the
+current state of the Windows taskbar. It disappears in smaller windows.
+
+On Launcher, select a material or a starting layout directly. Tab moves
+between controls. The left and right arrow keys move between choices in a
+group. Save (Ctrl+S) applies changes across all tabs. Revert discards the
+draft. When you close Settings with unsaved edits, you can keep editing,
+discard them or save and close.
+
+Settings and the other native Nex views use bundled DM Sans. Nex does not
+install the font system-wide.

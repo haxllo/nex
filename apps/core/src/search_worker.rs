@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 
@@ -21,6 +22,7 @@ pub(crate) struct SearchRequest {
     pub(crate) max_results: usize,
     /// For logging: number of requests coalesced into this one
     pub(crate) coalesced_count: usize,
+    queued_at: Option<Instant>,
 }
 
 pub(crate) struct SearchResult {
@@ -30,6 +32,32 @@ pub(crate) struct SearchResult {
     pub(crate) results: Vec<SearchItem>,
     pub(crate) error: Option<String>,
     pub(crate) command_mode: bool,
+    pub(crate) timing: Option<SearchTiming>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SearchTiming {
+    queued_at: Instant,
+    started_at: Instant,
+    finished_at: Instant,
+    cache_wait: Duration,
+}
+
+impl SearchTiming {
+    pub(crate) fn published_line(self, generation: u64, published_at: Instant) -> String {
+        let queue = self.started_at.saturating_duration_since(self.queued_at);
+        let worker = self.finished_at.saturating_duration_since(self.started_at);
+        let publish = published_at.saturating_duration_since(self.finished_at);
+        let total = published_at.saturating_duration_since(self.queued_at);
+        format!(
+            "[nex] search_published generation={generation} queue_us={} cache_wait_us={} worker_us={} publish_us={} total_us={}",
+            queue.as_micros(),
+            self.cache_wait.as_micros(),
+            worker.as_micros(),
+            publish.as_micros(),
+            total.as_micros()
+        )
+    }
 }
 
 pub(crate) struct SearchWorker {
@@ -37,6 +65,7 @@ pub(crate) struct SearchWorker {
     clear_tx: std::sync::mpsc::Sender<()>,
     result_rx: Mutex<std::sync::mpsc::Receiver<SearchResult>>,
     next_gen: AtomicU64,
+    trace_search_latency: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -198,6 +227,12 @@ impl SearchWorker {
                                 results,
                                 error,
                                 command_mode: latest.parsed_query.command_mode,
+                                timing: latest.queued_at.map(|queued_at| SearchTiming {
+                                    queued_at,
+                                    started_at: query_started,
+                                    finished_at: Instant::now(),
+                                    cache_wait: waited,
+                                }),
                             });
 
                             let _ = event_tx.send(OverlayEvent::SearchResultsReady);
@@ -213,6 +248,7 @@ impl SearchWorker {
             clear_tx,
             result_rx: Mutex::new(res_rx),
             next_gen: AtomicU64::new(1),
+            trace_search_latency: std::env::var("NEX_TRACE_SEARCH_LATENCY").as_deref() == Ok("1"),
             thread: Some(thread),
         }
     }
@@ -232,6 +268,7 @@ impl SearchWorker {
             parsed_query,
             max_results,
             coalesced_count: 0,
+            queued_at: self.trace_search_latency.then(Instant::now),
         });
         generation
     }
@@ -302,7 +339,22 @@ fn wait_for_initial_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn search_trace_separates_stages_without_double_counting_cache_wait() {
+        let start = Instant::now();
+        let timing = SearchTiming {
+            queued_at: start,
+            started_at: start + Duration::from_micros(100),
+            finished_at: start + Duration::from_micros(500),
+            cache_wait: Duration::from_micros(200),
+        };
+
+        assert_eq!(
+            timing.published_line(7, start + Duration::from_micros(650)),
+            "[nex] search_published generation=7 queue_us=100 cache_wait_us=200 worker_us=400 publish_us=150 total_us=650"
+        );
+    }
 
     // The wait must be a wake-up, not a poll: the whole point of the change is
     // that a load landing between samples is visible immediately.

@@ -701,6 +701,17 @@ budget is enforced. It does not measure database cold start, keyboard
 dispatch, or GPUI rendering, and a green gate does not replace the live
 check.
 
+For a controlled live run, set `NEX_TRACE_SEARCH_LATENCY=1` before launching
+Nex. Accepted search-worker replies log one `search_published` record with
+stage timings in microseconds. `queue_us` is dispatch-to-worker wait;
+`worker_us` includes cache wait (also reported separately); `publish_us`
+covers delivery back to the runtime and accepting the reply into its result
+model. `total_us` spans those three stages. Discarded and failed replies,
+inline-only results, and pre-dispatch input aren't included. This trace
+does not timestamp the visible frame. The trace contains timing and numeric
+generation only, not query text, paths, or result names. Leave the flag
+unset for normal use and for visual latency measurements.
+
 ### Native Power motion
 
 Pointer-opened Power choices use a 110 ms opacity transition without moving

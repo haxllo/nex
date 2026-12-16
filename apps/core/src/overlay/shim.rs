@@ -560,7 +560,6 @@ impl NativeOverlayShell {
 
     pub fn set_status_text(&self, message: &str) {
         self.with_state(|s| s.status_text = message.to_string());
-        self.post(UiCommand::ApplyStatus);
     }
 
     pub(crate) fn configure_dock_recovery(&self, enabled: bool) -> bool {
@@ -605,16 +604,11 @@ impl NativeOverlayShell {
     /// Clear the status line only while it still shows `message`, so a
     /// transient hint never wipes a newer, unrelated status.
     pub fn clear_status_text_if(&self, message: &str) {
-        let mut cleared = false;
         self.with_state(|s| {
             if s.status_text == message {
                 s.status_text.clear();
-                cleared = true;
             }
         });
-        if cleared {
-            self.post(UiCommand::ApplyStatus);
-        }
     }
 
     /// Set status text AND re-push the full state so the page re-renders
@@ -960,14 +954,9 @@ impl NativeOverlayShell {
     }
 
     pub fn set_selected_index(&self, selected_index: usize) {
-        let clamped = if let Ok(mut s) = self.inner.state.lock() {
-            let idx = selected_index.min(s.rows.len().saturating_sub(1));
-            s.selected = idx;
-            idx
-        } else {
-            return;
-        };
-        self.post(UiCommand::SelectChanged(clamped));
+        self.with_state(|s| {
+            s.selected = selected_index.min(s.rows.len().saturating_sub(1));
+        });
     }
 
     pub fn selected_index(&self) -> Option<usize> {

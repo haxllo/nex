@@ -395,8 +395,6 @@ pub(crate) enum UiCommand {
     /// The payload contains only newly decoded icon paths, avoiding a
     /// full snapshot re-encode on every icon batch.
     ApplyIcons(Vec<String>),
-    /// Only the selected index changed — send a lightweight update.
-    SelectChanged(usize),
     /// Fetched What's New content JSON from the background fetch thread.
     ApplyWhatsNew(String),
     /// Chat state and streamed response updates.
@@ -427,8 +425,6 @@ pub(crate) enum UiCommand {
     ChatPickerCancel {
         dismiss_overlay: bool,
     },
-    /// Only the status text changed — send a lightweight update.
-    ApplyStatus,
     #[cfg(feature = "gpui-panel")]
     NativeShown(u64),
     #[cfg(feature = "gpui-panel")]
@@ -984,11 +980,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         push_state(&webview, &state, &icon_cache, false);
                     }
                 }
-                UiCommand::ApplyStatus => {
-                    if ready && state.lock().map(|s| s.visible).unwrap_or(false) {
-                        push_status(&webview, &state);
-                    }
-                }
                 UiCommand::ApplyIcons(decoded_paths) => {
                     // Progressive icon delivery: the background prefetch
                     // thread decoded icons and posted this command. Send only
@@ -1372,11 +1363,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 ),
                             }
                         }
-                    }
-                }
-                UiCommand::SelectChanged(idx) => {
-                    if ready && state.lock().map(|s| s.visible).unwrap_or(false) {
-                        push_selected(&webview, idx);
                     }
                 }
                 UiCommand::Show => {
@@ -2613,34 +2599,11 @@ fn push_state(
     }
 }
 
-/// Push only a selection change to the page (lightweight, no full
-/// re-render). The JS side detects the missing `rows` field and
-/// applies the selection incrementally.
-fn push_selected(webview: &Option<LegacyLauncherPage>, selected: usize) {
-    let Some(wv) = webview else { return };
-    let json = serde_json::json!({ "selected": selected }).to_string();
-    post_json(&wv, &json);
-}
-
 /// Push only the adaptive glass ink (lightweight, no full re-render).
 /// The page applies it as `--glass-ink` without touching rows.
 fn push_glass_ink(webview: &Option<LegacyLauncherPage>, ink: u8) {
     let Some(wv) = webview else { return };
     let json = serde_json::json!({ "glassInk": ink }).to_string();
-    post_json(&wv, &json);
-}
-
-/// Push only a status text change (lightweight, no full re-render).
-/// Mirrors push_selected: the JS side detects the missing `rows` field
-/// and applies the status without rebuilding the result list.
-fn push_status(webview: &Option<LegacyLauncherPage>, state: &Arc<SharedState>) {
-    let Some(wv) = webview else { return };
-    let status = state
-        .lock()
-        .ok()
-        .map(|s| s.status_text.clone())
-        .unwrap_or_default();
-    let json = serde_json::json!({ "status": status }).to_string();
     post_json(&wv, &json);
 }
 

@@ -184,6 +184,10 @@ jobs:
               exit 1
             fi
           done
+          if grep -En '(wry::|webview2_com(_sys)?::|WebViewBuilder::new|serve_asset\(|UiCommand::(WebviewReady|Painted|ApplyResize|DockFrame)\b)' apps/core/src/overlay/host.rs; then
+            echo "::error::A retired WebView renderer entry point reappeared"
+            exit 1
+          fi
 
       # Build and link the actual Windows UI executable with GPUI enabled.
       # The debug artifact exercises the feature without replacing the default

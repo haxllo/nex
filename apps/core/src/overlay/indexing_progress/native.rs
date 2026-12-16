@@ -193,11 +193,17 @@ struct Progress {
     frame: Frame,
     detail: SharedString,
     started: Instant,
+    motion: bool,
 }
 
 impl Progress {
     fn new(frame: Frame) -> Self {
-        Self { frame, detail: detail(frame.pass), started: Instant::now() }
+        Self {
+            frame,
+            detail: detail(frame.pass),
+            started: Instant::now(),
+            motion: crate::overlay::platform::animations_enabled(),
+        }
     }
 
     fn apply(&mut self, frame: Frame) {
@@ -218,9 +224,13 @@ fn detail(pass: FullPassSnapshot) -> SharedString {
 
 // Discovery has no known total. Sweep a 38% segment, never present a fake
 // percentage derived from the unrelated write counter.
-fn segment(width: f32, elapsed: f32, done: bool) -> (f32, f32) {
+fn segment(width: f32, elapsed: f32, done: bool, motion: bool) -> (f32, f32) {
     if done {
         return (0., width);
+    }
+    if !motion {
+        // A stationary marker signals activity without claiming a percentage.
+        return (width * 0.31, width * 0.38);
     }
     let phase = (elapsed / 1.4).fract();
     let t = phase * phase * (3. - 2. * phase);
@@ -234,11 +244,13 @@ impl Render for Progress {
         let label = if self.frame.done {
             "Indexing complete"
         } else {
-            window.request_animation_frame();
+            if self.motion {
+                window.request_animation_frame();
+            }
             "Indexing your files"
         };
         let width = (f32::from(window.viewport_size().width) - 40.).max(0.);
-        let (left, length) = segment(width, self.started.elapsed().as_secs_f32(), self.frame.done);
+        let (left, length) = segment(width, self.started.elapsed().as_secs_f32(), self.frame.done, self.motion);
         div()
             .size_full()
             .flex()
@@ -328,8 +340,9 @@ mod gpui_indexing_progress_tests {
         assert!(preview.ends_with(" files · 0:42"));
         let next = detail(FullPassSnapshot { discovered: 1, elapsed_ms: 3_605_999, ..PASS });
         assert_eq!(next.to_string(), "1 file · 60:05");
-        let (x, width) = segment(300., 0.7, false);
+        let (x, width) = segment(300., 0.7, false, true);
         assert!((x - 93.).abs() < 0.01 && (width - 114.).abs() < 0.01);
-        assert_eq!(segment(300., 0.7, true), (0., 300.));
+        assert_eq!(segment(300., 0.7, true, true), (0., 300.));
+        assert_eq!(segment(300., 0.0, false, false), segment(300., 4.0, false, false));
     }
 }

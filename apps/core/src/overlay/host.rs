@@ -935,10 +935,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     #[cfg(feature = "gpui-panel")]
                     native_dock::refresh_foreground();
                     #[cfg(feature = "gpui-panel")]
-                    if let Some(epoch) = native_dock::expired() {
-                        native_dock::disable();
-                        crate::logging::warn("[gpui] no current dock frame before deadline");
-                        try_send_ui(&proxy, UiCommand::NativeDock(native_dock::Event::Fallback(epoch)));
+                    if let Some(epoch) = native_dock::expired()
+                        && native_dock::retry_presentation(epoch)
+                    {
+                        dock_presentation.end();
+                        crate::logging::warn("[gpui] no current dock frame before deadline; will retry");
                     }
                 }
                 #[cfg(feature = "gpui-panel")]
@@ -1719,17 +1720,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             if native_dock::reveal(epoch) {
                                 dock_presentation.accept_frame(DockRenderer::NativeGpui, epoch);
                                 note_dock_renderer(true);
-                            } else {
-                                crate::logging::warn("[gpui] native dock could not be unveiled");
-                                native_dock::disable();
-                                try_send_ui(&proxy, UiCommand::NativeDock(Event::Fallback(epoch)));
+                            } else if native_dock::retry_presentation(epoch) {
+                                dock_presentation.end();
+                                crate::logging::warn("[gpui] native dock could not be unveiled; will retry");
                             }
                         }
                         Event::Failed(epoch) => {
-                            if native_dock::owns(epoch) && dock_presentation.current() == Some(epoch) {
-                                native_dock::disable();
-                                crate::logging::warn("[gpui] native dock unavailable");
-                                try_send_ui(&proxy, UiCommand::NativeDock(Event::Fallback(epoch)));
+                            if dock_presentation.current() == Some(epoch)
+                                && native_dock::retry_presentation(epoch)
+                            {
+                                dock_presentation.end();
+                                crate::logging::warn("[gpui] native dock presentation lost; will retry");
                             }
                         }
                     }

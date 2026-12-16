@@ -3884,15 +3884,19 @@ impl RuntimeWorker {
                     self.launch_quick_launch_item(&path);
                 }
             }
-            OverlayEvent::SetGpuiResultPin { rows_revision, row_index, query, target, pinned } => {
+            OverlayEvent::SetGpuiResultPin { rows_revision, row_index, query, target, pinned, saved } => {
                 // No selection change. Recheck the displayed identity on the
                 // worker, because new results may land after the mouse click.
                 if !self.overlay.gpui_result_pin_is_current(rows_revision, row_index, &query, &target) {
+                    if let Some(reply) = saved {
+                        reply.complete(false);
+                    }
                     return;
                 }
                 let result = save_result_pin(&mut self.runtime_config, &target, pinned, |config| {
                     crate::config::save(config).map_err(|error| error.to_string())
                 });
+                let committed = result.is_ok();
                 match result {
                     Ok(false) => {}
                     Ok(true) => {
@@ -3912,6 +3916,9 @@ impl RuntimeWorker {
                         log_warn(&format!("[nex] Quick Launch result pin save failed: {error}"));
                         self.overlay.set_status_text(crate::overlay::model::RESULT_PIN_SAVE_FAILED);
                     }
+                }
+                if let Some(reply) = saved {
+                    reply.complete(committed);
                 }
             }
             OverlayEvent::PinApp(title) => {

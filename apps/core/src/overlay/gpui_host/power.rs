@@ -4,6 +4,24 @@ use super::*;
 use crate::overlay::power_menu::{Action, Intent, Page, Snapshot};
 use gpui::{Animation, AnimationExt, ClickEvent, FontWeight, MouseButton, rgb};
 
+const POWER_ENTRANCE: Duration = Duration::from_millis(110);
+const POWER_ENTRANCE_MIN_OPACITY: f32 = 0.88;
+
+fn animate_power_entrance(
+    visible: bool,
+    was_open: bool,
+    keyboard: bool,
+    next: Page,
+    animations_enabled: impl FnOnce() -> bool,
+) -> bool {
+    visible && !was_open && !keyboard && next == Page::Choices && animations_enabled()
+}
+
+fn power_entrance_opacity(progress: f32) -> f32 {
+    let remaining = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - (1.0 - POWER_ENTRANCE_MIN_OPACITY) * remaining.powi(3)
+}
+
 impl PanelSpike {
     pub(super) fn power_open(&self) -> bool {
         self.power_snapshot.is_some_and(|s| s.page != Page::Closed)
@@ -19,6 +37,13 @@ impl PanelSpike {
             return;
         }
         let was_open = self.power_open();
+        self.power_animate = animate_power_entrance(
+            visible,
+            was_open,
+            self.power_keyboard,
+            next.map_or(Page::Closed, |snapshot| snapshot.page),
+            crate::overlay::platform::animations_enabled,
+        );
         self.power_snapshot = next;
         self.power_choice = next.map_or(0, |s| s.page.initial_choice());
         self.restore_power_focus = visible && was_open && !self.power_open();
@@ -96,6 +121,8 @@ impl PanelSpike {
         if n == 0 {
             return;
         }
+        // Keyboard navigation and the confirmation focus must never wait on paint.
+        self.power_animate = false;
         let key = &event.keystroke;
         if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform {
             match key.key.as_str() {
@@ -179,7 +206,7 @@ impl PanelSpike {
         // on the confirmation card created in its place.
         let scope: SharedString = format!("power-{}-{}", s.show, s.revision).into();
         let tile = div()
-            .id((scope.clone(), index))
+            .id((scope, index))
             .group("power-tile")
             .flex()
             .flex_col()
@@ -244,26 +271,12 @@ impl PanelSpike {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 if event.standard_click() && event.click_count() == 1 {
                     this.power_keyboard = false;
+                    this.power_animate = false;
                     this.send_power(s, intent);
+                    cx.notify();
                 }
                 cx.stop_propagation();
             }));
-        let tile = if self.power_animate {
-            let delay = 20. * (index + 1) as f32;
-            let duration = 220. + delay;
-            tile.with_animation(
-                (scope, index + 10),
-                Animation::new(Duration::from_millis(duration as u64)),
-                move |el, v| {
-                    let x = ((v * duration - delay) / 220.).clamp(0., 1.);
-                    let alpha = 1. - (1. - x).powi(3);
-                    el.relative().top(px(8. * (1. - alpha))).opacity(alpha)
-                },
-            )
-            .into_any_element()
-        } else {
-            tile.into_any_element()
-        };
         div()
             .flex()
             .justify_center()
@@ -324,6 +337,47 @@ impl PanelSpike {
             }
             Page::Closed => unreachable!(),
         }
+        // Animate paint only. The row and all interactive tiles have their
+        // final geometry and visible labels on the first frame.
+        let row = if self.power_animate && !self.power_keyboard && s.page == Page::Choices {
+            row.with_animation(
+                (SharedString::from(format!("power-entrance-{}-{}", s.show, s.revision)), 0usize),
+                Animation::new(POWER_ENTRANCE),
+                |row, progress| row.opacity(power_entrance_opacity(progress)),
+            )
+            .into_any_element()
+        } else {
+            row.into_any_element()
+        };
         panel.child(row).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_entrance_only_animates_pointer_opened_choices_if_windows_allows_it() {
+        assert!(animate_power_entrance(true, false, false, Page::Choices, || true));
+        assert!(!animate_power_entrance(true, false, false, Page::Choices, || false));
+        for (visible, was_open, keyboard, page) in [
+            (false, false, false, Page::Choices),
+            (true, true, false, Page::Choices),
+            (true, false, true, Page::Choices),
+            (true, false, false, Page::Confirm(Action::Restart)),
+            (true, false, false, Page::Closed),
+        ] {
+            assert!(!animate_power_entrance(visible, was_open, keyboard, page, || {
+                panic!("don't read animation preferences if no animation is eligible")
+            }));
+        }
+    }
+
+    #[test]
+    fn power_entrance_starts_visible_and_finishes_at_full_opacity() {
+        assert!((power_entrance_opacity(0.0) - POWER_ENTRANCE_MIN_OPACITY).abs() < f32::EPSILON);
+        assert!(power_entrance_opacity(0.5) > POWER_ENTRANCE_MIN_OPACITY);
+        assert_eq!(power_entrance_opacity(1.0), 1.0);
     }
 }

@@ -11,7 +11,7 @@ use crate::config::PanelBackground;
 use crate::dock_snapshot::{DockAction, DockSnapshot, DockTarget};
 use crate::overlay::host::UiCommand;
 use crate::overlay::shell_surface::recovery::{Access, Challenge, Guard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, prelude::*, px, size,
@@ -57,6 +57,8 @@ static PLACED: AtomicU32 = AtomicU32::new(0);
 static GRANTED: AtomicU32 = AtomicU32::new(0);
 static DESIRED: AtomicU32 = AtomicU32::new(0);
 static FAILED: AtomicBool = AtomicBool::new(false);
+static RECREATE: AtomicBool = AtomicBool::new(false);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
 static HWND_NATIVE: AtomicIsize = AtomicIsize::new(0);
 static NEXT_PICKER: AtomicU64 = AtomicU64::new(1);
 static OPEN_PICKER: AtomicU64 = AtomicU64::new(0);
@@ -177,6 +179,7 @@ struct LeaseProbe {
     guard: Guard,
     pending: Mutex<Option<Challenge>>,
     presented: Mutex<Option<hwnd::DisplayStamp>>,
+    failed_at: Mutex<Option<Instant>>,
 }
 
 fn lease_probe() -> &'static LeaseProbe {
@@ -197,13 +200,22 @@ pub(crate) fn replacement_health(state: &SharedState, now: Instant) -> Access {
         return Access::Lost;
     }
     let probe = lease_probe();
+    if !probe.failed_at.lock().is_ok_and(|failure| retry_ready(*failure, now)) {
+        return Access::Lost;
+    }
     // Losing the verified window, its display, or its DPI must fail open,
     // even while the strip is parked and cannot report visible frames.
-    {
+    let stale_display = {
         let Ok(stamp) = probe.presented.lock() else { return Access::Lost };
-        if stamp.is_some() && *stamp != hwnd::display_stamp(HWND_NATIVE.load(Ordering::Acquire)) {
-            return Access::Lost;
-        }
+        stamp.is_some() && *stamp != hwnd::display_stamp(HWND_NATIVE.load(Ordering::Acquire))
+    };
+    let granted = GRANTED.load(Ordering::Acquire);
+    if stale_display || (granted != 0 && owns(granted) && !can_dispatch(granted)) {
+        // Refuse the lease on this tick and clear the obsolete display proof.
+        // The runtime sends DockMode(false), then obtains a fresh owner
+        // challenge and paint before it asks Explorer to hide again.
+        reset_replacement();
+        return Access::Lost;
     }
     if let Ok(mut pending) = probe.pending.lock()
         && let Some(challenge) = probe.guard.challenge(true, now)
@@ -237,7 +249,9 @@ pub(crate) fn candidate(state: &SharedState) -> bool {
         && state.lock().is_ok()
 }
 pub(crate) fn begin(state: &SharedState, anchor: isize, epoch: u32) -> bool {
-    if !candidate(state) {
+    if !candidate(state)
+        || !lease_probe().failed_at.lock().is_ok_and(|failure| retry_ready(*failure, Instant::now()))
+    {
         cancel();
         return false;
     }
@@ -365,6 +379,24 @@ pub(crate) fn cancel() {
         let _ = bridge().tx.try_send(());
     }
 }
+fn retry_ready(failed_at: Option<Instant>, now: Instant) -> bool {
+    failed_at.is_none_or(|at| now.saturating_duration_since(at) >= RETRY_DELAY)
+}
+
+/// Window, placement and paint failures don't terminate the GPUI owner.
+/// Retire only this presentation, give Explorer back, and retry on a
+/// later runtime tick. A user restore or terminal owner loss still wins.
+pub(crate) fn retry_presentation(epoch: u32) -> bool {
+    if !owns(epoch) {
+        return false;
+    }
+    *lease_probe().failed_at.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    reset_replacement();
+    RECREATE.store(true, Ordering::Release);
+    cancel();
+    true
+}
+
 pub(crate) fn disable() {
     FAILED.store(true, Ordering::Release);
     cancel();
@@ -419,7 +451,9 @@ fn create(
     let mut own = Some(handle.into());
     let proxy = proxy.clone();
     cx.on_window_closed(move |cx| {
-        if super::visibility::take_closed_owner(&mut own, &cx.windows()) {
+        if super::visibility::take_closed_owner(&mut own, &cx.windows())
+            && HWND_NATIVE.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
             let epoch = DESIRED.load(Ordering::Acquire);
             if epoch != 0 {
                 send(&proxy, Event::Failed(epoch))
@@ -438,6 +472,17 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
         let mut window: Option<WindowHandle<view::Dock>> = None;
         let mut hover_epoch = 0;
         while rx.recv().await.is_ok() {
+            if (RECREATE.swap(false, Ordering::AcqRel) || HWND_NATIVE.load(Ordering::Acquire) == 0)
+                && let Some(stale) = window.take()
+            {
+                // Clear published ownership before destroying the old HWND.
+                // Its close callback must not retire a later presentation.
+                HWND_NATIVE.store(0, Ordering::Release);
+                let _ = stale.update(cx, |dock, w, cx| {
+                    dock.release(cx);
+                    w.remove_window();
+                });
+            }
             if replacement_requested() {
                 answer_replacement_probe();
             }
@@ -506,6 +551,15 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
 #[cfg(test)]
 mod gpui_dock_material_tests {
     use super::*;
+
+    #[test]
+    fn native_dock_transient_failure_has_bounded_retry_delay() {
+        let now = Instant::now();
+        assert!(retry_ready(None, now));
+        assert!(!retry_ready(Some(now), now));
+        assert!(!retry_ready(Some(now), now + Duration::from_millis(1999)));
+        assert!(retry_ready(Some(now), now + RETRY_DELAY));
+    }
 
     #[test]
     fn gpui_dock_has_native_ownership_for_all_settings_themes() {

@@ -665,6 +665,42 @@ Dock window enumeration runs on its own single-flight worker. An accepted launch
 
 Windows check: enable the dock, open several harmless application windows, and repeatedly open the launcher by hotkey and dismiss with Escape at an even cadence. Type immediately after several openings. Repeat with the dock off. The launcher should not intermittently pause for the dock inventory; dock entries should still appear, update, and target the right window after hiding and restoring the dock. For outliers, compare the new `hotkey_event received input_queue_ms=…` (accepted UI-process input until worker dispatch), `show_latency worker_ms=…` and `native launcher shown … elapsed=…` log lines. These measure different stages; none measures physical key-down to DWM first paint. The Windows shell and first visible frame must still be checked interactively.
 
+### Launcher responsiveness baseline
+
+Separate search work from what someone sees on screen. On a disposable
+Windows desktop with a stable index, use the same build, monitor, theme,
+and known search query. Record the DPI and whether the Dock is enabled.
+
+- **First show:** restart Nex (without clearing a real index or profile),
+  press the launcher hotkey, then type immediately. Record the first show
+  separately for each restart. Check that the first character is retained.
+- **Repeat shows:** after the first show, collect at least 20 hotkey opens
+  followed by the same first character. Dismiss with Escape between runs.
+  Repeat at 100% and 150%, with the Dock on and off, and keep each group
+  separate rather than averaging unlike setups.
+- **Measure what is visible:** from a local high-frame-rate recording that
+  includes a visible physical key press on the same timeline, measure
+  hotkey press to first visible launcher frame and first character press to
+  first results for that query. If a reliable key timestamp is unavailable,
+  report the check as qualitative, not a latency reading. Use a test
+  profile and non-sensitive query. Record the capture frame rate, sample
+  count, median, and p95 (or individual times for a small first-show set).
+- **Explain outliers:** compare the stage logs above, but don't add their
+  durations or treat them as visible-frame timings. A missing first key
+  or stale result is a failure, not a sample to quietly drop.
+
+For the backend-only comparison:
+
+```powershell
+cargo test --locked -p nex --test perf_query_latency_test -- --exact warm_query_p95_under_15ms --nocapture
+```
+
+The test reports the first in-memory search after fixture setup, each warm
+batch's p95, and the median of those warm p95s. Only the existing 15 ms warm
+budget is enforced. It does not measure database cold start, keyboard
+dispatch, or GPUI rendering, and a green gate does not replace the live
+check.
+
 ### Native Power motion
 
 Pointer-opened Power choices use a 110 ms opacity transition without moving

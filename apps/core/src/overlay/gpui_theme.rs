@@ -9,7 +9,8 @@
 //!
 //! Keep every value traceable to its CSS name in the field docs.
 
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{App, Pixels, Rgba, px};
@@ -18,60 +19,47 @@ use crate::config::PanelBackground;
 
 use super::model::Theme as SystemTheme;
 
-/// Launcher type metrics in logical pixels. See style.css's #query,
-/// .row .title/.subtitle, and .grid-view .row.row-grid .title.
+/// Typography family shared by native surfaces, plus launcher metrics in DIPs.
 pub(super) struct LauncherType;
 
 impl LauncherType {
     pub(super) fn family() -> &'static str {
-        SYSTEM_UI_FAMILY.get().copied().unwrap_or(FALLBACK_FAMILY)
+        if DM_SANS_AVAILABLE.load(Ordering::Relaxed) { "DM Sans" } else { "Segoe UI" }
     }
-    pub(super) const QUERY_SIZE: f32 = 21.0;
-    pub(super) const ROW_TITLE_SIZE: f32 = 13.0;
-    pub(super) const ROW_TITLE_LINE: f32 = 16.0;
-    pub(super) const ROW_SUBTITLE_SIZE: f32 = 11.5;
-    pub(super) const ROW_SUBTITLE_LINE: f32 = 14.0;
-    pub(super) const TILE_SIZE: f32 = 12.0;
-    pub(super) const TILE_LINE: f32 = 15.6;
+    pub(super) const QUERY_SIZE: f32 = 22.0;
+    pub(super) const QUERY_LINE: f32 = 28.0;
+    pub(super) const ROW_TITLE_SIZE: f32 = 14.0;
+    pub(super) const ROW_TITLE_LINE: f32 = 20.0;
+    pub(super) const ROW_SUBTITLE_SIZE: f32 = 12.0;
+    pub(super) const ROW_SUBTITLE_LINE: f32 = 16.0;
+    pub(super) const TILE_SIZE: f32 = 13.0;
+    pub(super) const TILE_LINE: f32 = 16.0;
 }
 
-const FALLBACK_FAMILY: &str = "Segoe UI";
-static SYSTEM_UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
+static DM_SANS_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
-fn choose_system_ui_family(names: &[String]) -> &'static str {
-    // DirectWrite may expose the optical Text face as a separate family.
-    for name in ["Segoe UI Variable Text", "Segoe UI Variable"] {
-        if names.iter().any(|installed| installed.eq_ignore_ascii_case(name)) {
-            return name;
-        }
-    }
-    FALLBACK_FAMILY
-}
-
-/// Select an installed Windows face once, before the first GPUI window.
-/// Keep rendering off the font-enumeration path and do not ship font files.
+/// Register real static weights on each GPUI text system before creating windows.
+/// DirectWrite borrows these buffers; keep them in the executable.
 pub(super) fn initialize_launcher_typography(cx: &App) {
-    SYSTEM_UI_FAMILY.get_or_init(|| {
-        let family = choose_system_ui_family(&cx.text_system().all_font_names());
-        crate::logging::info(&format!("[gpui] UI font: {family}"));
-        family
-    });
-}
-
-#[cfg(test)]
-mod system_typography_tests {
-    use super::choose_system_ui_family;
-
-    #[test]
-    fn text_face_wins_and_older_windows_use_segoe() {
-        let font = |names: &[&str]| {
-            choose_system_ui_family(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>())
-        };
-        assert_eq!(font(&["Segoe UI", "Segoe UI Variable", "segoe ui variable text"]), "Segoe UI Variable Text");
-        assert_eq!(font(&["Segoe UI Variable"]), "Segoe UI Variable");
-        assert_eq!(font(&["Inter", "Segoe UI"]), "Segoe UI");
-        assert_eq!(font(&[]), "Segoe UI");
+    const FACES: [&[u8]; 4] = [
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-Regular.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-Medium.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-SemiBold.ttf"),
+        include_bytes!("../../../assets/fonts/DM-Sans/DMSans-Bold.ttf"),
+    ];
+    let text = cx.text_system();
+    let registered = match text.add_fonts(FACES.into_iter().map(Cow::Borrowed).collect()) {
+        Ok(()) => text.all_font_names().iter().any(|name| name.eq_ignore_ascii_case("DM Sans")),
+        Err(error) => {
+            eprintln!("Could not register DM Sans with GPUI: {error}");
+            false
+        }
+    };
+    if registered {
+        DM_SANS_AVAILABLE.store(true, Ordering::Relaxed);
     }
+    let family = if registered { "DM Sans" } else { "Segoe UI" };
+    crate::logging::info(&format!("[gpui] UI font: {family}"));
 }
 
 const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Rgba {

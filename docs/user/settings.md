@@ -195,5 +195,5 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 The GPUI Settings window keeps Desktop, Launcher, Search, and Folders in the
 left rail. Each page scrolls independently of the Save and Revert controls at
 the bottom. The existing shortcut recording, folder actions, and save confirmation
-still work as before. Text uses the installed Windows Segoe UI family, preferring
-the Variable Text face when available.
+still work as before. Settings and the other native Nex views use bundled DM Sans.
+Nex does not install the font system-wide.

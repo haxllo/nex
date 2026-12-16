@@ -574,8 +574,8 @@ fn tab_matches_row(tab: Tab, role: OverlayRowRole, kind: &str) -> bool {
     }
 }
 
-// Match #search-row and #footer in style.css. The body expands between them.
-const SEARCH_HEIGHT: f32 = 60.0;
+// Share the header height with HWND placement so the first key never shifts the baseline.
+const SEARCH_HEIGHT: f32 = owned_geometry::SEARCH as f32;
 const FOOTER_HEIGHT: f32 = 40.0;
 const PIN_NAV_STEP: usize = 3;
 const PIN_SIZE: f32 = 36.0;
@@ -590,7 +590,7 @@ fn compact_pins(items: &[QuickLaunchItem]) -> impl Iterator<Item = &QuickLaunchI
 
 fn pin_page_size(width: f32, count: usize) -> usize {
     // WebView parity: leave the majority of the bar to the search input.
-    let available = (width - 34.0).max(0.0) * 0.4;
+    let available = (width - 54.0).max(0.0) * 0.4;
     let pitch = PIN_SIZE + PIN_GAP;
     let capacity = ((available + PIN_GAP) / pitch) as usize;
     if count > capacity {
@@ -1831,7 +1831,7 @@ impl PanelSpike {
         let prev = (page.start > 0).then(|| page.start.saturating_sub(step));
         let next =
             (page.end < count).then(|| (page.start + step).min(count.saturating_sub(capacity)));
-        // Both states center the same 58 DIP of controls between the
+        // Both states center the same controls between the
         // panel's two border pixels. The expanded divider is outside that
         // row, so a first keystroke cannot move the icon, text or caret.
         let controls = div()
@@ -1840,8 +1840,8 @@ impl PanelSpike {
             .flex_shrink_0()
             .w_full()
             .h(px(SEARCH_HEIGHT - 2.0))
-            .px(theme.pad_x)
-            .gap(px(12.0))
+            .px(px(20.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex_1()
@@ -2617,7 +2617,7 @@ pub(crate) fn spawn(
         app.run(move |cx: &mut App| {
             let (mirror_wake, mirror_tick) = MirrorWake::channel();
             initialize_launcher_typography(cx);
-            let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
+            let bounds = Bounds::centered(None, size(px(owned_geometry::WIDTH as f32), px(SEARCH_HEIGHT)), cx);
             let host_state = state.clone();
             let window = match cx.open_window(
                 WindowOptions {
@@ -3235,12 +3235,12 @@ mod tests {
     #[test]
     fn gpui_virtual_scrollbar_uses_renderer_heights_for_each_band() {
         use super::{OverlayRowRole::*, result_band_height};
-        assert_eq!(result_band_height(true, Item, true, true), 96.0);
+        assert_eq!(result_band_height(true, Item, true, true), 100.0);
         assert_eq!(result_band_height(false, Header, true, true), 22.0);
         assert_eq!(result_band_height(false, Status, false, true), 32.0);
         assert_eq!(result_band_height(false, Calculator, false, true), 64.0);
-        assert_eq!(result_band_height(false, Calculator, false, false), 44.0);
-        assert_eq!(result_band_height(false, Item, false, true), 44.0);
+        assert_eq!(result_band_height(false, Calculator, false, false), 48.0);
+        assert_eq!(result_band_height(false, Item, false, true), 48.0);
     }
 
     #[test]

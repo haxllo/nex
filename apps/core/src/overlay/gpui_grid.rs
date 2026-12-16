@@ -10,7 +10,7 @@ pub(super) const MIN_TILE_WIDTH: f32 = 104.0;
 pub(super) const SIDE_INSET: f32 = 6.0;
 pub(super) const PANEL_FRAME: f32 = 1.0;
 pub(super) const SCROLLBAR_GUTTER: f32 = 10.0;
-pub(super) const TILE_HEIGHT: f32 = 96.0;
+pub(super) const TILE_HEIGHT: f32 = 100.0;
 
 /// The GPUI frame consumes one DIP of the WebView's 6 DIP list padding.
 pub(super) fn band_insets(reserve_gutter: bool) -> (f32, f32) {

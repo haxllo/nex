@@ -1,7 +1,7 @@
 //! Logical renderer measurements become physical pixels exactly once, for the
 //! monitor chosen by this show (not the old window's DPI or the primary screen).
 use super::super::launcher_metrics::{
-    INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, WINDOW_WIDTH,
+    INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, RESULT_ROW_HEIGHT, WINDOW_WIDTH,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +74,7 @@ pub(super) fn grid_height(
 }
 
 pub(super) fn list_height() -> f64 {
-    CHROME + 276.
+    CHROME + 6. * f64::from(RESULT_ROW_HEIGHT) + 12.
 }
 pub(super) fn filtered_grid_height() -> f64 {
     CHROME + 64.
@@ -147,7 +147,7 @@ mod tests {
             );
             assert_eq!(
                 (actual.width - 2 * side, actual.height - top - bottom),
-                (760 * dpi as i32 / 96, 60 * dpi as i32 / 96)
+                (784 * dpi as i32 / 96, 64 * dpi as i32 / 96)
             );
         }
     }
@@ -164,8 +164,8 @@ mod tests {
             let bare = placement(work, dpi, SEARCH).unwrap();
             let list = placement(work, dpi, list_height()).unwrap();
             let tall = placement(work, dpi, 680.).unwrap();
-            assert_eq!(bare.width, 760 * dpi as i32 / 96);
-            assert_eq!(bare.height, 60 * dpi as i32 / 96);
+            assert_eq!(bare.width, 784 * dpi as i32 / 96);
+            assert_eq!(bare.height, 64 * dpi as i32 / 96);
             assert_eq!(bare.top, 100);
             assert_eq!(bare.left, work.left + (1920 - bare.width) / 2);
             assert_eq!((bare.left, bare.top), (list.left, list.top));
@@ -228,16 +228,16 @@ mod tests {
         let panel = placement(work, 144, 680.).unwrap();
         assert_eq!(panel.width, 600);
         assert!(panel.top + panel.height <= work.top + work.height - 32);
-        assert_eq!(list_height(), 417.);
-        assert_eq!(status_height(1), 205.);
-        assert_eq!(filtered_grid_height(), 205.);
+        assert_eq!(list_height(), 445.);
+        assert_eq!(status_height(1), 209.);
+        assert_eq!(filtered_grid_height(), 209.);
         assert_eq!(
             grid_height(3, 96., [Tile, Tile, Full(44.), Tile].into_iter()),
-            389.
+            393.
         );
         assert_eq!(
             grid_height(2, 96., std::iter::repeat(Tile).take(1000)),
-            557.
+            561.
         );
         assert_eq!(placement(work, 0, SEARCH), None);
     }

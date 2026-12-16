@@ -48,6 +48,38 @@ and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
 the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
 
+## GPUI Settings Liquid Glass preview (CIQ-440)
+
+Settings keeps a native title bar and keyboard focus. It uses per-window
+DWM Desktop Acrylic for Acrylic, and a separately opted-in optical shader
+for Liquid Glass. The launcher material opt-in does **not** enable Settings.
+For development review on a disposable Windows 11 desktop, start Nex with
+`NEX_GPUI_SETTINGS_GLASS=allow-monitor-capture` and choose Liquid Glass in
+**Settings → Launcher**. This grants WGC temporary access to the selected
+monitor, not just the Settings window. The Windows capture indicator stays
+on; textures are read on the GPU and never saved or sent anywhere. Quit and
+remove the variable to turn the preview off. This is not a release setting.
+
+The normal title bar uses DWM. The shader targets the lower DirectComposition
+tree at the Settings client origin, using that HWND's physical bounds, monitor,
+DPI and independent exclusion readback. It takes the historic Glass shader
+with a shorter, gentler rim and less chromatic fringing. Controls and the
+footer stay opaque. A change in policy or placement retires the old ticket.
+The replacement only begins behind solid pixels, and the old lower tree
+cannot be shown through newly selected Acrylic. Capture stops while unfocused,
+minimized, resizing, or preparing an OS folder picker. Maximized and
+cross-monitor windows, disabled transparency, High Contrast, and unsupported
+exclusion or compositing keep the solid surface.
+
+`[gpui] Settings: Glass presented ... lower-tree cursor=off` reports a
+newly acknowledged current frame. It does not prove correct desktop
+provenance or the visual result. Check a disposable Windows desktop with
+moving, known test content behind Settings: the rim should visibly bend the
+background, not the app's text, controls or mouse; the capture indicator
+should go away after switching apps or opening a folder picker. Check both
+Windows light and dark modes, 100/125/150% scaling, and quick switching
+between Glass, Acrylic, and solid materials without a transparent flash.
+
 ## What renders what (legacy launcher)
 
 The Settings button is an action, not a second embedded editor. In a GPUI

@@ -7,6 +7,8 @@ use raw_window_handle::HasWindowHandle;
 use super::{Feedback, OverlayEvent, Sender, SystemTheme};
 use crate::overlay::gpui_chrome::glyph;
 use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
+use crate::{config::PanelBackground, overlay::refraction::launcher::settings as optical};
+use std::time::Duration;
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, Render, Window,
     PathPromptOptions, ScrollHandle, StatefulInteractiveElement, Task, div, prelude::*, px, rgb, rgba,
@@ -125,6 +127,8 @@ pub(super) struct Settings {
     draft: Draft,
     system: SystemTheme,
     surface: Surface,
+    glass: optical::Glass,
+    _glass_task: Option<Task<()>>,
     _policy_task: Task<()>,
     events: Sender<OverlayEvent>,
     focus: FocusHandle,
@@ -165,8 +169,10 @@ impl Settings {
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.echo = CaptureEcho::default();
-                if view.recording.take().is_some() { cx.notify(); }
+                view.recording = None;
+                view.glass.invalidate();
             }
+            cx.notify();
         }).detach();
         let editor = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -178,16 +184,31 @@ impl Settings {
                 if this.update(cx, |view, cx| {
                     view.system = crate::overlay::platform::detect_system_theme();
                     view.surface.invalidate();
+                    view.glass.invalidate();
                     cx.notify();
                 }).is_err() { break; }
             }
         });
+        let glass_task = optical::configured().then(|| cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.update(cx, |view, cx| {
+                    if view.draft.edit.panel_background == PanelBackground::Glass
+                        || view.glass.needs_covered_turn()
+                    {
+                        cx.notify();
+                    }
+                }).is_err() { break; }
+            }
+        }));
         let panel = draft.edit.panel_background;
         let mode = ThemeMode::for_panel(panel, system, None);
         let request = Request::new(super::hwnd(window), panel, mode);
         Self {
             draft, system, events, focus,
             surface: Surface::open(request, Request::apply),
+            glass: optical::Glass::default(),
+            _glass_task: glass_task,
             _policy_task: policy_task,
             scroll: ScrollHandle::new(),
             page: Page::Desktop,
@@ -259,6 +280,33 @@ impl Settings {
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
         self.picking = true;
         self.draft.error = None;
+        self.glass.invalidate();
+        if self.glass.capture_stopped() {
+            self.prompt_for_folder(cx);
+            return;
+        }
+        // The worker closes its WGC frame pool and session before opening a
+        // modal file picker. Never block GPUI or start the picker on timeout.
+        cx.spawn(async move |this, cx| {
+            for _ in 0..40 {
+                cx.background_executor().timer(Duration::from_millis(40)).await;
+                let pending = this.update(cx, |view, cx| {
+                    if !view.picking { return false; }
+                    if !view.glass.capture_stopped() { return true; }
+                    view.prompt_for_folder(cx);
+                    false
+                });
+                if !matches!(pending, Ok(true)) { return; }
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.picking = false;
+                view.draft.error = Some("Glass did not pause. Try the folder picker again.".into());
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn prompt_for_folder(&mut self, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -590,6 +638,16 @@ impl Settings {
             return row.flex_col().gap(px(3.)).pt(px(4.)).pb(px(9.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
                 .child(choices)
+                .when(self.draft.edit.panel_background == PanelBackground::Glass && !self.glass.live(), |r| {
+                    r.child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_dim)
+                        .child(if self._glass_task.is_none() {
+                            "Live Glass preview is off. Settings uses a solid background."
+                        } else if self.glass.failed() {
+                            "Glass is unavailable here. Settings uses a solid background."
+                        } else {
+                            "Solid until a live Glass surface is ready."
+                        }))
+                })
                 .into_any_element();
         }
         let mut row = row.items_center().justify_between().min_h(px(52.)).py(px(6.)).gap(px(12.))
@@ -678,18 +736,50 @@ impl Settings {
     }
 }
 
+impl Settings {
+    fn requested_acrylic(&self, window: &Window) -> Request {
+        let panel = self.draft.edit.panel_background;
+        let mode = ThemeMode::for_panel(panel, self.system, None);
+        Request::new(super::hwnd(window), acrylic_panel(panel, self.glass.owns_layer()), mode)
+    }
+
+    fn glass_target(&self, window: &Window) -> Option<optical::Placement> {
+        if self._glass_task.is_none() || !self.opened || self.picking
+            || self.draft.edit.panel_background != PanelBackground::Glass
+        {
+            return None;
+        }
+        let size = window.viewport_size();
+        optical::Placement::measure(
+            super::hwnd(window)?,
+            (f32::from(size.width), f32::from(size.height)),
+            window.scale_factor(),
+            self.system == SystemTheme::Dark,
+        )
+    }
+}
+
+fn acrylic_panel(panel: PanelBackground, glass_retains_lower_tree: bool) -> PanelBackground {
+    // Do not show system Acrylic through the last Glass frame during release.
+    if glass_retains_lower_tree && panel == PanelBackground::Acrylic {
+        PanelBackground::Black
+    } else {
+        panel
+    }
+}
+
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.draft.edit.panel_background;
         let mode = ThemeMode::for_panel(panel, self.system, None);
-        let request = Request::new(super::hwnd(window), panel, mode);
+        let glass = self.glass_target(window);
+        self.glass.observe(glass);
+        let request = self.requested_acrylic(window);
         if let Some(ticket) = self.surface.begin(request) {
             let weak = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    let panel = view.draft.edit.panel_background;
-                    let mode = ThemeMode::for_panel(panel, view.system, None);
-                    let current = Request::new(super::hwnd(window), panel, mode);
+                    let current = view.requested_acrylic(window);
                     if view.surface.finish(ticket, current, Request::apply) {
                         cx.notify();
                     }
@@ -697,7 +787,23 @@ impl Render for Settings {
             });
             window.request_animation_frame();
         }
-        let (t, fill) = studio::appearance(mode, self.surface.live());
+        if self.glass.needs_covered_turn() && !self.glass.live() {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    let current = view.glass_target(window);
+                    if let Some(hwnd) = super::hwnd(window)
+                        && !view.surface.live()
+                    {
+                        let old = view.glass.owns_layer();
+                        view.glass.covered(hwnd, current);
+                        if old != view.glass.owns_layer() { cx.notify(); }
+                    }
+                });
+            });
+            window.request_animation_frame();
+        }
+        let (t, fill) = studio::appearance(mode, self.glass.live() || self.surface.live());
         let viewport = window.viewport_size();
         let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
         let mut navigation = div().flex().items_center().justify_center().gap(px(3.))
@@ -753,7 +859,18 @@ impl Render for Settings {
 
 #[cfg(test)]
 mod gpui_settings_view_tests {
-    use super::{Action, BodyRow, CaptureEcho, Choice, Field, Page, dashboard_rows};
+    use super::{
+        Action, BodyRow, CaptureEcho, Choice, Field, Page, PanelBackground, acrylic_panel,
+        dashboard_rows,
+    };
+
+    #[test]
+    fn acrylic_cannot_uncover_a_retiring_glass_tree() {
+        use PanelBackground::{Acrylic, Black, Glass};
+        assert_eq!(acrylic_panel(Acrylic, true), Black);
+        assert_eq!(acrylic_panel(Acrylic, false), Acrylic);
+        assert_eq!(acrylic_panel(Glass, true), Glass);
+    }
 
     #[test]
     fn direct_choices_wrap_in_visual_order_and_keep_one_keyboard_scroll_target() {

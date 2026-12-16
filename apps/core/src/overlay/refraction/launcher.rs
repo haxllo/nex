@@ -7,6 +7,7 @@
 //! a previous show each own different readiness flags. Opaque until proven.
 mod gate;
 mod geometry;
+pub(in crate::overlay) mod settings;
 mod source;
 
 use self::{gate::Ticket, geometry::Crop};
@@ -205,7 +206,8 @@ fn session(
     if !request.ticket.current() || !owner_visible(view.hwnd) {
         return Ok(None);
     }
-    let source = source::Capture::new(&gpu, view).map_err(|e| format!("start: {e}"))?;
+    let source = source::Capture::new(&gpu, view.monitor, view.crop.display, || true)
+        .map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
     loop {
@@ -269,7 +271,20 @@ fn render(
     view: View,
     source: &ID3D11Texture2D,
 ) -> Result<(), String> {
-    let crop = view.crop;
+    let look = launcher_look(view.background).ok_or("opaque style")?;
+    draw_panel(gpu, presenter, shader, view.crop, view.dpi, CORNER_RADIUS, &look, source)
+}
+
+fn draw_panel(
+    gpu: &Gpu,
+    presenter: &Presenter,
+    shader: &glass_ps::GlassPs,
+    crop: Crop,
+    dpi: u32,
+    corner: f32,
+    look: &glass_ps::Look,
+    source: &ID3D11Texture2D,
+) -> Result<(), String> {
     let (w, h) = crop.size();
     let region = D3D11_BOX {
         left: crop.left,
@@ -287,7 +302,6 @@ fn render(
             .CreateRenderTargetView(&back, None, Some(&mut target))
     }
     .map_err(|e| format!("target: {e}"))?;
-    let look = launcher_look(view.background).ok_or("opaque style")?;
     let draw = shader.draw(
         source,
         Some(&region),
@@ -296,9 +310,9 @@ fn render(
         crop.panel,
         0,
         crop.pad,
-        CORNER_RADIUS,
-        view.dpi as f32 / 96.0,
-        &look,
+        corner,
+        dpi as f32 / 96.0,
+        look,
         &target.ok_or("empty target")?,
     );
     shader.unbind();

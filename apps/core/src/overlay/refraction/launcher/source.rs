@@ -1,7 +1,7 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
 //! Keep the OS capture indicator, accept only matching monitor-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
-use super::{Gpu, View};
+use super::Gpu;
 use crossbeam_channel::{Receiver, bounded};
 use windows::{
     Foundation::TypedEventHandler,
@@ -13,7 +13,7 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{E_FAIL, E_NOTIMPL},
+        Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL},
         Graphics::{
             Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
@@ -48,14 +48,15 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub(super) fn new(gpu: &Gpu, view: View) -> Result<Self> {
+    pub(super) fn new(
+        gpu: &Gpu, monitor: isize, display: (u32, u32), current: impl FnOnce() -> bool,
+    ) -> Result<Self> {
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(E_NOTIMPL.into());
         }
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForMonitor(HMONITOR(view.monitor as _))? };
-        let display = view.crop.display;
+            unsafe { interop.CreateForMonitor(HMONITOR(monitor as _))? };
         let size = item.Size()?;
         if (size.Width as u32, size.Height as u32) != display {
             return Err(E_FAIL.into());
@@ -96,6 +97,7 @@ impl Capture {
             closed,
             frames,
         };
+        if !current() { return Err(E_ACCESSDENIED.into()); }
         capture.session.StartCapture()?;
         Ok(capture)
     }

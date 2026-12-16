@@ -320,38 +320,105 @@ fn draw_panel(
 }
 
 fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
-    // Dark ink lets the material lift dark pixels instead of darkening the
-    // entire scene for white ink. The neutral wash keeps a readable floor
-    // on black while allowing the real backdrop to color and move the sheet.
-    let mut look = match background {
-        PanelBackground::Glass => glass_ps::Look::clear([0.94, 0.94, 0.94, 0.56]),
-        PanelBackground::Acrylic => glass_ps::Look::acrylic([0.94, 0.94, 0.94, 0.63]),
-        _ => return None,
-    };
-    look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
-    Some(look)
+    match background {
+        PanelBackground::Glass => Some(launcher_regular_glass()),
+        PanelBackground::Acrylic => {
+            let mut look = glass_ps::Look::acrylic([0.94, 0.94, 0.94, 0.63]);
+            look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
+            Some(look)
+        }
+        _ => None,
+    }
+}
+
+/// Regular glass for a text-heavy launcher. Sharpen the already-bent edge
+/// just enough to read as a lens, while scattering detail behind the text.
+/// This is a launcher-only look over the same live source and shader.
+fn launcher_regular_glass() -> glass_ps::Look {
+    glass_ps::Look {
+        depth: 1.65,
+        bezel: 0.19,
+        max_bezel: 20.0,
+        // No full-panel magnification or RGB split: bend ends inside the rim.
+        zoom: 1.0,
+        dispersion: 0.0,
+        blur: 5.6,
+        saturate: 1.02,
+        lum: 1.0,
+        contrast: 0.97,
+        rim: 0.29,
+        rim_width: 0.72,
+        shade: 0.025,
+        light: -118.0,
+        rim_frost: 0.58,
+        // One neutral wash in the shader keeps the dark ink legible over
+        // black; there is no second wash above the optical surface.
+        tint: [0.94, 0.94, 0.94, 0.54],
+        shadow: [0.0; 3],
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::gpui_theme::{Theme, ThemeMode};
 
     #[test]
-    fn gpui_neutral_materials_brighten_midtones_and_keep_dark_ink_legible() {
+    fn regular_glass_has_a_soft_body_and_a_narrow_directional_lens() {
         assert!(launcher_look(PanelBackground::Black).is_none());
         assert!(launcher_look(PanelBackground::White).is_none());
         let lens = launcher_look(PanelBackground::Glass).unwrap();
+        let clear = glass_ps::Look::clear(lens.tint);
         let frost = launcher_look(PanelBackground::Acrylic).unwrap();
-        assert!(lens.depth > 0. && lens.zoom > 1. && lens.dispersion > 0.);
-        assert!(frost.depth == 0. && frost.zoom == 1. && frost.dispersion == 0.);
-        assert!(frost.blur > 4. * lens.blur);
-        for [wash, _, _, alpha] in [lens.tint, frost.tint] {
-            let output = |sample| wash * alpha + sample * (1. - alpha);
-            assert!(output(0.5) > 0.73);
-            assert!(output(1.) - output(0.) > 0.35);
-            // The darkest possible body sample still reads with black ink.
-            let lum = ((output(0.) + 0.055) / 1.055_f32).powf(2.4);
-            assert!((lum + 0.05) / 0.05 >= 4.5);
+
+        assert_eq!(lens.zoom, 1.0, "the center does not magnify");
+        assert_eq!(lens.dispersion, 0.0, "no color fringe at the edge");
+        assert!(lens.depth > 0.0 && lens.depth < clear.depth);
+        assert!(lens.bezel < clear.bezel && lens.max_bezel <= 20.0);
+        assert!(lens.blur > clear.blur && frost.blur >= 3.0 * lens.blur);
+        assert!(lens.rim_frost > clear.rim_frost && lens.rim_frost < 1.0);
+        assert!(lens.rim > 0.0 && lens.light > -180.0 && lens.light < -90.0);
+        assert_eq!(lens.shadow, [0.0; 3]);
+
+        assert_eq!(frost.tint, [0.94, 0.94, 0.94, 0.63]);
+        assert_eq!(frost.depth, 0.0);
+        assert_eq!(frost.zoom, 1.0);
+        assert_eq!(frost.dispersion, 0.0);
+        assert_eq!(frost.blur, glass_ps::ACRYLIC_BLUR);
+        assert_eq!(frost.rim, 0.0);
+        assert_eq!(frost.rim_frost, 1.0, "acrylic frosts evenly to the edge");
+    }
+
+    #[test]
+    fn neutral_materials_keep_even_faint_ink_legible_on_black() {
+        let ink = Theme::for_mode(ThemeMode::Light).with_glass_ink(1.0);
+        // The sRGB-to-linear conversion crosses its toe for pure black ink.
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        for mode in [PanelBackground::Glass, PanelBackground::Acrylic] {
+            let look = launcher_look(mode).unwrap();
+            let [wash, g, b, alpha] = look.tint;
+            assert_eq!([wash, wash], [g, b]);
+            // PSGlass grades the encoded sample before tinting. Mirror its
+            // neutral body math, then pessimistically subtract all edge shade.
+            let body = |sample: f32| {
+                let graded = (sample * look.lum * look.contrast + 0.5 * (1.0 - look.contrast))
+                    .clamp(0.0, 1.0);
+                wash * alpha + graded * (1.0 - alpha)
+            };
+            assert!(body(0.5) > 0.72);
+            assert!(body(1.0) - body(0.0) > 0.35);
+            for color in [ink.text, ink.text_dim, ink.text_faint] {
+                let darkest = linear(body(0.0) * (1.0 - look.shade));
+                let ink = linear(color.r.max(color.g).max(color.b));
+                let contrast = (darkest + 0.05) / (ink + 0.05);
+                assert!(contrast >= 4.5, "{mode:?} contrast: {contrast:.2}:1");
+            }
         }
     }
 }

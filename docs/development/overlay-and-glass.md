@@ -20,13 +20,18 @@ The feature-off build keeps its existing legacy renderer.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
-HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
-Glass and wider, flat frost for Acrylic. The GPUI text and controls stay on
-top. No second window, work-area change, new focus target or wallpaper
-substitute. Neither the AppBar nor the Dock is an input to this feature.
-Live Glass and Acrylic use a bright neutral wash with dark GPUI controls,
-independent of the Windows theme. This avoids tinting the whole backdrop
-Black, White, and a failed or disabled material capture still use their normal
+HWND. It draws the rounded 16-DIP silhouette using the same analytic shader
+as the old WebView launcher. The native launcher's Glass look is inspired by
+[Apple's Regular material](https://developer.apple.com/design/human-interface-guidelines/materials):
+soft scattering behind text, a narrow refracting edge, and a directional
+highlight. The center does not magnify and there is no RGB split. Acrylic
+keeps its wider, even frost and does not bend the backdrop. GPUI text and
+controls are drawn on top, never into the lens. No second window, work-area
+change, new focus target, wallpaper substitute, or change to Dock or AppBar.
+
+Both live looks use one neutral wash with dark GPUI controls, independent of
+the Windows theme, instead of adding a dark scrim over the effect. Black,
+White, and a failed or disabled material capture still use their normal
 opaque palette. The native launcher keeps its 16-DIP edge across these changes
 where composition supports it. `surface=solid-until-presented` indicates an
 eligible request, not proof of a live material.

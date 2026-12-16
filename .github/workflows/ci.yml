@@ -178,7 +178,7 @@ jobs:
             echo "::error::Native package unexpectedly pulls in Wry or WebView2"
             exit 1
           fi
-          for page in apps/core/assets/app.js apps/core/assets/bar.css apps/core/assets/bar.html apps/core/assets/bar.js apps/core/assets/index.html apps/core/assets/media_clock.js apps/core/assets/settings.html apps/core/assets/settings.js apps/core/assets/style.css apps/core/src/overlay/host/legacy_pages.rs; do
+          for page in apps/core/assets/app.js apps/core/assets/bar.css apps/core/assets/bar.html apps/core/assets/bar.js apps/core/assets/index.html apps/core/assets/media_clock.js apps/core/assets/settings.html apps/core/assets/settings.js apps/core/assets/style.css apps/core/src/overlay/host/legacy_pages.rs apps/core/src/overlay/bar/legacy.rs apps/core/src/overlay/bar/presentation.rs apps/core/src/overlay/indexing_progress/legacy.rs; do
             if test -e "$page"; then
               echo "::error::Legacy web source reappeared: $page"
               exit 1

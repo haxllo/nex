@@ -13,6 +13,12 @@ the previous workflow requests the now-retired legacy build and fails closed.
 The maintained release ref remains responsible for legacy release builds until
 the release cutover is explicitly approved.
 
-Remaining work: remove unreachable non-GPUI branches in the shared Rust host,
-before closing #538, and audit native tests for any behavior still only covered
-by the retired page tests.
+The unreachable WebView presenters for AppBar and indexing progress, along
+with the AppBar's old presentation state, are also removed. The native AppBar
+reservation, popup and input paths, and the indexer's progress command and
+finish timer are unchanged. Windows CI rejects reintroduction of those files.
+
+Remaining work before closing #538: remove the unreachable non-GPUI branches
+in the shared Rust host and audit native tests for behavior previously covered
+by the retired page tests. An automated build is not a live Windows check of
+focus, work-area recovery, monitor scaling, or material rendering.

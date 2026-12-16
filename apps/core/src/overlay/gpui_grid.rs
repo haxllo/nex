@@ -188,7 +188,11 @@ mod tests {
         assert_eq!(columns(322.0), 3);
         assert_eq!(columns(560.0 - 2.0 * SIDE_INSET), 5);
         assert_eq!(columns(760.0 - 2.0 * SIDE_INSET), 7);
-        assert_eq!(TILE_HEIGHT, 96.0);
+        assert_eq!(
+            columns(super::super::launcher_metrics::WINDOW_WIDTH as f32 - 2.0 * SIDE_INSET),
+            7
+        );
+        assert_eq!(TILE_HEIGHT, 100.0);
     }
 
     #[test]

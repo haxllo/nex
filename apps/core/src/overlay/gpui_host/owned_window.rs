@@ -2,6 +2,7 @@
 //! changes synchronously during SetWindowPos; never hold a RefCell borrow
 //! across that call, and let the GPUI window proc see the original message.
 mod chrome;
+mod shadow;
 pub(super) use chrome::{changed as edge_changed, panel};
 
 use super::owned_geometry::{self as geometry, Rect};
@@ -51,6 +52,7 @@ pub(super) fn request_material(background: PanelBackground) {
     if STYLE.replace(background) != background
         && let Some(mut s) = ACTIVE.get()
     {
+        shadow::retire();
         // Retire the old ticket immediately, including Glass ↔ Acrylic.
         // A queued frame cannot make the new style transparent before relayout.
         launcher::stop();
@@ -68,6 +70,9 @@ unsafe extern "system" fn geometry_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if shadow::message(hwnd, msg, w) {
+        return 0;
+    }
     if msg == RELAYOUT {
         if let Some(s) = ACTIVE.get().filter(|s| s.hwnd == hwnd as isize) {
             if !apply(s, false) {
@@ -100,6 +105,7 @@ pub(super) fn install(hwnd: isize) -> bool {
     unsafe { SetWindowSubclass(hwnd as _, Some(geometry_proc), 0x357, 0) != 0 }
 }
 pub(super) fn hide() {
+    shadow::retire();
     launcher::stop();
     ACTIVE.set(None);
 }
@@ -223,6 +229,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         if !reveal && s.applied == Some(target) {
             return true;
         }
+        shadow::retire();
         s.applied = None;
         ACTIVE.set(Some(s));
 
@@ -282,6 +289,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         s.background = Some(background);
         s.applied = Some(target);
         ACTIVE.set(Some(s));
+        shadow::queue(hwnd);
         true
     }
 }

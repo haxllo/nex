@@ -712,6 +712,27 @@ does not timestamp the visible frame. The trace contains timing and numeric
 generation only, not query text, paths, or result names. Leave the flag
 unset for normal use and for visual latency measurements.
 
+### Opaque Launcher shadow experiment (CIQ-438)
+
+`NEX_GPUI_LAUNCHER_SHADOW_PREVIEW=1` enables an experimental per-pixel
+Win32 layered shadow **only** for the foreground Black or White launcher.
+It is off by default. Restart to change the flag. No extra renderer, screen
+capture, layout padding, or Dock window is involved. This is a custom
+shadow, not a request for DWM to add a frame outside the window region.
+
+The companion is unowned, non-activating and click-through. It is placed
+behind the settled client, clipped to the current monitor's work area, and
+removed on hide, deactivation, material or geometry change. It requires
+the custom edge, Windows shadows, high contrast off and capture exclusion
+on both windows. Glass and Acrylic, including their solid fallbacks, never
+request it. If placement, upload or exclusion fails, the launcher continues
+without the shadow. A presentation log is not proof of visible elevation.
+
+Test on a physical Windows desktop at 100%, 125% and 150%. Verify the
+rounded shadow during compact → results → compact, click through its outer
+edge into another app, then Alt+Tab and reopen. No second task switcher
+entry, stale silhouette, focus change, or extra dismissal should occur.
+
 ### Native Power motion
 
 Pointer-opened Power choices use a 110 ms opacity transition without moving

@@ -845,6 +845,7 @@ struct PanelSpike {
     query: Arc<str>,
     status_text: String,
     content_pending: bool,
+    typing_since: Option<Instant>,
     rows_revision: u64,
     row_element_scope: SharedString,
     host_visible: bool,
@@ -938,6 +939,7 @@ impl PanelSpike {
             query: Arc::from(""),
             status_text: String::new(),
             content_pending: false,
+            typing_since: None,
             rows_revision: 0,
             row_element_scope: "gpui-result-0".into(),
             host_visible: false,
@@ -1047,6 +1049,11 @@ impl PanelSpike {
             status_change.is_some() || content_pending != self.content_pending;
         if let Some(status) = status_change {
             self.status_text = status;
+        }
+        if visible && content_pending && !query.is_empty() {
+            self.typing_since.get_or_insert_with(Instant::now);
+        } else {
+            self.typing_since = None;
         }
         self.content_pending = content_pending;
         let rows_revision = rows_key.revision;
@@ -1922,12 +1929,41 @@ impl PanelSpike {
                         }),
                 )
             });
+        let indicator = (!expanded)
+            .then_some(self.typing_since)
+            .flatten()
+            .and_then(|since| {
+                let motion = self.search.read(cx).allows_motion();
+                let ms = since.elapsed().as_secs_f32() * 1000.0;
+                if motion && ms < 1100.0 {
+                    window.request_animation_frame();
+                }
+                // Quick searches don't flash a busy hint; slow ones are
+                // represented without affecting text or pinned items.
+                if motion && ms < 110.0 {
+                    return None;
+                }
+                Some(
+                    div().absolute().bottom(px(6.0)).left(px(52.0)).flex().gap(px(3.0))
+                        .children((0..3).map(|index| {
+                            let opacity = if motion && ms < 1100.0 {
+                                let phase = (ms - 110.0) / 180.0 - index as f32 * 0.7;
+                                0.30 + 0.45 * phase.cos().max(0.0)
+                            } else {
+                                0.48
+                            };
+                            div().size(px(3.0)).rounded_full().bg(theme.text).opacity(opacity)
+                        })),
+                )
+            });
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w_full()
             .child(controls)
+            .when_some(indicator, |header, dots| header.child(dots))
             .when(expanded, |header| {
                 header.child(div().flex_shrink_0().h(px(1.0)).w_full().bg(theme.divider))
             })

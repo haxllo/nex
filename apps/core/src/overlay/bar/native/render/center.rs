@@ -49,13 +49,14 @@ impl Strip {
             .px(px(8.))
             .gap(px(8.))
             .font(STATUS_FONT.clone())
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(12.5))
+            .line_height(px(16.))
             .when(layout.date && !m.clock.date.is_empty(), |s| {
                 s.child(
                     div()
                         .max_w(px(DATE_CAP as f32))
                         .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(12.5))
                         .child(m.clock.date.clone()),
                 )
             })
@@ -63,7 +64,6 @@ impl Strip {
                 div()
                     .max_w(px(TIME_CAP as f32))
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(m.clock.time.clone()),
             );
 

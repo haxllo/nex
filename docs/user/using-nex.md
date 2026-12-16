@@ -177,3 +177,10 @@ Search-result bookmarks show a pending change immediately and return to the
 previous state if saving fails. The pinned strip shows the saved configuration.
 Power and indexing respect Windows Animation effects; turning effects off
 keeps the indexing indicator still without hiding the item count or timer.
+
+Command mode crossfades the search icon and the @ badge without moving the
+query. Slow searches show a small progress hint; typing is never delayed.
+The AppBar's date and time use one text style and the Windows regional format.
+If the Dock loses its presentation, Windows gets the taskbar back. Nex retries
+when the desktop is ready, and hides the taskbar again only after a new Dock
+frame is verified and the emergency restore route is available.

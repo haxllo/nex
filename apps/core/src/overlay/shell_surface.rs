@@ -651,6 +651,37 @@ mod tests {
     }
 
     #[test]
+    fn native_dock_reacquires_only_after_fullscreen_ends_and_a_new_frame_paints() {
+        let mut session = DockSession::default();
+        let mut host = Desktop { owner: Access::Ready, native_frame: true, ..Default::default() };
+        let start = Instant::now();
+        let plan = DockPlan::ReplaceNative;
+        session.sync(plan, true, start, &mut host);
+        assert_eq!(session.sync(plan, true, start, &mut host), "leased");
+
+        host.fullscreen = true;
+        host.owner = Access::Lost;
+        host.native_frame = false;
+        let retry = start + Duration::from_secs(2);
+        assert_eq!(session.sync(plan, true, retry, &mut host), "unavailable");
+        assert!(!session.shown());
+        assert_eq!(host.changes, [true, false]);
+
+        host.owner = Access::Ready;
+        session.sync(plan, true, retry, &mut host);
+        assert!(!session.shown());
+        assert_eq!(host.changes, [true, false]);
+
+        host.fullscreen = false;
+        assert_eq!(session.sync(plan, true, retry, &mut host), "waitingNative");
+        assert!(session.shown());
+        assert_eq!(host.changes, [true, false]);
+        host.native_frame = true;
+        assert_eq!(session.sync(plan, true, retry, &mut host), "leased");
+        assert_eq!(host.changes, [true, false, true]);
+    }
+
+    #[test]
     fn native_concealed_lease_renews_only_until_owner_or_restore_is_lost() {
         for (owner, route, next) in [
             (Access::Lost, Access::Ready, DockPlan::ReplaceNative),

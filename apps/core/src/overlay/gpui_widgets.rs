@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use gpui::{
@@ -379,6 +380,10 @@ pub(crate) struct SearchInput {
     placeholder: SharedString,
     boxed: bool,
     literal_query: bool,
+    motion_visible: bool,
+    motion: bool,
+    command_mark: bool,
+    command_since: Option<Instant>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -405,6 +410,10 @@ impl SearchInput {
             placeholder: placeholder.to_string().into(),
             boxed: false,
             literal_query: false,
+            motion_visible: false,
+            motion: false,
+            command_mark: false,
+            command_since: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -429,6 +438,11 @@ impl SearchInput {
         visible: bool,
         cx: &mut Context<Self>,
     ) {
+        if visible != self.motion_visible {
+            self.motion_visible = visible;
+            self.motion = visible && super::platform::animations_enabled();
+            self.command_since = None;
+        }
         if visible && self.is_composing() {
             return;
         }
@@ -444,6 +458,10 @@ impl SearchInput {
             self.completion = completion;
             cx.notify();
         }
+    }
+
+    pub(super) fn allows_motion(&self) -> bool {
+        self.motion
     }
 
     fn can_complete(&self, window: &Window) -> bool {
@@ -746,21 +764,43 @@ impl Render for SearchInput {
             return field;
         }
 
-        let icon = if self.display_start() > 0 {
-            div()
-                .size(px(20.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(20.0))
-                .line_height(px(20.0))
-                .text_color(self.theme.text_faint)
-                .child("@")
-                .into_any_element()
-        } else {
-            glyph("search.svg", 20.0, self.theme.text_faint).into_any_element()
-        };
+        let command = self.display_start() > 0;
+        if command != self.command_mark {
+            self.command_mark = command;
+            self.command_since = self.motion.then(Instant::now);
+        }
+        let mut mix = if command { 1.0 } else { 0.0 };
+        if let Some(since) = self.command_since {
+            let elapsed = since.elapsed();
+            if elapsed < Duration::from_millis(100) {
+                let t = elapsed.as_secs_f32() * 10.0;
+                let fade = 1.0 - (1.0 - t).powi(2);
+                mix = if command { fade } else { 1.0 - fade };
+                window.request_animation_frame();
+            } else {
+                self.command_since = None;
+            }
+        }
+        let icon = div()
+            .relative()
+            .size(px(20.0))
+            .flex_shrink_0()
+            .when(mix < 1.0, |slot| {
+                slot.child(
+                    div().absolute().top(px(0.0)).left(px(0.0)).size_full().opacity(1.0 - mix)
+                        .child(glyph("search.svg", 20.0, self.theme.text_faint)),
+                )
+            })
+            .when(mix > 0.0, |slot| {
+                slot.child(
+                    div().absolute().top(px(0.0)).left(px(0.0)).size_full().opacity(mix).flex()
+                        .items_center().justify_center()
+                        .rounded(self.theme.r_xs).bg(self.theme.sel)
+                        .text_size(px(16.0)).line_height(px(20.0))
+                        .text_color(self.theme.text)
+                        .child("@"),
+                )
+            });
         div()
             .flex()
             .items_center()
@@ -989,8 +1029,8 @@ impl Element for SearchInputElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(viewport.screen_x(cursor_x), bounds.top()),
-                        size(CARET_WIDTH, bounds.bottom() - bounds.top()),
+                        point(viewport.screen_x(cursor_x), bounds.top() + px(if input.boxed { 1.0 } else { 3.0 })),
+                        size(CARET_WIDTH, (bounds.size.height - px(if input.boxed { 2.0 } else { 6.0 })).max(px(1.0))),
                     ),
                     theme.accent,
                 )),

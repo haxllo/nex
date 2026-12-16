@@ -363,14 +363,20 @@ impl Dock {
                 .flex_1()
                 .truncate()
                 .h_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .px(px(8.))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover_strong))
-                .when(self.is_active(target), |s| {
-                    s.bg(t.hover).font_weight(gpui::FontWeight::SEMIBOLD)
-                })
-                .child(w.title.clone());
+                .active(|s| s.bg(t.pressed))
+                .when(self.is_active(target), |s| s.bg(t.hover))
+                .child(
+                    div().size(px(4.)).flex_none().rounded_full()
+                        .when(self.is_active(target), |dot| dot.bg(t.accent)),
+                )
+                .child(div().min_w_0().flex_1().truncate().child(w.title.clone()));
             let close = div()
                 .id(SharedString::from(format!(
                     "close:{}:{}",
@@ -385,6 +391,7 @@ impl Dock {
                 .rounded(px(7.))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover_strong).text_color(t.text))
+                .active(|s| s.bg(t.pressed).text_color(t.text))
                 .child(
                     div()
                         .flex_none()

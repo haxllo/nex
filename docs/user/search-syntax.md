@@ -123,6 +123,6 @@ implement them. Use `@files` or `@folders`, or the equivalent `mode:` filter.
 ## Pinning a search result
 
 Click the bookmark on a result to pin or unpin it in Quick Launch without
-opening the result. The button responds immediately to the press; the bookmark
-changes after the new state is saved. If the save fails, the previous pin state
-stays in place and the footer tells you to try again.
+opening the result. The bookmark previews the requested change while it saves.
+If the save fails, the previous pin state returns and the footer tells you to
+try again. The pinned strip changes only after the save succeeds.

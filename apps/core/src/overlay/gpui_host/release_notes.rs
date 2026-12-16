@@ -240,8 +240,8 @@ impl PanelSpike {
                     .min_w(px(0.))
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(15.))
-                    .line_height(px(20.25))
+                    .text_size(px(17.))
+                    .line_height(px(24.))
                     .when_some(doc.title.as_ref(), |d, l| d.child(rich(l, t))),
             )
             .child(
@@ -269,8 +269,8 @@ impl PanelSpike {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .text_size(px(13.))
-            .line_height(px(20.15))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .child(heading)
             .when_some(hero(), |d, image| {
                 d.child(
@@ -459,6 +459,7 @@ impl PanelSpike {
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .hover(|s| s.opacity(0.88))
+                            .active(|s| s.opacity(0.76))
                             .child("Got it")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_notes(cx);

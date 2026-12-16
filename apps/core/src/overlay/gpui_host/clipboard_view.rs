@@ -316,7 +316,8 @@ impl PanelSpike {
                 .border_color(t.sel_border)
                 .bg(t.kbd_bg)
                 .text_color(t.secondary_label())
-                .text_size(px(10.))
+                .text_size(px(11.))
+                .line_height(px(14.))
                 .child(label)
         };
         let button = |id: &'static str, label: &'static str| {
@@ -331,6 +332,8 @@ impl PanelSpike {
                 .rounded(t.r_sm)
                 .border_1()
                 .border_color(t.sel_border)
+                .text_size(px(12.))
+                .line_height(px(16.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.hover))
                 .active(move |s| s.bg(t.pressed))
@@ -380,7 +383,9 @@ impl PanelSpike {
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .text_ellipsis()
+                    .truncate()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if preview {
                         "Image preview"

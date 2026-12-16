@@ -47,7 +47,7 @@ impl Strip {
         let clock = self
             .button("bar-clock", Hit::Clock)
             .px(px(8.))
-            .gap(px(10.))
+            .gap(px(8.))
             .font(STATUS_FONT.clone())
             .when(layout.date && !m.clock.date.is_empty(), |s| {
                 s.child(
@@ -111,7 +111,7 @@ impl Strip {
                     .max_w(px(OUTPUT_CAP as f32))
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("Default: {name}")),
+                    .child(name.clone()),
             );
         }
         controls = controls.child(glyph(

@@ -319,6 +319,31 @@ struct PinControl {
     pinned: bool,
 }
 
+struct PendingPin {
+    target: Arc<str>,
+    desired: bool,
+    saved: crossbeam_channel::Receiver<bool>,
+    accepted: bool,
+    expires: Instant,
+}
+
+impl PendingPin {
+    fn keep(&mut self, actual: &PinControl, now: Instant) -> bool {
+        if actual.target != self.target || now >= self.expires {
+            return false;
+        }
+        if !self.accepted {
+            match self.saved.try_recv() {
+                Ok(true) => self.accepted = true,
+                Ok(false) | Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        // The reply can arrive before the new authoritative snapshot is painted.
+        !self.accepted || actual.pinned != self.desired
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowsKey {
     revision: u64,
@@ -835,6 +860,8 @@ struct PanelSpike {
     active_tab: Tab,
     compact: bool,
     pins: Vec<QuickLaunchItem>,
+    pending_pins: HashMap<usize, PendingPin>,
+    pin_show_id: u64,
     pin_selection: Option<usize>,
     first_pin: usize,
     last_pointer: Option<Point<Pixels>>,
@@ -928,6 +955,8 @@ impl PanelSpike {
             active_tab: Tab::All,
             compact: false,
             pins: Vec::new(),
+            pending_pins: HashMap::new(),
+            pin_show_id: 0,
             pin_selection: None,
             first_pin: 0,
             last_pointer: None,
@@ -998,6 +1027,12 @@ impl PanelSpike {
                 ThemeMode::for_panel(state.panel_background, state.theme, self.comparison_theme),
             )
         };
+        if !visible || show_id != self.pin_show_id
+            || rows_key.revision != self.rows_revision || query != self.query.as_ref()
+        {
+            self.pending_pins.clear();
+        }
+        self.pin_show_id = show_id;
         self.host_visible = visible;
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
@@ -1121,6 +1156,19 @@ impl PanelSpike {
     // These sources can change without any ShimState write. Preserve their
     // original cadence without polling/cloning host text, pins or rows.
     fn maintain_frame(&mut self, cx: &mut Context<Self>) {
+        if !self.pending_pins.is_empty() {
+            let old_len = self.pending_pins.len();
+            let now = Instant::now();
+            let rows = &self.rows;
+            self.pending_pins.retain(|index, pending| {
+                rows.get(*index)
+                    .and_then(|row| row.pin.as_ref())
+                    .is_some_and(|actual| pending.keep(actual, now))
+            });
+            if self.pending_pins.len() != old_len {
+                cx.notify();
+            }
+        }
         // A posted placement can switch frame ownership without changing size.
         if owned_window::edge_changed() {
             self.refresh_palette_from_host(cx);
@@ -1755,6 +1803,7 @@ impl PanelSpike {
                 gpui::rgba(0)
             })
             .hover(move |style| style.bg(theme.sel))
+            .active(move |style| style.bg(theme.pressed))
             .tooltip(tooltip(theme, pin.title.clone()))
             .child(icon)
             .on_click(
@@ -1967,12 +2016,16 @@ impl PanelSpike {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
-        let pinned = pin.pinned;
+        let pending = self.pending_pins.get(&index).filter(|p| p.target == pin.target);
+        let pinned = pending.map_or(pin.pinned, |p| p.desired);
+        let busy = pending.is_some();
         let selected = self.rows[index].selected;
         let target = pin.target.clone();
         let query = self.query.clone();
         let rows_revision = self.rows_revision;
-        let label = if pinned {
+        let label = if busy {
+            "Saving pin change…"
+        } else if pinned {
             "Unpin from Quick Launch"
         } else {
             "Pin to Quick Launch"
@@ -1988,7 +2041,9 @@ impl PanelSpike {
             .when(tile, |button| button.absolute().top(px(2.0)).right(px(2.0)))
             .block_mouse_except_scroll()
             .cursor_pointer()
-            .opacity(if pinned {
+            .opacity(if busy {
+                0.78
+            } else if pinned {
                 if selected { 1.0 } else { 0.55 }
             } else {
                 0.0
@@ -2009,14 +2064,32 @@ impl PanelSpike {
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                 // The child owns this hit. Don't bubble to the result launch.
                 cx.stop_propagation();
+                if busy || this.pending_pins.contains_key(&index)
+                    || this.rows_revision != rows_revision
+                    || this.search.read(cx).content().as_ref() != query.as_ref()
+                {
+                    return;
+                }
                 window.focus(&this.search.read(cx).focus_handle(cx));
-                let _ = this.events.send(OverlayEvent::SetGpuiResultPin {
+                let (reply, saved) = crossbeam_channel::bounded(1);
+                let desired = !pinned;
+                if this.events.send(OverlayEvent::SetGpuiResultPin {
                     rows_revision,
                     row_index: index,
                     query: query.clone(),
                     target: target.clone(),
-                    pinned: !pinned,
-                });
+                    pinned: desired,
+                    saved: Some(reply),
+                }).is_ok() {
+                    this.pending_pins.insert(index, PendingPin {
+                        target: target.clone(),
+                        desired,
+                        saved,
+                        accepted: false,
+                        expires: Instant::now() + Duration::from_secs(2),
+                    });
+                    cx.notify();
+                }
             }))
             .into_any_element()
     }
@@ -2281,9 +2354,9 @@ impl PanelSpike {
         div()
             .flex().items_center().gap(px(8.))
             .flex_shrink_0().h(px(41.)).pt(px(3.)).pl(px(18.)).pr(px(9.))
-            .text_size(px(12.5)).text_color(theme.secondary_label())
-            .child(div().text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child("All apps"))
-            .when(page.pages > 0, |row| row.child(page.total.to_string()))
+            .text_size(px(12.5)).line_height(px(16.)).text_color(theme.secondary_label())
+            .child(div().text_size(px(14.)).line_height(px(20.)).text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child("All apps"))
+            .when(page.pages > 0, |row| row.child(format!("{} apps", page.total)))
             .when(page.pages > 1, |row| {
                 row.child(div().flex_1())
                     .child(button(false, cx))
@@ -2305,8 +2378,8 @@ impl PanelSpike {
             .when(compact, |notice| notice.py(px(8.0)))
             .text_center()
             .text_size(px(12.5))
-            .line_height(px(16.0))
-            .text_color(self.theme.text_faint)
+            .line_height(px(20.0))
+            .text_color(self.theme.secondary_label())
             .child(message.into())
             .into_any_element()
     }
@@ -2560,6 +2633,7 @@ impl Render for PanelSpike {
                             .text_color(if active { theme.text } else { theme.secondary_label() })
                             .bg(if active { theme.sel } else { gpui::rgba(0) })
                             .hover(move |style| style.bg(theme.hover))
+                            .active(move |style| style.bg(theme.pressed))
                             .child(tab.label())
                             .on_click(cx.listener(
                                 move |this, _: &gpui::ClickEvent, _window, cx| {
@@ -3214,6 +3288,34 @@ mod tests {
             results_capture_key("left", plain, true),
             Some(ResultsKey::Grid(Direction::Left))
         ));
+    }
+
+    #[test]
+    fn optimistic_pin_reconciles_saved_snapshot_and_drops_rejections() {
+        use super::{Duration, Instant, PendingPin, PinControl};
+        let now = Instant::now();
+        let actual = PinControl { target: "app".into(), pinned: false };
+        let state = || {
+            let (tx, saved) = crossbeam_channel::bounded(1);
+            (tx, PendingPin {
+                target: actual.target.clone(),
+                desired: true,
+                saved,
+                accepted: false,
+                expires: now + Duration::from_secs(2),
+            })
+        };
+        let (tx, mut pending) = state();
+        assert!(pending.keep(&actual, now));
+        assert!(!pending.keep(&PinControl { target: "different".into(), pinned: false }, now));
+        tx.send(true).unwrap();
+        drop(tx);
+        assert!(pending.keep(&actual, now));
+        assert!(!pending.keep(&PinControl { pinned: true, ..actual.clone() }, now));
+        assert!(!pending.keep(&actual, now + Duration::from_secs(2)));
+        let (tx, mut pending) = state();
+        tx.send(false).unwrap();
+        assert!(!pending.keep(&actual, now));
     }
 
     #[test]

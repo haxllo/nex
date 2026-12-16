@@ -165,6 +165,7 @@ impl ShimState {
                 query: req.query,
                 target: Arc::from(row.pin_path?),
                 pinned: req.action == Pin,
+                saved: None,
             },
             ManagePackage => OverlayEvent::ManagePackage {
                 request: req,

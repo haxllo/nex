@@ -243,8 +243,9 @@ impl PanelSpike {
                             .items_center()
                             .gap(px(7.))
                             .mb(px(6.))
-                            .text_size(px(11.5))
-                            .text_color(t.text_faint)
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(t.secondary_label())
                             .child(div().flex().items_end().h(px(10.)).gap(px(2.)).children(
                                 [0, 300, 600, 150].map(|offset| {
                                     let angle = (self.media.phase_ms + offset) as f32 / 900.
@@ -263,7 +264,7 @@ impl PanelSpike {
                     )
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(px(17.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .line_height(px(20.))
                             .truncate()
@@ -339,6 +340,7 @@ impl PanelSpike {
                     b.bg(t.sel)
                 }
             })
+            .active(move |b| if primary { b.opacity(0.76) } else { b.bg(t.pressed) })
             .child(glyph(icon, 18., if primary { t.bg_opaque } else { t.text }))
             .tooltip(tooltip(t, label))
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())

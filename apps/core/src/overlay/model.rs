@@ -134,6 +134,7 @@ pub enum OverlayEvent {
         query: std::sync::Arc<str>,
         target: std::sync::Arc<str>,
         pinned: bool,
+        saved: Option<crossbeam_channel::Sender<bool>>,
     },
     Escape,
     /// Genuine mouse click outside the overlay rect. Unlike keyboard

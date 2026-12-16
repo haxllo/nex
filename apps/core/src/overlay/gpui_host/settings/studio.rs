@@ -7,8 +7,9 @@ use crate::overlay::gpui_theme::{Theme, ThemeMode};
 use gpui::{AnyElement, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba};
 
 pub(super) const MIN_SIZE: (f32, f32) = (580., 408.);
-pub(super) const DEFAULT_SIZE: (f32, f32) = (840., 560.);
-pub(super) const PREVIEW_WIDTH: f32 = 224.;
+pub(super) const DEFAULT_SIZE: (f32, f32) = (736., 560.);
+pub(super) const PREVIEW_WIDTH: f32 = 200.;
+pub(super) const BODY_GAP: f32 = 32.;
 pub(super) const NAV_HEIGHT: f32 = 52.;
 pub(super) const FOOTER_HEIGHT: f32 = 56.;
 
@@ -28,8 +29,8 @@ pub(super) struct Layout {
 impl Layout {
     pub fn new(page: Page, width: f32, height: f32) -> Self {
         // Keep long lines and the action column in reach when maximized.
-        let gutter = if width < 760. { 20. } else { ((width - 900.) / 2.).max(32.) };
-        let preview = page == Page::Desktop && width >= 760. && height >= 490.;
+        let gutter = if width < 720. { 20. } else { ((width - 880.) / 2.).max(24.) };
+        let preview = page == Page::Desktop && width >= 720. && height >= 490.;
         Self { gutter, preview }
     }
 }
@@ -142,17 +143,17 @@ mod gpui_settings_studio_tests {
     fn prefer_a_roomy_window_but_only_show_preview_with_room_for_every_control() {
         assert_eq!(initial_size(1280., 720.), DEFAULT_SIZE);
         assert_eq!(initial_size(628., 516.), MIN_SIZE);
-        assert_eq!(initial_size(800., 600.), (752., 492.));
+        assert_eq!(initial_size(800., 600.), (736., 492.));
         for (w, h, preview) in [
-            (840., 560., true), (760., 490., true), (759., 560., false),
-            (840., 489., false), (580., 408., false), (1920., 1080., true),
+            (736., 560., true), (720., 490., true), (719., 560., false),
+            (736., 489., false), (580., 408., false), (1920., 1080., true),
         ] {
             for page in Page::ALL {
                 let layout = Layout::new(page, w, h);
                 assert_eq!(layout.preview, preview && page == Page::Desktop);
-                let reserved = if layout.preview { PREVIEW_WIDTH + layout.gutter.min(32.) } else { 0. };
+                let reserved = if layout.preview { PREVIEW_WIDTH + BODY_GAP } else { 0. };
                 let body = w - layout.gutter * 2. - reserved;
-                assert!(body >= 440. && body <= 900.);
+                assert!(body >= 440. && body <= 880.);
                 if page == Page::Launcher { assert!(body >= 540.); }
                 assert!(h - NAV_HEIGHT - FOOTER_HEIGHT >= 300.);
             }

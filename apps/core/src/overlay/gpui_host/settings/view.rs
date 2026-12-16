@@ -688,7 +688,7 @@ impl Render for Settings {
                 BodyRow::Folder(id) => self.folder(id, t, cx),
             });
         }
-        let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).gap(px(32.))
+        let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).gap(px(studio::BODY_GAP))
             .child(rows)
             .when(layout.preview, |body| body.child(studio::desktop_preview(self.draft.edit, t)));
 

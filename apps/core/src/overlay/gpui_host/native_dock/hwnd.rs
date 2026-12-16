@@ -1,6 +1,5 @@
 //! The tool window belongs to GPUI. The Tao owner alone grants/revokes
 //! composition; its permission check never hands an HWND to page content.
-use super::super::owned_window::shadow;
 use std::sync::{Mutex, atomic::Ordering};
 static CLICK_AREA: Mutex<Option<super::model::HitArea>> = Mutex::new(None);
 thread_local! { static HIT:std::cell::Cell<Option<super::model::HitArea>>=const {std::cell::Cell::new(None)};}
@@ -45,11 +44,6 @@ unsafe extern "system" fn proc(
             } else {
                 HTCLIENT as isize
             }
-        }
-        WM_DWMCOMPOSITIONCHANGED => {
-            let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
-            shadow::set(hwnd, HIT.get().is_none_or(|area| area.height == area.strip_height));
-            result
         }
         WM_NCDESTROY => {
             HIT.set(None);
@@ -152,7 +146,7 @@ pub(super) fn configure(raw: isize) -> bool {
         if SetWindowSubclass(hwnd, Some(proc), 0x3651, 0) == 0 {
             return false;
         }
-        let placed = SetWindowPos(
+        SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,
@@ -161,11 +155,7 @@ pub(super) fn configure(raw: isize) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE,
         ) != 0
-            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0;
-        if placed {
-            shadow::set(hwnd, true);
-        }
-        placed
+            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0
     }
 }
 /// HTTRANSPARENT only routes reliably between HWNDs on the same input
@@ -205,11 +195,6 @@ fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
         }
     }
     HIT.set(Some(area));
-    if has_picker != had_picker {
-        // The normal frame shadow follows one surface, not the chooser's
-        // disjoint strip, gap, and popup. Leave that mask alone.
-        shadow::set(raw as _, !has_picker);
-    }
     *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = Some(area);
     true
 }

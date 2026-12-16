@@ -7,6 +7,7 @@ mod lifetime;
 mod owner;
 pub(super) use owner::run;
 mod acrylic;
+pub(in crate::overlay) use acrylic::set_desktop_acrylic;
 mod calendar;
 mod center;
 mod clock;

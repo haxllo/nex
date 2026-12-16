@@ -3823,6 +3823,20 @@ unsafe extern "system" fn instance_signal_subclass(
             let _ = ctx.event_tx.send(OverlayEvent::ExternalQuit);
             return 0;
         }
+        // Settings must notice policy changes even when AppBar is off.
+        // Only queue a wake here; GPUI owns the Settings HWND and all DWM calls.
+        #[cfg(feature = "gpui-panel")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE,
+                WM_THEMECHANGED,
+            };
+            if (msg == WM_SETTINGCHANGE && wparam != SPI_SETWORKAREA as usize)
+                || matches!(msg, WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE)
+            {
+                super::gpui_host::settings::invalidate_material();
+            }
+        }
         if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
             // Theme or accent changed: the next show re-reads the registry.
             crate::overlay::platform::invalidate_look_cache();

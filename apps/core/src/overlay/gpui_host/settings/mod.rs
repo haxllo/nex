@@ -7,6 +7,8 @@ pub(crate) use focus::Foreground;
 mod watch;
 mod model;
 mod studio;
+mod surface;
+pub(in crate::overlay) use surface::invalidate_material;
 mod view;
 
 use super::{App, Bounds, OverlayEvent, Sender, TitlebarOptions, WindowBounds, WindowOptions, px, size};
@@ -141,6 +143,10 @@ fn serve(cx: &mut App, service: Service) {
                         // GPUI initialization or redraws must never take focus.
                         show: false,
                         focus: false,
+                        // GPUI 0.2.2 clears its DComp surface to RGBA zero even
+                        // with the standard titlebar. Keep ACCENT_DISABLED:
+                        // Transparent installs a competing legacy accent.
+                        window_background: gpui::WindowBackgroundAppearance::Opaque,
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(px(studio::MIN_SIZE.0), px(studio::MIN_SIZE.1))),
                         titlebar: Some(TitlebarOptions {

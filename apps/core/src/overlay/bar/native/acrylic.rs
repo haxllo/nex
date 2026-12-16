@@ -92,6 +92,21 @@ impl Face {
     }
 }
 
+/// Other rectangular GPUI clients can use the same checked DWM path without
+/// creating or enabling an AppBar. None removes a previous backdrop. Call
+/// only with the client's own HWND and while its content is fully opaque.
+#[cfg(windows)]
+pub(in crate::overlay) fn set_desktop_acrylic(hwnd: isize, dark: Option<bool>) -> bool {
+    let window = desktop::Window(hwnd);
+    let Some(dark) = dark else {
+        window.clear();
+        return false;
+    };
+    Face::Solid
+        .resolve(Material::requested(true, dark), &window)
+        .show_backdrop()
+}
+
 #[cfg(test)]
 mod gpui_acrylic_tests {
     use super::*;

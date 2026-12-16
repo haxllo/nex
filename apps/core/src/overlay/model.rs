@@ -198,10 +198,6 @@ pub enum OverlayEvent {
     SaveSettings(String),
     /// The settings window was closed (hidden) or could not open.
     SettingsClosed,
-    #[cfg(not(feature = "gpui-panel"))]
-    /// A hotkey combo captured natively for the settings page.
-    /// Empty string = recording cancelled.
-    HotkeyRecorded(String),
     /// Check for updates (triggered from update notice button).
     CheckUpdates,
     /// Open the What's New view (update notice button, post-update once).

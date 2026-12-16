@@ -1,10 +1,5 @@
 //! Full-pass thresholds, cancellation, and the generation-checked finish timeout
-//! are shared. A GPUI build has no page, controller, or fallback for this window.
-
-#[cfg(not(feature = "gpui-panel"))]
-mod legacy;
-#[cfg(not(feature = "gpui-panel"))]
-pub(crate) use legacy::ProgressWindow;
+//! are shared with the indexing worker. The progress window is native.
 
 #[cfg(feature = "gpui-panel")]
 mod native;

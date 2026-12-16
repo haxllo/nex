@@ -10,7 +10,6 @@
 //! GPUI builds own the top edge independently of the launcher. The shell
 //! window is only a message target; the strip and controls have their own
 //! input and rendering. A failed frame releases the edge, never a handoff.
-//! A build without GPUI compiles the legacy page instead, never both.
 //! Fullscreen detection uses the actual foreground window geometry.
 //!
 //! ## Licence note
@@ -20,12 +19,6 @@
 //! written down. It is AGPL-3.0 and this crate is MIT, so none of it is copied:
 //! the calls below are written from the Win32 API and this crate's own shape.
 
-#[cfg(not(feature = "gpui-panel"))]
-mod legacy;
-#[cfg(not(feature = "gpui-panel"))]
-pub(crate) mod presentation;
-#[cfg(not(feature = "gpui-panel"))]
-use legacy::run;
 #[cfg(feature = "gpui-panel")]
 use native::run;
 mod brightness;
@@ -323,14 +316,12 @@ struct BarWindow {
     strip: native::Controller,
     #[cfg(feature = "gpui-panel")]
     native_live: bool,
-    #[cfg(not(feature = "gpui-panel"))]
-    page: legacy::Page,
     machine: crate::status::Status,
     brightness: brightness::Worker,
     #[cfg(feature = "gpui-panel")]
     machine_revision: u64,
     refresh: refresh::Refresh,
-    /// Owns this HWND's shell reservation independently of the page.
+    /// Owns this HWND's shell reservation independently of the renderer.
     edge: reservation::AppBarReservation,
     /// The runtime's event channel: what a bar action becomes.
     actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
@@ -338,7 +329,7 @@ struct BarWindow {
 
 impl BarWindow {
     /// A message target and reservation owner only. No renderer or shell
-    /// registration is created here. Both modes use this same ownership path.
+    /// registration is created here.
     fn create_owner(
         actions: crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
     ) -> Result<Self, String> {
@@ -393,8 +384,6 @@ impl BarWindow {
             strip: Default::default(),
             #[cfg(feature = "gpui-panel")]
             native_live: false,
-            #[cfg(not(feature = "gpui-panel"))]
-            page: Default::default(),
             machine: crate::status::read_with_brightness(None, 0),
             brightness: brightness::Worker::new(),
             #[cfg(feature = "gpui-panel")]
@@ -427,8 +416,6 @@ impl Drop for BarWindow {
         self.release();
         BAR_SHOWN.store(false, Ordering::Relaxed);
         BAR_AVAILABLE.store(false, Ordering::Relaxed);
-        #[cfg(not(feature = "gpui-panel"))]
-        self.page.close();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -447,8 +434,7 @@ fn probe_once(tag: &str) {
 
 /// Do what the user asked the strip to do.
 ///
-/// One place, so the protocol path and anything later cannot disagree: a bar
-/// action becomes the same `OverlayEvent` the tray and the hotkey send.
+/// A bar action becomes the same `OverlayEvent` the tray and hotkey send.
 fn dispatch_bar_action(
     actions: &crossbeam_channel::Sender<crate::overlay::model::OverlayEvent>,
     action: crate::overlay::ipc::BarAction,
@@ -560,19 +546,7 @@ unsafe extern "system" fn bar_proc(
                 LRESULT(HTCLIENT as isize)
             }
             WM_MOUSEACTIVATE => {
-                #[cfg(not(feature = "gpui-panel"))]
-                crate::logging::info("[nex][bar] page got WM_MOUSEACTIVATE");
                 LRESULT(MA_NOACTIVATE as isize)
-            }
-            #[cfg(not(feature = "gpui-panel"))]
-            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN => {
-                crate::logging::info("[nex][bar] page got WM_LBUTTONDOWN - hit-test not passing");
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            #[cfg(not(feature = "gpui-panel"))]
-            windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
-                crate::logging::info("[nex][bar] page got WM_ACTIVATE");
-                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SETCURSOR => {
                 if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {

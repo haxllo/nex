@@ -1,55 +1,24 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(new URL("../apps/core/assets/app.js", import.meta.url), "utf8");
-
-function functionFromLauncher(name: string) {
-  const start = source.indexOf(`  function ${name}(`);
-  const end = source.indexOf("\n  }", start);
-  if (start < 0 || end < 0) throw new Error(`Could not find launcher function ${name}`);
-  return runInNewContext(`(${source.slice(start, end + 4)})`);
-}
-
 describe("launcher artwork", () => {
-  it("does not retry assigning a fallback when that image itself errors", () => {
-    const setIconFallback = functionFromLauncher("setIconFallback");
-    let src = "invalid-source";
-    let writes = 0;
-    const img = { get src() { return src; }, set src(value) { writes++; src = value; } };
-    setIconFallback(img, "bundled-fallback");
-    setIconFallback(img, "bundled-fallback");
-
-    expect(img.src).toBe("bundled-fallback");
-    expect(writes).toBe(1);
-
-    img.src = "fresh-cache-entry";
-    setIconFallback(img, "bundled-fallback");
-    expect(writes).toBe(3);
-  });
-
-  it("uses the exact WebView PNGs for the native artwork", () => {
+  it("keeps the six approved native fallback PNGs", () => {
+    // Git blob digests from the last build that verified byte parity with
+    // the legacy source images. No dependency on the removed launcher page.
     const artwork = {
-      folder: "FOLDER_ICON",
-      file: "FILE_PLACEHOLDER_ICON",
-      "web-light": "WEB_ICON_LIGHT",
-      "web-dark": "WEB_ICON_DARK",
-      "missing-light": "PLACEHOLDER_ICON_LIGHT",
-      "missing-dark": "PLACEHOLDER_ICON_DARK",
+      "file.png": "4df0d71ca8ee07e39bfc8a661d6acfbb998f777b",
+      "folder.png": "c93ae0e103db0bcf0e2446dd93a3fb4445bfc0d0",
+      "missing-dark.png": "3a2beabc97ee126509bdb012e99977a9bca3ad89",
+      "missing-light.png": "7effc9f2ad96a7457a963e0adbe9b123790e2180",
+      "web-dark.png": "64bed40018cd033f047685e3392490af1f4f1419",
+      "web-light.png": "16925a5f94e0b72078752b9a140e8865628fa1ea",
     };
-    for (const [name, webConstant] of Object.entries(artwork)) {
-      const start = source.indexOf(`const ${webConstant} = "data:image/png;base64,`);
-      expect(start, webConstant).toBeGreaterThanOrEqual(0);
-      const uri = source.slice(start).split('"')[1];
-      const native = readFileSync(new URL(`../apps/core/assets/gpui-icons/${name}.png`, import.meta.url));
-      expect(native.toString("base64"), name).toBe(uri.split(",")[1]);
+    for (const [name, expected] of Object.entries(artwork)) {
+      const png = readFileSync(new URL(`../apps/core/assets/gpui-icons/${name}`, import.meta.url));
+      expect(png.subarray(0, 8).toString("hex"), name).toBe("89504e470d0a1a0a");
+      const gitHeader = Buffer.from(`blob ${png.length}\0`);
+      expect(createHash("sha1").update(gitHeader).update(png).digest("hex"), name).toBe(expected);
     }
-  });
-
-  it("does not reuse a row's glyph when its command or URL changes", () => {
-    const rowKey = functionFromLauncher("rowKey");
-    const row = { role: "item", kind: "action", title: "Open", subtitle: "", icon: "" };
-    expect(rowKey({ ...row, commandKind: "file" })).not.toBe(rowKey({ ...row, commandKind: "clipboard" }));
-    expect(rowKey({ ...row, url: "https://one.test" })).not.toBe(rowKey({ ...row, url: "https://two.test" }));
   });
 });

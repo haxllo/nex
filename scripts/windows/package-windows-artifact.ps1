@@ -15,8 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-if ($GpuiPreview -and $LegacyWebView) { throw "Choose either GPUI preview or legacy WebView packaging, not both." }
-$useGpui = -not $LegacyWebView
+if ($LegacyWebView) { throw "Legacy WebView build is unavailable on this branch; use the maintained release ref." }
 if ($GpuiPreview) {
   if ($Sign) { throw "A GPUI verification package cannot be signed for release." }
   $OutputRoot = Join-Path $OutputRoot "gpui-preview"
@@ -25,12 +24,8 @@ $targetRoot = if ($GpuiPreview) {
   # Keep the preview objects out of the normal release target, even when
   # CARGO_TARGET_DIR points at a shared release cache.
   Join-Path $repoRoot "target/gpui-package-preview"
-} elseif ($useGpui) {
-  Join-Path $repoRoot "target/gpui-package"
-} elseif ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-  Join-Path $repoRoot "target"
 } else {
-  [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+  Join-Path $repoRoot "target/gpui-package"
 }
 
 function Resolve-VersionFromCargo {
@@ -65,7 +60,7 @@ $stageDir = Join-Path $OutputRoot "$artifactName-stage"
 $zipPath = Join-Path $OutputRoot "$artifactName.zip"
 $manifestPath = Join-Path $OutputRoot "$artifactName-manifest.json"
 
-$renderer = if ($useGpui) { "gpui" } else { "webview" }
+$renderer = "gpui"
 Write-Host "== Packaging $artifactName ($renderer) ==" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
@@ -78,17 +73,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "docs") | Out-Nul
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-Null
 
 $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
-if ($useGpui) {
-  # Resolve UI and indexer together against the same GPUI-only core.
-  # Keep the normal package's renderer explicit.
-  cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/gpui-panel --bin NexUIProcess --bin NexIndexerProcess --bin NexHelper
-  if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI package binaries (exit code $LASTEXITCODE)." }
-} else {
-  cargo build --manifest-path $workspaceManifest --release --quiet --no-default-features -p nex-ui -p nex-indexer --features nex/legacy-webview --bin NexUIProcess --bin NexIndexerProcess
-  if ($LASTEXITCODE -ne 0) { throw "Failed to build Nex (exit code $LASTEXITCODE)." }
-  cargo build --manifest-path $workspaceManifest -p nex-helper --release --quiet
-  if ($LASTEXITCODE -ne 0) { throw "Failed to build NexHelper (exit code $LASTEXITCODE)." }
-}
+cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/gpui-panel --bin NexUIProcess --bin NexIndexerProcess --bin NexHelper
+if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI package binaries (exit code $LASTEXITCODE)." }
 
 $coreExe = Join-Path $targetRoot "release/NexUIProcess.exe"
 if (-not (Test-Path $coreExe)) {

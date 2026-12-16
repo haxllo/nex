@@ -1,5 +1,5 @@
-#[cfg(all(windows, not(any(feature = "gpui-panel", feature = "legacy-webview"))))]
-compile_error!("Windows builds need either the gpui-panel or legacy-webview renderer");
+#[cfg(all(windows, not(feature = "gpui-panel")))]
+compile_error!("Windows builds on this branch require the native gpui-panel renderer");
 
 pub mod action_executor;
 pub mod audio_mixer;

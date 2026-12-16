@@ -74,7 +74,7 @@ struct Inner {
     is_running: Arc<AtomicBool>,
     /// Filled in by [`crate::overlay::host::run`] once the event loop
     /// is built. `None` until then — setters degrade to state-only
-    /// updates (the host pushes the full snapshot on `WebviewReady`).
+    /// updates from the shared launcher model.
     proxy: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>>,
     /// Send a stop signal to the message pump. When the host event loop
     /// exits, the runtime calls `stop()` so the worker thread unblocks
@@ -124,7 +124,6 @@ impl NativeOverlayShell {
         // proxy_slot() returns the same Arc the thread holds.
         let proxy: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>> = Arc::new(Mutex::new(None));
         let proxy_for_thread = proxy.clone();
-        let proxy_for_media = proxy.clone();
         #[cfg(feature = "gpui-panel")]
         let publish_native_media = super::gpui_host::enabled();
         let (media_notify_tx, media_notify_for_thread) =
@@ -159,8 +158,8 @@ impl NativeOverlayShell {
 
         // Spawn a single persistent media-refresh thread. WinRT session
         // calls can block (slow thumbnails, busy sessions) — they run
-        // here, never on the host event-loop thread. Only ready JSON is
-        // posted back via `UiCommand::ApplyMediaData`.
+        // here, never on the host event-loop thread. Publish the typed
+        // snapshot directly to GPUI.
         std::thread::Builder::new()
             .name("nex-media-refresh".into())
             .spawn(move || loop {
@@ -181,8 +180,7 @@ impl NativeOverlayShell {
                     .name("nex-media-snapshot".into())
                     .spawn(move || {
                         let state = crate::media::snapshot();
-                        let json = serde_json::json!({ "media": state }).to_string();
-                        let _ = snapshot_tx.send((state, json));
+                        let _ = snapshot_tx.send(state);
                         inflight_for_snapshot.store(false, Ordering::SeqCst);
                     })
                     .is_err()
@@ -194,7 +192,7 @@ impl NativeOverlayShell {
                 }
                 // A hung WinRT call must not wedge the worker: abandon the
                 // snapshot (and its thread) and try again on next refresh.
-                let Ok((_media_state, json)) = snapshot_rx.recv_timeout(Duration::from_secs(3)) else {
+                let Ok(_media_state) = snapshot_rx.recv_timeout(Duration::from_secs(3)) else {
                     crate::logging::warn("[nex] media snapshot timed out; skipping refresh");
                     // Flag stays set: the hung thread clears it when (if) its
                     // WinRT call returns. Clearing here would spawn a fresh
@@ -205,11 +203,6 @@ impl NativeOverlayShell {
                 #[cfg(feature = "gpui-panel")]
                 if publish_native_media {
                     super::gpui_host::publish_media(_media_state, started);
-                }
-                if let Ok(slot) = proxy_for_media.lock() {
-                    if let Some(proxy) = slot.as_ref() {
-                        let _ = proxy.send_event(UiCommand::ApplyMediaData(json));
-                    }
                 }
             })
             .ok();
@@ -345,16 +338,6 @@ impl NativeOverlayShell {
     /// resolves result-row icons through it.
     pub fn icon_cache(&self) -> Arc<IconCache> {
         self.inner.icon_cache.clone()
-    }
-
-    pub(crate) fn observe_context_capabilities(&self) {
-        let weak = Arc::downgrade(&self.inner);
-        crate::uninstall_registry::context::on_changed(move || {
-            if let Some(inner) = weak.upgrade() {
-                let shell = Self { inner };
-                if shell.is_visible() { shell.post(UiCommand::ApplyContextCapabilities); }
-            }
-        });
     }
 
     pub(crate) fn apply_power_intent(
@@ -559,8 +542,8 @@ impl NativeOverlayShell {
     }
 
     /// Request a now-playing media refresh. Only wakes the media worker —
-    /// the snapshot runs off the event-loop thread and posts back ready
-    /// JSON, so this never blocks the caller.
+    /// the snapshot runs off the event-loop thread, so this never blocks
+    /// the caller.
     pub fn refresh_media(&self) {
         self.inner
             .media_dirty
@@ -577,7 +560,6 @@ impl NativeOverlayShell {
 
     pub fn set_status_text(&self, message: &str) {
         self.with_state(|s| s.status_text = message.to_string());
-        self.post(UiCommand::ApplyStatus);
     }
 
     pub(crate) fn configure_dock_recovery(&self, enabled: bool) -> bool {
@@ -598,7 +580,7 @@ impl NativeOverlayShell {
 
     /// Publish the new snapshot to the current dock renderer.
     pub(crate) fn set_dock_groups(&self, snapshot: Arc<crate::dock_snapshot::DockSnapshot>) {
-        self.post(UiCommand::DockGroups(super::host::DockPublication::new(snapshot)));
+        self.post(UiCommand::DockGroups(snapshot));
     }
 
     /// Decode these icons in the background. The dock has no search rows to
@@ -622,16 +604,11 @@ impl NativeOverlayShell {
     /// Clear the status line only while it still shows `message`, so a
     /// transient hint never wipes a newer, unrelated status.
     pub fn clear_status_text_if(&self, message: &str) {
-        let mut cleared = false;
         self.with_state(|s| {
             if s.status_text == message {
                 s.status_text.clear();
-                cleared = true;
             }
         });
-        if cleared {
-            self.post(UiCommand::ApplyStatus);
-        }
     }
 
     /// Set status text AND re-push the full state so the page re-renders
@@ -825,18 +802,6 @@ impl NativeOverlayShell {
     pub fn quit_if_running(&self) {
         self.post(UiCommand::Quit);
     }
-    #[cfg(not(feature = "gpui-panel"))]
-    pub fn open_settings(&self, snapshot: String) {
-        self.post(UiCommand::OpenSettings { snapshot });
-    }
-    #[cfg(not(feature = "gpui-panel"))]
-    pub fn settings_save_result(&self, json: String) {
-        self.post(UiCommand::SettingsSaveResult { json });
-    }
-    #[cfg(not(feature = "gpui-panel"))]
-    pub fn settings_hotkey_recorded(&self, combo: String) {
-        self.post(UiCommand::SettingsHotkeyRecorded { combo });
-    }
 
     pub(crate) fn begin_app_library(&self) {
         self.with_state(|s| {
@@ -989,14 +954,9 @@ impl NativeOverlayShell {
     }
 
     pub fn set_selected_index(&self, selected_index: usize) {
-        let clamped = if let Ok(mut s) = self.inner.state.lock() {
-            let idx = selected_index.min(s.rows.len().saturating_sub(1));
-            s.selected = idx;
-            idx
-        } else {
-            return;
-        };
-        self.post(UiCommand::SelectChanged(clamped));
+        self.with_state(|s| {
+            s.selected = selected_index.min(s.rows.len().saturating_sub(1));
+        });
     }
 
     pub fn selected_index(&self) -> Option<usize> {

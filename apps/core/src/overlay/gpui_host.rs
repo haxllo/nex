@@ -893,7 +893,7 @@ impl PanelSpike {
             power_focus: cx.focus_handle(),
             power_choice: 0,
             power_keyboard: false,
-            power_animate: super::platform::animations_enabled(),
+            power_animate: false,
             restore_power_focus: false,
             comparison_theme,
             media: Default::default(),

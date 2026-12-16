@@ -664,3 +664,12 @@ Chat remains separate from Settings migration.
 Dock window enumeration runs on its own single-flight worker. An accepted launcher hotkey no longer waits for a concurrent running-window scan on the input worker. A hidden/re-enabled dock discards unfinished inventory from the prior mode. This does not change the hotkey duplicate-detection window, focus policy, or show animation.
 
 Windows check: enable the dock, open several harmless application windows, and repeatedly open the launcher by hotkey and dismiss with Escape at an even cadence. Type immediately after several openings. Repeat with the dock off. The launcher should not intermittently pause for the dock inventory; dock entries should still appear, update, and target the right window after hiding and restoring the dock. For outliers, compare the new `hotkey_event received input_queue_ms=…` (accepted UI-process input until worker dispatch), `show_latency worker_ms=…` and `native launcher shown … elapsed=…` log lines. These measure different stages; none measures physical key-down to DWM first paint. The Windows shell and first visible frame must still be checked interactively.
+
+### Native Power motion
+
+Pointer-opened Power choices use a 110 ms opacity transition without moving
+the controls or their hit targets. Keyboard open, confirmation and back
+navigation draw at full opacity. Nex reads Windows Animation effects when
+opening the menu, without requiring a restart after a settings change.
+Do not activate a system power action to verify the transition: open Restart
+confirmation, verify Cancel is selected, then press Escape.

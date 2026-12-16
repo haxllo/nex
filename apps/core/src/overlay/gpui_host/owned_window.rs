@@ -2,6 +2,7 @@
 //! changes synchronously during SetWindowPos; never hold a RefCell borrow
 //! across that call, and let the GPUI window proc see the original message.
 mod chrome;
+pub(super) mod shadow;
 pub(super) use chrome::{changed as edge_changed, panel};
 
 use super::owned_geometry::{self as geometry, Rect};
@@ -80,6 +81,9 @@ unsafe extern "system" fn geometry_proc(
         launcher::stop();
     }
     let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+    if msg == WM_DWMCOMPOSITIONCHANGED {
+        shadow::set(hwnd, true);
+    }
     if matches!(
         msg,
         WM_DPICHANGED
@@ -97,7 +101,11 @@ unsafe extern "system" fn geometry_proc(
 }
 
 pub(super) fn install(hwnd: isize) -> bool {
-    unsafe { SetWindowSubclass(hwnd as _, Some(geometry_proc), 0x357, 0) != 0 }
+    let installed = unsafe { SetWindowSubclass(hwnd as _, Some(geometry_proc), 0x357, 0) != 0 };
+    if installed {
+        shadow::set(hwnd as _, true);
+    }
+    installed
 }
 pub(super) fn hide() {
     launcher::stop();

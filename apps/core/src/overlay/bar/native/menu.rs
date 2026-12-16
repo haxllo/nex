@@ -471,8 +471,11 @@ impl Menu {
             self.finish(Some(choice), true);
         }
     }
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.presented || e.keystroke.modifiers.modified() {
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        let modifiers = e.keystroke.modifiers;
+        let tab_forward = tab_direction(key, modifiers);
+        if !self.presented || (modifiers.modified() && tab_forward.is_none()) {
             return;
         }
         if let Some(row) = self.selected.and_then(|i| self.panel.rows.get(i))
@@ -488,7 +491,6 @@ impl Menu {
                 return;
             }
         }
-        let key = e.keystroke.key.as_str();
         if self.calendar.is_some() {
             let delta = match key {
                 "left" | "pageup" => Some(-1),
@@ -515,12 +517,15 @@ impl Menu {
             "backspace" if self.page.is_some_and(|page| page != Page::Home) => {
                 self.activate(Choice::Navigate(Page::Home), cx);
             }
-            "up" | "down" => {
+            "up" | "down" | "tab" => {
                 self.selected = menu_model::selectable(
                     &self.panel.rows,
                     self.selected,
-                    e.keystroke.key == "down",
-                )
+                    tab_forward.unwrap_or(key == "down"),
+                );
+                if tab_forward.is_some() {
+                    window.prevent_default();
+                }
             }
             "home" | "end" => {
                 self.selected =
@@ -551,6 +556,13 @@ impl Menu {
         cx.notify();
     }
 }
+/// Shift reverses Tab; Ctrl/Alt/Windows chords still belong to the OS.
+fn tab_direction(key: &str, mut modifiers: Modifiers) -> Option<bool> {
+    let forward = !modifiers.shift;
+    modifiers.shift = false;
+    (key == "tab" && !modifiers.modified()).then_some(forward)
+}
+
 impl Menu {
     fn secondary(&self) -> Rgba {
         rgb(if self.light { 0x51545d } else { 0xbdc0c8 })
@@ -605,12 +617,14 @@ impl Menu {
         };
         let revision = self.revision;
         let hover = self.hover_fill();
+        let pressed = rgb(if self.light { 0xdbdeee } else { 0x41434d });
         button
             .cursor_pointer()
             .when(self.selected == Some(i), |s| {
                 s.bg(hover).border_color(self.focus_ink())
             })
             .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, _, _| {
@@ -991,8 +1005,42 @@ pub(super) fn open(req: Request, cx: &mut App) {
 
 #[cfg(test)]
 mod gpui_native_menu_tests {
-    use super::{Choice, Hit, allowed, menu_model, tray};
+    use super::{Choice, Hit, Modifiers, allowed, menu_model, tab_direction, tray};
     use crate::overlay::model::OverlayEvent;
+
+    #[test]
+    fn tab_uses_popup_row_navigation_without_consuming_system_chords() {
+        let plain = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..plain
+        };
+        assert_eq!(tab_direction("tab", plain), Some(true));
+        assert_eq!(tab_direction("tab", shift), Some(false));
+        assert_eq!(tab_direction("down", plain), None);
+        for modifiers in [
+            Modifiers { alt: true, ..shift },
+            Modifiers { control: true, ..plain },
+            Modifiers { platform: true, ..plain },
+        ] {
+            assert_eq!(tab_direction("tab", modifiers), None);
+        }
+
+        let rows = [
+            menu_model::Row::new("First", "", Some(Choice::Nex("settings"))),
+            menu_model::Row::heading("Skip this"),
+            menu_model::Row::new("Last", "", Some(Choice::Nex("game-mode"))),
+        ];
+        assert_eq!(
+            menu_model::selectable(&rows, Some(0), tab_direction("tab", plain).unwrap()),
+            Some(2)
+        );
+        assert_eq!(
+            menu_model::selectable(&rows, Some(2), tab_direction("tab", shift).unwrap()),
+            Some(0)
+        );
+    }
+
     #[test]
     fn settings_row_still_dispatches_the_safe_host_event_once() {
         let rows = menu_model::capture(Hit::Menu, false, &Default::default()).rows;

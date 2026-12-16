@@ -424,6 +424,14 @@ impl NativeOverlayShell {
     }
 
     pub fn hide(&self) {
+        self.hide_with_command(UiCommand::Hide);
+    }
+
+    pub(crate) fn hide_after_app_switch(&self) {
+        self.hide_with_command(UiCommand::HideAfterAppSwitch);
+    }
+
+    fn hide_with_command(&self, command: UiCommand) {
         self.with_state(|s| {
             s.visible = false;
             s.power_menu.reset();
@@ -437,7 +445,7 @@ impl NativeOverlayShell {
             s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
-        self.post(UiCommand::Hide);
+        self.post(command);
     }
 
     pub fn hide_now(&self) {
@@ -496,6 +504,14 @@ impl NativeOverlayShell {
     /// clears the flags and tells the page; no settle delay involved.
     pub fn cancel_chat_picker(&self) {
         self.post(UiCommand::ChatPickerCancel { dismiss_overlay: false });
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn native_foreground_departed(&self, show: u64) -> bool {
+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+        self.inner.state.lock().is_ok_and(|s| {
+            s.hwnd != 0 && s.native_foreground_departed(show, foreground != 0 && foreground != s.hwnd)
+        })
     }
 
     pub fn query_text(&self) -> String {

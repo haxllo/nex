@@ -64,6 +64,62 @@ pub(super) enum Field {
     Mode, Files, Folders, Results, Dsl, Provider,
 }
 
+/// Choices address a specific draft value; a click is never a relative cycle
+/// through intermediate themes, and does not persist a partial edit.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Choice {
+    Material(PanelBackground),
+    Layout(ViewMode),
+}
+
+impl Choice {
+    pub const MATERIALS: [Self; 4] = [
+        Self::Material(PanelBackground::Black),
+        Self::Material(PanelBackground::White),
+        Self::Material(PanelBackground::Acrylic),
+        Self::Material(PanelBackground::Glass),
+    ];
+    pub const LAYOUTS: [Self; 2] = [
+        Self::Layout(ViewMode::Compact),
+        Self::Layout(ViewMode::Expanded),
+    ];
+
+    pub fn field(self) -> Field {
+        match self {
+            Self::Material(_) => Field::Material,
+            Self::Layout(_) => Field::Layout,
+        }
+    }
+
+    pub fn current(field: Field, values: Values) -> Option<Self> {
+        match field {
+            Field::Material => Some(Self::Material(values.panel_background)),
+            Field::Layout => Some(Self::Layout(values.view_mode)),
+            _ => None,
+        }
+    }
+
+    pub fn adjacent(mut self, forward: bool) -> Self {
+        let options: &[Self] = match self {
+            Self::Material(_) => &Self::MATERIALS,
+            Self::Layout(_) => &Self::LAYOUTS,
+        };
+        cycle(&mut self, options, forward);
+        self
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Material(PanelBackground::Black) => "Black",
+            Self::Material(PanelBackground::White) => "White",
+            Self::Material(PanelBackground::Acrylic) => "Acrylic",
+            Self::Material(PanelBackground::Glass) => "Liquid Glass",
+            Self::Layout(ViewMode::Compact) => "Compact",
+            Self::Layout(ViewMode::Expanded) => "Expanded",
+        }
+    }
+}
+
 impl Page {
     pub const ALL: [Self; 4] = [Self::Desktop, Self::Launcher, Self::Search, Self::Folders];
 
@@ -97,13 +153,13 @@ impl Field {
             Self::Material => "Appearance",
             Self::Layout => "Launcher on open",
             Self::Grid => "Show apps in a grid",
-            Self::Fill => "Fill Quick Launch with recent apps",
-            Self::Pins => "Quick Launch target",
+            Self::Fill => "Include recent apps",
+            Self::Pins => "Number of shortcuts",
             Self::Mode => "Start search in",
             Self::Files => "Include files",
             Self::Folders => "Include folders",
             Self::Results => "Maximum results",
-            Self::Dsl => "Search query syntax",
+            Self::Dsl => "Search operators",
             Self::Provider => "Web search provider",
         }
     }
@@ -126,16 +182,8 @@ impl Field {
             Self::Provider => return v.web_search_provider.label().into(),
             Self::Pins => return v.quick_launch_max_items.to_string(),
             Self::Results => return v.max_results.to_string(),
-            Self::Material => return match v.panel_background {
-                PanelBackground::Black => "Black",
-                PanelBackground::White => "White",
-                PanelBackground::Glass => "Liquid Glass",
-                PanelBackground::Acrylic => "Acrylic",
-            }.into(),
-            Self::Layout => return match v.view_mode {
-                ViewMode::Compact => "Compact",
-                ViewMode::Expanded => "Expanded",
-            }.into(),
+            Self::Material => return Choice::Material(v.panel_background).label().into(),
+            Self::Layout => return Choice::Layout(v.view_mode).label().into(),
             Self::Mode => return format!("{:?}", v.search_mode_default),
         };
         (if on { "On" } else { "Off" }).into()
@@ -235,9 +283,18 @@ impl Draft {
         }
     }
 
+    pub fn select(&mut self, choice: Choice) {
+        if !self.enabled(choice.field(), true) { return; }
+        match choice {
+            Choice::Material(value) => self.edit.panel_background = value,
+            Choice::Layout(value) => self.edit.view_mode = value,
+        }
+        self.applied = false;
+        self.error = None;
+    }
+
     pub fn change(&mut self, field: Field, forward: bool) {
         if !self.enabled(field, forward) { return; }
-        use PanelBackground as P;
         use SearchMode as S;
         use WebSearchProvider as W;
         let v = &mut self.edit;
@@ -251,8 +308,12 @@ impl Draft {
             Field::Files => v.show_files = !v.show_files,
             Field::Folders => v.show_folders = !v.show_folders,
             Field::Dsl => v.search_dsl_enabled = !v.search_dsl_enabled,
-            Field::Material => cycle(&mut v.panel_background, &[P::Black, P::White, P::Acrylic, P::Glass], forward),
-            Field::Layout => cycle(&mut v.view_mode, &[ViewMode::Compact, ViewMode::Expanded], forward),
+            Field::Material | Field::Layout => {
+                if let Some(choice) = Choice::current(field, *v) {
+                    self.select(choice.adjacent(forward));
+                }
+                return;
+            }
             Field::Mode => cycle(&mut v.search_mode_default,
                 &[S::All, S::Apps, S::Files, S::Folders, S::Actions, S::Clipboard], forward),
             Field::Provider => {
@@ -354,6 +415,27 @@ mod gpui_settings_tests {
 
     fn parse(body: &str) -> Value {
         serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn direct_picks_follow_the_same_save_guard_and_keep_revert_atomic() {
+        let mut draft = Draft::from_config(&Config::default(), false, "off");
+        let initial = draft.edit;
+        let material = Choice::Material(initial.panel_background).adjacent(true);
+        let layout = Choice::Layout(initial.view_mode).adjacent(true);
+        draft.select(material);
+        draft.select(layout);
+        assert_eq!(Choice::current(Field::Material, draft.edit), Some(material));
+        assert_eq!(Choice::current(Field::Layout, draft.edit), Some(layout));
+        draft.revert();
+        assert_eq!(draft.edit, initial);
+
+        draft.select(material);
+        let body = parse(&draft.begin_save().unwrap());
+        let before = draft.edit;
+        draft.select(layout);
+        assert_eq!(draft.edit, before);
+        assert_eq!(body["cfg"], serde_json::json!({"panelBackground": before.panel_background}));
     }
 
     #[test]

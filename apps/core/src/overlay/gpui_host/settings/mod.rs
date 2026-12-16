@@ -6,6 +6,7 @@ mod focus;
 pub(crate) use focus::Foreground;
 mod watch;
 mod model;
+mod studio;
 mod view;
 
 use super::{App, Bounds, OverlayEvent, Sender, TitlebarOptions, WindowBounds, WindowOptions, px, size};
@@ -129,7 +130,11 @@ fn serve(cx: &mut App, service: Service) {
             // Awaiting yields the same GPUI loop to its launcher hide task.
             let Ok(intent) = handoff.recv().await else { continue };
             let new_window = cx.update(|cx| {
-                let bounds = Bounds::centered(None, size(px(680.), px(502.)), cx);
+                let (width, height) = cx.primary_display().map(|display| {
+                    let screen = display.bounds().size;
+                    studio::initial_size(f32::from(screen.width), f32::from(screen.height))
+                }).unwrap_or(studio::DEFAULT_SIZE);
+                let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
                 cx.open_window(
                     WindowOptions {
                         // Explicitly show after creation on the owner thread.
@@ -137,7 +142,7 @@ fn serve(cx: &mut App, service: Service) {
                         show: false,
                         focus: false,
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(580.), px(408.))),
+                        window_min_size: Some(size(px(studio::MIN_SIZE.0), px(studio::MIN_SIZE.1))),
                         titlebar: Some(TitlebarOptions {
                             title: Some("Nex Settings".into()),
                             ..Default::default()

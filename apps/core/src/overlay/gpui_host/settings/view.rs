@@ -1,18 +1,21 @@
-use super::model::{Draft, Field, Page};
+use super::model::{Choice, Draft, Field, Page};
+use super::studio;
 use super::watch;
 use crate::overlay::host::gpui_recording::Lease;
 use raw_window_handle::HasWindowHandle;
 use super::{Feedback, OverlayEvent, Sender, SystemTheme};
+use crate::overlay::gpui_chrome::glyph;
 use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, Render, Window,
-    PathPromptOptions, ScrollHandle, StatefulInteractiveElement, Task, div, prelude::*, px,
+    PathPromptOptions, ScrollHandle, StatefulInteractiveElement, Task, div, prelude::*, px, rgb, rgba,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Page(Page),
     Step(Field, bool),
+    Choose(Choice),
     Record,
     Browse,
     Paste,
@@ -21,6 +24,69 @@ enum Action {
     Save,
     Stay,
     Discard,
+}
+
+/// Keep the visual rows and the keyboard's scroll targets in one order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyRow {
+    Section(&'static str),
+    Field(Field),
+    Shortcut,
+    FolderTools,
+    Folder(usize),
+}
+
+impl BodyRow {
+    fn owns(self, action: Action) -> bool {
+        match (self, action) {
+            (Self::Field(field), Action::Step(target, _)) => target == field,
+            (Self::Field(field), Action::Choose(choice)) => choice.field() == field,
+            (Self::Shortcut, Action::Record) => true,
+            (Self::FolderTools, Action::Browse | Action::Paste) => true,
+            (Self::Folder(id), Action::Remove(target)) => target == id,
+            _ => false,
+        }
+    }
+}
+
+fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<BodyRow> {
+    use BodyRow::{Section, Shortcut};
+    use Field::*;
+    let mut rows = Vec::new();
+    let mut section = None;
+    for &field in page.fields() {
+        let label = match field {
+            Bar | Dock | AutoHide => "Desktop",
+            Startup => "Startup & shortcut",
+            Material | Layout | Grid => "Launcher",
+            Fill | Pins => "Quick Launch",
+            Mode | Files | Folders | Results => "Search",
+            Dsl | Provider => "Search behavior",
+        };
+        if section != Some(label) {
+            rows.push(Section(label));
+            section = Some(label);
+        }
+        rows.push(BodyRow::Field(field));
+    }
+    if page == Page::Desktop {
+        rows.push(Shortcut);
+    }
+    if page == Page::Folders {
+        rows.extend([Section("Indexed folders"), BodyRow::FolderTools]);
+        rows.extend(folders.into_iter().map(BodyRow::Folder));
+    }
+    rows
+}
+
+fn field_hint(field: Field) -> Option<&'static str> {
+    match field {
+        Field::Bar => Some("Keep menus and system controls at the top of the screen."),
+        Field::AutoHide => Some("Move the pointer to the screen edge to reveal it."),
+        Field::Fill => Some("Fill empty slots after pinned apps."),
+        Field::Dsl => Some("Use operators and prefixes to narrow a query."),
+        _ => None,
+    }
 }
 
 /// Raw input and the focused GPUI window run on separate threads. Whichever
@@ -241,6 +307,7 @@ impl Settings {
         if self.confirm_close { return matches!(action, Action::Stay | Action::Discard | Action::Save); }
         match action {
             Action::Page(_) => true,
+            Action::Choose(choice) => self.page == Page::Launcher && self.draft.enabled(choice.field(), true),
             Action::Step(field, forward) => self.draft.enabled(field, forward),
             Action::Record | Action::Browse | Action::Paste => !self.draft.saving,
             Action::Remove(id) => !self.draft.saving && self.draft.extra.folders.len() > 1
@@ -259,6 +326,7 @@ impl Settings {
                 self.scroll = ScrollHandle::new();
             }
             Action::Step(field, forward) => self.draft.change(field, forward),
+            Action::Choose(choice) => self.draft.select(choice),
             Action::Revert => self.draft.revert(),
             Action::Save => {
                 if let Some(body) = self.draft.begin_save() {
@@ -293,17 +361,29 @@ impl Settings {
         cx.notify();
     }
 
+    fn body_rows(&self) -> Vec<BodyRow> {
+        dashboard_rows(self.page, self.draft.extra.folders.iter().map(|folder| folder.id))
+    }
+
     fn actions(&self) -> Vec<Action> {
         if self.confirm_close { return vec![Action::Stay, Action::Discard, Action::Save]; }
         let mut result = Page::ALL.map(Action::Page).to_vec();
-        for &field in self.page.fields() {
-            if !field.is_toggle() { result.push(Action::Step(field, false)); }
-            result.push(Action::Step(field, true));
-        }
-        if self.page == Page::Desktop { result.push(Action::Record); }
-        if self.page == Page::Folders {
-            result.extend([Action::Paste, Action::Browse]);
-            result.extend(self.draft.extra.folders.iter().map(|f| Action::Remove(f.id)));
+        for row in self.body_rows() {
+            match row {
+                BodyRow::Section(_) => {}
+                BodyRow::Field(field) => {
+                    if let Some(choice) = Choice::current(field, self.draft.edit) {
+                        // Segmented choices expose one tab stop, not one per segment.
+                        result.push(Action::Choose(choice));
+                    } else {
+                        if !field.is_toggle() { result.push(Action::Step(field, false)); }
+                        result.push(Action::Step(field, true));
+                    }
+                }
+                BodyRow::Shortcut => result.push(Action::Record),
+                BodyRow::FolderTools => result.extend([Action::Paste, Action::Browse]),
+                BodyRow::Folder(id) => result.push(Action::Remove(id)),
+            }
         }
         result.extend([Action::Revert, Action::Save]);
         result.retain(|a| self.enabled(*a));
@@ -347,24 +427,27 @@ impl Settings {
                     let next = if previous { (index.unwrap_or(0) + n - 1) % n }
                         else { index.map_or(0, |i| (i + 1) % n) };
                     self.selected = Some(actions[next]);
-                    let row = match actions[next] {
-                        Action::Step(field, _) => self.page.fields().iter().position(|f| *f == field),
-                        Action::Record => Some(self.page.fields().len()),
-                        Action::Browse | Action::Paste => Some(0),
-                        Action::Remove(id) => self.draft.extra.folders.iter()
-                            .position(|f| f.id == id).map(|i| i + 1),
-                        _ => None,
-                    };
-                    if let Some(i) = row { self.scroll.scroll_to_item(i); }
+                    if let Some(i) = self.body_rows().iter().position(|row| row.owns(actions[next])) {
+                        self.scroll.scroll_to_item(i);
+                    }
                 }
                 "enter" | "space" if !event.is_held => {
                     if let Some(action) = self.selected { self.run(action, window, cx); }
                 }
                 "left" | "right" => {
-                    if let Some(Action::Step(field, _)) = self.selected
-                        && !field.is_toggle()
-                    {
-                        self.run(Action::Step(field, key.key == "right"), window, cx);
+                    let forward = key.key == "right";
+                    match self.selected {
+                        Some(Action::Choose(choice)) => {
+                            let next = Action::Choose(choice.adjacent(forward));
+                            if self.enabled(next) {
+                                self.selected = Some(next);
+                                self.run(next, window, cx);
+                            }
+                        }
+                        Some(Action::Step(field, _)) if !field.is_toggle() => {
+                            self.run(Action::Step(field, forward), window, cx);
+                        }
+                        _ => return,
                     }
                 }
                 _ => return,
@@ -376,12 +459,14 @@ impl Settings {
     }
 
     fn button(
-        &self, action: Action, label: &str, selected: bool, t: Theme, cx: &mut Context<Self>,
+        &self, action: Action, label: &str, t: Theme, cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = self.enabled(action);
         let id = match action {
             Action::Page(p) => p as usize,
             Action::Step(f, forward) => 10 + (f as usize) * 2 + (forward as usize),
+            Action::Choose(Choice::Material(value)) => 50 + value as usize,
+            Action::Choose(Choice::Layout(value)) => 60 + value as usize,
             Action::Record => 100,
             Action::Browse => 105,
             Action::Paste => 106,
@@ -391,48 +476,124 @@ impl Settings {
             Action::Stay => 103,
             Action::Discard => 104,
         };
-        let strong = enabled && selected;
-        div()
-            .id(("settings-action", id))
-            .h(px(30.)).min_w(px(34.)).px(px(11.))
-            .flex().items_center().justify_center().flex_shrink_0()
-            .when(matches!(action, Action::Page(_)), |b| b.w_full().h(px(34.)).justify_start())
-            .rounded(t.r_md).border_1()
-            .border_color(if self.selected == Some(action) { t.accent } else { t.border_strong })
-            .bg(if strong { t.accent } else { t.bg_raised })
-            .text_color(if strong { t.accent_fg } else if enabled { t.text } else { t.text_faint })
-            .font_weight(FontWeight::MEDIUM)
-            .child(label.to_owned())
-            .when(enabled, |b| {
-                b.cursor_pointer()
-                    .hover(|s| s.border_color(t.text_dim))
-                    .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| {
-                        if e.standard_click() {
-                            view.selected = None;
-                            view.run(action, window, cx);
-                        }
-                    }))
-            })
+        let focused = enabled && self.selected == Some(action);
+        let tab = matches!(action, Action::Page(_));
+        let step = matches!(action, Action::Step(_, _));
+        let toggle = matches!(action, Action::Step(field, _) if field.is_toggle());
+        let sample = match action {
+            Action::Choose(Choice::Material(value)) => Some(value),
+            _ => None,
+        };
+        let selected = match action {
+            Action::Page(page) => self.page == page,
+            Action::Choose(value) => Choice::current(value.field(), self.draft.edit) == Some(value),
+            _ => false,
+        };
+        let primary = action == Action::Save && enabled;
+        let (bg, border, fg) = if !enabled {
+            (rgba(0), if tab || toggle { rgba(0) } else { t.divider }, t.text_faint)
+        } else if primary {
+            (t.accent, t.accent, t.accent_fg)
+        } else if tab {
+            if selected { (t.sel, rgba(0), t.focus) } else { (rgba(0), rgba(0), t.text_dim) }
+        } else if toggle {
+            (rgba(0), rgba(0), t.text_dim)
+        } else if selected {
+            (t.sel, t.focus, t.focus)
+        } else {
+            (t.bg_opaque, t.border_strong, t.text)
+        };
+        let (hover, press) = match (primary, t.mode) {
+            (true, ThemeMode::Light) => (rgb(0x363e4c), rgb(0x12161e)),
+            (true, ThemeMode::Dark) => (rgb(0xffffff), rgb(0xc3cad5)),
+            _ => (t.hover, t.pressed),
+        };
+        let mut button = div().id(("settings-action", id))
+            .h(px(32.)).flex().items_center().justify_center()
+            .text_size(px(13.)).line_height(px(18.)).font_weight(FontWeight::MEDIUM)
+            .rounded(px(7.)).border_1().border_color(border).bg(bg).text_color(fg);
+        if let Some(material) = sample {
+            button = button.w_full().h(px(78.)).flex_col().gap(px(5.)).p(px(6.))
+                .child(studio::swatch(material))
+                .child(div().flex().items_center().gap(px(4.))
+                    .child(div().size(px(13.)).rounded(px(7.)).border_1()
+                        .border_color(if selected { fg } else { t.track })
+                        .flex().items_center().justify_center()
+                        .when(selected, |dot| dot.child(div().size(px(7.)).rounded(px(4.)).bg(fg))))
+                    .child(label.to_owned()));
+        } else if toggle {
+            let on = label == "On";
+            let track = if !enabled { t.border_strong } else if on { t.focus } else { t.track };
+            let thumb = if !enabled { t.bg_opaque } else if on { t.accent_fg } else { rgb(0xffffff) };
+            button = button.w(px(48.))
+                .child(div().w(px(36.)).h(px(20.)).px(px(3.)).flex().items_center()
+                    .when(on, |track| track.justify_end())
+                    .rounded(px(10.)).bg(track)
+                    .child(div().size(px(14.)).rounded(px(7.)).bg(thumb)));
+        } else {
+            button = button
+                .when(step, |b| b.w(px(32.)).text_size(px(17.)))
+                .when(!step, |b| b.px(px(13.)))
+                .when(tab, |b| b.min_w(px(91.)))
+                .when(matches!(action, Action::Choose(_)), |b| b.w(px(94.)))
+                .when(matches!(action, Action::Save | Action::Revert), |b| b.min_w(px(84.)))
+                .child(label.to_owned());
+        }
+        let button = button.when(enabled, |b| {
+            b.cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
+                .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| {
+                    if e.standard_click() {
+                        view.selected = None;
+                        view.run(action, window, cx);
+                    }
+                }))
+        });
+        // An outside ring with an opaque gap works even on a filled primary
+        // action. Reserving the ring at rest keeps every hit target stationary.
+        div().flex().flex_col().p(px(2.)).rounded(px(11.)).border_2()
+            .border_color(if focused { t.focus } else { rgba(0) })
+            .when(sample.is_some(), |b| b.flex_1().min_w(px(0.)))
+            .when(sample.is_none(), |b| b.flex_shrink_0())
+            .child(button)
             .into_any_element()
     }
 
     fn row(&self, field: Field, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let value = field.value(self.draft.edit);
-        let mut row = div().flex().items_center().justify_between().flex_shrink_0()
-            .min_h(px(53.)).w_full().py(px(9.)).gap(px(12.)).border_b_1().border_color(t.divider)
+        let hint = if field == Field::Dock { Some(self.draft.dock_hint()) } else { field_hint(field) };
+        let row = div().flex().flex_shrink_0().w_full().border_b_1().border_color(t.divider);
+        if field == Field::Material {
+            let mut choices = div().flex().w_full().gap(px(4.));
+            for choice in Choice::MATERIALS {
+                choices = choices.child(self.button(Action::Choose(choice), choice.label(), t, cx));
+            }
+            return row.flex_col().gap(px(3.)).pt(px(4.)).pb(px(9.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
+                .child(choices)
+                .into_any_element();
+        }
+        let mut row = row.items_center().justify_between().min_h(px(52.)).py(px(6.)).gap(px(12.))
             .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
-                .when(field == Field::Dock, |b| {
-                    b.child(div().text_size(px(11.5)).text_color(t.text_dim).child(self.draft.dock_hint()))
+                .when_some(hint, |b, hint| {
+                    b.child(div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text_dim).child(hint))
                 }));
         if field.is_toggle() {
-            row = row.child(self.button(Action::Step(field, true), &value, value == "On", t, cx));
+            row = row.child(self.button(Action::Step(field, true), &value, t, cx));
+        } else if field == Field::Layout {
+            let mut choices = div().flex().items_center().flex_shrink_0();
+            for choice in Choice::LAYOUTS {
+                choices = choices.child(self.button(Action::Choose(choice), choice.label(), t, cx));
+            }
+            row = row.child(choices);
         } else {
             let count = matches!(field, Field::Pins | Field::Results);
-            row = row.child(div().flex().items_center()
-                .child(self.button(Action::Step(field, false), if count { "−" } else { "‹" }, false, t, cx))
-                .child(div().w(px(106.)).text_center().child(value))
-                .child(self.button(Action::Step(field, true), if count { "+" } else { "›" }, false, t, cx)));
+            row = row.child(div().flex().items_center().flex_shrink_0()
+                .child(self.button(Action::Step(field, false), if count { "−" } else { "‹" }, t, cx))
+                .child(div().w(px(if count { 40. } else { 98. })).text_center().text_size(px(13.)).child(value))
+                .child(self.button(Action::Step(field, true), if count { "+" } else { "›" }, t, cx)));
         }
         row.into_any_element()
     }
@@ -440,33 +601,40 @@ impl Settings {
     fn shortcut(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let recording = self.recording.is_some();
         let label = if recording { "Cancel" } else { self.draft.extra.shortcut.as_str() };
-        div().flex().items_center().justify_between().h(px(53.)).flex_shrink_0()
+        div().flex().items_center().justify_between().min_h(px(54.)).flex_shrink_0()
+            .py(px(8.)).gap(px(12.))
             .border_b_1().border_color(t.divider)
-            .child(div().flex().flex_col().gap(px(2.))
-                .child("Launcher shortcut")
-                .child(div().text_size(px(11.5)).text_color(t.text_dim)
+            .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Launcher shortcut"))
+                .child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_dim)
                     .child(if recording { "Press your shortcut. Escape cancels." }
                         else { "Select the shortcut to record a new one." })))
-            .child(self.button(Action::Record, label, recording, t, cx))
+            .child(self.button(Action::Record, label, t, cx))
             .into_any_element()
     }
 
-    fn folders(&self, t: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let header = div().flex().items_center().gap(px(8.)).flex_shrink_0().h(px(55.))
-            .child(div().flex_1().child("Folders indexed for file search"))
-            .child(self.button(Action::Paste, "Paste path", false, t, cx))
-            .child(self.button(Action::Browse, "Add folder", false, t, cx));
-        let mut rows = vec![header.into_any_element()];
-        for folder in &self.draft.extra.folders {
-            let path = folder.path.clone();
-            rows.push(div().flex().items_center().gap(px(10.)).min_h(px(46.)).flex_shrink_0()
-                .border_b_1().border_color(t.divider)
-                .child(div().flex_1().min_w(px(0.)).text_size(px(12.5))
-                    .id(("root-path", folder.id)).whitespace_nowrap().overflow_x_scroll().child(path))
-                .child(self.button(Action::Remove(folder.id), "Remove", false, t, cx))
-                .into_any_element());
-        }
-        rows
+    fn folder_tools(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.draft.extra.folders.len();
+        let detail = if count == 1 { "1 location".into() } else { format!("{count} locations") };
+        div().flex().items_center().gap(px(8.)).flex_shrink_0().min_h(px(52.))
+            .py(px(8.)).border_b_1().border_color(t.divider)
+            .child(div().flex_1().min_w(px(0.)).text_color(t.text_dim).child(detail))
+            .child(self.button(Action::Paste, "Paste path", t, cx))
+            .child(self.button(Action::Browse, "Add folder", t, cx))
+            .into_any_element()
+    }
+
+    fn folder(&self, id: usize, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(folder) = self.draft.extra.folders.iter().find(|f| f.id == id) else {
+            return div().into_any_element();
+        };
+        div().flex().items_center().gap(px(10.)).min_h(px(48.)).flex_shrink_0()
+            .py(px(6.)).border_b_1().border_color(t.divider)
+            .child(glyph("command-folder.svg", 15., t.text_dim))
+            .child(div().flex_1().min_w(px(0.)).text_size(px(12.5))
+                .id(("root-path", id)).whitespace_nowrap().overflow_x_scroll().child(folder.path.clone()))
+            .child(self.button(Action::Remove(id), "Remove", t, cx))
+            .into_any_element()
     }
 
     fn status(&self) -> String {
@@ -488,71 +656,107 @@ impl Settings {
         if self.page == Page::Folders {
             return "Keep at least one folder. Save to update the search index.".into();
         }
-        "Ready".into()
+        String::new()
     }
 }
 
 impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::for_mode(ThemeMode::for_panel(self.draft.edit.panel_background, self.system, None));
-        let mut navigation = div().w(px(140.)).flex_shrink_0().h_full()
-            .flex().flex_col().gap(px(6.)).px(px(12.)).pt(px(18.))
-            .border_r_1().border_color(t.divider).bg(t.bg_raised)
-            .child(div().px(px(10.)).pb(px(10.)).font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(15.)).child("Settings"));
-        for p in Page::ALL {
-            navigation = navigation.child(self.button(Action::Page(p), p.label(), self.page == p, t, cx));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = studio::palette(ThemeMode::for_panel(self.draft.edit.panel_background, self.system, None));
+        let viewport = window.viewport_size();
+        let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
+        let mut navigation = div().flex().items_center().justify_center().gap(px(3.))
+            .flex_shrink_0().h(px(studio::NAV_HEIGHT)).border_b_1().border_color(t.divider);
+        for page in Page::ALL {
+            navigation = navigation.child(self.button(Action::Page(page), page.label(), t, cx));
         }
-        let description = match self.page {
-            Page::Desktop => "Set up the AppBar, Dock, and launcher shortcut.",
-            Page::Launcher => "Choose how the launcher looks and how results are arranged.",
-            Page::Search => "Choose what Nex searches and how many results it shows.",
-            Page::Folders => "Choose which folders appear in file search.",
-        };
-        let heading = div().flex().flex_col().gap(px(4.)).flex_shrink_0()
-            .pt(px(18.)).pb(px(12.)).border_b_1().border_color(t.divider)
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(22.)).child(self.page.label()))
-            .child(div().text_size(px(12.)).text_color(t.text_dim).child(description));
+
+        // Titles, groups and controls remain direct children of the scroll
+        // surface. The diagram cannot change the keyboard's item indices.
         let mut rows = div().id(("settings-rows", self.page as usize))
-            .flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().track_scroll(&self.scroll);
-        for &field in self.page.fields() {
-            rows = rows.child(self.row(field, t, cx));
+            .flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).pb(px(12.))
+            .overflow_y_scroll().track_scroll(&self.scroll);
+        for (index, row) in self.body_rows().into_iter().enumerate() {
+            rows = rows.child(match row {
+                BodyRow::Section(label) => div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD)
+                    .when(index == 0, |b| b.pt(px(19.)).pb(px(8.)).text_size(px(25.)).line_height(px(31.)))
+                    .when(index != 0, |b| b.pt(px(16.)).pb(px(3.)).text_size(px(16.)).line_height(px(21.)))
+                    .child(label).into_any_element(),
+                BodyRow::Field(field) => self.row(field, t, cx),
+                BodyRow::Shortcut => self.shortcut(t, cx),
+                BodyRow::FolderTools => self.folder_tools(t, cx),
+                BodyRow::Folder(id) => self.folder(id, t, cx),
+            });
         }
-        if self.page == Page::Desktop { rows = rows.child(self.shortcut(t, cx)); }
-        if self.page == Page::Folders { rows = rows.children(self.folders(t, cx)); }
-        let footer = div().flex().items_center().gap(px(8.)).flex_shrink_0().h(px(56.));
-        let footer = if self.confirm_close {
-            footer.child(self.button(Action::Stay, "Keep editing", true, t, cx))
-                .child(self.button(Action::Discard, "Discard", false, t, cx))
-                .child(self.button(Action::Save, "Save and close", false, t, cx))
+        let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).gap(px(studio::BODY_GAP))
+            .child(rows)
+            .when(layout.preview, |body| body.child(studio::desktop_preview(self.draft.edit, t)));
+
+        let mut footer = div().flex().items_center().gap(px(2.)).flex_shrink_0()
+            .h(px(studio::FOOTER_HEIGHT)).px(px(layout.gutter)).bg(t.bg_raised)
+            .border_t_1().border_color(t.divider)
+            .child(div().id("settings-status").flex_1().min_w(px(0.)).max_h(px(42.))
+                .overflow_y_scroll().text_size(px(12.5)).line_height(px(17.)).pr(px(8.))
+                .text_color(if self.draft.error.is_some() && !self.confirm_close { t.danger } else { t.text_dim })
+                .child(self.status()));
+        if self.confirm_close {
+            footer = footer.child(self.button(Action::Stay, "Keep editing", t, cx))
+                .child(self.button(Action::Discard, "Discard", t, cx))
+                .child(self.button(Action::Save, "Save and close", t, cx));
         } else {
-            footer.child(div().text_size(px(12.)).text_color(t.text_dim)
-                    .child(concat!("Nex v", env!("CARGO_PKG_VERSION"))))
-                .child(div().flex_1())
-                .child(self.button(Action::Revert, "Revert", false, t, cx))
-                .child(self.button(Action::Save, "Save changes", true, t, cx))
-        };
-        div().size_full().flex().bg(t.bg_opaque)
+            footer = footer.child(self.button(Action::Revert, "Revert", t, cx))
+                .child(self.button(Action::Save, "Save", t, cx));
+        }
+        div().size_full().flex().flex_col().bg(t.bg_opaque)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|view, _, _, _| view.echo.pending = None))
-            .font_family(LauncherType::family()).text_size(px(13.)).text_color(t.text)
-            .child(navigation)
-            .child(div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).h_full().px(px(18.))
-                .child(heading)
-                .child(rows)
-                .child(div().id("settings-status").max_h(px(52.)).overflow_y_scroll().pt(px(8.))
-                    .border_t_1().border_color(t.divider)
-                    .flex_shrink_0().text_size(px(12.))
-                    .text_color(if self.draft.error.is_some() { t.danger } else { t.text_dim })
-                    .child(self.status()))
-                .child(footer))
+            .font_family(LauncherType::family()).text_size(px(14.)).line_height(px(19.)).text_color(t.text)
+            .child(navigation).child(body).child(footer)
     }
 }
 
 #[cfg(test)]
-mod gpui_capture_echo_tests {
-    use super::CaptureEcho;
+mod gpui_settings_view_tests {
+    use super::{Action, BodyRow, CaptureEcho, Choice, Field, Page, dashboard_rows};
+
+    #[test]
+    fn direct_choices_wrap_in_visual_order_and_keep_one_keyboard_scroll_target() {
+        let rows = dashboard_rows(Page::Launcher, []);
+        for options in [&Choice::MATERIALS[..], &Choice::LAYOUTS[..]] {
+            for (i, &choice) in options.iter().enumerate() {
+                let next = options[(i + 1) % options.len()];
+                assert_eq!(choice.adjacent(true), next);
+                assert_eq!(next.adjacent(false), choice);
+                let action = Action::Choose(choice);
+                let owner: Vec<_> = rows.iter().copied().filter(|row| row.owns(action)).collect();
+                assert_eq!(owner, vec![BodyRow::Field(choice.field())]);
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_rows_keep_controls_in_order_and_map_keyboard_scroll() {
+        for page in Page::ALL {
+            let rows = dashboard_rows(page, [8, 3]);
+            let fields: Vec<_> = rows.iter().filter_map(|row| match row {
+                BodyRow::Field(field) => Some(*field),
+                _ => None,
+            }).collect();
+            assert_eq!(fields.as_slice(), page.fields());
+            for &field in page.fields() {
+                let action = Action::Step(field, true);
+                assert_eq!(rows.iter().filter(|row| row.owns(action)).count(), 1);
+            }
+        }
+        let desktop = dashboard_rows(Page::Desktop, []);
+        assert_eq!(desktop.iter().position(|row| row.owns(Action::Record)), Some(6));
+        let folders = dashboard_rows(Page::Folders, [8, 3]);
+        assert_eq!(folders.iter().position(|row| row.owns(Action::Paste)), Some(1));
+        assert_eq!(folders.iter().position(|row| row.owns(Action::Remove(3))), Some(3));
+        assert!(!folders.iter().any(|row| row.owns(Action::Remove(0))));
+        assert!(!folders.iter().any(|row| row.owns(Action::Step(Field::Dock, true))));
+    }
 
     #[test]
     fn both_delivery_orders_consume_exactly_the_recording_key() {

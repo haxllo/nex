@@ -26,6 +26,7 @@ pub(super) enum PanelAction {
     Show(u64),
     Hide,
     Focus,
+    RetryFocus,
 }
 
 impl PanelAction {
@@ -70,11 +71,13 @@ impl PanelVisibility {
                     self.show_id = None;
                     self.generation = self.generation.wrapping_add(1);
                 }
-                PanelCommand::Refocus if self.visible => focus = Some(self.generation),
+                PanelCommand::Refocus if self.visible => focus = Some((self.generation, false)),
                 PanelCommand::RetryFocus(generation)
                     if self.visible && generation == self.generation =>
                 {
-                    focus = Some(generation);
+                    if focus != Some((generation, false)) {
+                        focus = Some((generation, true));
+                    }
                 }
                 _ => {}
             }
@@ -83,8 +86,12 @@ impl PanelVisibility {
             PanelAction::Show(self.generation)
         } else if !self.visible && previous.visible {
             PanelAction::Hide
-        } else if self.visible && focus == Some(self.generation) {
-            PanelAction::Focus
+        } else if self.visible {
+            match focus {
+                Some((generation, true)) if generation == self.generation => PanelAction::RetryFocus,
+                Some((generation, false)) if generation == self.generation => PanelAction::Focus,
+                _ => PanelAction::None,
+            }
         } else {
             PanelAction::None
         }

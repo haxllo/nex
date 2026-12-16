@@ -168,6 +168,8 @@ pub enum OverlayEvent {
     YieldDockTaskbar,
     #[cfg(feature = "gpui-panel")]
     NativeLauncherUnavailable,
+    #[cfg(feature = "gpui-panel")]
+    NativeForegroundLost(u64),
     TrayCheckForUpdates,
     /// Status text result from a background updater run (shown in overlay).
     UpdateStatus(String),
@@ -366,6 +368,7 @@ pub struct ShimState {
     /// Monotonic show identifier echoed by the page's painted acknowledgement
     /// so a delayed acknowledgement from an older show cannot reveal this one.
     pub show_id: u64,
+    pub(crate) native_foreground_show: Option<u64>,
     pub(crate) power_menu: super::power_menu::Snapshot,
     /// Whether the cursor is inside the panel at show. The page keeps the
     /// pointer position from the previous session to keep the selection
@@ -465,6 +468,12 @@ impl ShimState {
         }
         query.clone_into(&mut self.query);
         self.query_revision
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn native_foreground_departed(&self, show_id: u64, external: bool) -> bool {
+        external && self.visible && self.show_id == show_id
+            && self.native_foreground_show == Some(show_id)
     }
 
     pub(crate) fn clear_completion(&mut self) {
@@ -769,6 +778,7 @@ impl Default for ShimState {
             glass_frame_ready: false,
             glass_show_fallback: false,
             show_id: 0,
+            native_foreground_show: None,
             power_menu: Default::default(),
             glass_light: false,
             glass_ink: 0,
@@ -1192,6 +1202,22 @@ mod tests {
     #[test]
     fn content_pending_defaults_false() {
         assert!(!ShimState::default().content_pending);
+    }
+
+    #[test]
+    #[cfg(feature = "gpui-panel")]
+    fn native_focus_loss_only_dismisses_the_show_that_owned_foreground() {
+        let mut state = ShimState { visible: true, show_id: 7, ..Default::default() };
+        assert!(!state.native_foreground_departed(7, true)); // initial acquisition pending
+        state.native_foreground_show = Some(7);
+        assert!(state.native_foreground_departed(7, true));
+        assert!(!state.native_foreground_departed(7, false)); // regained focus or no foreground
+        state.show_id = 8;
+        assert!(!state.native_foreground_departed(7, true));
+        assert!(!state.native_foreground_departed(8, true));
+        state.native_foreground_show = Some(8);
+        state.visible = false;
+        assert!(!state.native_foreground_departed(8, true));
     }
 
     #[test]

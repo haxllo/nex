@@ -2775,17 +2775,33 @@ pub(crate) fn spawn(
                     window.focus(&focus);
                     cx.new(move |cx: &mut Context<PanelSpike>| {
                         if only_mode() {
-                            cx.observe_window_activation(window, |panel, _, _| {
+                            cx.observe_window_activation(window, |panel, _, cx| {
                                 // WM_ACTIVATE may arrive after our foreground request.
                                 // Trust the actual foreground/focus HWNDs, not a stale
                                 // GPUI activation callback, and never steal foreground here.
-                                let visible = panel.state.lock().is_ok_and(|s| s.visible);
-                                let focused = visible && owner_hwnd().is_some_and(|hwnd| {
-                                    owned_focus::focus_if_foreground(&mut OwnerKeyboard(hwnd as _))
-                                });
-                                if let Ok(mut s) = panel.state.lock() {
-                                    s.has_focus = s.visible && focused;
+                                let show = panel.state.lock().ok().filter(|s| s.visible).map(|s| s.show_id);
+                                let (Some(show), Some(hwnd)) = (show, owner_hwnd()) else { return };
+                                let focused = owned_focus::focus_if_foreground(&mut OwnerKeyboard(hwnd as _));
+                                let foreground = unsafe { GetForegroundWindow() } == hwnd as _;
+                                let departed = panel.state.lock().is_ok_and(|mut s| {
+                                    if !s.visible || s.show_id != show { return false; }
+                                    s.has_focus = focused && foreground;
                                     super::hotkey::set_overlay_focus(s.has_focus);
+                                    if foreground {
+                                        s.native_foreground_show = Some(show);
+                                    }
+                                    s.native_foreground_departed(show, !foreground)
+                                });
+                                if departed {
+                                    // The task switcher can briefly leave no foreground.
+                                    // Revalidate after the switch settles, on the runtime worker.
+                                    let events = panel.events.clone();
+                                    let executor = cx.background_executor();
+                                    let delay = executor.timer(Duration::from_millis(100));
+                                    executor.spawn(async move {
+                                        delay.await;
+                                        let _ = events.send(OverlayEvent::NativeForegroundLost(show));
+                                    }).detach();
                                 }
                             })
                             .detach();
@@ -2883,12 +2899,19 @@ pub(crate) fn spawn(
                                 unsafe { ShowWindow(hwnd as _, SW_HIDE) };
                                 mirror_wake.set_visible(false);
                             }
-                            PanelAction::Focus => {
-                                if host_state.lock().is_ok_and(|s| {
-                                    visibility.accepts_native(s.visible, s.show_id)
-                                })
-                                {
+                            PanelAction::Focus | PanelAction::RetryFocus => {
+                                let retry = action == PanelAction::RetryFocus;
+                                let foreground = unsafe { GetForegroundWindow() } == hwnd as _;
+                                let id = host_state.lock().ok().and_then(|s| {
+                                    (visibility.accepts_native(s.visible, s.show_id)
+                                        && (!retry || foreground || s.native_foreground_show != Some(s.show_id)))
+                                        .then_some(s.show_id)
+                                });
+                                if let Some(id) = id {
+                                    // An explicit refocus is allowed, but an automatic startup
+                                    // retry cannot pull a switched-away app out of foreground.
                                     focus_native_panel(hwnd);
+                                    record_native_foreground(&host_state, id, hwnd);
                                 }
                             }
                             PanelAction::Show(generation) => {
@@ -2953,6 +2976,7 @@ pub(crate) fn spawn(
                                         }
                                         super::hotkey::set_overlay_hwnd(hwnd);
                                         focus_native_panel(hwnd);
+                                        record_native_foreground(&host_state, id, hwnd);
                                         let _ = proxy
                                             .send_event(super::host::UiCommand::NativeShown(id));
                                     } else {
@@ -3019,6 +3043,16 @@ pub(crate) fn set_visible(visible: bool) {
 
 pub(crate) fn focus_visible() {
     send_panel_command(PanelCommand::Refocus);
+}
+
+#[cfg(target_os = "windows")]
+fn record_native_foreground(state: &SharedState, show: u64, hwnd: isize) {
+    if unsafe { GetForegroundWindow() } == hwnd as _
+        && let Ok(mut state) = state.lock()
+        && state.visible && state.show_id == show
+    {
+        state.native_foreground_show = Some(show);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -3211,7 +3245,7 @@ mod tests {
         );
         assert_eq!(
             owner.apply([PanelCommand::RetryFocus(3)]),
-            PanelAction::Focus
+            PanelAction::RetryFocus
         );
     }
 

@@ -1521,6 +1521,10 @@ impl RuntimeWorker {
 
     /// Shared keyboard-Escape / outside-click dismissal.
     fn dismiss_overlay(&mut self) {
+        self.dismiss_overlay_with_foreground_policy(false);
+    }
+
+    fn dismiss_overlay_with_foreground_policy(&mut self, preserve_foreground: bool) {
         let before_shim = self.overlay.is_visible();
         let before_overlay = self.overlay_state.is_visible();
         let action = self.overlay_state.on_escape();
@@ -1529,7 +1533,11 @@ impl RuntimeWorker {
             before_shim, before_overlay, action,
         ));
         if action {
-            self.overlay.hide();
+            if preserve_foreground {
+                self.overlay.hide_after_app_switch();
+            } else {
+                self.overlay.hide();
+            }
             let after_shim = self.overlay.is_visible();
             let after_overlay = self.overlay_state.is_visible();
             log_info(&format!(
@@ -3275,6 +3283,14 @@ impl RuntimeWorker {
                     return;
                 }
                 self.dismiss_overlay();
+            }
+            #[cfg(feature = "gpui-panel")]
+            OverlayEvent::NativeForegroundLost(show) => {
+                if !self.overlay.is_chat_file_picker_active()
+                    && self.overlay.native_foreground_departed(show)
+                {
+                    self.dismiss_overlay_with_foreground_policy(true);
+                }
             }
             OverlayEvent::OutsideClick => {
                 // Genuine click, never a flap: close a stale picker and

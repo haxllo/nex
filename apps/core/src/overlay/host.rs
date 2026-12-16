@@ -439,6 +439,8 @@ pub(crate) enum UiCommand {
     FocusInput,
     /// Hide the overlay and arm the warm-release timer.
     Hide,
+    /// Native app switch ended this session; keep the new foreground app.
+    HideAfterAppSwitch,
     /// Hide and signal completion (used for synchronous hide-before-launch).
     HideSync(HideAck),
     /// The glass worker declared its D2D engine persistently failed. The
@@ -1448,7 +1450,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         });
                     }
                 }
-                UiCommand::Hide => {
+                hide @ (UiCommand::Hide | UiCommand::HideAfterAppSwitch) => {
                     launcher_active = false;
                     let _slow = SlowCmd::new("Hide");
                     // Re-inject the menu-mask key (0xE8) and spin-wait for the
@@ -1467,7 +1469,11 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     crate::overlay::gpui_host::set_visible(false);
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
+                    if matches!(hide, UiCommand::HideAfterAppSwitch) {
+                        fg_stack.clear();
+                    } else {
+                        restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
+                    }
                     // Cloak fallback: if focus is still ours the invisible
                     // window owns the foreground and typing would land in
                     // the void — real-hide instead so the OS moves on.

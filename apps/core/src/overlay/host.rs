@@ -569,35 +569,9 @@ pub(crate) enum UiCommand {
     ApplyResize,
     /// Delayed keyboard state check (posted ~200ms after hide).
     CheckKeyboardState(Instant),
-    #[cfg(not(feature = "gpui-panel"))]
-    /// Open/show the settings window, preload with a config snapshot.
-    OpenSettings {
-        snapshot: String,
-    },
-    #[cfg(not(feature = "gpui-panel"))]
-    /// WebView finished loading; refresh the page without opening it again.
-    SettingsPageReady,
-    #[cfg(not(feature = "gpui-panel"))]
-    /// Result of a settings save attempt, pushed into the settings page.
-    SettingsSaveResult {
-        json: String,
-    },
-    #[cfg(not(feature = "gpui-panel"))]
-    /// Push a captured hotkey combo into the settings page.
-    SettingsHotkeyRecorded {
-        combo: String,
-    },
-    #[cfg(not(feature = "gpui-panel"))]
-    /// Push the indexer's live status into the settings page.
-    SettingsIndexingStatus {
-        json: String,
-    },
     /// Delayed focus re-assertion after show (fights Explorer focus theft
     /// on Win key hotkeys).  Spawned ~250ms after Painted.
     FocusReassert,
-    #[cfg(not(feature = "gpui-panel"))]
-    /// Close (hide) the settings window via tao API.
-    CloseSettings,
     /// Drive the indexing progress window (CIQ-79).
     IndexingProgress(crate::indexing_progress::ProgressWindowAction),
     /// Delayed close after the completed state; ignored if a newer pass
@@ -771,19 +745,12 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
             None
         }
     };
-    #[cfg(not(feature = "gpui-panel"))]
-    let mut settings_ui: Option<(tao::window::Window, wry::WebView)> = None;
     let mut progress_window: Option<super::indexing_progress::ProgressWindow> = None;
     let mut progress_window_gen: u64 = 0;
     // The progress window is shown without activation, but Windows still hands
     // it the foreground for one beat. The focus handler needs to know that so
     // it does not read the hand-off as the user dismissing the overlay.
     let mut progress_window_visible = false;
-    #[cfg(not(feature = "gpui-panel"))]
-    let mut settings_window_id: Option<tao::window::WindowId> = None;
-    #[cfg(not(feature = "gpui-panel"))]
-    let last_settings_snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
 
     #[cfg(not(feature = "gpui-panel"))]
     if let Some(ref wv) = webview {
@@ -2703,15 +2670,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         focus_input(&webview);
                     }
                 }
-                #[cfg(not(feature = "gpui-panel"))]
-                UiCommand::CloseSettings => {
-                    if let Some((w, _)) = &settings_ui {
-                        animate_window_close(w.hwnd() as HWND);
-                        let _ = w.set_visible(false);
-                        crate::runtime::log_info("[nex] settings window hidden via custom close");
-                        let _ = event_tx.send(OverlayEvent::SettingsClosed);
-                    }
-                }
                 UiCommand::Quit => {
                     #[cfg(feature = "gpui-panel")]
                     native_dock::disable();
@@ -2786,210 +2744,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             window.hide();
                             progress_window_visible = false;
                         }
-                    }
-                }
-                #[cfg(not(feature = "gpui-panel"))]
-                UiCommand::SettingsIndexingStatus { json } => {
-                    if let Some((_, wv)) = &settings_ui {
-                        let arg = serde_json::to_string(&json).unwrap_or_else(|_| "\"{}\"".into());
-                        let script = format!(
-                            "window.indexingStatus && window.indexingStatus(JSON.parse({arg}))"
-                        );
-                        let _ = wv.evaluate_script(&script);
-                    }
-                }
-                #[cfg(not(feature = "gpui-panel"))]
-                UiCommand::SettingsHotkeyRecorded { combo } => {
-                    if let Some((_, wv)) = &settings_ui {
-                        // Combo originates from the recordHotkey native path,
-                        // not free-form JS — but still JSON-escape it before
-                        // interpolating into script so a quote can never
-                        // break out of the string literal.
-                        let arg = serde_json::to_string(&combo).unwrap_or_default();
-                        let script =
-                            format!("window.hotkeyRecorded && window.hotkeyRecorded({arg})");
-                        let _ = wv.evaluate_script(&script);
-                    }
-                }
-                #[cfg(not(feature = "gpui-panel"))]
-                UiCommand::OpenSettings { snapshot}=> {
-                    *last_settings_snapshot
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = Some(snapshot.clone());
-                    if let Some((w, _)) = &settings_ui {
-                        //Already open just raise it
-                        let _ = w.set_visible(true);
-                        let _ = w.set_focus();
-                    } else {
-                        // A window that cannot be created is a settings window
-                        // that does not open, not an overlay loop that ends.
-                        let sw = match tao::window::WindowBuilder::new()
-                            .with_title("Nex Settings")
-                            .with_inner_size(tao::dpi::LogicalSize::new(790.0, 560.0))
-                            .with_decorations(false)
-                            .with_visible(false)
-                            .build(target)
-                        {
-                            Ok(window) => window,
-                            Err(error) => {
-                                crate::logging::warn(&format!(
-                                    "[nex] settings window build failed: {error}; Settings stays closed"
-                                ));
-                                let _ = event_tx.send(OverlayEvent::SettingsClosed);
-                                return;
-                            }
-                        };
-                        settings_window_id = Some(sw.id());
-                        position_window_centered(&sw);
-                        let settings_hwnd_for_ipc: Arc<Mutex<Option<HWND>>> = Arc::new(Mutex::new(Some(sw.hwnd() as HWND)));
-                        let save_tx = event_tx.clone();
-                        let record_hwnd = hwnd;
-                        let proxy_for_ipc = proxy.clone();
-                        // One environment creation at a time, process-wide: see
-                        // `overlay::lock_webview_build`. The page is built on this
-                        // thread, and the bar's page is built on the bar thread, so
-                        // the lock is what keeps the two from overlapping.
-                        let env_guard = crate::overlay::lock_webview_build();
-                        let webview = wry::WebViewBuilder::new()
-                            .with_initialization_script(DISABLE_NATIVE_CONTEXT_MENU)
-                            // Same environment switches as the overlay. A
-                            // second environment over the same user data
-                            // folder with different switches fails its
-                            // controller creation with ERROR_INVALID_STATE and
-                            // used to panic the app shut; see
-                            // `WEBVIEW_BROWSER_ARGS`.
-                            .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
-                            .with_background_color((0, 0, 0, 0))
-                            .with_url("nexasset://localhost/settings.html")
-                            .with_custom_protocol("nexasset".into(),move |_id, request| {
-                                serve_asset(request, false)
-                            })
-                            .with_ipc_handler(move |req| {
-                                use crate::overlay::ipc::{parse_settings, SettingsMessage};
-                                let body = req.body().clone();
-                                match parse_settings(&body) {
-                                    Ok(SettingsMessage::Save(payload)) => {
-                                        if payload.cfg.is_object() {
-                                            let _ = save_tx.send(OverlayEvent::SaveSettings(body));
-                                        } else {
-                                            crate::runtime::log_info(
-                                                "[nex] settings ipc rejected: save cfg is not an object",
-                                            );
-                                        }
-                                    }
-                                    Ok(SettingsMessage::Ready(_)) => {
-                                        let _ = proxy_for_ipc.send_event(UiCommand::SettingsPageReady);
-                                    }
-                                    Ok(SettingsMessage::RecordHotkey(_)) => {
-                                        RECORDING_HOTKEY.store(true, Ordering::SeqCst);
-                                        // A fresh session starts with no Win chord
-                                        // seen, otherwise a chord recorded once would
-                                        // keep every later bare Win tap ignored.
-                                        RECORD_WIN_CHORD.store(false, Ordering::SeqCst);
-                                        // Raw input already swallows the keys;
-                                        // keep Start shut by holding the mask
-                                        // while Win is down (see handle_recording_key).
-                                        register_raw_input_sink(record_hwnd);
-                                    }
-                                    Ok(SettingsMessage::CancelRecord(_)) => {
-                                        RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-                                        RECORD_WIN_CHORD.store(false, Ordering::SeqCst);
-                                        register_raw_input_sink(record_hwnd);
-                                    }
-                                    Ok(SettingsMessage::IndexingStatus(_)) => {
-                                        let proxy = proxy_for_ipc.clone();
-                                        std::thread::spawn(move || {
-                                            let json = match crate::ipc::ipc_call(
-                                                crate::ipc::INDEXER_ENDPOINT,
-                                                &crate::ipc::IpcRequest::new(
-                                                    "status",
-                                                    serde_json::Value::Null,
-                                                ),
-                                            ) {
-                                                Ok(response) if response.ok => response
-                                                    .result
-                                                    .unwrap_or_default()
-                                                    .to_string(),
-                                                _ => "{}".to_string(),
-                                            };
-                                            let _ = proxy.send_event(
-                                                UiCommand::SettingsIndexingStatus { json },
-                                            );
-                                        });
-                                    }
-                                    Ok(SettingsMessage::Minimize(_)) => {
-                                        use windows_sys::Win32::UI::WindowsAndMessaging::{
-                                            ShowWindow, SW_MINIMIZE,
-                                        };
-                                        if let Ok(slot) = settings_hwnd_for_ipc.lock() {
-                                            if let Some(h) = *slot {
-                                                unsafe {
-                                                    ShowWindow(h, SW_MINIMIZE);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Ok(SettingsMessage::Close(_)) => {
-                                        let _ = proxy_for_ipc.send_event(UiCommand::CloseSettings);
-                                    }
-                                    Err(reject) => {
-                                        crate::runtime::log_info(&format!(
-                                            "[nex] settings ipc rejected: {reject}"
-                                        ));
-                                    }
-                                }
-                            })
-                            .build(&sw);
-                        drop(env_guard);
-
-                        // A settings window that cannot be created must never
-                        // take the app with it: the panic here unwound out of
-                        // the overlay event loop and shut Nex down, which is how
-                        // "open settings" became "the app quit" (2026-11-22
-                        // 02:55 and 02:56). The panel stays usable and the
-                        // failure is in the log.
-                        match webview {
-                            Ok(webview) => {
-                                let _ = sw.set_visible(true);
-                                animate_window_open(sw.hwnd() as HWND);
-                                settings_ui = Some((sw, webview));
-                            }
-                            Err(error) => {
-                                crate::runtime::log_warn(&format!(
-                                    "[nex] settings window could not be created: {error}"
-                                ));
-                                let _ = sw.set_visible(false);
-                                settings_window_id = None;
-                                let _ = event_tx.send(OverlayEvent::SettingsClosed);
-                            }
-                        }
-                    }
-                    // push config into the page (works for both fresh and warm opens)
-                    if let Some((_, wv)) = &settings_ui {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.applySettings && window.applySettings({snapshot})"
-                        ));
-                        let _ = event_tx.send(OverlayEvent::SettingsOpened);
-                    }
-                }
-                #[cfg(not(feature = "gpui-panel"))]
-                UiCommand::SettingsPageReady => {
-                    let snapshot = last_settings_snapshot
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .clone();
-                    if let (Some((_, wv)), Some(snapshot)) = (&settings_ui, snapshot) {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.applySettings && window.applySettings({snapshot})"
-                        ));
-                    }
-                }
-                #[cfg(not(feature = "gpui-panel"))]
-                UiCommand::SettingsSaveResult { json } => {
-                    if let Some((_, wv)) = &settings_ui {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.saveResult && window.saveResult({json})"
-                        ));
                     }
                 }
             },
@@ -3255,20 +3009,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         if state_vis {
                             arm_deferred_hide();
                         }
-                    }
-                }
-            }
-            #[cfg(not(feature = "gpui-panel"))]
-            Event::WindowEvent {
-                window_id,
-                event: tao::event::WindowEvent::CloseRequested{ .. },
-                ..
-            } => {
-                //only the settings window may be "closed"; hide it instead of
-                //destroying it so repopening from the tray is instant
-                if Some(window_id) == settings_window_id {
-                    if let Some((_, wv)) = &settings_ui {
-                        let _ = wv.evaluate_script("window.requestCloseSettings && window.requestCloseSettings()");
                     }
                 }
             }
@@ -5213,38 +4953,6 @@ fn position_window(window: &Window, _hwnd: HWND) {
     let y = top + (work_h as f32 * 0.25) as i32;
     window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
 }
-#[cfg(not(feature = "gpui-panel"))]
-/// Center a window on the cursor's monitor work area (both axes).
-fn position_window_centered(window: &Window) {
-    let Some((left, top, right, bottom)) = cursor_monitor_work_area() else {
-        return;
-    };
-    let size = window.inner_size();
-    let x = left + (right - left - size.width as i32) / 2;
-    let y = top + (bottom - top - size.height as i32) / 2;
-    window.set_outer_position(PhysicalPosition::new(x.max(left), y.max(top)));
-}
-
-#[cfg(not(feature = "gpui-panel"))]
-fn animate_window_open(hwnd: HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::AnimateWindow;
-    const AW_BLEND: u32 = 0x00080000;
-    const AW_ACTIVATE: u32 = 0x00020000;
-    unsafe {
-        AnimateWindow(hwnd, 200, AW_BLEND | AW_ACTIVATE);
-    }
-}
-
-#[cfg(not(feature = "gpui-panel"))]
-fn animate_window_close(hwnd: HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::AnimateWindow;
-    const AW_BLEND: u32 = 0x00080000;
-    const AW_HIDE: u32 = 0x00100000;
-    unsafe {
-        AnimateWindow(hwnd, 200, AW_BLEND | AW_HIDE);
-    }
-}
-
 fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
@@ -5817,8 +5525,6 @@ unsafe fn handle_recording_key(vk: u16, flags: u16, _ctx: &InstanceSignalCtx) ->
             return;
         }
         RECORDING_HOTKEY.store(false, Ordering::SeqCst);
-        #[cfg(not(feature = "gpui-panel"))]
-        let _ = _ctx.event_tx.send(OverlayEvent::HotkeyRecorded(combo));
     };
     let is_break = (flags & RI_KEY_BREAK) != 0;
     //ESC cancels recording, any other key is a candidate.

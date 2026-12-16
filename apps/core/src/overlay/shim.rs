@@ -825,18 +825,6 @@ impl NativeOverlayShell {
     pub fn quit_if_running(&self) {
         self.post(UiCommand::Quit);
     }
-    #[cfg(not(feature = "gpui-panel"))]
-    pub fn open_settings(&self, snapshot: String) {
-        self.post(UiCommand::OpenSettings { snapshot });
-    }
-    #[cfg(not(feature = "gpui-panel"))]
-    pub fn settings_save_result(&self, json: String) {
-        self.post(UiCommand::SettingsSaveResult { json });
-    }
-    #[cfg(not(feature = "gpui-panel"))]
-    pub fn settings_hotkey_recorded(&self, combo: String) {
-        self.post(UiCommand::SettingsHotkeyRecorded { combo });
-    }
 
     pub(crate) fn begin_app_library(&self) {
         self.with_state(|s| {

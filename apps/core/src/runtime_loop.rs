@@ -2399,20 +2399,6 @@ impl RuntimeWorker {
         if let Some(session) = &self.native_settings {
             session.reply(feedback);
         }
-        #[cfg(not(feature = "gpui-panel"))]
-        self.overlay.settings_save_result(feedback.web_json());
-    }
-
-    #[cfg(not(feature = "gpui-panel"))]
-    fn open_full_settings(&self, theme: crate::overlay::model::Theme) {
-        let palette = match theme {
-            crate::overlay::model::Theme::Light => "light",
-            crate::overlay::model::Theme::Dark => "dark",
-        };
-        let snap = crate::settings_snapshot::build(
-            &self.runtime_config, palette, self.dock_requested(), self.dock_status,
-        );
-        self.overlay.open_settings(snap);
     }
 
     fn on_event(&mut self, event: OverlayEvent) {
@@ -2807,8 +2793,6 @@ impl RuntimeWorker {
                 }
                 #[cfg(feature = "gpui-panel")]
                 let handoff = self.overlay.hide_for_settings();
-                #[cfg(not(feature = "gpui-panel"))]
-                self.overlay.hide_now();
                 log_info("[nex] settings open — hotkey suppressed");
                 let theme = crate::overlay::platform::detect_system_theme();
                 if !native {
@@ -2828,8 +2812,6 @@ impl RuntimeWorker {
                         self.finish_settings_close();
                     }
                 }
-                #[cfg(not(feature = "gpui-panel"))]
-                self.open_full_settings(theme);
             }
             OverlayEvent::CheckUpdates => {
                 self.overlay.set_status_text("Updating...");
@@ -3088,10 +3070,6 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::SettingsClosed => self.finish_settings_close(),
-            #[cfg(not(feature = "gpui-panel"))]
-            OverlayEvent::HotkeyRecorded(combo) => {
-                self.overlay.settings_hotkey_recorded(combo);
-            }
 
             OverlayEvent::TrayCheckForUpdates => {
                 // The menu item is called "Check for Updates", so it checks. It

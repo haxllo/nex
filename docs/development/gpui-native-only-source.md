@@ -18,6 +18,10 @@ with the AppBar's old presentation state, are also removed. The native AppBar
 reservation, popup and input paths, and the indexer's progress command and
 finish timer are unchanged. Windows CI rejects reintroduction of those files.
 
+The shared launcher no longer builds or sends messages to a WebView Settings
+window. GPUI still owns Settings activation, hotkey recording and save
+feedback; the existing config save and Dock acknowledgement paths are intact.
+
 Remaining work before closing #538: remove the unreachable non-GPUI branches
 in the shared Rust host and audit native tests for behavior previously covered
 by the retired page tests. An automated build is not a live Windows check of

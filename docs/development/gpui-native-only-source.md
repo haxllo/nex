@@ -22,7 +22,12 @@ The shared launcher no longer builds or sends messages to a WebView Settings
 window. GPUI still owns Settings activation, hotkey recording and save
 feedback; the existing config save and Dock acknowledgement paths are intact.
 
-Remaining work before closing #538: remove the unreachable non-GPUI branches
-in the shared Rust host and audit native tests for behavior previously covered
+The launcher no longer has a WebView constructor, DOM input or message
+handlers, browser-process diagnostics, or a controller rebuild path. The
+shared host temporarily retains an uninhabited page type and unreachable
+presentation plumbing to keep the native shell behavior unchanged.
+
+Remaining work before closing #538: remove that shared-host plumbing and
+audit native tests for behavior previously covered
 by the retired page tests. An automated build is not a live Windows check of
 focus, work-area recovery, monitor scaling, or material rendering.

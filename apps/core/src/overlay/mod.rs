@@ -1,18 +1,13 @@
-//! WebView2 overlay for Nex.
+//! Native Windows overlay for Nex.
 //!
-//! A borderless, transparent, always-on-top tao window hosts a wry
-//! WebView that renders the premium cmdk-style UI from embedded
-//! HTML/CSS/JS assets. The Rust side pushes state to JS via
-//! `evaluate_script("window.nex.apply(..)")` and receives input via
-//! the wry IPC handler, translating it into the existing
-//! [`OverlayEvent`] channel the runtime worker drains.
+//! GPUI owns the launcher renderer; the shared Windows host coordinates
+//! native input, shell integration, and runtime commands.
 //!
 //! Architecture:
-//!   * [`host`]    — tao event loop + wry WebView + warm-then-release.
+//!   * [`host`]    — shared Tao event loop and native window coordination.
 //!   * [`model`]   — `OverlayEvent`, `OverlayRow`, `OverlayRowRole`,
 //!                    `ShimState`, `Theme`.
-//!   * [`icons`]   — LRU PNG-byte cache for the `nexasset://icon/…`
-//!                    custom protocol.
+//!   * [`icons`]   — LRU PNG-byte cache for app icons.
 //!   * [`icon_disk_cache`] — bounded, fingerprint-validated PNG store
 //!                    behind the icon LRU (survives restarts).
 //!   * [`shim`]    — `NativeOverlayShell` imperative API the runtime
@@ -22,7 +17,7 @@
 //!                    (`FindWindowW` + registered window messages).
 //!   * [`hotkey`]  — `RegisterHotKey` + `GetMessageW` listener thread.
 //!   * [`tray`]    — system tray icon with context menu.
-//!   * [`refraction`] — native glass spike: D3D11 child beneath WebView.
+//!   * [`refraction`] — native glass composition.
 
 #[cfg(target_os = "windows")]
 mod launcher_metrics;
@@ -87,23 +82,6 @@ pub use model::{OverlayEvent, OverlayRow, OverlayRowRole};
 
 #[cfg(target_os = "windows")]
 pub use shim::NativeOverlayShell;
-
-/// Serialises every WebView2 environment creation in the process.
-///
-/// wry builds a separate environment per WebView on Windows, over one user-data
-/// folder. Two of them created concurrently from different threads fail the second
-/// controller with `ERROR_INVALID_STATE` (0x8007139F) - that is what took the app
-/// down when the settings window was opened. The lock keeps every creation
-/// sequential without forcing them all onto the host thread, which is what the bar
-/// needed: building its page there blocked the UI for 7.7 s.
-///
-/// Held across the whole `build()`, not just the environment call: the controller
-/// and the page load are part of the same creation.
-#[cfg(all(windows, not(feature = "gpui-panel")))]
-pub(crate) fn lock_webview_build() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 #[cfg(target_os = "windows")]
 pub use platform::{

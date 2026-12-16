@@ -261,33 +261,10 @@ use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-#[cfg(not(feature = "gpui-panel"))]
-use wry::{
-    WebView as LegacyLauncherPage, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
-    http::Request,
-};
 
-// Shared coordinator code accepts an optional legacy page. Native builds have
-// no way to construct one, even if the native owner fails or restarts.
-#[cfg(feature = "gpui-panel")]
+// Temporary marker while the shared host’s old presentation plumbing is retired.
+// There is no renderer behind it and no way to construct a page.
 enum LegacyLauncherPage {}
-
-/// Browser switches every Nex webview must share.
-///
-/// WebView2 keys the browser process on the user data folder *and* the options
-/// used to create the environment. A second environment over the same folder
-/// with different `AdditionalBrowserArguments` fails to create its controller
-/// with `ERROR_INVALID_STATE` (0x8007139F), which is what took the whole app
-/// down when the settings window was opened: the overlay's switches were added
-/// on 2026-11-21 (`0df63a2f`) and settings stopped opening the same day
-/// (2026-11-21 18:22, then 2026-11-22 02:55 and 02:56 - two opens, two panics).
-/// Both webviews are built from this string so there is only ever one
-/// environment.
-/// wry replaces its own defaults when this is set, so they are repeated here:
-/// the mini-menu and SmartScreen switches it adds for every webview, and
-/// autoplay, which wry sets by default.
-#[cfg(not(feature = "gpui-panel"))]
-pub(crate) const WEBVIEW_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows";
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -339,12 +316,6 @@ const POST_SHOW_QUIESCENCE_MS: u64 = 2000;
 /// at the rounded corners.
 const OPAQUE_DARK_RGBA: (u8, u8, u8, u8) = (0x12, 0x12, 0x12, 255);
 const OPAQUE_LIGHT_RGBA: (u8, u8, u8, u8) = (0xfa, 0xfa, 0xfa, 255);
-#[cfg(not(feature = "gpui-panel"))]
-pub(crate) const DISABLE_NATIVE_CONTEXT_MENU: &str = r#"
-document.addEventListener('contextmenu', function (event) {
-  event.preventDefault();
-}, true);
-"#;
 /// Commands the shim posts to the UI thread via the event-loop proxy.
 #[derive(Debug, Clone)]
 /// Times one UI command and logs it if it held the thread (CIQ-236).
@@ -680,7 +651,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // the latch first, glass sessions start border-NONE + DONOTROUND.
     // Keep the border suppressed while hidden; the visible show path applies
     // the selected native or CSS frame after the final window geometry lands.
-    let acrylic_available = apply_window_chrome(&window, &state, true);
+    let _ = apply_window_chrome(&window, &state, true);
     // A window that has never been shown is not cloaked, so the boot
     // environment can compose it before the first show and DWM then draws a
     // frame/shadow around the fully transparent panel-sized host (the boot
@@ -732,18 +703,9 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // only so registered system hotkeys keep working while nex is
     // focused.
 
-    #[cfg(feature = "gpui-panel")]
     let webview: Option<LegacyLauncherPage> = {
         crate::logging::info("[gpui] native launcher selected: no launcher WebView created");
         None
-    };
-    #[cfg(not(feature = "gpui-panel"))]
-    let mut webview = match build_webview(&window, &state, &proxy, &event_tx, acrylic_available) {
-        Ok(wv) => Some(wv),
-        Err(e) => {
-            crate::logging::warn(&format!("[nex] webview build failed: {e}"));
-            None
-        }
     };
     let mut progress_window: Option<super::indexing_progress::ProgressWindow> = None;
     let mut progress_window_gen: u64 = 0;
@@ -752,13 +714,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     // it does not read the hand-off as the user dismissing the overlay.
     let mut progress_window_visible = false;
 
-    #[cfg(not(feature = "gpui-panel"))]
-    if let Some(ref wv) = webview {
-        subscribe_webview2_diagnostics(wv);
-        // Oversize the viewport up front so the first show/grow has
-        // pre-rasterized content beyond the window edge.
-        keep_webview_viewport_max(&window, wv);
-    }
     let mut ready = false;
     // The dock is the launcher window at rest: same window, same glass, same
     // radius, compact height, width measured by the page.
@@ -1665,57 +1620,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     }
                     show_cmd_at = Some(mark_show_start());
                     push_fg_stack(&mut fg_stack, hwnd);
-                    #[cfg(not(feature = "gpui-panel"))]
-                    if webview.is_none() {
-                        ready = false;
-                        // Mark the show as pending before building the
-                        // WebView so that spurious Focused(false) events
-                        // (sent by Tao/Windows during WebView creation)
-                        // do not trigger Escape and hide the overlay
-                        // before WebviewReady can display it.
-                        begin_pending_show(&state, &mut show_pending);
-
-                        match build_webview(
-                            &window,
-                            &state,
-                            &proxy,
-                            &event_tx,
-                            acrylic_available,
-                        ) {
-                            Ok(wv) => {
-                                subscribe_webview2_diagnostics(&wv);
-                                webview = Some(wv);
-                                // A fresh page starts with an empty iconCache:
-                                // everything it had been sent is gone with the
-                                // old WebView.
-                                icon_cache.clear_sent();
-                            }
-                            Err(e) => {
-                                crate::logging::warn(&format!("[nex] webview build failed: {e}"));
-                                // No window exists and the page will never reach
-                                // WebviewReady, so stop claiming a show is coming:
-                                // otherwise every later hotkey does nothing with no
-                                // trace of why.
-                                show_pending = false;
-                                // No launcher is coming after a failed build;
-                                // let the dock own resizes again, and do not
-                                // leave the window cloaked forever.
-                                launcher_active = false;
-                                let _ = set_overlay_cloaked(hwnd, false);
-                                if let Ok(mut s) = state.lock() {
-                                    s.visible = false;
-                                    s.app_library = None;
-                                }
-                                let _ = event_tx.send(OverlayEvent::UpdateStatus(
-                                    "The panel could not be drawn. Quit and start Nex again.".to_string(),
-                                ));
-                                return;
-                            }
-                        }
-                        // Defer show until WebviewReady — the WebView
-                        // loads async and we don't want a blank window.
-                        return;
-                    }
                     if !ready {
                         // WebView exists but the page hasn't loaded yet
                         // (e.g. Show raced the eager build's WebviewReady
@@ -2290,33 +2194,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         "[nex][dock] mode={on} launcher_up={}",
                         OVERLAY_VISIBLE.load(Ordering::SeqCst)
                     ));
-                    // The WebView Dock is reachable only in a feature-off build.
-                    #[cfg(not(feature = "gpui-panel"))]
-                    if on && webview.is_none()
-                        && (!native_dock_candidate(&state) || dock_presentation.recovery_button) {
-                        ready = false;
-                        match build_webview(&window,&state,&proxy,&event_tx,acrylic_available) {
-                            Ok(wv) => {
-                                subscribe_webview2_diagnostics(&wv);
-                                webview = Some(wv);
-                                icon_cache.clear_sent();
-                            }
-                            Err(error) => {
-                                crate::logging::warn(&format!("[nex] dock WebView build failed: {error}"));
-                                if let Some((generation, delay)) = dock_build_retry.retry() {
-                                    let retry_proxy = proxy.clone();
-                                    std::thread::spawn(move || {
-                                        std::thread::sleep(delay);
-                                        try_send_ui(&retry_proxy, UiCommand::DockMode {
-                                            on: true,
-                                            retry_generation: Some(generation),
-                                        });
-                                    });
-                                }
-                                return;
-                            }
-                        }
-                    }
                     if on && !native_dock_candidate(&state) && ready && let Some(wv) = webview.as_ref()
                         && let Some(update) = &last_dock { update.post_to(wv); }
                     dock_mode = on;
@@ -2488,8 +2365,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         // characters).
                         #[cfg(feature = "gpui-panel")]
                         let gpui_only = crate::overlay::gpui_host::only_mode();
-                        #[cfg(not(feature = "gpui-panel"))]
-                        let gpui_only = false;
                         if !gpui_only {
                             focus_input(&webview);
                         }
@@ -3041,13 +2916,13 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
 
 // A compatibility page in a GPUI build must be readable without a live
 // background, including on cold failure before the first launcher show.
-const LEGACY_MATERIALS: bool = !cfg!(feature = "gpui-panel");
+const LEGACY_MATERIALS: bool = false;
 
 fn webview_transparency_enabled() -> bool {
     LEGACY_MATERIALS && crate::overlay::platform::transparency_enabled()
 }
 
-#[cfg(any(test, not(feature = "gpui-panel")))]
+#[cfg(test)]
 fn initial_page_color(s: &ShimState) -> Option<(u8, u8, u8, u8)> {
     use crate::config::PanelBackground::*;
     match s.panel_background {
@@ -3059,523 +2934,11 @@ fn initial_page_color(s: &ShimState) -> Option<(u8, u8, u8, u8)> {
     }
 }
 
-/// Build a WebView on `window` with the custom protocol + IPC handler.
-#[cfg(not(feature = "gpui-panel"))]
-fn build_webview(
-    window: &Window,
-    state: &Arc<SharedState>,
-    proxy: &EventLoopProxy<UiCommand>,
-    event_tx: &Sender<OverlayEvent>,
-    acrylic_available: bool,
-) -> Result<LegacyLauncherPage, String> {
-    let ipc_state = state.clone();
-    let ipc_proxy = proxy.clone();
-    let ipc_tx = event_tx.clone();
-
-    // Chromium chooses subpixel versus grayscale text at creation time.
-    let opaque_bg = state.lock().ok().and_then(|s| initial_page_color(&s));
-    // The acrylic CSS override (transparent panel-surface) must also stay
-    // glass-only: injected in an opaque mode it puts all text over a
-    // transparent panel and grayscales everything, voiding the opaque
-    // surface above. Both are creation-time: switching modes needs restart.
-    let glass_css = acrylic_available && opaque_bg.is_none();
-    let builder = WebViewBuilder::new()
-        .with_initialization_script(DISABLE_NATIVE_CONTEXT_MENU)
-        // The overlay spends most of its life hidden, and WebView2 answers a
-        // hidden window by throttling and eventually suspending the renderer.
-        // That throttling is paid back on the next show: the page took 693 ms
-        // to post its first paint after an idle period, with nothing running on
-        // our side. Keeping the renderer scheduled costs an idle process some
-        // CPU but makes the show path the only thing left to measure.
-        .with_additional_browser_args(WEBVIEW_BROWSER_ARGS)
-        .with_transparent(opaque_bg.is_none());
-    let builder = match opaque_bg {
-        Some(bg) => builder.with_background_color(bg),
-        None => builder.with_background_color((0, 0, 0, 0)),
-    };
-    // Environment creation is serialised across the process: the bar builds its
-    // page on its own thread now, and two creations over one user-data folder at
-    // the same time is the `ERROR_INVALID_STATE` that took the app down when the
-    // settings window was opened.
-    let _env = crate::overlay::lock_webview_build();
-    let webview = builder
-        .with_url("nexasset://localhost/")
-        .with_custom_protocol("nexasset".into(), move |_id, request| {
-            serve_asset(request, glass_css)
-        })
-        .with_ipc_handler(move |req: Request<String>| {
-            handle_ipc(req.body(), &ipc_state, &ipc_proxy, &ipc_tx);
-        })
-        .build(window)
-        .map_err(|e| format!("{e}"))?;
-
-    Ok(webview)
-}
-
-/// Parse one IPC message from the page and act on it. The body is
-/// strictly deserialized into [`crate::overlay::ipc::OverlayMessage`]:
-/// malformed JSON, unknown message types, and unknown fields are
-/// rejected with a log line instead of being silently coerced.
-#[cfg(not(feature = "gpui-panel"))]
-fn handle_ipc(
-    body: &str,
-    state: &Arc<SharedState>,
-    proxy: &EventLoopProxy<UiCommand>,
-    event_tx: &Sender<OverlayEvent>,
-) {
-    use crate::overlay::ipc::{parse_overlay, OverlayMessage};
-    let msg = match parse_overlay(body) {
-        Ok(msg) => msg,
-        Err(reject) => {
-            crate::runtime::log_info(&format!("[nex] overlay ipc rejected: {reject}"));
-            return;
-        }
-    };
-    match msg {
-        OverlayMessage::Ready(_) => {
-            try_send_ui(proxy, UiCommand::WebviewReady);
-        }
-        OverlayMessage::Query(p) => {
-            // Ignore queries that fire after hide (debounced input
-            // races with Escape).  The shim clears query/rows on
-            // hide; a stale query would prevent idle-state setup.
-            if !state.lock().map(|s| s.visible).unwrap_or(false) {
-                return;
-            }
-            let q = p.v;
-            // The first few keystrokes after a show are the ones people
-            // notice. Stamp them end to end so a slow one names its own
-            // stage instead of being blamed on the search: `js_to_host_ms` is
-            // the WebView input handler plus the IPC hop, `keydown_to_input_ms`
-            // is how long the WebView took to turn the key into an input event,
-            // and `since_show_ms` says whether the key simply arrived while the
-            // panel was still arming.
-            if QUERIES_LOGGED_SINCE_SHOW.load(std::sync::atomic::Ordering::Relaxed) < 3 {
-                QUERIES_LOGGED_SINCE_SHOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let host_now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let show_at = SHOW_EPOCH_MS.load(std::sync::atomic::Ordering::Relaxed);
-                let show_since_ms = if show_at > 0 { host_now_ms - show_at } else { -1 };
-                let js_lag = p.at.map(|at| host_now_ms - at);
-                let keydelay = p.at.zip(p.key_at).map(|(at, key_at)| at - key_at);
-                crate::runtime::log_info(&format!(
-                    "[nex] query_rx chars={} since_show_ms={} js_to_host_ms={} keydown_to_input_ms={}",
-                    q.chars().count(),
-                    show_since_ms,
-                    js_lag.map(|v| v.to_string()).unwrap_or_else(|| "n/a".to_string()),
-                    keydelay.map(|v| v.to_string()).unwrap_or_else(|| "n/a".to_string()),
-                ));
-            }
-            if let Ok(mut s) = state.lock() {
-                s.set_query(&q);
-            }
-            let _ = event_tx.send(OverlayEvent::QueryChanged(q));
-        }
-        OverlayMessage::Submit(p) => {
-            let idx = p.v as usize;
-            if let Ok(mut s) = state.lock() {
-                s.selected = idx;
-            }
-            let _ = event_tx.send(OverlayEvent::Submit);
-        }
-        OverlayMessage::Select(p) => {
-            let idx = p.v as usize;
-            if let Ok(mut s) = state.lock() {
-                s.selected = idx;
-            }
-        }
-        OverlayMessage::Escape(_) => {
-            let _ = event_tx.send(OverlayEvent::Escape);
-        }
-        OverlayMessage::Resize(p) => {
-            // JS sends {t:"resize", v:{v:h, immediate:bool}} (new) or
-            // {t:"resize", v:h} (legacy number-only).
-            let (h, immediate) = p.v.height_and_immediate();
-            let src = p.v.src();
-            try_send_ui(proxy, UiCommand::Resize { h, immediate, src });
-        }
-        OverlayMessage::DockFrame(p) => try_send_ui(proxy, UiCommand::DockFrame(p.v)),
-        OverlayMessage::DockRecoveryAlive(p) => try_send_ui(proxy, UiCommand::DockRecoveryAlive(p.v.get())),
-        OverlayMessage::DockAllApps(p) => try_send_ui(proxy, UiCommand::DockAllApps(p.v.get())),
-        OverlayMessage::AppsNext(p) => {
-            let _ = event_tx.send(OverlayEvent::AppLibraryPage { revision: p.v, forward: true });
-        }
-        OverlayMessage::AppsPrevious(p) => {
-            let _ = event_tx.send(OverlayEvent::AppLibraryPage { revision: p.v, forward: false });
-        }
-        OverlayMessage::DockRestoreTaskbar(p) => try_send_ui(proxy, UiCommand::DockRestoreTaskbar(p.v.get())),
-        OverlayMessage::DockActivate(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Activate)),
-        OverlayMessage::DockMinimize(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Minimize)),
-        OverlayMessage::DockClose(p) => try_send_ui(proxy, UiCommand::DockAction(p.v, crate::dock_snapshot::DockAction::Close)),
-        OverlayMessage::Heartbeat(payload) => {
-            // CIQ-236: a gap here means the page stopped running while hidden.
-            crate::overlay::probe::note_heartbeat(payload.v);
-        }
-        OverlayMessage::Painted(payload) => {
-            // First paint after push_state — safe to show the window.
-            // Deferred from WebviewReady / Show to avoid a flash of
-            // uncomposited content before the WebView2 paints.
-            try_send_ui(proxy, UiCommand::Painted(payload.v));
-        }
-        OverlayMessage::Pin(p) => {
-            let _ = event_tx.send(OverlayEvent::PinApp(p.v));
-        }
-        OverlayMessage::Unpin(p) => {
-            let _ = event_tx.send(OverlayEvent::UnpinApp(p.v));
-        }
-        OverlayMessage::Bookmark(p) => {
-            let _ = event_tx.send(OverlayEvent::Bookmark(p.v.title, p.v.url, p.v.remove));
-        }
-        OverlayMessage::AddToQuickLaunch(p) => {
-            let _ = event_tx.send(OverlayEvent::AddToQuickLaunch(p.v));
-        }
-        OverlayMessage::LaunchQuickLaunch(p) => {
-            let _ = event_tx.send(OverlayEvent::LaunchQuickLaunch(p.v));
-        }
-        OverlayMessage::PowerAction(p) => {
-            let event = match p.v.as_str() {
-                "lock" => OverlayEvent::TrayLock,
-                "sleep" => OverlayEvent::TraySleep,
-                "shutdown" => OverlayEvent::PowerMenuShutdown,
-                "restart" => OverlayEvent::PowerMenuRestart,
-                "signout" => OverlayEvent::TraySignOut,
-                // Unreachable: the parser allow-lists power actions, but
-                // log rather than silently drop if schemas ever diverge.
-                _ => {
-                    crate::runtime::log_info(&format!(
-                        "[nex] overlay ipc rejected: unknown power action {:?}",
-                        p.v
-                    ));
-                    return;
-                }
-            };
-            let _ = event_tx.send(event);
-        }
-        OverlayMessage::ResultAction(p) => {
-            let request = super::result_context::ResultActionRequest {
-                rows_revision: p.v.revision,
-                index: p.v.index as usize,
-                query: p.v.query.into(),
-                action: p.v.action,
-                uninstall_revision: p.v.uninstall_revision,
-            };
-            let _ = event_tx.send(OverlayEvent::ResultAction(request));
-        }
-        OverlayMessage::ContextAction(p) => {
-            let _ = event_tx.send(OverlayEvent::ContextAction(p.v.action, p.v.title, p.v.path));
-        }
-        OverlayMessage::Settings(_) => {
-            let _ = event_tx.send(OverlayEvent::OpenSettings);
-        }
-        OverlayMessage::CheckUpdates(_) => {
-            let _ = event_tx.send(OverlayEvent::CheckUpdates);
-        }
-        OverlayMessage::MediaToggle(_) => {
-            let _ = event_tx.send(OverlayEvent::MediaToggle);
-        }
-        OverlayMessage::MediaNext(_) => {
-            let _ = event_tx.send(OverlayEvent::MediaNext);
-        }
-        OverlayMessage::MediaPrev(_) => {
-            let _ = event_tx.send(OverlayEvent::MediaPrev);
-        }
-        OverlayMessage::MediaRefresh(_) => {
-            let _ = event_tx.send(OverlayEvent::MediaRefresh);
-        }
-        OverlayMessage::MediaSeek(p) => {
-            let _ = event_tx.send(OverlayEvent::MediaSeek(p.v));
-        }
-        OverlayMessage::MediaVolume(p) => {
-            let _ = event_tx.send(OverlayEvent::MediaVolume(p.v));
-        }
-        OverlayMessage::MediaMute(_) => {
-            let _ = event_tx.send(OverlayEvent::MediaMute);
-        }
-        OverlayMessage::MediaSession(p) => {
-            let _ = event_tx.send(OverlayEvent::MediaSession(p.v));
-        }
-        OverlayMessage::WhatsNew(_) => {
-            let _ = event_tx.send(OverlayEvent::WhatsNew);
-        }
-        OverlayMessage::WhatsNewRelease(_) => {
-            let _ = event_tx.send(OverlayEvent::WhatsNewRelease);
-        }
-        OverlayMessage::WhatsNewSeen(_) => {
-            let _ = event_tx.send(OverlayEvent::WhatsNewSeen);
-        }
-        OverlayMessage::ChatState(_) => {
-            let _ = event_tx.send(OverlayEvent::ChatState);
-        }
-        OverlayMessage::ChatConfigure(p) => {
-            if let Ok(raw) = serde_json::to_string(&p) {
-                let _ = event_tx.send(OverlayEvent::ChatConfigure(raw));
-            }
-        }
-        OverlayMessage::ChatFetchModels(p) => {
-            if let Ok(raw) = serde_json::to_string(&p) {
-                let _ = event_tx.send(OverlayEvent::ChatFetchModels(raw));
-            }
-        }
-        OverlayMessage::ChatSend(p) => {
-            if let Ok(raw) = serde_json::to_string(&p) {
-                let _ = event_tx.send(OverlayEvent::ChatSend(raw));
-            }
-        }
-        OverlayMessage::ChatConnect(p) => {
-            let _ = event_tx.send(OverlayEvent::ChatConnect(p.v));
-        }
-        OverlayMessage::ChatDisconnect(_) => {
-            let _ = event_tx.send(OverlayEvent::ChatDisconnect);
-        }
-        OverlayMessage::ChatCancel(p) => {
-            let _ = event_tx.send(OverlayEvent::ChatCancel(p.request_id));
-        }
-        OverlayMessage::ChatConfirmAction(p) => {
-            let _ = event_tx.send(OverlayEvent::ChatConfirmAction(
-                p.request_id,
-                p.accept,
-                p.all,
-            ));
-        }
-        OverlayMessage::ChatPickFiles(_) => {
-            try_send_ui(proxy, UiCommand::OpenChatFilePicker);
-        }
-        OverlayMessage::ChatPickerNavigate(p) => {
-            try_send_ui(proxy, UiCommand::ChatPickerNavigate(p.v));
-        }
-        OverlayMessage::ChatPickerUp(_) => {
-            try_send_ui(proxy, UiCommand::ChatPickerUp);
-        }
-        OverlayMessage::ChatPickerAdd(p) => {
-            try_send_ui(proxy, UiCommand::ChatPickerAdd(p.entries));
-        }
-        OverlayMessage::ChatListFolder(p) => {
-            crate::runtime::log_info(&format!("[nex][scope] request path={:?}", p.path));
-            // Only a folder that is still there and absolute is listed; a stale
-            // chip must not turn into a read of something else.
-            let path = std::path::PathBuf::from(&p.path);
-            let generation = CHAT_FOLDER_GENERATION.fetch_add(1, Ordering::SeqCst);
-            // Stat once: this runs on the thread that also pumps the keyboard
-            // hook, and on a network path each is_dir() is a round trip.
-            let absolute = path.is_absolute();
-            let listed = absolute && path.is_dir();
-            if !listed {
-                crate::runtime::log_info(&format!(
-                    "[nex][scope] rejected path={:?} absolute={} dir={}",
-                    path, absolute, listed
-                ));
-                try_send_ui(
-                    proxy,
-                    UiCommand::ChatFolderListed {
-                        generation,
-                        path,
-                        result: Err("This folder is no longer there.".into()),
-                    },
-                );
-                return;
-            }
-            if let Err(error) = start_chat_folder_listing(proxy, generation, path) {
-                crate::runtime::log_warn(&format!("[nex] {error}"));
-            }
-        }
-        OverlayMessage::ChatAttachPaths(p) => {
-            // Only the cheap syntactic check happens here. Whether each file
-            // still exists is answered by read_chat_files on its own thread,
-            // which reports "Nex couldn't read <name>." for one that vanished;
-            // stat-ing every path on the IPC thread made a network pick wait.
-            let paths: Vec<std::path::PathBuf> = p
-                .paths
-                .iter()
-                .map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .collect();
-            if paths.is_empty() {
-                return;
-            }
-            if let Err(error) = start_chat_attach_paths(proxy, paths) {
-                crate::runtime::log_warn(&format!("[nex] {error}"));
-            }
-        }
-        OverlayMessage::ChatPickerCancel(_) => {
-            try_send_ui(
-                proxy,
-                UiCommand::ChatPickerCancel {
-                    dismiss_overlay: false,
-                },
-            );
-        }
-        OverlayMessage::OpenExternal(p) => {
-            let _ = event_tx.send(OverlayEvent::OpenExternal(p.v));
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────
-// WebView2 diagnostics — subscribe to process-death events so the
-// overlay doesn't silently go dead without any log output.
-// ─────────────────────────────────────────────────────────────────
-
-/// Best-effort subscription to `ICoreWebView2::add_ProcessFailed`.
-///
-/// Logs `[nex:webview2] process_failed kind=<N>` when the WebView2
-/// renderer, GPU, or utility process crashes or is killed. Never
-/// propagates — subscription failure is logged and forgotten.
-#[cfg(not(feature = "gpui-panel"))]
-fn subscribe_webview2_diagnostics(webview: &LegacyLauncherPage) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use webview2_com_sys::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2ProcessFailedEventArgs, ICoreWebView2ProcessFailedEventHandler,
-        ICoreWebView2ProcessFailedEventHandler_Vtbl, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    };
-    use windows_core::Interface;
-
-    // ── minimal COM object implementing ICoreWebView2ProcessFailedEventHandler ──
-
-    #[repr(C)]
-    struct ProcessFailedHandler {
-        vtbl: *const ICoreWebView2ProcessFailedEventHandler_Vtbl,
-        ref_count: AtomicU32,
-    }
-
-    unsafe impl Send for ProcessFailedHandler {}
-    unsafe impl Sync for ProcessFailedHandler {}
-
-    unsafe extern "system" fn invoke(
-        _this: *mut core::ffi::c_void,
-        _sender: *mut core::ffi::c_void,
-        args: *mut core::ffi::c_void,
-    ) -> windows_core::HRESULT {
-        if !args.is_null() {
-            // SAFETY: WebView2 passes a valid ICoreWebView2ProcessFailedEventArgs pointer
-            let args = unsafe { &*(args as *const ICoreWebView2ProcessFailedEventArgs) };
-            let mut kind: COREWEBVIEW2_PROCESS_FAILED_KIND = unsafe { std::mem::zeroed() };
-            if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok() {
-                crate::logging::error(&format!("[nex:webview2] process_failed kind={}", kind.0));
-            } else {
-                crate::logging::error("[nex:webview2] process_failed kind=<unreadable>");
-            }
-        }
-        windows_core::HRESULT(0)
-    }
-
-    unsafe extern "system" fn add_ref(this: *mut core::ffi::c_void) -> u32 {
-        // SAFETY: `this` points to a valid ProcessFailedHandler from Box::into_raw
-        let h = unsafe { &*(this as *const ProcessFailedHandler) };
-        h.ref_count.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    unsafe extern "system" fn release(this: *mut core::ffi::c_void) -> u32 {
-        // SAFETY: `this` points to a valid ProcessFailedHandler from Box::into_raw
-        let h = unsafe { &*(this as *const ProcessFailedHandler) };
-        let prev = h.ref_count.fetch_sub(1, Ordering::Release);
-        if prev == 1 {
-            // SAFETY: ref_count reached 0; we own the sole reference.
-            unsafe {
-                drop(Box::from_raw(this as *mut ProcessFailedHandler));
-            }
-        }
-        prev - 1
-    }
-
-    unsafe extern "system" fn query_interface(
-        _this: *mut core::ffi::c_void,
-        iid: *const windows_core::GUID,
-        out: *mut *mut core::ffi::c_void,
-    ) -> windows_core::HRESULT {
-        if out.is_null() {
-            return windows_core::imp::E_POINTER;
-        }
-        // SAFETY: out is non-null per check above
-        unsafe {
-            *out = core::ptr::null_mut();
-        }
-        if iid.is_null() {
-            return windows_core::imp::E_INVALIDARG;
-        }
-        // Support IUnknown and our own interface.
-        // SAFETY: iid is non-null per check above
-        let iid = unsafe { &*iid };
-        if *iid == <windows_core::IUnknown as Interface>::IID
-            || *iid == <ICoreWebView2ProcessFailedEventHandler as Interface>::IID
-        {
-            // SAFETY: out is non-null per check above
-            unsafe {
-                *out = _this;
-            }
-            // SAFETY: _this points to a valid ProcessFailedHandler
-            unsafe {
-                add_ref(_this);
-            }
-            windows_core::imp::S_OK
-        } else {
-            windows_core::imp::E_NOINTERFACE
-        }
-    }
-
-    static VTBL: ICoreWebView2ProcessFailedEventHandler_Vtbl =
-        ICoreWebView2ProcessFailedEventHandler_Vtbl {
-            base__: windows_core::IUnknown_Vtbl {
-                QueryInterface: query_interface,
-                AddRef: add_ref,
-                Release: release,
-            },
-            Invoke: invoke,
-        };
-
-    // ── construct handler + subscribe ──
-
-    let wv2 = webview.webview();
-    let handler = Box::new(ProcessFailedHandler {
-        vtbl: &VTBL as *const _,
-        ref_count: AtomicU32::new(1),
-    });
-    // SAFETY: ProcessFailedHandler is #[repr(C)] with vtbl pointer as the first
-    // field, matching the COM object layout expected by ICoreWebView2ProcessFailedEventHandler
-    // (which is repr(transparent) over IUnknown over *mut c_void).
-    let handler_ptr = Box::into_raw(handler) as *mut core::ffi::c_void;
-    let handler_com: ICoreWebView2ProcessFailedEventHandler =
-        unsafe { core::mem::transmute(handler_ptr) };
-
-    let mut token: i64 = 0;
-    let result = unsafe { wv2.add_ProcessFailed(&handler_com, &mut token) };
-    match result {
-        Ok(()) => {
-            crate::logging::info("[nex] webview2 ProcessFailed subscription OK");
-            // Intentionally leak handler_com — WebView2 holds a ref and
-            // will call remove_ProcessFailed (via token) implicitly when
-            // the webview is destroyed. Our AddRef=1 keeps it alive.
-            // The handler just logs; no cleanup needed.
-            std::mem::forget(handler_com);
-        }
-        Err(e) => {
-            crate::logging::warn(&format!("[nex] webview2 subscriptions skipped: {e}"));
-            // Reclaim our allocation since WebView2 didn't take it.
-            // SAFETY: handler_ptr was created from Box::into_raw above and has
-            // not been freed — we are the sole owner on the error path.
-            drop(unsafe { Box::from_raw(handler_ptr as *mut ProcessFailedHandler) });
-        }
-    }
-}
-
 /// Fire-and-forget: send a JSON string to the WebView page via
 /// `ICoreWebView2::PostWebMessageAsJson`.
 #[cfg(feature = "gpui-panel")]
 fn post_json(page: &LegacyLauncherPage, _: impl std::fmt::Display) {
     match *page {}
-}
-
-#[cfg(not(feature = "gpui-panel"))]
-fn post_json(webview: &LegacyLauncherPage, json: impl std::fmt::Display) {
-    let json = json.to_string();
-    let wv2 = webview.webview();
-    let wide: Vec<u16> = json.encode_utf16().chain(std::iter::once(0)).collect();
-    // One of the three candidates for the 0.7 s stall after the first keystroke:
-    // this is a COM call into a renderer that is busy painting the expansion.
-    crate::overlay::probe::phase("webview post", || unsafe {
-        let _ = wv2.PostWebMessageAsJson(windows_core::PCWSTR::from_raw(wide.as_ptr()));
-    });
 }
 
 /// Push the current state snapshot to the page.
@@ -3944,34 +3307,6 @@ fn set_legacy_page_background(page: &LegacyLauncherPage, _: &Arc<SharedState>) {
     match *page {}
 }
 
-#[cfg(not(feature = "gpui-panel"))]
-fn set_legacy_page_background(wv: &LegacyLauncherPage, state: &Arc<SharedState>) {
-    let mode = effective_panel_mode(state);
-    static LAST_MODE: std::sync::Mutex<Option<crate::config::PanelBackground>> =
-        std::sync::Mutex::new(None);
-    if LAST_MODE.lock().map(|g| *g == Some(mode)).unwrap_or(false) {
-        return;
-    }
-    let color: wry::RGBA = match mode {
-        crate::config::PanelBackground::Black => OPAQUE_DARK_RGBA,
-        crate::config::PanelBackground::White => OPAQUE_LIGHT_RGBA,
-        crate::config::PanelBackground::Glass | crate::config::PanelBackground::Acrylic => (0, 0, 0, 0),
-    };
-    match wv.set_background_color(color) {
-        Ok(()) => {
-            if let Ok(mut last) = LAST_MODE.lock() {
-                *last = Some(mode);
-            }
-            crate::logging::info(&format!(
-                "[nex] webview surface set for {:?} background (ClearType {})",
-                mode,
-                if mode.is_opaque() { "on" } else { "off" }
-            ))
-        }
-        Err(error) => crate::logging::warn(&format!("[nex] webview background update failed: {error:?}")),
-    }
-}
-
 fn push_state(
     webview: &Option<LegacyLauncherPage>,
     state: &Arc<SharedState>,
@@ -4040,21 +3375,6 @@ fn push_status(webview: &Option<LegacyLauncherPage>, state: &Arc<SharedState>) {
 fn focus_input(page: &Option<LegacyLauncherPage>) {
     if let Some(page) = page {
         match *page {}
-    }
-}
-
-#[cfg(not(feature = "gpui-panel"))]
-fn focus_input(webview: &Option<LegacyLauncherPage>) {
-    if let Some(wv) = webview {
-        // DOM focus alone (`input.focus()`) does not move WebView2's native
-        // controller focus. On a fresh show, Windows can therefore deliver
-        // the first WM_CHAR to the host/previous focus target and play the
-        // system error sound. Move native keyboard focus into WebView2 first,
-        // then focus the editable search element inside the page.
-        if let Err(error) = wv.focus() {
-            crate::runtime::log_info(&format!("[nex] WebView native focus failed: {error}"));
-        }
-        let _ = wv.evaluate_script("window.nex&&window.nex.focus()");
     }
 }
 
@@ -4734,15 +4054,6 @@ fn launcher_height_limit(window: &Window) -> f64 {
 #[cfg(feature = "gpui-panel")]
 fn keep_webview_viewport(page: &LegacyLauncherPage, _: f64, _: f64) {
     match *page {}
-}
-
-#[cfg(not(feature = "gpui-panel"))]
-fn keep_webview_viewport(webview: &LegacyLauncherPage, width: f64, height: f64) {
-    use wry::dpi::{LogicalPosition, LogicalSize};
-    let _ = webview.set_bounds(wry::Rect {
-        position: LogicalPosition::new(0.0, 0.0).into(),
-        size: LogicalSize::new(width, height).into(),
-    });
 }
 
 /// Resize the window and immediately re-assert the oversized WebView

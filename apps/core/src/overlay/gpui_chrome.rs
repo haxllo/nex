@@ -22,6 +22,10 @@ const GLYPHS: &[(&str, &str)] = &[
     ("bar-sound.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/><path fill="white" d="M11.2 5.2a1 1 0 0 0-.1 1.4 2.6 2.6 0 0 1 0 3.2 1 1 0 0 0 .1 1.4 1 1 0 0 0 1.4-.1 4.6 4.6 0 0 0 0-6 1 1 0 0 0-1.4.1Z"/></svg>"#),
     ("bar-muted.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="white" d="M8.6 2.1 4.9 5H2.6a.8.8 0 0 0-.8.8v4.4c0 .44.36.8.8.8h2.3l3.7 2.9a.6.6 0 0 0 .97-.47V2.57a.6.6 0 0 0-.97-.47Z"/><path d="m2 14 12-12" stroke="white" stroke-width="1.5" stroke-linecap="round"/></svg>"#),
     (
+        "search-command.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="11.7" cy="11.8" r="3.5"></circle><path d="M15.2 8.3v5.4a2.3 2.3 0 0 0 4.6 0v-1.9A8.1 8.1 0 1 0 15.5 19"></path></svg>"#,
+    ),
+    (
         "search.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>"#,
     ),

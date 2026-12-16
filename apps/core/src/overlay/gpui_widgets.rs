@@ -781,26 +781,21 @@ impl Render for SearchInput {
                 self.command_since = None;
             }
         }
+        let mark = |asset, opacity| {
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .opacity(opacity)
+                .child(glyph(asset, 20.0, self.theme.text_faint))
+        };
         let icon = div()
             .relative()
             .size(px(20.0))
             .flex_shrink_0()
-            .when(mix < 1.0, |slot| {
-                slot.child(
-                    div().absolute().top(px(0.0)).left(px(0.0)).size_full().opacity(1.0 - mix)
-                        .child(glyph("search.svg", 20.0, self.theme.text_faint)),
-                )
-            })
-            .when(mix > 0.0, |slot| {
-                slot.child(
-                    div().absolute().top(px(0.0)).left(px(0.0)).size_full().opacity(mix).flex()
-                        .items_center().justify_center()
-                        .rounded(self.theme.r_xs).bg(self.theme.sel)
-                        .text_size(px(16.0)).line_height(px(20.0))
-                        .text_color(self.theme.text)
-                        .child("@"),
-                )
-            });
+            .when(mix < 1.0, |slot| slot.child(mark("search.svg", 1.0 - mix)))
+            .when(mix > 0.0, |slot| slot.child(mark("search-command.svg", mix)));
         div()
             .flex()
             .items_center()

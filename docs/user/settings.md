@@ -189,3 +189,11 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 - [troubleshooting.md](troubleshooting.md) when a setting does not seem to take
 - [../development/configuration.md](../development/configuration.md) for how
   migrations and live reload work internally
+
+### Native Settings navigation
+
+The GPUI Settings window keeps Desktop, Launcher, Search, and Folders in the
+left rail. Each page scrolls independently of the Save and Revert controls at
+the bottom. The existing shortcut recording, folder actions, and save confirmation
+still work as before. Text uses the installed Windows Segoe UI family, preferring
+the Variable Text face when available.

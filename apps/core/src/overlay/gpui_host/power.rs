@@ -282,7 +282,7 @@ impl PanelSpike {
             .id("gpui-power-panel")
             .flex()
             .flex_col()
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .px(px(15.))
             .pt(px(33.))
             .pb(px(29.))

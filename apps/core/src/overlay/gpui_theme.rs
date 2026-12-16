@@ -9,7 +9,7 @@
 //!
 //! Keep every value traceable to its CSS name in the field docs.
 
-use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use gpui::{App, Pixels, Rgba, px};
@@ -23,7 +23,9 @@ use super::model::Theme as SystemTheme;
 pub(super) struct LauncherType;
 
 impl LauncherType {
-    pub(super) const FAMILY: &'static str = "Inter";
+    pub(super) fn family() -> &'static str {
+        SYSTEM_UI_FAMILY.get().copied().unwrap_or(FALLBACK_FAMILY)
+    }
     pub(super) const QUERY_SIZE: f32 = 21.0;
     pub(super) const ROW_TITLE_SIZE: f32 = 13.0;
     pub(super) const ROW_TITLE_LINE: f32 = 16.0;
@@ -33,23 +35,42 @@ impl LauncherType {
     pub(super) const TILE_LINE: f32 = 15.6;
 }
 
-/// Register the existing static Inter faces once, before any GPUI window
-/// resolves a font. A CSS fallback stack or a WOFF2 can't be passed as a
-/// DirectWrite family. Keep the borrowed buffers alive for DirectWrite.
-pub(super) fn register_launcher_fonts(cx: &App) {
-    const FACES: [&[u8]; 4] = [
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Regular.ttf"),
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Medium.ttf"),
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-SemiBold.ttf"),
-        include_bytes!("../../../assets/fonts/Inter/ttf/Inter-Bold.ttf"),
-    ];
-    if let Err(error) = cx
-        .text_system()
-        .add_fonts(FACES.into_iter().map(Cow::Borrowed).collect())
-    {
-        eprintln!(
-            "Could not register the GPUI launcher font; using the Windows fallback: {error}"
-        );
+const FALLBACK_FAMILY: &str = "Segoe UI";
+static SYSTEM_UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+fn choose_system_ui_family(names: &[String]) -> &'static str {
+    // DirectWrite may expose the optical Text face as a separate family.
+    for name in ["Segoe UI Variable Text", "Segoe UI Variable"] {
+        if names.iter().any(|installed| installed.eq_ignore_ascii_case(name)) {
+            return name;
+        }
+    }
+    FALLBACK_FAMILY
+}
+
+/// Select an installed Windows face once, before the first GPUI window.
+/// Keep rendering off the font-enumeration path and do not ship font files.
+pub(super) fn initialize_launcher_typography(cx: &App) {
+    SYSTEM_UI_FAMILY.get_or_init(|| {
+        let family = choose_system_ui_family(&cx.text_system().all_font_names());
+        crate::logging::info(&format!("[gpui] UI font: {family}"));
+        family
+    });
+}
+
+#[cfg(test)]
+mod system_typography_tests {
+    use super::choose_system_ui_family;
+
+    #[test]
+    fn text_face_wins_and_older_windows_use_segoe() {
+        let font = |names: &[&str]| {
+            choose_system_ui_family(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(font(&["Segoe UI", "Segoe UI Variable", "segoe ui variable text"]), "Segoe UI Variable Text");
+        assert_eq!(font(&["Segoe UI Variable"]), "Segoe UI Variable");
+        assert_eq!(font(&["Inter", "Segoe UI"]), "Segoe UI");
+        assert_eq!(font(&[]), "Segoe UI");
     }
 }
 

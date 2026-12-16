@@ -247,7 +247,7 @@ impl Render for Progress {
             .gap(px(12.))
             .px(px(20.))
             .bg(theme.bg_opaque)
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .text_color(theme.text)
             .child(
                 div()

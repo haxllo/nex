@@ -49,7 +49,7 @@ use super::gpui_artwork::{
 use super::gpui_chrome::{LauncherAssets, glyph};
 use super::gpui_grid::{self, Band, Direction};
 use super::gpui_scrollbar::ResultsScrollbar;
-use super::gpui_theme::{LauncherType, Theme, ThemeMode, register_launcher_fonts};
+use super::gpui_theme::{LauncherType, Theme, ThemeMode, initialize_launcher_typography};
 use super::gpui_widgets::{ResultRowLayout, SearchInput, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{
@@ -2030,7 +2030,7 @@ impl PanelSpike {
         let label = row.title.trim();
         let first_break = {
             let mut font = window.text_style().font();
-            font.family = LauncherType::FAMILY.into();
+            font.family = LauncherType::family().into();
             font.weight = gpui::FontWeight::MEDIUM;
             let mut wrapper = cx
                 .text_system()
@@ -2504,7 +2504,7 @@ impl Render for PanelSpike {
             return self
                 .panel_root()
                 .text_color(theme.text)
-                .font_family(LauncherType::FAMILY)
+                .font_family(LauncherType::family())
                 .capture_key_down(cx.listener(Self::capture_result_key))
                 .on_key_down(cx.listener(Self::handle_key))
                 .child(self.render_search_row(false, window, cx))
@@ -2519,7 +2519,7 @@ impl Render for PanelSpike {
             .flex()
             .flex_col()
             .text_color(theme.text)
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .capture_key_down(cx.listener(Self::capture_result_key))
             .on_mouse_move(cx.listener(Self::remember_pointer))
             .on_key_down(cx.listener(Self::handle_key))
@@ -2616,7 +2616,7 @@ pub(crate) fn spawn(
         let app = Application::new().with_assets(LauncherAssets);
         app.run(move |cx: &mut App| {
             let (mirror_wake, mirror_tick) = MirrorWake::channel();
-            register_launcher_fonts(cx);
+            initialize_launcher_typography(cx);
             let bounds = Bounds::centered(None, size(px(760.), px(420.)), cx);
             let host_state = state.clone();
             let window = match cx.open_window(

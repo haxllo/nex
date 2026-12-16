@@ -217,7 +217,7 @@ impl PanelSpike {
             .px(px(23.))
             .gap(px(20.))
             .text_color(t.text)
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .capture_key_down(cx.listener(Self::media_keys))
             .child(
                 div()

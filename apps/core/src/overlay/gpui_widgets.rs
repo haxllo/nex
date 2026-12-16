@@ -95,7 +95,7 @@ impl Render for TooltipView {
             .border_1()
             .border_color(self.theme.border_strong)
             .text_xs()
-            .font_family(LauncherType::FAMILY)
+            .font_family(LauncherType::family())
             .text_color(self.theme.text_dim)
             .child(self.label.clone())
     }

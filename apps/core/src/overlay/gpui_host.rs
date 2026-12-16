@@ -53,7 +53,8 @@ use super::gpui_theme::{LauncherType, Theme, ThemeMode, initialize_launcher_typo
 use super::gpui_widgets::{ResultRowLayout, SearchInput, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{
-    OverlayEvent, OverlayRowRole, QuickLaunchItem, SharedState, ShimState, quick_launch_pin_key,
+    OverlayEvent, OverlayRowRole, QuickLaunchItem, RESULT_PIN_SAVE_FAILED, SharedState, ShimState,
+    quick_launch_pin_key,
 };
 
 #[cfg(target_os = "windows")]
@@ -1900,6 +1901,18 @@ impl PanelSpike {
             .border_t_1()
             .border_color(theme.divider)
             .child(glyph("brand.svg", 24.0, mark_color))
+            .when(self.status_text == RESULT_PIN_SAVE_FAILED, |footer| {
+                footer.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(8.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(theme.text)
+                        .child(RESULT_PIN_SAVE_FAILED),
+                )
+            })
             .child(
                 div().flex().gap(px(2.0)).children(
                     [
@@ -1982,6 +1995,7 @@ impl PanelSpike {
             })
             .group_hover("pin-result", |style| style.opacity(1.0))
             .hover(move |style| style.bg(theme.hover_strong).opacity(1.0))
+            .active(move |style| style.bg(theme.pressed).opacity(1.0))
             .tooltip(tooltip(theme, label))
             .child(glyph(
                 if pinned {

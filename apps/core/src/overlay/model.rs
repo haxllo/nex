@@ -64,6 +64,8 @@ impl PartialEq for ClipboardThumbnail {
 }
 impl Eq for ClipboardThumbnail {}
 
+pub(crate) const RESULT_PIN_SAVE_FAILED: &str = "Couldn’t save the pin change. Try again.";
+
 /// Compare pins by index identity, not display title or resolved launch path.
 pub(crate) fn quick_launch_pin_key(target: &str) -> String {
     let target = target.trim();

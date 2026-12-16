@@ -1830,29 +1830,15 @@ impl RuntimeWorker {
         }
     }
 
-    /// Remove the exact native result pin without a title/URL guess.
-    fn unpin_gpui_target(&mut self, target: &str, key: &str) {
-        use crate::overlay::model::{is_web_pin_target, quick_launch_pin_key};
-        self.runtime_config.quick_launch.pinned.retain(|path| quick_launch_pin_key(path) != key);
-        if is_web_pin_target(target) {
-            self.runtime_config.web_bookmarks.retain(|bookmark| quick_launch_pin_key(&bookmark.url) != key);
-        }
-        if let Err(error) = self.save_config_and_prevent_reload() {
-            log_warn(&format!("[nex] quick_launch unpin save failed: {error}"));
-            return;
-        }
-        self.load_quick_launch_items_from_config();
-        if self.overlay.query_text().trim().is_empty() {
-            self.show_idle_or_quick_launch();
-        } else {
-            self.overlay.set_status_text_and_refresh("Unpinned from Quick Launch");
-        }
-    }
-
     /// Save config and update watcher timestamp to prevent reloader from overwriting.
     fn save_config_and_prevent_reload(&mut self) -> Result<(), String> {
         crate::config::save(&self.runtime_config)
             .map_err(|e| format!("save failed: {e}"))?;
+        self.note_config_saved();
+        Ok(())
+    }
+
+    fn note_config_saved(&mut self) {
         // An in-process save is a config change like any other: it has to move
         // the generation so the search worker's shared copy is refreshed on the
         // next housekeeping pass, and so results derived from the old config
@@ -1865,7 +1851,6 @@ impl RuntimeWorker {
         if let Some(modified) = crate::runtime_index::config_file_modified_time(&self.runtime_config.config_path) {
             self.config_watcher.last_modified = Some(modified);
         }
-        Ok(())
     }
 
     fn fetch_current_website_favicons(&self) {
@@ -3905,19 +3890,28 @@ impl RuntimeWorker {
                 if !self.overlay.gpui_result_pin_is_current(rows_revision, row_index, &query, &target) {
                     return;
                 }
-                use crate::overlay::model::{is_web_pin_target, quick_launch_pin_key};
-                let key = quick_launch_pin_key(&target);
-                let currently_pinned = self.runtime_config.quick_launch.pinned.iter()
-                    .any(|path| quick_launch_pin_key(path) == key);
-                if pinned == currently_pinned {
-                    return;
-                }
-                if !pinned {
-                    self.unpin_gpui_target(&target, &key);
-                } else if is_web_pin_target(&target) {
-                    self.pin_app_to_quick_launch(&target);
-                } else {
-                    self.add_to_quick_launch(&target);
+                let result = save_result_pin(&mut self.runtime_config, &target, pinned, |config| {
+                    crate::config::save(config).map_err(|error| error.to_string())
+                });
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.note_config_saved();
+                        self.load_quick_launch_items_from_config();
+                        if self.overlay.query_text().trim().is_empty() {
+                            self.show_idle_or_quick_launch();
+                        } else {
+                            self.overlay.set_status_text_and_refresh(if pinned {
+                                "Pinned to Quick Launch"
+                            } else {
+                                "Unpinned from Quick Launch"
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        log_warn(&format!("[nex] Quick Launch result pin save failed: {error}"));
+                        self.overlay.set_status_text(crate::overlay::model::RESULT_PIN_SAVE_FAILED);
+                    }
                 }
             }
             OverlayEvent::PinApp(title) => {
@@ -4415,9 +4409,91 @@ fn looks_like_pin_path(value: &str) -> bool {
         || value.to_ascii_lowercase().ends_with(".exe")
 }
 
+/// Save the exact target before publishing either the pin or its bookmark.
+/// A failed write leaves the live configuration and result indicator unchanged.
+#[cfg(target_os = "windows")]
+fn save_result_pin(
+    config: &mut Config,
+    target: &str,
+    pinned: bool,
+    persist: impl FnOnce(&Config) -> Result<(), String>,
+) -> Result<bool, String> {
+    use crate::overlay::model::{is_web_pin_target, quick_launch_pin_key};
+    let key = quick_launch_pin_key(target);
+    let already_pinned = config.quick_launch.pinned.iter().any(|path| quick_launch_pin_key(path) == key);
+    if already_pinned == pinned {
+        return Ok(false);
+    }
+    let mut next = config.clone();
+    if pinned {
+        if is_web_pin_target(target) {
+            let url = crate::config::normalize_bookmark_url(target)
+                .map_err(|error| error.to_string())?;
+            if !next.web_bookmarks.iter().any(|bookmark| bookmark.url == url) {
+                let title = crate::bookmarks::display_title(&url);
+                let mut bookmark = crate::config::WebBookmark::new(title, &url)?;
+                bookmark.icon_path = crate::bookmarks::favicon_cache_path(&url)
+                    .to_string_lossy().into_owned();
+                next.web_bookmarks.push(bookmark);
+            }
+            next.quick_launch.pinned.push(url);
+        } else {
+            next.quick_launch.pinned.push(target.trim().to_owned());
+        }
+    } else {
+        next.quick_launch.pinned.retain(|path| quick_launch_pin_key(path) != key);
+        if is_web_pin_target(target) {
+            next.web_bookmarks.retain(|bookmark| quick_launch_pin_key(&bookmark.url) != key);
+        }
+    }
+    persist(&next)?;
+    *config = next;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_result_pin_write_failure_keeps_pins_and_bookmarks_unchanged() {
+        let mut config = Config::default();
+        config.quick_launch.pinned.clear();
+        config.web_bookmarks.clear();
+        let url = "https://example.org/";
+        let empty = config.clone();
+        let failure = save_result_pin(&mut config, url, true, |pending| {
+            assert_eq!(pending.quick_launch.pinned, [url]);
+            assert_eq!(pending.web_bookmarks.len(), 1);
+            Err("simulated write failure".into())
+        });
+        assert!(failure.is_err());
+        assert_eq!(config, empty);
+
+        assert_eq!(save_result_pin(&mut config, url, true, |_| Ok(())), Ok(true));
+        let pinned = config.clone();
+        let failure = save_result_pin(&mut config, url, false, |pending| {
+            assert!(pending.quick_launch.pinned.is_empty());
+            assert!(pending.web_bookmarks.is_empty());
+            Err("simulated write failure".into())
+        });
+        assert!(failure.is_err());
+        assert_eq!(config, pinned);
+        assert_eq!(save_result_pin(&mut config, url, true, |_| panic!("no-op wrote config")), Ok(false));
+        assert_eq!(save_result_pin(&mut config, url, false, |_| Ok(())), Ok(true));
+        assert_eq!(config, empty);
+    }
+
+    #[test]
+    fn native_result_pin_matches_paths_without_touching_other_apps() {
+        let mut config = Config::default();
+        config.quick_launch.pinned = vec!["C:/Tools/One.exe".into(), "C:/Tools/Two.exe".into()];
+        assert_eq!(
+            save_result_pin(&mut config, r"c:\tools\one.exe", false, |_| Ok(())),
+            Ok(true),
+        );
+        assert_eq!(config.quick_launch.pinned, ["C:/Tools/Two.exe"]);
+    }
 
     /// Fixed cost belongs on the tick. Putting it back on the per-event path is
     /// what CIQ-257 was about, so the split is asserted rather than described.

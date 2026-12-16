@@ -27,6 +27,9 @@ handlers, browser-process diagnostics, or a controller rebuild path. The
 shared host temporarily retains an uninhabited page type and unreachable
 presentation plumbing to keep the native shell behavior unchanged.
 
+Media refresh and Dock snapshots now reach GPUI without encoding payloads
+for the old page. App action validation and native Dock identity checks remain.
+
 Remaining work before closing #538: remove that shared-host plumbing and
 audit native tests for behavior previously covered
 by the retired page tests. An automated build is not a live Windows check of

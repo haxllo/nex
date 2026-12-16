@@ -347,30 +347,6 @@ impl Drop for SlowCmd {
     }
 }
 
-/// The native dock consumes the immutable host model directly. Keep its
-/// WebView encoding lazy, so a renderer change can replay the last complete
-/// snapshot without encoding every native refresh. Normal WebView updates
-/// are still encoded on the publishing worker.
-pub(crate) struct DockPublication {
-    snapshot: Arc<crate::dock_snapshot::DockSnapshot>,
-    web_json: std::sync::OnceLock<Option<String>>,
-}
-impl DockPublication {
-    pub(crate) fn new(snapshot: Arc<crate::dock_snapshot::DockSnapshot>) -> Self {
-        let update = Self { snapshot, web_json: Default::default() };
-        if !native_dock_active() {
-            update.json();
-        }
-        update
-    }
-    fn json(&self) -> Option<&str> {
-        self.web_json.get_or_init(|| serde_json::to_string(self.snapshot.as_ref()).ok()).as_deref()
-    }
-    fn post_to(&self, webview: &LegacyLauncherPage) {
-        if let Some(json) = self.json() { post_json(webview, json); }
-    }
-}
-
 /// A normal launch returns foreground to the previous application. Settings
 /// is an in-process handoff: an old foreground restore must never race the
 /// next window. Both routes acknowledge only after the real owner has hidden.
@@ -434,10 +410,6 @@ pub(crate) enum UiCommand {
     ApplyIcons(Vec<String>),
     /// Only the selected index changed — send a lightweight update.
     SelectChanged(usize),
-    ApplyContextCapabilities,
-    /// Ready now-playing media JSON from the background media worker.
-    /// Posted, never computed, on the event-loop thread.
-    ApplyMediaData(String),
     /// Fetched What's New content JSON from the background fetch thread.
     ApplyWhatsNew(String),
     /// Chat state and streamed response updates.
@@ -530,7 +502,7 @@ pub(crate) enum UiCommand {
     DockAllApps(u32),
     /// Enter or leave the dock resting mode.
     DockMode { on: bool, retry_generation: Option<u64> },
-    DockGroups(DockPublication),
+    DockGroups(Arc<crate::dock_snapshot::DockSnapshot>),
     DockAction(super::ipc::DockInput, crate::dock_snapshot::DockAction),
     /// Ask a throttled page to measure now. Never reveal on a timer alone.
     DockFrameTimeout(u32),
@@ -727,7 +699,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
     let mut dock_size = (DOCK_WIDTH, DOCK_HEIGHT);
     // The last dock payload, re-posted when the page becomes ready. Kept so a
     // startup message cannot be lost without repeating it every second.
-    let mut last_dock: Option<DockPublication> = None;
+    let mut last_dock: Option<Arc<crate::dock_snapshot::DockSnapshot>> = None;
     let mut warm_gen: u64 = 0;
     let mut was_focused = false;
     // One-shot: a single focus re-assert after hotkey-show (fights focus
@@ -937,7 +909,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         if dock_presentation.current().is_some() && !native_dock_active()
                             && let Some(wv) = webview.as_ref() {
                             // Seed even an immediately measured page with the current groups.
-                            if let Some(update) = &last_dock { update.post_to(wv); }
                             post_dock_mode(wv, &dock_presentation, &state);
                         }
                         if !native_owner() && state.lock().map(|s| s.visible).unwrap_or(false) {
@@ -1153,16 +1124,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             if let Some(wv) = webview.as_ref() {
                                 post_json(wv, &icons_json);
                             }
-                        }
-                    }
-                }
-                UiCommand::ApplyMediaData(json) => {
-                    // Ready media JSON from the background worker — just
-                    // post it. Never snapshot WinRT here: blocking calls
-                    // wedge the event loop (frozen overlay, no hide/input).
-                    if ready && state.lock().map(|s| s.visible).unwrap_or(false) {
-                        if let Some(wv) = webview.as_ref() {
-                            post_json(wv, &json);
                         }
                     }
                 }
@@ -1529,23 +1490,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 ),
                             }
                         }
-                    }
-                }
-                UiCommand::ApplyContextCapabilities => {
-                    if ready && let Some(wv) = webview.as_ref() {
-                        let payload = state.lock().ok().filter(|s| s.visible).map(|s| {
-                            let updates: Vec<_> = s.rows.iter().enumerate().filter_map(|(index, row)| {
-                                (row.kind == "app").then(|| {
-                                    let context = s.result_context(index);
-                                    serde_json::json!({
-                                        "index": index, "actions": context.as_ref().map(|c| c.actions().collect::<Vec<_>>()),
-                                        "revision": context.and_then(|c| c.uninstall_revision())
-                                    })
-                                })
-                            }).collect();
-                            serde_json::json!({"rowsRevision":s.rows_revision,"contextCapabilities":updates})
-                        });
-                        if let Some(payload) = payload { post_json(wv, &payload.to_string()); }
                     }
                 }
                 UiCommand::SelectChanged(idx) => {
@@ -2130,7 +2074,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
                                 && state.lock().is_ok_and(|s| !s.visible)
                                 && let Some(update) = &last_dock {
-                                crate::window_list::apply_dock_action(&update.snapshot, target, action);
+                                crate::window_list::apply_dock_action(update, target, action);
                             }
                         }
                         Event::Painted(proof) => {
@@ -2143,7 +2087,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                             // A fresh scan, focus change, or DPI move can
                             // supersede the scene during the same presentation.
                             native_dock::refresh_foreground();
-                            if !last_dock.as_ref().is_some_and(|u| proof.matches(&u.snapshot)) {
+                            if !last_dock.as_ref().is_some_and(|u| proof.matches(u)) {
                                 native_dock::wake_if_open();
                                 return;
                             }
@@ -2194,8 +2138,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         "[nex][dock] mode={on} launcher_up={}",
                         OVERLAY_VISIBLE.load(Ordering::SeqCst)
                     ));
-                    if on && !native_dock_candidate(&state) && ready && let Some(wv) = webview.as_ref()
-                        && let Some(update) = &last_dock { update.post_to(wv); }
                     dock_mode = on;
                     if on {
                         pending_resize = None;
@@ -2230,10 +2172,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                 }
                 UiCommand::DockGroups(update) => {
                     #[cfg(feature = "gpui-panel")]
-                    native_dock::groups(&update.snapshot);
-                    if !native_dock_active() && ready && let Some(wv) = webview.as_ref() {
-                        update.post_to(wv);
-                    }
+                    native_dock::groups(&update);
                     last_dock = Some(update);
                 }
                 UiCommand::DockAction(input, action) => {
@@ -2242,7 +2181,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if !native_dock_active() && dock_presentation.accepts_input(DockRenderer::WebView, input.epoch) && dock_accepts_pointer(hwnd)
                         && state.lock().is_ok_and(|s| !s.visible)
                         && let Some(update) = &last_dock {
-                        crate::window_list::apply_dock_action(&update.snapshot, input.target, action);
+                        crate::window_list::apply_dock_action(update, input.target, action);
                     }
                 }
                 UiCommand::CheckKeyboardState(triggered) => {

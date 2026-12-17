@@ -58,6 +58,8 @@ impl LauncherOptics {
         if value == Some("classic-corner") { Self::ClassicCorner } else { Self::OpticalBaseline }
     }
 
+    fn adapts_ink(self) -> bool { self == Self::ClassicCorner }
+
     fn for_process() -> Self {
         static PROFILE: OnceLock<LauncherOptics> = OnceLock::new();
         *PROFILE.get_or_init(|| {
@@ -347,13 +349,14 @@ fn session(
         return Ok(SessionStep::Switch(None));
     }
     let surface_ink = shader.surface_ink(held_ink)?;
-    if held_ink.is_some() { surface_ink.requalify_placement(); }
+    let adapt = view.optics.adapts_ink();
+    if adapt && held_ink.is_some() { surface_ink.requalify_placement(); }
     let source = source::Capture::new(&gpu, view, &request.ticket).map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
     let mut refresh_after_resize = false;
     let mut palette = Watch::default();
-    let pulse = tick(palette::PULSE);
+    let pulse = if adapt { tick(palette::PULSE) } else { never() };
     let idle = never();
     loop {
         let colors = if palette.active() { &pulse } else { &idle };
@@ -368,7 +371,7 @@ fn session(
                 // Never reuse a pending vote for the old crop. The GPU command
                 // stream orders reuse of the one-byte staging buffer.
                 palette = Watch::default();
-                surface_ink.requalify_placement();
+                if adapt { surface_ink.requalify_placement(); }
                 // Exclusion can leave the monitor feed unchanged on resize.
                 // Keep the established one-shot bounded refresh unchanged.
                 // No old crop is used merely to avoid an opaque cover.
@@ -401,7 +404,7 @@ fn session(
                 if !capture_excluded(view.hwnd) {
                     return Err("launcher lost capture exclusion".into());
                 }
-                if !request.ticket.accepts(stamp.Duration) || !palette.fresh_frame(stamp.Duration) {
+                if !request.ticket.accepts(stamp.Duration) || (adapt && !palette.fresh_frame(stamp.Duration)) {
                     frame.Close().map_err(|e| format!("release: {e}"))?;
                     continue;
                 }
@@ -432,7 +435,7 @@ fn session(
                         current.background, size.0, size.1, current.dpi, current.optics
                     ));
                 }
-                palette.note_frame(stamp.Duration, Instant::now());
+                if adapt { palette.note_frame(stamp.Duration, Instant::now()); }
             }
         }
     }
@@ -550,6 +553,7 @@ fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTarge
 fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {
     let mut look = launcher_look(background)?;
     look.classic_corner = optics == LauncherOptics::ClassicCorner;
+    look.live_ink = optics.adapts_ink();
     Some(look)
 }
 

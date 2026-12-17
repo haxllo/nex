@@ -204,3 +204,15 @@ fn classic_webview_palette_qualifies_the_first_expanded_frame_on_the_same_scene(
             r.center(&expanded_first)[0], r.center(&old)[0]);
     }
 }
+
+#[test]
+fn classic_webview_palette_flag_off_keeps_the_reference_draw_and_original_ink() {
+    let mut r = Rig::new(144);
+    r.look.live_ink = false;
+    let dark = r.scene(|_, _| 13);
+    let original_ink = r.shader.surface_ink(Some(InkTone::Black)).unwrap();
+    let reference = r.draw(&dark, &original_ink);
+    assert!((133..=135).contains(&r.center(&reference)[0]), "original optical transfer changed");
+    assert!(r.shader.queue_ink_probe(&original_ink).is_err(), "baseline unexpectedly queued a live vote");
+    assert_eq!(original_ink.tone(), Some(InkTone::Black));
+}

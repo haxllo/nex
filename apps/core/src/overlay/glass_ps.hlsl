@@ -45,7 +45,7 @@ cbuffer CB : register(b0)
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
-    float4 uClassic; // x = refined historical rounded-box join (Launcher preview)
+    float4 uClassic; // x = refined historical rounded-box join, z = live binary ink (Launcher preview)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -378,8 +378,31 @@ float3 EncodedRgb(float3 rgb)
 
 // A tiny one-pixel R8 target sees only the categorical ink decision. The
 // samples and their aggregate never leave the GPU, including when WGC is on.
+float BaselineSceneInk()
+{
+    float2 size = 2.0 * uShape.xy * uShape.w;
+    float blacks = 0.0, whites = 0.0;
+    [loop] for (int y = 0; y < 8; ++y)
+    {
+        [loop] for (int x = 0; x < 8; ++x)
+        {
+            float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            float lit = dot(LinearRgb(rgb), LUMA_W);
+            // Choose the ink which needs the smallest visible lightness
+            // correction. Work in roughly perceptual space for this score.
+            float perceived = sqrt(lit);
+            blacks += max(0.0, sqrt(0.24) - perceived);
+            whites += max(0.0, perceived - sqrt(0.125));
+        }
+    }
+    return (blacks <= whites) ? 1.0 : 0.0;   // black ink, or white ink
+}
+
 float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
 {
+    // The unmodified #741 profile keeps its exact one-shot vote.
+    [branch] if (uClassic.z <= 0.5) return BaselineSceneInk();
     float2 size = 2.0 * uShape.xy * uShape.w;
     float blackCost = 0.0, whiteCost = 0.0, dark = 0.0, bright = 0.0;
     [loop] for (int y = 0; y < 8; ++y)
@@ -415,8 +438,28 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
 // otherwise become illegible. Its caps are based on the actual dim
 // label tokens, not a decorative panel color. The residual slope keeps
 // bright and dark texture visible inside the tone limit.
+float3 BaselineReadableBody(float3 rgb, float ink)
+{
+    float3 lin = LinearRgb(rgb);
+    float before = dot(lin, LUMA_W);
+    // Preserve a slope even on an opposite checkerboard. A hard clamp
+    // would remove all detail and read as a flat gray background.
+    if (ink > 1.5 && before < 0.42)
+    {
+        float lifted = 0.24 + before * (0.42 - 0.24) / 0.42;
+        return EncodedRgb(lerp(lin, 1.0, (lifted - before) / (1.0 - before)));
+    }
+    if (ink < 1.5 && before > 0.07)
+    {
+        float softened = 0.07 + (before - 0.07) * (0.125 - 0.07) / (1.0 - 0.07);
+        return EncodedRgb(lin * (softened / before));
+    }
+    return rgb;
+}
+
 float3 ReadableBody(float3 rgb, float ink)
 {
+    [branch] if (uClassic.z <= 0.5) return BaselineReadableBody(rgb, ink);
     float3 lin = LinearRgb(rgb);
     float before = dot(lin, LUMA_W);
     if (ink > 1.5 && before < 0.36)

@@ -95,6 +95,8 @@ pub struct Look {
     pub balance_frost: bool,
     /// Compact smoothing of the historical rounded-box direction only.
     pub classic_corner: bool,
+    /// Per-profile live ink; the archived and original optical profiles keep their exact palette.
+    pub live_ink: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -121,6 +123,7 @@ impl Look {
             rim_frost: 0.12,
             balance_frost: false,
             classic_corner: false,
+            live_ink: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -176,6 +179,7 @@ impl Look {
             rim_frost: 1.0,
             balance_frost: false,
             classic_corner: false,
+            live_ink: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -217,6 +221,7 @@ impl Look {
             rim_frost: 0.0,
             balance_frost: false,
             classic_corner: false,
+            live_ink: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -707,7 +712,7 @@ impl GlassPs {
                     selected
                 };
                 cb.opt[2] = tone as u8 as f32;
-                self.retained_glass.set(Some(cb));
+                self.retained_glass.set(look.live_ink.then_some(cb));
             } else {
                 self.retained_glass.set(None);
             }
@@ -762,7 +767,12 @@ impl GlassPs {
             // x: 0 = cut the corners here (the window itself does not round),
             // y: the share of the frost left at the edge
             opt: [0.0, look.rim_frost, 0.0, if look.balance_frost { 1.0 } else { 0.0 }],
-            classic: [if look.classic_corner { 1.0 } else { 0.0 }, 0., 0., 0.],
+            classic: [
+                if look.classic_corner { 1.0 } else { 0.0 },
+                0.,
+                if look.live_ink { 1.0 } else { 0.0 },
+                0.,
+            ],
             ..Cb::default()
         }
     }

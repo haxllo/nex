@@ -93,8 +93,9 @@ cooldown and a quantized 5%-step luminance ramp. The new preview leaves
 out that whole-panel wash. The GPU chooses one black- or white-ink palette for the launcher as a whole.
 Only that binary choice reaches the foreground; no image, image sample,
 luminance, statistic, or histogram is read to the CPU, stored, logged or sent.
-New accepted frames may cast another binary vote at most five times per
-second, with a non-blocking one-byte poll. A distinct crop owns the vote.
+The Classic adaptive profile can vote on new accepted frames at most five
+times per second, with a non-blocking one-byte poll. The optical comparison
+profile keeps the original fixed vote and transfer. A distinct crop owns the vote.
 The vote holds the foreground in ambiguous mixtures and favors white ink
 on a dark-majority pane, so a bright island does not lift the whole scene.
 The worker rejects stale votes, waits for stability, and holds the current

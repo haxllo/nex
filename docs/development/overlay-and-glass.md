@@ -57,7 +57,7 @@ The native launcher is the default in a GPUI build. Its material preview is
 Windows desktop without private content. This grants the preview access to
 **the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
 read back to the CPU or transmitted by this path. The worker reads only
-one transient binary ink decision from the GPU when the scene starts. Remove the opt-in and
+transient binary ink decisions from the GPU, once at start and at bounded cadence on fresh frames. Remove the opt-in and
 restart to disable it. A GPUI build never starts the legacy DXGI worker,
 including during rollback or recovery.
 

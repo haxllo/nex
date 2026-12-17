@@ -399,7 +399,7 @@ fn session(
                 if !capture_excluded(view.hwnd) {
                     return Err("launcher lost capture exclusion".into());
                 }
-                if !request.ticket.accepts(stamp.Duration) {
+                if !request.ticket.accepts(stamp.Duration) || !palette.fresh_frame(stamp.Duration) {
                     frame.Close().map_err(|e| format!("release: {e}"))?;
                     continue;
                 }

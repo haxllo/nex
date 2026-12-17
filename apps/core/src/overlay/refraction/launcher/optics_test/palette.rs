@@ -121,7 +121,7 @@ fn classic_webview_palette_preserves_the_dark_majority_and_holds_the_ambiguous_b
     assert_eq!(r.center(&scene), [18, 18, 18, 255]);
     r.assert_readable(&scene, InkTone::White);
 
-    let ambiguous = r.scene(|x, _| if x < 0.34 { 79 } else { 190 });
+    let ambiguous = r.scene(|x, _| if x < 0.50 { 94 } else { 174 });
     for hold in [InkTone::White, InkTone::Black] {
         rgb.set_tone(hold);
         let pane = r.draw(&ambiguous, &rgb);

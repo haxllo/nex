@@ -38,8 +38,12 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    pub(super) fn fresh_frame(&self, stamp: i64) -> bool {
+        self.latest.is_none_or(|(seen, _)| stamp > seen)
+    }
+
     pub(super) fn note_frame(&mut self, stamp: i64, now: Instant) {
-        if self.latest.is_none_or(|(seen, _)| stamp > seen) {
+        if self.fresh_frame(stamp) {
             self.latest = Some((stamp, now));
         }
     }

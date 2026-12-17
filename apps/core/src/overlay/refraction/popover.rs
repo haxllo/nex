@@ -213,6 +213,39 @@ fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_popover_requires_a_committed_lens_before_removing_its_cover() {
+        let (stop, _cancel) = bounded(0);
+        let state = Arc::new(AtomicU8::new(STARTING));
+        let optic = Optic {
+            state: state.clone(),
+            _stop: stop,
+        };
+        assert!(!optic.live());
+        assert!(!optic.fallback());
+        optic.covered(); // An early paint callback must not advance the worker.
+        assert_eq!(state.load(Ordering::Acquire), STARTING);
+
+        state.store(LIVE, Ordering::Release);
+        assert!(optic.live());
+        optic.covered(); // A stale callback must not retire a committed lens.
+        assert!(optic.live());
+
+        state.store(COVER, Ordering::Release);
+        assert!(optic.covering());
+        assert!(!optic.live());
+        assert!(!optic.fallback());
+        optic.covered();
+        assert_eq!(state.load(Ordering::Acquire), COVERED);
+        assert!(!optic.live());
+        assert!(!optic.fallback()); // Lower-tree release is not yet confirmed.
+
+        state.store(FALLBACK, Ordering::Release);
+        assert!(optic.fallback());
+        assert!(!optic.live());
+    }
+
     #[test]
     fn launcher_monitor_consent_is_never_dropdown_consent() {
         for value in [

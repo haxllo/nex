@@ -266,7 +266,8 @@ float RimShift(float t, float B, float T)
 // than letting the large Snell offset sweep back over the same backdrop.
 // Both lobes and their first two derivatives vanish at their inner ends.
 // The straight inward map's slope is bounded below by
-// 1/zoom - 1.875 * (.36 + .025/.38), positive for Classic's 1.03 zoom.
+// 1/zoom - 1.875 * (.29 + .025/.38), positive for Classic's 1.03 zoom.
+// The lower broad-lobe gain also leaves margin for the oblique corner field.
 float WindowRimShift(float t, float B, float depth)
 {
     if (uClassic.y <= 0.5)
@@ -277,7 +278,7 @@ float WindowRimShift(float t, float B, float depth)
     // original center image gradually over the full, existing shoulder.
     float ea = 1.0 - a * a * a * (10.0 + a * (-15.0 + 6.0 * a));
     float eb = 1.0 - b * b * b * (10.0 + b * (-15.0 + 6.0 * b));
-    return B * saturate(depth / 2.4) * (0.36 * ea + 0.025 * eb);
+    return B * saturate(depth / 2.4) * (0.29 * ea + 0.025 * eb);
 }
 
 float SigmaToLod(float sigmaDevice)

@@ -381,6 +381,7 @@ fn classic_webview_unfolded_shoulder_preserves_a_single_line_and_corner() {
     let rig = Rig::new();
     let historical = profile_look(PanelBackground::Glass, LauncherOptics::ClassicCorner).unwrap();
     let unfolded = profile_look(PanelBackground::Glass, LauncherOptics::ClassicUnfolded).unwrap();
+    let archive = glass_ps::Look { shadow: [0.; 3], ..glass_ps::Look::clear([0.; 4]) };
     let output = std::env::var_os("NEX_TEST_CLASSIC_GLASS_DIR")
         .or_else(|| std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR")).map(std::path::PathBuf::from);
     if let Some(dir) = &output { std::fs::create_dir_all(dir).unwrap(); }
@@ -394,7 +395,7 @@ fn classic_webview_unfolded_shoulder_preserves_a_single_line_and_corner() {
             let (before, count_before) = signed_minimum(f, &old);
             let (after, count_after) = signed_minimum(f, &new);
             assert!(before < -1. && count_before > 0, "missing historical fold");
-            assert!(after > 0.10 && count_after == 0, "single optical path folds: {after}");
+            assert!(after > 0.10 && count_after == 0, "not enough signed corner margin ({dpi} DPI at {height} DIP): minimum {after}, {count_after} reversed samples");
             let stripe = f.b() * 0.90 + 392. * (1. - 1. / historical.zoom);
             let a = stripe_crossings(f, &old, stripe);
             let b = stripe_crossings(f, &new, stripe);
@@ -411,7 +412,8 @@ fn classic_webview_unfolded_shoulder_preserves_a_single_line_and_corner() {
             let [move_x, zero] = sample(&new, f, 3., height as f32 / 2.);
             let lateral = move_x - (392. - 3.) * (1. - 1. / unfolded.zoom);
             assert!(lateral >= 0.25 * f.b() && zero.abs() < 0.06, "visible inward bend was lost");
-            let row = format!("{}% {height} DIP: minimum signed J {before:.3} -> {after:.3}, reversed samples {count_before} -> {count_after}, key stripe crossings {a} -> {b}, early rim travel {lateral:.1} DIP\n", dpi * 100 / 96);
+            let modulation = match_softness(&rig, f, &new, &archive, &unfolded);
+            let row = format!("{}% {height} DIP: minimum signed J {before:.3} -> {after:.3}, reversed samples {count_before} -> {count_after}, key stripe crossings {a} -> {b}, early rim travel {lateral:.1} DIP, stripe modulation [body, rim tangent, rim normal, corner normal] {modulation:.1?}/255\n", dpi * 100 / 96);
             eprint!("{row}");
             report.push_str(&row);
 

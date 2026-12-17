@@ -48,7 +48,7 @@ struct View {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LauncherOptics {
-    WebViewBaseline,
+    OpticalBaseline,
     DepthPreview,
 }
 
@@ -56,7 +56,7 @@ impl LauncherOptics {
     fn parse(name: Option<&str>) -> Self {
         match name {
             Some("depth-preview") => Self::DepthPreview,
-            _ => Self::WebViewBaseline,
+            _ => Self::OpticalBaseline,
         }
     }
 
@@ -426,7 +426,7 @@ fn render(
             pass, source, Some(&region), crop.size(), crop.panel, crop.pad,
             CORNER_RADIUS, scale, &target, surface_ink,
         ),
-        (LauncherOptics::WebViewBaseline, None) => {
+        (LauncherOptics::OpticalBaseline, None) => {
             let look = launcher_look(view.background).ok_or("opaque style")?;
             shader.draw_with_surface_ink(source, Some(&region), crop.size(), crop.panel,
                 crop.panel, 0, crop.pad, CORNER_RADIUS, scale, &look, &target, Some(surface_ink))
@@ -460,7 +460,7 @@ mod tests {
     fn depth_selection_is_exact_and_cannot_enable_capture() {
         use LauncherOptics::*;
         for option in [None, Some(""), Some("depth"), Some("Depth-Preview")] {
-            assert_eq!(LauncherOptics::parse(option), WebViewBaseline);
+            assert_eq!(LauncherOptics::parse(option), OpticalBaseline);
         }
         assert_eq!(LauncherOptics::parse(Some("depth-preview")), DepthPreview);
         assert!(!requested(PanelBackground::Glass, false));

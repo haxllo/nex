@@ -176,7 +176,9 @@ fn center(f: Frame) -> (u32, u32) { (f.panel.0 / 2, f.panel.1 / 2) }
 #[test]
 fn gpui_launcher_depth_has_a_continuous_map_through_resize_and_dpi() {
     let rig = Rig::new();
-    const BASE: Pixel = [48, 83, 121, 255];
+    // Already safe under white ink; a flat swatch above the accessibility
+    // compression knee would be an invalid test of material color identity.
+    const BASE: Pixel = [36, 58, 88, 255];
     let ink = rig.shader.surface_ink(Some(InkTone::White)).unwrap();
     for dpi in [96, 120, 144] {
         let mut bends = vec![];

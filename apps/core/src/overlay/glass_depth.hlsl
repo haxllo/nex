@@ -145,6 +145,28 @@ DepthRay DepthTrace(float2 at)
     return ray;
 }
 
+// This monotonically compressed shoulder matches the contrast endpoints
+// of ReadableBody, but its slope is also continuous as the scene crosses
+// the limit. A hard slope change inside a smooth gradient reads as a band.
+float3 DepthReadableBody(float3 rgb, float ink)
+{
+    float3 lin = LinearRgb(rgb);
+    float before = dot(lin, LUMA_W);
+    if (ink > 1.5 && before < 0.42)
+    {
+        float delta = 0.42 - before;
+        float target = 0.42 - (0.315 * delta) / (0.315 + delta);
+        return EncodedRgb(lerp(lin, 1.0, (target - before) / (1.0 - before)));
+    }
+    if (ink < 1.5 && before > 0.07)
+    {
+        float delta = before - 0.07;
+        float target = 0.07 + (0.05845714 * delta) / (0.05845714 + delta);
+        return EncodedRgb(lin * (target / before));
+    }
+    return rgb;
+}
+
 // Protect the one held ink on the same optical plane. Fading the full
 // correction from zero over 4–10.5 DIP made a visible bright band on dark
 // scenes, even though the refracted source coordinates were continuous.
@@ -154,7 +176,7 @@ float3 DepthReadableSheet(float3 body, float ink, float d)
 {
     if (ink <= 0.5) return body;
     float weight = lerp(0.85, 1.0, smoothstep(0.0, 15.0, d));
-    return lerp(body, ReadableBody(body, ink), weight);
+    return lerp(body, DepthReadableBody(body, ink), weight);
 }
 
 float4 PSLauncherDepth(float4 pos : SV_Position) : SV_Target

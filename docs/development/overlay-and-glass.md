@@ -170,7 +170,9 @@ rim lobe rather than stacked bright strokes. When an open launcher holds
 dark ink and the scene turns black, its existing luminance correction still
 keeps text readable. It now relaxes by at most 15% at the very edge, easing
 to the body over 15 DIP, instead of switching the correction on over a
-6.5-DIP band. The correction remains scene-dependent, with no fixed pane
+6.5-DIP band. Its luminance limits ease in with a continuous slope, so a
+smooth gradient crossing the contrast threshold does not form its own rim.
+The correction remains scene-dependent, with no fixed pane
 tint. The ray geometry, radius, diffusion and capture gate are unchanged.
 
 The `launcher-depth-dark-relief-*.png` sheets show (top to bottom) an

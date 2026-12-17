@@ -469,3 +469,39 @@ fn gpui_launcher_depth_has_smooth_dark_relief_no_second_rim_and_local_light() {
     }
     if let Some(dir) = out { std::fs::write(dir.join("launcher-depth-dark-relief.txt"), report).unwrap(); }
 }
+
+
+#[test]
+fn gpui_launcher_depth_contrast_knees_do_not_show_on_a_constant_gradient() {
+    let rig = Rig::new();
+    let mut report = String::from("Exact WARP tone-knee tests, constant encoded-gray ramp, synthetic only.\n");
+    for dpi in [96, 120, 144] {
+        let f = Frame::new(dpi, 142);
+        let (x, y) = center(f);
+        let before = (4. * f.scale).round() as u32;
+        let after = (9. * f.scale).round() as u32;
+        for (tone, threshold) in [(InkTone::White, 75.0), (InkTone::Black, 173.0)] {
+            let ink = rig.shader.surface_ink(Some(tone)).unwrap();
+            let ramp = f.pixels(|x, _| {
+                let v = (threshold + (x - 0.5) * 784. * 1.7).round().clamp(0., 255.) as u8;
+                [v, v, v, 255]
+            });
+            let pane = rig.draw(f, &ramp, &ink, false);
+            let sample = |sx| pane.at(sx, y)[0] as f32;
+            let px = (after - before) as f32 / f.scale;
+            let a = (sample(x - before) - sample(x - after)) / px;
+            let b = (sample(x + after) - sample(x + before)) / px;
+            let delta = (a - b).abs();
+            assert!((x - after..x + after).all(|i| sample(i) <= sample(i + 1)), "a tone knee reversed a continuous gradient");
+            assert!(delta <= 1.25 && a >= 0.65 && b >= 0.65, "visible knee {tone:?} @ {dpi} DPI: {a:.2}/{b:.2}");
+            let line = format!("{}% {tone:?}: local slope {a:.2} → {b:.2} encoded luma levels per DIP.\n", dpi * 100 / 96);
+            eprint!("{line}");
+            report.push_str(&line);
+        }
+    }
+    if let Some(dir) = std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("launcher-depth-tone-knees.txt"), report).unwrap();
+    }
+}

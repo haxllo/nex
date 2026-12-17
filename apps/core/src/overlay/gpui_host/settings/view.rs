@@ -1,6 +1,7 @@
 use super::model::{Choice, Draft, Field, Page};
 use super::studio;
-use super::surface::{self, Request, Surface};
+use super::surface;
+use crate::overlay::gpui_acrylic::{Client, Request, Surface};
 use super::watch;
 use crate::overlay::host::gpui_recording::Lease;
 use raw_window_handle::HasWindowHandle;
@@ -187,7 +188,7 @@ impl Settings {
         let request = Request::new(super::hwnd(window), panel, mode);
         Self {
             draft, system, events, focus,
-            surface: Surface::open(request, Request::apply),
+            surface: Surface::open(request, |r| r.apply(Self::ROLE)),
             _policy_task: policy_task,
             scroll: ScrollHandle::new(),
             page: Page::Desktop,
@@ -678,26 +679,23 @@ impl Settings {
     }
 }
 
+impl Client for Settings {
+    const ROLE: &'static str = "Settings";
+
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
+        let panel = self.draft.edit.panel_background;
+        (panel, ThemeMode::for_panel(panel, self.system, None))
+    }
+}
+
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.draft.edit.panel_background;
-        let mode = ThemeMode::for_panel(panel, self.system, None);
-        let request = Request::new(super::hwnd(window), panel, mode);
-        if let Some(ticket) = self.surface.begin(request) {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    let panel = view.draft.edit.panel_background;
-                    let mode = ThemeMode::for_panel(panel, view.system, None);
-                    let current = Request::new(super::hwnd(window), panel, mode);
-                    if view.surface.finish(ticket, current, Request::apply) {
-                        cx.notify();
-                    }
-                });
-            });
-            window.request_animation_frame();
-        }
-        let (t, fill) = studio::appearance(mode, self.surface.live());
+        let (_, mode) = self.style();
+        let (t, fill) = studio::appearance(mode, self.draw_acrylic(window, cx));
         let viewport = window.viewport_size();
         let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
         let mut navigation = div().flex().items_center().justify_center().gap(px(3.))

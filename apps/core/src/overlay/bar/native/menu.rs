@@ -849,7 +849,11 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .when(!self.face.show_backdrop(), |s| s.bg(rgb(self.surface)))
+            .bg(if self.face.show_backdrop() {
+                crate::overlay::gpui_theme::acrylic_tint(self.light)
+            } else {
+                rgb(self.surface)
+            })
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))

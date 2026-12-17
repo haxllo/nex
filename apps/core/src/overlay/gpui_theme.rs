@@ -191,6 +191,12 @@ pub(crate) struct Theme {
     pub font_mono: &'static str,
 }
 
+/// A single tint for all GPUI sheets. This is a foreground wash over real
+/// DWM Acrylic, never a substitute for the OS backdrop.
+pub(crate) fn acrylic_tint(light: bool) -> Rgba {
+    if light { hex(0xff_ff_ff_60) } else { hex(0x0f_12_18_5c) }
+}
+
 impl Theme {
     /// Readable secondary labels on tinted result rows and keyboard pills.
     pub(crate) fn secondary_label(&self) -> Rgba {
@@ -206,6 +212,15 @@ impl Theme {
                 ..self.text_dim
             },
         }
+    }
+
+    /// Tint only the large sheet. DWM provides the blur, so controls and
+    /// secondary fills retain their own alpha and crisp text. Never return a
+    /// clear fill, even over a driver that accepts Acrylic but draws no frost.
+    pub(crate) fn desktop_acrylic(self) -> Self {
+        let mut theme = self.with_glass_ink(0.68);
+        theme.panel_surface = acrylic_tint(self.mode == ThemeMode::Light);
+        theme
     }
 
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
@@ -411,6 +426,26 @@ mod tests {
                     theme.bg_raised,
                     3.0,
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_acrylic_tints_only_the_background_and_strengthens_ink() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let base = Theme::for_mode(mode);
+            let live = base.desktop_acrylic();
+            assert!((0.35..0.4).contains(&live.panel_surface.a));
+            assert_eq!(live.bg_opaque, base.bg_opaque);
+            assert_eq!(live.bg_raised, base.bg_raised);
+            let foreground = match mode {
+                ThemeMode::Light => live.text.r < base.text.r,
+                ThemeMode::Dark => live.text.r > base.text.r,
+            };
+            assert!(foreground);
+            let panel = over_opaque(live.panel_surface, base.bg);
+            for label in [live.text, live.text_dim, live.text_faint] {
+                assert_contrast(mode, "acrylic label", label, panel, 4.5);
             }
         }
     }

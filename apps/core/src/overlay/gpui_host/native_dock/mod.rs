@@ -434,7 +434,9 @@ fn create(
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                window_background: WindowBackgroundAppearance::Transparent,
+                // GPUI still clears its premultiplied DComp target to alpha zero.
+                // Transparent would also install a competing Win32 accent.
+                window_background: WindowBackgroundAppearance::Opaque,
                 ..Default::default()
             },
             |_, cx| cx.new(|_| view::Dock::new(proxy.clone())),

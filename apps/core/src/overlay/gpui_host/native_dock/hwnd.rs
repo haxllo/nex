@@ -56,7 +56,8 @@ unsafe extern "system" fn proc(
             );
             unsafe { DefSubclassProc(hwnd, msg, w, l) }
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED
+        | WM_DWMCOMPOSITIONCHANGED => {
             let r = unsafe { DefSubclassProc(hwnd, msg, w, l) };
             super::wake_if_open();
             r
@@ -158,46 +159,71 @@ pub(super) fn configure(raw: isize) -> bool {
             && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0
     }
 }
-/// HTTRANSPARENT only routes reliably between HWNDs on the same input
-/// thread. Exclude the wide popup’s empty *side bands* from the HWND itself
-/// and the transparent gap so clicks go straight to other applications. Keep the rectangular
-/// outer mask outside GPUI's antialiased corners, not a jagged rounded GDI mask.
-fn apply_input_region(raw: isize, area: super::model::HitArea) -> bool {
-    use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+/use super::super::{owned_contour::{self, Contour}, owned_geometry::Rect};
+
+fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {
+    let frame = Rect { left: 0, top: 0, width: area.width, height: area.height };
+    let width = area.strip_width.min(area.width);
+    let height = area.strip_height.min(area.height);
+    let strip = Contour::measured(frame, Rect {
+        left: super::model::strip_offset_px(area.width, width),
+        top: area.height - height,
+        width,
+        height,
+    }, dpi)?;
+    let picker = if area.picker_bottom() > 0 {
+        Some(Contour::measured(frame, Rect { height: area.picker_bottom(), ..frame }, dpi)?)
+    } else {
+        None
     };
-    let previous = HIT.get();
-    if previous == Some(area) {
+    Some((strip, picker))
+}
+
+/// HTTRANSPARENT alone cannot pass clicks reliably across input threads.
+/// Keep the chooser gap, side bands and fully transparent corners out of
+/// both the input region and the full-client DWM material.
+fn apply_input_region(raw: isize, area: super::model::HitArea, dpi: u32) -> bool {
+    if HIT.get() == Some(area) {
         return true;
     }
-    let has_picker = area.height > area.strip_height;
-    let had_picker = previous.is_some_and(|p| p.height > p.strip_height);
-    unsafe {
-        if has_picker {
-            let top = area.height - area.strip_height;
-            let x = super::model::strip_offset_px(area.width, area.strip_width);
-            let region = CreateRectRgn(0, 0, area.width, area.picker_bottom());
-            if region.is_null() {
-                return false;
-            }
-            let strip = CreateRectRgn(x, top, x + area.strip_width, area.height);
-            let joined = !strip.is_null() && CombineRgn(region, region, strip, RGN_OR) != 0;
-            if !strip.is_null() {
-                DeleteObject(strip);
-            }
-            // Win32 owns the region only after SetWindowRgn succeeds.
-            if !joined || SetWindowRgn(raw as _, region, 1) == 0 {
-                DeleteObject(region);
-                return false;
-            }
-        } else if had_picker && SetWindowRgn(raw as _, std::ptr::null_mut(), 1) == 0 {
-            return false;
-        }
+    let Some((strip, picker)) = contours(area, dpi) else { return false };
+    if !owned_contour::install(raw as _, std::iter::once(strip).chain(picker)) {
+        return false;
     }
     HIT.set(Some(area));
     *CLICK_AREA.lock().unwrap_or_else(|p| p.into_inner()) = Some(area);
     true
 }
+#[test]
+fn gpui_dock_material_leaves_gap_and_exterior_clear() {
+    for dpi in [96, 120, 144] {
+        let px = |n: i32| n * dpi as i32 / 96;
+        let area = super::model::HitArea {
+            width: px(320),
+            height: px(184),
+            strip_width: px(200),
+            strip_height: px(56),
+            radius: px(16),
+            picker_gap: px(8),
+        };
+        let (strip, picker) = contours(area, dpi).unwrap();
+        let contains = |c: Contour, x, y| !c.bands(|l, t, r, b| !(l <= x && x < r && t <= y && y < b));
+        assert!(contains(strip, px(160), area.height - 1));
+        assert!(!contains(strip, px(60), px(128)));
+        let picker = picker.unwrap();
+        assert!(contains(picker, px(160), 0));
+        assert!(!contains(picker, 0, 0));
+        for y in area.picker_bottom()..area.height - area.strip_height {
+            assert!(!contains(picker, px(160), y));
+            assert!(!contains(strip, px(160), y));
+        }
+        let single = super::model::HitArea { width: px(200), height: px(56), ..area };
+        let (strip, picker) = contours(single, dpi).unwrap();
+        assert!(picker.is_none());
+        assert!(!contains(strip, 0, 0));
+    }
+}
+
 pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
@@ -266,7 +292,7 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
                 return false;
             }
         }
-        apply_input_region(raw, area)
+        apply_input_region(raw, area, dpi)
             && GetWindowRect(raw as _, &mut curr) != 0
             && curr.left == x
             && curr.top == y

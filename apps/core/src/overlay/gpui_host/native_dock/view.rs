@@ -1,5 +1,7 @@
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
 use super::{Event, Frame, Proxy, model, send};
+use crate::config::PanelBackground;
+use crate::overlay::gpui_acrylic::{Client, Surface};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
     AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
@@ -22,6 +24,7 @@ pub(super) struct Dock {
     proxy: Proxy,
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
+    surface: Surface,
     menu: Option<String>,
     menu_explicit: bool,
     picker_id: u64,
@@ -35,6 +38,7 @@ impl Dock {
             proxy,
             icons: HashMap::new(),
             frame: Frame::default(),
+            surface: Surface::default(),
             menu: None,
             menu_explicit: false,
             picker_id: 0,
@@ -457,16 +461,40 @@ impl Dock {
             .into_any_element()
     }
 }
-// The HWND is transparent only outside the rounded strip and chooser.
-// Until a real compositor blur is verified, neither surface can expose
-// the desktop through its content, even if the palette changes.
+impl Client for Dock {
+    const ROLE: &'static str = "Dock";
+
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn style(&self) -> (PanelBackground, ThemeMode) {
+        (
+            self.frame.background.unwrap_or(PanelBackground::Black),
+            self.frame.mode.unwrap_or(ThemeMode::Dark),
+        )
+    }
+}
+
+// The strip and chooser share one window, one receipt and one fill. Their
+// gap is excluded from the HWND, never covered with the backdrop.
+fn appearance(base: Theme, live: bool) -> (Theme, gpui::Rgba) {
+    if live {
+        let theme = base.desktop_acrylic();
+        (theme, theme.panel_surface)
+    } else {
+        (base, solid_surface(base))
+    }
+}
+
 fn solid_surface(theme: Theme) -> gpui::Rgba {
     gpui::Rgba { a: 1., ..theme.bg_raised }
 }
 
 impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
+        let base = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
+        let (t, fill) = appearance(base, self.draw_acrylic(window, cx));
         let epoch = self.frame.epoch;
         // This callback is registered DURING draw. The next display tick can
         // acknowledge this scene only after the current draw/present turn.
@@ -532,7 +560,7 @@ impl Render for Dock {
                     .min_h_0()
                     .flex_1()
                     .rounded(px(model::RADIUS))
-                    .bg(solid_surface(t))
+                    .bg(fill)
                     .border_1()
                     .border_color(t.border)
                     .child(self.chooser(g, t, cx)),
@@ -569,7 +597,7 @@ impl Render for Dock {
             .rounded(px(model::RADIUS))
             .border_1()
             .border_color(t.border)
-            .bg(solid_surface(t))
+            .bg(fill)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),
@@ -619,7 +647,10 @@ mod gpui_dock_surface_tests {
             let mut theme = Theme::for_mode(mode);
             let expected = theme.bg_raised;
             theme.bg_raised.a = 0.;
-            assert_eq!(solid_surface(theme), expected);
+            assert_eq!(appearance(theme, false).1, expected);
+            let (live, fill) = appearance(theme, true);
+            assert_eq!(fill, live.panel_surface);
+            assert!(fill.a > 0. && fill.a < 1.);
         }
     }
 }

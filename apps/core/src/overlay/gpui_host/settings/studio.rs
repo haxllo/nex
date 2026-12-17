@@ -83,19 +83,17 @@ pub(super) fn appearance(mode: ThemeMode, acrylic: bool) -> (Theme, gpui::Rgba) 
     if !acrylic {
         return (t, t.bg_opaque);
     }
-    let fill = match mode {
+    match mode {
         ThemeMode::Light => {
             t.text_dim = rgb(0x404755);
             t.focus = rgb(0x174998);
-            rgba(0xffffff60)
         }
         ThemeMode::Dark => {
             t.text_dim = rgb(0xc7ced9);
             t.focus = rgb(0xacc9ff);
-            rgba(0x0f12185c)
         }
     };
-    (t, fill)
+    (t, crate::overlay::gpui_theme::acrylic_tint(mode == ThemeMode::Light))
 }
 
 fn wallpaper() -> gpui::Background {

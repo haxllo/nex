@@ -102,9 +102,10 @@ pub(in crate::overlay) fn set_desktop_acrylic(hwnd: isize, dark: Option<bool>) -
         window.clear();
         return false;
     };
-    Face::Solid
-        .resolve(Material::requested(true, dark), &window)
-        .show_backdrop()
+    // A display or policy change can invalidate a previously live backdrop.
+    // Clear even on eligibility failure, not just on a rejected install.
+    let material = Material::requested(true, dark);
+    Face::Replacing(material).resolve(material, &window).show_backdrop()
 }
 
 #[cfg(test)]

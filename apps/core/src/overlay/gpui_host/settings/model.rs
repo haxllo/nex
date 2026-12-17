@@ -150,7 +150,7 @@ impl Field {
             Self::Dock => "Dock",
             Self::AutoHide => "Auto-hide Dock",
             Self::Startup => "Launch Nex at sign-in",
-            Self::Material => "Appearance",
+            Self::Material => "Appearance across Nex",
             Self::Layout => "Launcher on open",
             Self::Grid => "Show apps in a grid",
             Self::Fill => "Include recent apps",

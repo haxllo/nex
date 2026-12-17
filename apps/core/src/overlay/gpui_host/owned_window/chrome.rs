@@ -16,9 +16,7 @@ use windows_sys::Win32::{
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
             DwmSetWindowAttribute,
         },
-        Gdi::{
-            CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
-        },
+        Gdi::SetWindowRgn,
     },
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -123,28 +121,6 @@ fn frame(hwnd: HWND, corners: i32, border: u32) -> bool {
     rounded && line
 }
 
-fn install(hwnd: HWND, shape: Contour) -> bool {
-    unsafe {
-        let region = CreateRectRgn(0, 0, 0, 0);
-        if region.is_null() {
-            return false;
-        }
-        let band = CreateRectRgn(0, 0, 0, 0);
-        if !band.is_null() {
-            let built = shape.bands(|l, t, r, b| {
-                SetRectRgn(band, l, t, r, b) != 0
-                    && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR
-            });
-            DeleteObject(band);
-            if built && SetWindowRgn(hwnd, region, 1) != 0 {
-                return true; // The HWND owns it only on success.
-            }
-        }
-        DeleteObject(region);
-        false
-    }
-}
-
 pub(super) fn apply(hwnd: HWND, outer: Rect, client: Rect, dpi: u32) -> bool {
     let candidate = if can_compose(hwnd) {
         Contour::measured(outer, client, dpi)
@@ -164,7 +140,7 @@ fn commit(
     if let Some(shape) = candidate {
         // Reuse a matching mask but recheck frame suppression after a
         // composition/theme change even when the viewport stayed put.
-        if previous == Edge::Custom(shape) || install(hwnd, shape) {
+        if previous == Edge::Custom(shape) || super::super::owned_contour::install(hwnd, [shape]) {
             masked = true;
             // Setting a region can synchronously recalculate the frame. Set
             // DWM attributes last. If either fails, unwind the whole change.

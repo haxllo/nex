@@ -73,6 +73,37 @@ impl Contour {
     }
 }
 
+/// The region includes every nonzero GPUI edge sample. DWM paints *all* of
+/// its client, so also keep Acrylic out of the gap between disjoint faces.
+#[cfg(windows)]
+pub(super) fn install(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    shapes: impl IntoIterator<Item = Contour>,
+) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
+    };
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_null() {
+            return false;
+        }
+        let band = CreateRectRgn(0, 0, 0, 0);
+        if !band.is_null() {
+            let built = shapes.into_iter().all(|shape| shape.bands(|l, t, r, b| {
+                SetRectRgn(band, l, t, r, b) != 0
+                    && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR
+            }));
+            DeleteObject(band);
+            if built && SetWindowRgn(hwnd, region, 1) != 0 {
+                return true; // The HWND owns it only on success.
+            }
+        }
+        DeleteObject(region);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

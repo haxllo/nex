@@ -1,9 +1,22 @@
 # The overlay and the glass material
 
-The legacy panel is a native window hosting a WebView2 control. Everything visible inside
-it is HTML, CSS, and JavaScript. The glass material behind it is drawn separately,
-by a GPU renderer. The relevant modules are `overlay::host`, `overlay::glass_ps`,
-`overlay::refraction`, `overlay::icons`, and `overlay::platform`.
+## Desktop Acrylic in GPUI
+
+Choose **Acrylic** in Settings and save. The launcher (all modes), Dock and
+chooser, Settings and indexing notice use `overlay::gpui_acrylic`. AppBar and
+each popup retain their own per-HWND lifetimes. They share a checked Windows
+Desktop Acrylic implementation in `bar/native/acrylic/desktop.rs` and one
+sheet tint. No AppBar enablement, monitor capture, shader or environment
+variable is required. The OS tray menu and common dialogs are Windows UI.
+
+The GPUI 0.2.2 Windows `Opaque` option disables a competing legacy accent, not
+the premultiplied alpha on the DComp path. Keep a solid cover until a matching
+DWM readback; re-evaluate on policy and theme changes. High Contrast, disabled
+transparency, a non-composited target or rejected request keep the solid face.
+The Dock mask covers only the strip and optional chooser, not their gap.
+A log saying `DWM Desktop Acrylic accepted` confirms attributes, **not** that
+the driver blurred the background. Move a high-contrast window behind every
+surface; a fully clear, dark opaque or unchanging sheet is not a visual pass.
 
 ## GPUI launcher preview
 
@@ -11,22 +24,19 @@ The native launcher is the default in a GPUI build. Its material preview is
 **not** on by default: it requires an explicit process-local
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
 Windows desktop without private content. This grants the preview access to
-**the whole monitor** containing the launcher while it is visible in Glass
-or Acrylic. Windows' capture indicator stays enabled. No frames are saved,
+**the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
 read back to the CPU or transmitted by this path. Remove the opt-in and
 restart to disable it. A GPUI build never starts the legacy DXGI worker,
-including during rollback or recovery. Those compatibility pages are solid.
-The feature-off build keeps its existing legacy renderer.
+including during rollback or recovery.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
 HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
-Glass and wider, flat frost for Acrylic. The GPUI text and controls stay on
+Glass only. The GPUI text and controls stay on
 top. No second window, work-area change, new focus target or wallpaper
 substitute. Neither the AppBar nor the Dock is an input to this feature.
-Live Glass and Acrylic use a bright neutral wash with dark GPUI controls,
-independent of the Windows theme. This avoids tinting the whole backdrop
-Black, White, and a failed or disabled material capture still use their normal
+Live Glass uses a bright neutral wash with dark GPUI controls,
+independent of the Windows theme. Black, White, and a failed or disabled material capture still use their normal
 opaque palette. The native launcher keeps its 16-DIP edge across these changes
 where composition supports it. `surface=solid-until-presented` indicates an
 eligible request, not proof of a live material.
@@ -39,7 +49,7 @@ the request or losing the native owner invalidates old acknowledgements.
 Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`),
 High Contrast, disabled transparency, a missing shader or a failed source
 keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
-presented` or `material=Acrylic presented`, not the legacy worker's log.
+presented`, not the legacy worker's log.
 
 A present proves the renderer ran, **not** that a particular driver returned
 live pixels behind the excluded window. Check a moving pattern, no reflected
@@ -49,6 +59,8 @@ the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
 
 ## What renders what (legacy launcher)
+
+Historical WebView architecture follows. It is not the current GPUI path.
 
 The Settings button is an action, not a second embedded editor. In a GPUI
 build it opens [native Settings](gpui-migration.md#native-settings-535)

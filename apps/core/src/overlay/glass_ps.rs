@@ -49,6 +49,10 @@ mod embedded {
     pub const PS_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_down.dxbc"));
     pub const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.dxbc"));
     pub const PS_INK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_ink.dxbc"));
+    pub const PS_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_launcher_depth.dxbc"));
+    #[cfg(test)]
+    pub const PS_DEPTH_MAP: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/ps_launcher_depth_map.dxbc"));
 }
 
 /// Highest mip of the frost pyramid the shader will ask for.
@@ -349,6 +353,10 @@ impl SurfaceInk {
     pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
 }
 
+// No margin or external shadow. The sole caller is the current launcher
+// ticket; generic material drawing never selects this pass.
+pub(crate) struct LauncherDepthPass(ID3D11PixelShader);
+
 pub struct GlassPs {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -517,6 +525,57 @@ impl GlassPs {
         target: &ID3D11RenderTargetView,
         ink: Option<&SurfaceInk>,
     ) -> Result<(), String> {
+        self.draw_pass(source, source_box, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, ink, &self.ps_glass)
+    }
+
+    /// Load precompiled bytes on the worker once per Depth session; other surfaces never load it.
+    pub(crate) fn launcher_depth(&self) -> Result<LauncherDepthPass, String> {
+        unsafe { shader_ps(&self.dev, embedded::PS_DEPTH, "PSLauncherDepth") }
+            .map(LauncherDepthPass)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_launcher_depth(
+        &self,
+        pass: &LauncherDepthPass,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        panel: (u32, u32),
+        pad: u32,
+        radius_dip: f32,
+        scale: f32,
+        target: &ID3D11RenderTargetView,
+        ink: &SurfaceInk,
+    ) -> Result<(), String> {
+        self.draw_pass(source, source_box, source_size, panel, panel, 0, pad, radius_dip,
+            scale, &Look::clear([0.; 4]), target, Some(ink), &pass.0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn launcher_depth_map(&self) -> Result<LauncherDepthPass, String> {
+        unsafe { shader_ps(&self.dev, embedded::PS_DEPTH_MAP, "PSLauncherDepthMap") }
+            .map(LauncherDepthPass)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass(
+        &self,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
+        shader: &ID3D11PixelShader,
+    ) -> Result<(), String> {
         let (rw, rh) = source_size;
         if rw == 0 || rh == 0 {
             return Err("[nex][glass] empty backdrop".into());
@@ -596,7 +655,7 @@ impl GlassPs {
                 cb.opt[2] = tone as u8 as f32;
             }
             self.pass(
-                &self.ps_glass,
+                shader,
                 target,
                 buffer.0,
                 buffer.1,

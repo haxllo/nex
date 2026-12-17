@@ -125,16 +125,24 @@ fn compile_glass_shaders() {
     let Ok(out) = std::env::var("OUT_DIR") else { return };
     let out = PathBuf::from(out);
     let src = std::fs::read("src/overlay/glass_ps.hlsl").unwrap_or_default();
+    let depth_path = "src/overlay/glass_depth.hlsl";
+    println!("cargo:rerun-if-changed={depth_path}");
+    let mut depth = src.clone();
+    depth.push(b'\n');
+    depth.extend(std::fs::read(depth_path).unwrap_or_default());
     // Keep in step with the passes in `overlay::glass_ps`.
     let shaders = [
         ("ps_glass.dxbc", "PSGlass", "ps_5_0"),
         ("ps_ink.dxbc", "PSSurfaceInk", "ps_5_0"),
+        ("ps_launcher_depth.dxbc", "PSLauncherDepth", "ps_5_0"),
+        ("ps_launcher_depth_map.dxbc", "PSLauncherDepthMap", "ps_5_0"),
         ("ps_crop.dxbc", "PSCrop", "ps_5_0"),
         ("ps_down.dxbc", "PSDown", "ps_5_0"),
         ("vs_main.dxbc", "VSMain", "vs_5_0"),
     ];
     for (file, entry, target) in shaders {
-        let bytes = match compile(&src, entry, target, 1 << 15) {
+        let source = if entry.starts_with("PSLauncherDepth") { &depth } else { &src };
+        let bytes = match compile(source, entry, target, 1 << 15) {
             Ok(bytes) => bytes,
             Err(why) => {
                 for line in format!("glass shader {entry} was not compiled at build time: {why}").lines() {

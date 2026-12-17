@@ -28,7 +28,7 @@ use crate::config::PanelBackground;
 use crossbeam_channel::{Receiver, Sender, after, never, unbounded};
 use std::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{OnceLock, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 use windows::Win32::{
@@ -43,6 +43,29 @@ struct View {
     crop: Crop,
     dpi: u32,
     background: PanelBackground,
+    optics: LauncherOptics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LauncherOptics {
+    WebViewBaseline,
+    DepthPreview,
+}
+
+impl LauncherOptics {
+    fn parse(name: Option<&str>) -> Self {
+        match name {
+            Some("depth-preview") => Self::DepthPreview,
+            _ => Self::WebViewBaseline,
+        }
+    }
+
+    fn for_process() -> Self {
+        static OPTICS: OnceLock<LauncherOptics> = OnceLock::new();
+        *OPTICS.get_or_init(|| {
+            Self::parse(std::env::var("NEX_GPUI_LAUNCHER_GLASS_PROFILE").ok().as_deref())
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -166,6 +189,7 @@ pub(crate) fn present(
         crop,
         dpi,
         background,
+        optics: LauncherOptics::for_process(),
     };
     BRIDGE.with_borrow_mut(|slot| {
         if slot.is_none() {
@@ -283,6 +307,9 @@ fn session(
     let hwnd = HWND(view.hwnd as _);
     let gpu = Gpu::acquire(hwnd)?;
     let shader = glass_ps::GlassPs::new(&gpu.device, &gpu.context)?;
+    let depth = (view.optics == LauncherOptics::DepthPreview)
+        .then(|| shader.launcher_depth())
+        .transpose()?;
     let (w, h) = view.crop.panel;
     let presenter = Presenter::bind(&gpu.device, hwnd, w, h, false)?;
     // Do not begin a session if a hide arrived during slow GPU setup.
@@ -339,7 +366,7 @@ fn session(
                     presenter.resize(size.0, size.1)?;
                 }
                 let texture = source.texture(&frame).map_err(|e| format!("surface: {e}"))?;
-                render(&gpu, &presenter, &shader, &surface_ink, current, &texture)?;
+                render(&gpu, &presenter, &shader, depth.as_ref(), &surface_ink, current, &texture)?;
                 drop(texture);
                 frame.Close().map_err(|e| format!("release: {e}"))?;
                 if !request.ticket.current() {
@@ -356,8 +383,8 @@ fn session(
                         continue;
                     }
                     crate::logging::info(&format!(
-                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off",
-                        current.background, size.0, size.1, current.dpi
+                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off profile={:?}",
+                        current.background, size.0, size.1, current.dpi, current.optics
                     ));
                 }
             }
@@ -369,6 +396,7 @@ fn render(
     gpu: &Gpu,
     presenter: &Presenter,
     shader: &glass_ps::GlassPs,
+    depth: Option<&glass_ps::LauncherDepthPass>,
     surface_ink: &glass_ps::SurfaceInk,
     view: View,
     source: &ID3D11Texture2D,
@@ -391,21 +419,20 @@ fn render(
             .CreateRenderTargetView(&back, None, Some(&mut target))
     }
     .map_err(|e| format!("target: {e}"))?;
-    let look = launcher_look(view.background).ok_or("opaque style")?;
-    let draw = shader.draw_with_surface_ink(
-        source,
-        Some(&region),
-        crop.size(),
-        crop.panel,
-        crop.panel,
-        0,
-        crop.pad,
-        CORNER_RADIUS,
-        view.dpi as f32 / 96.0,
-        &look,
-        &target.ok_or("empty target")?,
-        Some(surface_ink),
-    );
+    let target = target.ok_or("empty target")?;
+    let scale = view.dpi as f32 / 96.0;
+    let draw = match (view.optics, depth) {
+        (LauncherOptics::DepthPreview, Some(pass)) => shader.draw_launcher_depth(
+            pass, source, Some(&region), crop.size(), crop.panel, crop.pad,
+            CORNER_RADIUS, scale, &target, surface_ink,
+        ),
+        (LauncherOptics::WebViewBaseline, None) => {
+            let look = launcher_look(view.background).ok_or("opaque style")?;
+            shader.draw_with_surface_ink(source, Some(&region), crop.size(), crop.panel,
+                crop.panel, 0, crop.pad, CORNER_RADIUS, scale, &look, &target, Some(surface_ink))
+        }
+        _ => Err("launcher optics do not match the current ticket".into()),
+    };
     shader.unbind();
     draw
 }
@@ -428,6 +455,17 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_selection_is_exact_and_cannot_enable_capture() {
+        use LauncherOptics::*;
+        for option in [None, Some(""), Some("depth"), Some("Depth-Preview")] {
+            assert_eq!(LauncherOptics::parse(option), WebViewBaseline);
+        }
+        assert_eq!(LauncherOptics::parse(Some("depth-preview")), DepthPreview);
+        assert!(!requested(PanelBackground::Glass, false));
+        assert!(!requested(PanelBackground::Acrylic, true));
+    }
 
     #[test]
     fn gpui_optical_launcher_preserves_historical_optics_without_a_panel_wash() {

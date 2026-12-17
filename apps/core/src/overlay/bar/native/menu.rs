@@ -1200,8 +1200,19 @@ mod gpui_controls_lease_tests {
             lease.palette = (acrylic.surface, false, acrylic.material);
             assert!(!lease.changed(&acrylic, false));
             assert!(lease.changed(&glass, false));
-            for mode in [B::Black, B::White, B::Glass] {
+            // Scheduling a Glass popup is distinct from opening its optical
+            // face. It starts covered, and may request Acrylic only after
+            // the optical worker declines or finishes releasing its layer.
+            assert!(matches!(glass.material, super::Material::Glass { .. }));
+            let light = theme == Theme::Light;
+            assert_eq!(glass.material.popup_style(light, false).0, B::Black);
+            assert_eq!(glass.material.popup_style(light, true).0, B::Acrylic);
+            lease.palette = (glass.surface, false, glass.material);
+            assert!(!lease.changed(&glass, false));
+            assert!(lease.changed(&acrylic, false));
+            for mode in [B::Black, B::White] {
                 assert_eq!(sample(mode).material, super::Material::Solid);
+                assert!(lease.changed(&sample(mode), false));
             }
         }
     }

@@ -30,7 +30,7 @@ jobs:
         shell: pwsh
         env:
           NEX_TEST_CLASSIC_GLASS_DIR: ${{ github.workspace }}/artifacts/classic-glass
-        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel classic_webview_corner_warp_proof -- --nocapture
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel classic_webview_ -- --nocapture
       - name: Upload exact revision synthetic optics
         uses: actions/upload-artifact@v4
         with:

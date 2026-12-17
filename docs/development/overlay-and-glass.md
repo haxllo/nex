@@ -140,8 +140,16 @@ of #706 (the same Git blob `bc4d9abd9cf4f5606d27101e72e9522a27272057`).
 Their window Launcher calls `Look::clear`; the final WebView AppBar had
 its own shorter shoulder and is not a Launcher reference.
 
-This is a synthetic comparison, not an enabled native material. The old
-source transfer was signed and can reverse normally at the rim; do not
+The candidate is a Launcher-only opt-in preview. In an explicitly authorized
+disposable Windows desktop with generated content, set the existing
+`NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` consent and additionally
+`NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-corner`. The profile variable alone
+does not start capture or change its bounds. The log reports
+`profile=ClassicCorner` only after a valid frame. Restart without the
+profile variable to compare the #738 preset in the same binary. Remove
+the capture opt-in and restart after the session.
+
+The old source transfer was signed and can reverse normally at the rim; do not
 replace that effect with a monotone, flatter bend. The candidate leaves
 the signed straight-edge source map, body zoom and body mip unchanged.
 Only the wider optical rounded-box normal’s local C² tangent join
@@ -157,7 +165,7 @@ same archive without wash/shadow, current #738 softness candidate,
 localized corner/softness candidate. The archive preserves the full
 historical material pass, not a recreated CSS screenshot. Legacy ink
 and text are not painted in the proofs; existing GPUI semantic ink
-and no-label-background policy are unchanged. A future native prototype
+and no-label-background policy are unchanged. The opt-in native candidate
 does not restore the adaptive decorative wash or padded outer shadow.
 
 ### Synthetic A/B evidence

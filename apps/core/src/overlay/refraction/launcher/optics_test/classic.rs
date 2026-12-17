@@ -1,6 +1,8 @@
 //! Archived production WebView glass vs the unmodified #738 look vs a
 //! localized candidate. We never initialize a window or WGC here.
 use super::*;
+use crate::overlay::gpui_theme::Theme;
+use super::super::{LauncherOptics, profile_look};
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -241,7 +243,7 @@ fn classic_webview_corner_warp_proof() {
     let rig = Rig::new();
     let legacy = glass_ps::Look { shadow: [0.; 3], ..glass_ps::Look::clear([0.; 4]) };
     let gpui = launcher_look(PanelBackground::Glass).unwrap();
-    let candidate = glass_ps::Look { classic_corner: true, ..gpui };
+    let candidate = profile_look(PanelBackground::Glass, LauncherOptics::ClassicCorner).unwrap();
     let out = std::env::var_os("NEX_TEST_CLASSIC_GLASS_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &out { std::fs::create_dir_all(dir).unwrap(); }
     let mut report = String::from(
@@ -284,4 +286,51 @@ fn classic_webview_corner_warp_proof() {
         }
     }
     if let Some(dir) = &out { std::fs::write(dir.join("classic-optical-measurements.txt"), report).unwrap(); }
+}
+
+#[test]
+fn classic_webview_live_held_ink_stays_legible_without_a_label_backing() {
+    use glass_ps::InkTone;
+    let rig = Rig::new();
+    let look = profile_look(PanelBackground::Glass, LauncherOptics::ClassicCorner).unwrap();
+    for (dpi, height) in [(96, 64), (120, 64), (144, 418)] {
+        let f = Frame::new(dpi, height);
+        for (initial, tone, scene_lo, scene_hi) in [
+            (18_u8, InkTone::White, 126_u8, 246_u8),
+            (240_u8, InkTone::Black, 6_u8, 122_u8),
+        ] {
+            let base = f.art(|_, _| [initial, initial, initial, 255]);
+            let probe = rig.glass.surface_ink(None).unwrap();
+            let lit = rig.ink(f, &base, &look, &probe);
+            assert_eq!(probe.tone(), Some(tone));
+            let center = (f.panel.0 / 2, f.panel.1 / 2);
+            // Flat backdrop already suits the chosen ink: no interior wash.
+            assert_eq!(lit.at(center.0, center.1), [initial, initial, initial, 255]);
+            let flipped = f.art(|x, _| {
+                let value = if (x / 29.).floor() as i32 % 2 == 0 { scene_lo } else { scene_hi };
+                [value, value, value, 255]
+            });
+            let im = rig.ink(f, &flipped, &look, &probe);
+            assert_eq!(probe.tone(), Some(tone));
+            assert_eq!(im.at(0, 0), [0; 4]);
+            let srgb = |x: f32| if x < 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+            let relative = |r, g, b| 0.2126 * srgb(r) + 0.7152 * srgb(g) + 0.0722 * srgb(b);
+            let theme = Theme::for_mode(tone.mode()).optical_glass();
+            let inset = (12. * f.scale).ceil() as u32;
+            let mut worst = f32::INFINITY;
+            for fg in [theme.text, theme.text_dim, theme.text_faint] {
+                let ink_l = relative(fg.r, fg.g, fg.b);
+                for y in (inset..f.panel.1 - inset).step_by(3) {
+                    for x in (inset..f.panel.0 - inset).step_by(3) {
+                        let [b, g, r, a] = im.at(x, y);
+                        assert_eq!(a, 255);
+                        let bg = relative(r as f32 / 255., g as f32 / 255., b as f32 / 255.);
+                        worst = worst.min((ink_l.max(bg) + 0.05) / (ink_l.min(bg) + 0.05));
+                    }
+                }
+            }
+            assert!(worst >= 4.5, "{dpi} {height} {tone:?} standalone ink contrast {worst:.2}:1");
+            eprintln!("Classic corner {dpi} DPI {height} DIP {tone:?}: held bare-ink minimum {worst:.2}:1");
+        }
+    }
 }

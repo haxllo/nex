@@ -28,7 +28,7 @@ use crate::config::PanelBackground;
 use crossbeam_channel::{Receiver, Sender, after, never, unbounded};
 use std::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{OnceLock, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 use windows::Win32::{
@@ -43,6 +43,26 @@ struct View {
     crop: Crop,
     dpi: u32,
     background: PanelBackground,
+    optics: LauncherOptics,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherOptics {
+    OpticalBaseline,
+    ClassicCorner,
+}
+
+impl LauncherOptics {
+    fn parse(value: Option<&str>) -> Self {
+        if value == Some("classic-corner") { Self::ClassicCorner } else { Self::OpticalBaseline }
+    }
+
+    fn for_process() -> Self {
+        static PROFILE: OnceLock<LauncherOptics> = OnceLock::new();
+        *PROFILE.get_or_init(|| {
+            Self::parse(std::env::var("NEX_GPUI_LAUNCHER_GLASS_PROFILE").ok().as_deref())
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -166,6 +186,7 @@ pub(crate) fn present(
         crop,
         dpi,
         background,
+        optics: LauncherOptics::for_process(),
     };
     BRIDGE.with_borrow_mut(|slot| {
         if slot.is_none() {
@@ -356,8 +377,8 @@ fn session(
                         continue;
                     }
                     crate::logging::info(&format!(
-                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off",
-                        current.background, size.0, size.1, current.dpi
+                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off profile={:?}",
+                        current.background, size.0, size.1, current.dpi, current.optics
                     ));
                 }
             }
@@ -391,7 +412,7 @@ fn render(
             .CreateRenderTargetView(&back, None, Some(&mut target))
     }
     .map_err(|e| format!("target: {e}"))?;
-    let look = launcher_look(view.background).ok_or("opaque style")?;
+    let look = profile_look(view.background, view.optics).ok_or("opaque style")?;
     let draw = shader.draw_with_surface_ink(
         source,
         Some(&region),
@@ -408,6 +429,12 @@ fn render(
     );
     shader.unbind();
     draw
+}
+
+fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {
+    let mut look = launcher_look(background)?;
+    look.classic_corner = optics == LauncherOptics::ClassicCorner;
+    Some(look)
 }
 
 fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
@@ -428,6 +455,25 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_classic_corner_profile_is_exact_and_does_not_grant_capture() {
+        use LauncherOptics::*;
+        use PanelBackground::*;
+        for value in [None, Some(""), Some("depth-preview"), Some("Classic-Corner")] {
+            assert_eq!(LauncherOptics::parse(value), OpticalBaseline);
+        }
+        let selected = LauncherOptics::parse(Some("classic-corner"));
+        assert_eq!(selected, ClassicCorner);
+        assert!(!requested(Glass, false));
+        assert!(profile_look(Acrylic, selected).is_none());
+        assert!(!profile_look(Glass, OpticalBaseline).unwrap().classic_corner);
+        let look = profile_look(Glass, selected).unwrap();
+        assert!(look.classic_corner && look.balance_frost);
+        assert_eq!(look.tint, [0.; 4]);
+        assert_eq!(look.shadow[0], 0.);
+        assert_eq!((look.depth, look.zoom, look.blur, look.light, look.rim), (2.4, 1.03, 2., -135., 0.25));
+    }
 
     #[test]
     fn gpui_optical_launcher_preserves_historical_optics_without_a_panel_wash() {

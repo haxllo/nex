@@ -9,6 +9,10 @@ on:
       # Verify the exact portable package when Launcher ownership or the host changes.
       - 'apps/core/src/overlay/gpui_host.rs'
       - 'apps/core/src/overlay/host.rs'
+      # Changes in the native Launcher optical preset and shader change the exe.
+      - 'apps/core/src/overlay/glass_ps.hlsl'
+      - 'apps/core/src/overlay/glass_ps.rs'
+      - 'apps/core/src/overlay/refraction/launcher.rs'
       - 'Cargo.lock'
       - 'apps/core/Cargo.toml'
       - 'apps/ui/Cargo.toml'

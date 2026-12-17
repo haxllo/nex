@@ -90,15 +90,23 @@ The old WebView painted no container tint: its lower shader applied a
 3–12% scene-adaptive wash, and the page selected its own light/dark ink
 using worst contrast across a 4×4 tile grid, a 300-ms dwell, a 500-ms
 cooldown and a quantized 5%-step luminance ramp. The new preview leaves
-out that whole-panel wash. The GPU chooses one black- or white-ink palette
-for the launcher as a whole. Only that categorical choice reaches the
-foreground; no scene samples, image, tile map, histogram, or luminance
-statistics are read to the CPU, stored, logged, or sent. The choice stays
-latched while the optical session is open so a moving scene cannot flicker
-the text. A gentle luminance-only transfer protects contrast where the
-held ink conflicts with the backdrop, fades toward the perimeter, and
-does not fill shapes behind labels. The same 2-DIP detail, directional
-rim and geometry remain. Only existing interactive controls get fills.
+out that whole-panel wash. The GPU chooses one black- or white-ink palette for the launcher as a whole.
+Only that binary choice reaches the foreground; no image, image sample,
+luminance, statistic, or histogram is read to the CPU, stored, logged or sent.
+New accepted frames may cast another binary vote at most five times per
+second, with a non-blocking one-byte poll. A distinct crop owns the vote.
+The vote holds the foreground in ambiguous mixtures and favors white ink
+on a dark-majority pane, so a bright island does not lift the whole scene.
+The worker rejects stale votes, waits for stability, and holds the current
+ink while motion is inconclusive. A still may settle from one fresh vote;
+moving scenes require two matching votes. Brief changes cannot continually
+flip the palette. A confirmed switch waits for the existing safe GPUI cover
+before revealing the newly presented matching ink and lens. The cover is
+transient and may be visible on a polarity change; it is not a glass tint.
+The gentler luminance-only guard retains texture while keeping bare primary,
+dim and faint labels readable on mixed scenery. No per-label shape, new
+whole-window tint, stronger rim, additional exposure or changed capture gate.
+Only existing interactive controls retain their intentional fills.
 The historical
 30-DIP outer contact shadow depended on a separate, padded window; it is
 preserved only in the test baseline, not approximated inside the client.

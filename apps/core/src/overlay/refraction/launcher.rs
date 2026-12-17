@@ -7,11 +7,12 @@
 //! a previous show each own different readiness flags. Opaque until proven.
 mod gate;
 mod geometry;
+mod palette;
 mod source;
 #[cfg(test)]
 mod optics_test;
 
-use self::{gate::Ticket, geometry::Crop};
+use self::{gate::{CoverToken, InkFrame, Ticket}, geometry::Crop, palette::Watch};
 use super::{BLUR_PAD, CORNER_RADIUS, Gpu, HWND, Presenter, glass_ps};
 use crate::overlay::gpui_theme::ThemeMode;
 use glass_ps::InkTone;
@@ -25,14 +26,14 @@ impl InkTone {
     }
 }
 use crate::config::PanelBackground;
-use crossbeam_channel::{Receiver, Sender, after, never, unbounded};
+use crossbeam_channel::{Receiver, Sender, after, never, tick, unbounded};
 use std::{
     cell::{Cell, RefCell},
     sync::{OnceLock, atomic::{AtomicBool, Ordering}},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
-    Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D},
+    Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D, ID3D11RenderTargetView},
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 
@@ -104,7 +105,39 @@ pub(crate) fn changed() -> bool {
     LAST.replace(now) != now
 }
 
+#[cfg(test)]
 pub(crate) fn live() -> bool { ink().is_some() }
+
+pub(crate) struct PaletteCover(Ticket, CoverToken);
+
+impl PaletteCover {
+    pub(crate) fn painted(self) { self.0.cover_painted(self.1); }
+}
+
+/// The foreground theme and the panel fill must consume the same
+/// snapshot. Never independently reopen the background while rendering.
+pub(crate) struct ForegroundPalette {
+    pub(crate) live: Option<InkTone>,
+    pub(crate) covered: Option<InkTone>,
+    pub(crate) receipt: Option<PaletteCover>,
+}
+
+pub(crate) fn foreground() -> ForegroundPalette {
+    let mut view = ForegroundPalette { live: None, covered: None, receipt: None };
+    BRIDGE.with_borrow(|slot| {
+        if let Some(r) = slot.as_ref().and_then(|bridge| bridge.current.as_ref()) {
+            match r.ticket.frame() {
+                InkFrame::Solid => {}
+                InkFrame::Live(ink) => view.live = Some(ink),
+                InkFrame::Cover(ink, receipt) => {
+                    view.covered = Some(ink);
+                    view.receipt = receipt.map(|token| PaletteCover(r.ticket.clone(), token));
+                }
+            }
+        }
+    });
+    view
+}
 
 pub(crate) fn ink() -> Option<InkTone> {
     BRIDGE.with_borrow(|slot| {
@@ -318,7 +351,11 @@ fn session(
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
     let mut refresh_after_resize = false;
+    let mut palette = Watch::default();
+    let pulse = tick(palette::PULSE);
+    let idle = never();
     loop {
+        let colors = if palette.active() { &pulse } else { &idle };
         crossbeam_channel::select_biased! {
             recv(commands) -> next => {
                 let Some(next) = next.ok().flatten() else { return Ok(SessionStep::Switch(None)) };
@@ -327,6 +364,9 @@ fn session(
                     return Ok(SessionStep::Switch(Some(next)));
                 }
                 *request = next;
+                // Never reuse a pending vote for the old crop. The GPU command
+                // stream orders reuse of the one-byte staging buffer.
+                palette = Watch::default();
                 // An excluded launcher can resize without any changed pixels
                 // in WGC's monitor feed. Prefer the existing source; if it
                 // stalls, reopen it once to obtain a fresh initial frame.
@@ -340,6 +380,15 @@ fn session(
                 return Err("no fresh frame".into());
             }
             recv(source.closed) -> _ => return Err("display closed".into()),
+            recv(colors) -> _ => {
+                if !owner_visible(view.hwnd) || !request.ticket.current() {
+                    return Ok(SessionStep::Switch(None));
+                }
+                if !capture_excluded(view.hwnd) {
+                    return Err("launcher lost capture exclusion".into());
+                }
+                refresh_ink(&gpu, &presenter, &shader, &surface_ink, &request.ticket, &mut palette, view.hwnd)?;
+            }
             recv(source.frames) -> event => {
                 event.map_err(|_| "frame notification closed")?;
                 let Some(frame) = source.acquire().map_err(|e| format!("frame: {e}"))? else { continue };
@@ -367,7 +416,7 @@ fn session(
                     continue;
                 }
                 presenter.present()?;
-                if !request.ticket.live() {
+                if request.ticket.pending() {
                     unsafe { presenter.dcomp.WaitForCommitCompletion() }
                         .map_err(|e| format!("commit: {e}"))?;
                     deadline = never();
@@ -381,9 +430,69 @@ fn session(
                         current.background, size.0, size.1, current.dpi, current.optics
                     ));
                 }
+                palette.note_frame(stamp.Duration, Instant::now());
             }
         }
     }
+}
+
+fn refresh_ink(
+    gpu: &Gpu,
+    presenter: &Presenter,
+    shader: &glass_ps::GlassPs,
+    surface: &glass_ps::SurfaceInk,
+    ticket: &Ticket,
+    watch: &mut Watch,
+    owner: isize,
+) -> Result<(), String> {
+    let now = Instant::now();
+    let Some(held) = surface.tone() else { return Ok(()) };
+    if let Some((cover, since)) = watch.handoff {
+        if ticket.protected_by(cover) {
+            // GPUI submitted the opaque cover before its next-frame callback.
+            // Wait for the compositor only on this rare handoff and on this
+            // worker, never in the input or drawing thread.
+            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+                return Err("opaque ink handoff was not flushed".into());
+            }
+            if !ticket.protected_by(cover) { return Ok(()) }
+            if !owner_visible(owner) || !capture_excluded(owner) {
+                return Err("launcher retired or lost exclusion during ink handoff".into());
+            }
+            let target = material_target(gpu, presenter)?;
+            shader.redraw_retained(&target, cover.tone())?;
+            drop(target);
+            presenter.present()?;
+            unsafe { presenter.dcomp.WaitForCommitCompletion() }
+                .map_err(|e| format!("ink handoff commit: {e}"))?;
+            if !owner_visible(owner) || !capture_excluded(owner) {
+                return Err("launcher retired or lost exclusion before ink reveal".into());
+            }
+            if ticket.reveal_covered(cover) {
+                surface.set_tone(cover.tone());
+                watch.switched(Instant::now());
+            }
+        } else if now.duration_since(since) >= palette::COVER_TIMEOUT
+            && ticket.cancel_unpainted(cover, held) {
+            // Rendering stalled; lower tree is still paired with old ink.
+            watch.switched(now);
+        }
+        return Ok(());
+    }
+    if let Some(probe) = watch.pending {
+        if now.duration_since(probe.queued) >= palette::PROBE_TIMEOUT {
+            watch.pending.take();
+        } else if let Some(result) = shader.poll_ink_probe(surface)? {
+            watch.hint(result, held, now);
+        }
+    }
+    if let Some(next) = watch.ready(now)
+        && let Some(cover) = ticket.arm_cover(next) {
+        watch.handoff = Some((cover, now));
+        return Ok(());
+    }
+    if watch.start_probe(now) { shader.queue_ink_probe(surface)?; }
+    Ok(())
 }
 
 fn render(
@@ -404,14 +513,7 @@ fn render(
         front: 0,
         back: 1,
     };
-    let back: ID3D11Texture2D =
-        unsafe { presenter.swapchain.GetBuffer(0) }.map_err(|e| format!("buffer: {e}"))?;
-    let mut target = None;
-    unsafe {
-        gpu.device
-            .CreateRenderTargetView(&back, None, Some(&mut target))
-    }
-    .map_err(|e| format!("target: {e}"))?;
+    let target = material_target(gpu, presenter)?;
     let look = profile_look(view.background, view.optics).ok_or("opaque style")?;
     let draw = shader.draw_with_surface_ink(
         source,
@@ -424,11 +526,23 @@ fn render(
         CORNER_RADIUS,
         view.dpi as f32 / 96.0,
         &look,
-        &target.ok_or("empty target")?,
+        &target,
         Some(surface_ink),
     );
     shader.unbind();
     draw
+}
+
+fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTargetView, String> {
+    let back: ID3D11Texture2D =
+        unsafe { presenter.swapchain.GetBuffer(0) }.map_err(|e| format!("buffer: {e}"))?;
+    let mut target = None;
+    unsafe {
+        gpu.device
+            .CreateRenderTargetView(&back, None, Some(&mut target))
+    }
+    .map_err(|e| format!("target: {e}"))?;
+    target.ok_or_else(|| "empty target".into())
 }
 
 fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {

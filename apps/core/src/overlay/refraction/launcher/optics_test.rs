@@ -2,6 +2,7 @@
 //! The production HLSL runs on D3D11 WARP. This test has no HWND, monitor,
 //! capture source, desktop data, or Windows capture opt-in.
 mod classic;
+mod palette;
 
 use super::{BLUR_PAD, CORNER_RADIUS, PanelBackground, glass_ps, launcher_look};
 use windows::Win32::{

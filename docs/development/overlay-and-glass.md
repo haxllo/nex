@@ -793,3 +793,13 @@ reason `ui_warm_release_ms` exists as a knob.
 - [architecture.md](architecture.md) for where the overlay sits in the process model
 - [testing.md](testing.md) for how to verify layout and glass work
 - [../adr/](../adr/) for the stack and renderer decisions
+
+### Dock bubble shoulder (preview)
+The Dock strip alone uses a 24-DIP optical shoulder with an approximately
+10.8-DIP inward edge displacement, fading continuously to an unmagnified
+center. A thin, backdrop-colored reflected rim uses one tap inside the
+already validated source crop; this does not extend capture or alter the
+16-DIP outline. Launcher, picker and AppBar retain their separate profiles.
+The synthetic Dock tests check the signed GPU ray map for a visible minimum
+displacement and no folding at three scales, plus a moving color boundary
+and diagonal line rendered with the old and new presets.

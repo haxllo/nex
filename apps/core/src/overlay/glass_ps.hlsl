@@ -45,7 +45,7 @@ cbuffer CB : register(b0)
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
-    float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink
+    float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = Dock bubble shoulder
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -273,6 +273,17 @@ float WindowRimShift(float t, float B, float depth)
     if (uClassic.y <= 0.5)
         return RimShift(t, B, B * depth);
     float a = saturate(t);
+    if (uClassic.w > 0.5)
+    {
+        // A wide curved shoulder carries the backdrop visibly into the
+        // Dock, then eases back to the unwarped center. The small lip
+        // lobe increases the edge roll without a second contour. Bounded
+        // slopes on the flat rails leave > 0.11 of source motion per DIP.
+        float b = saturate(t / 0.50);
+        float ea = 1.0 - a * a * a * (10.0 + a * (-15.0 + 6.0 * a));
+        float eb = 1.0 - b * b * b * (10.0 + b * (-15.0 + 6.0 * b));
+        return B * saturate(depth / 2.4) * (0.43 * ea + 0.02 * eb);
+    }
     float b = saturate(t / 0.38);
     // The small lobe rounds the outside lip; the broad one joins the
     // original center image gradually over the full, existing shoulder.
@@ -663,6 +674,16 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float alpha = min(1.0, (ln + soft) * aa * uC.y);
         float dz = (Dd - 1.6 * rw) / (0.9 * rw);
         float shade = exp(-dz * dz) * uC.w * aa * (1.0 - lit);
+        [branch] if (uClassic.w > 0.5 && uExt.y != 2.0 && uA.x > 0.0)
+        {
+            // A narrow, source-colored edge contrasts with the inward
+            // image roll. Use only the existing validated crop and clamp
+            // the mirror tap to actual captured texel centers.
+            float2 edgeAt = clamp(rp + n * (DE + 1.25) * s, 0.5, uWin.zw - 0.5);
+            float3 edge = tA.SampleLevel(sLin, edgeAt / uWin.zw, 0.0).rgb;
+            float arc = exp(-max(DE, 0.0) * 1.65) * aa;
+            c = lerp(c, edge, arc * (0.32 + 0.30 * max(lit, back)));
+        }
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
         [branch] if (uOpt.z > 0.5)

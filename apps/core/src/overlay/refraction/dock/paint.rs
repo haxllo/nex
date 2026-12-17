@@ -25,14 +25,15 @@ use windows::Win32::Graphics::{
 // path only near its contour. The roomier picker still uses ClassicUnfolded.
 fn strip_look() -> Look {
     Look {
-        bezel: 0.32,
-        max_bezel: 18.0,
+        bezel: 0.44,
+        max_bezel: 24.0,
         zoom: 1.0,
-        blur: 1.5,
+        blur: 1.0,
         dispersion: 0.0,
-        saturate: 1.12,
-        rim: 0.28,
-        rim_width: 0.48,
+        saturate: 1.04,
+        rim: 0.22,
+        rim_width: 0.58,
+        dock_bubble: true,
         ..classic_unfolded_look()
     }
 }

@@ -205,13 +205,37 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
     );
 }
 
+// Bright fields with a single moving edge and a fine diagonal spine make
+// displacement legible without relying on a periodic checkerboard.
+fn refracted_boundary_fixture(
+    dev: &ID3D11Device, size: (u32, u32), scale: f32, frame: usize,
+) -> ID3D11Texture2D {
+    let pixels: Vec<[u8; 4]> = (0..size.1).flat_map(|y| (0..size.0).map(move |x| {
+        let x = x as f32 / scale;
+        let y = y as f32 / scale;
+        let u = x - (219.0 + 15.0 * frame as f32);
+        let v = y - 115.0;
+        let petal = (u / 53.0).powi(2) + ((v - 0.28 * u) / 30.0).powi(2);
+        let line = (y - (133.0 + 0.31 * (x - 250.0))).abs();
+        if line < 0.9 { [210, 237, 247, 255] }
+        else if petal <= 1.0 { [32, 143, 246, 255] }
+        else { [183, 112, 48, 255] }
+    })).collect();
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(), SysMemPitch: size.0 * 4, SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { dev.CreateTexture2D(&descriptor(size), Some(&data), Some(&mut tex)) }.unwrap();
+    tex.unwrap()
+}
+
 #[test]
 fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
     let (dev, ctx) = warp();
     for dpi in [96u32, 120, 144] {
         let px = |dip: u32| (dip * dpi + 48) / 96;
         let source_bounds = Rect { l: 0, t: 0, r: px(500) as i32, b: px(180) as i32 };
-        let source = sample_fixture(&dev, (px(500), px(180)), px(98));
+        let source_size = (px(500), px(180));
         let frame_count = 5;
         let cell = (px(280), px(56));
         let mut comparison = image::RgbaImage::new(cell.0 * frame_count, cell.1 * 2);
@@ -219,6 +243,7 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
             let size = (px(width), cell.1);
             let origin = ((source_bounds.r - size.0 as i32) / 2, px(100) as i32);
             let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1 };
+            let source = refracted_boundary_fixture(&dev, source_size, dpi as f32 / 96.0, frame);
             let geo = Geometry::measure(size, dpi, [Some(strip), None], origin, source_bounds).unwrap();
             let mut lens = Composite::new(&dev, &ctx, geo).unwrap();
             let out = surface(&dev, size).unwrap();
@@ -231,7 +256,10 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
             let tuned = render(&lens);
             lens.looks[0].depth = 0.0;
             let flat = render(&lens);
-            lens.looks[0] = classic_unfolded_look();
+            lens.looks[0] = Look {
+                bezel: 0.32, max_bezel: 18.0, zoom: 1.0, blur: 1.5, dispersion: 0.0,
+                saturate: 1.12, rim: 0.28, rim_width: 0.48, ..classic_unfolded_look()
+            };
             let classic = render(&lens);
             let idx = |x: u32, y: u32| (y * size.0 + x) as usize;
             let center = idx(size.0 / 2, size.1 / 2);
@@ -256,6 +284,56 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
             comparison.save(dir.join(format!("dock-width-frames-old-top-new-bottom-{dpi}.png"))).unwrap();
+        }
+    }
+}
+
+#[test]
+fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
+    let (dev, ctx) = warp();
+    let shader = GlassPs::new(&dev, &ctx).unwrap();
+    let map_shader = shader.classic_fixture_shader(true).unwrap();
+    let decode = |[yh, xl, xh, yl]: [u8; 4]| {
+        let v = |hi, lo| ((f32::from(u16::from_be_bytes([hi, lo])) / 65535.0) - 0.5) * 384.0;
+        (v(xh, xl), v(yh, yl))
+    };
+    for dpi in [96u32, 120, 144] {
+        let scale = dpi as f32 / 96.0;
+        for width in [160u32, 180, 200, 220, 240] {
+            let size = ((width * dpi + 48) / 96, (56 * dpi + 48) / 96);
+            let input = sample_fixture(&dev, size, size.1 / 2);
+            let output = surface(&dev, size).unwrap();
+            let target = rtv(&dev, &output).unwrap();
+            shader.draw_classic_fixture(
+                &input, size, size, size, 0, 0, CORNER_RADIUS, scale,
+                &strip_look(), &target, &map_shader,
+            ).unwrap();
+            shader.unbind();
+            let map = readback(&dev, &ctx, &output, size);
+            let at = |x, y| decode(map[(y * size.0 + x) as usize]);
+            let (_, roll) = at(size.0 / 2, 0);
+            let (cx, cy) = at(size.0 / 2, size.1 / 2);
+            assert!((10.0..11.1).contains(&roll), "bend {roll}, width {width}, dpi {dpi}");
+            assert!(cx.abs() < 0.01 && cy.abs() < 0.01, "center shifted");
+            let visible = |x: u32, y: u32| {
+                let h = (size.0 as f32 / (2.0 * scale), size.1 as f32 / (2.0 * scale));
+                let qx = ((x as f32 + 0.5) / scale - h.0).abs() - (h.0 - CORNER_RADIUS);
+                let qy = ((y as f32 + 0.5) / scale - h.1).abs() - (h.1 - CORNER_RADIUS);
+                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) <= CORNER_RADIUS - 1.5
+            };
+            for y in 1..size.1 - 1 {
+                for x in 1..size.0 - 1 {
+                    if !(visible(x, y) && visible(x + 1, y) && visible(x, y + 1)) {
+                        continue;
+                    }
+                    let (u, v) = at(x, y);
+                    let (ux, vx) = at(x + 1, y);
+                    let (uy, vy) = at(x, y + 1);
+                    let jacobian = (1.0 + (ux-u)*scale) * (1.0 + (vy-v)*scale)
+                        - (uy-u) * (vx-v) * scale * scale;
+                    assert!(jacobian > 0.05, "ray fold at {x},{y}, width {width}, dpi {dpi}: {jacobian}");
+                }
+            }
         }
     }
 }

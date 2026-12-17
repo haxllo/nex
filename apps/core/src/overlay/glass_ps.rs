@@ -99,6 +99,8 @@ pub struct Look {
     pub classic_unfolded: bool,
     /// Per-profile live ink; the archived and original optical profiles keep their exact palette.
     pub live_ink: bool,
+    /// Dock-only rolling shoulder and backdrop-colored rim.
+    pub dock_bubble: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -127,6 +129,7 @@ impl Look {
             classic_corner: false,
             classic_unfolded: false,
             live_ink: false,
+            dock_bubble: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -184,6 +187,7 @@ impl Look {
             classic_corner: false,
             classic_unfolded: false,
             live_ink: false,
+            dock_bubble: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -227,6 +231,7 @@ impl Look {
             classic_corner: false,
             classic_unfolded: false,
             live_ink: false,
+            dock_bubble: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -776,7 +781,7 @@ impl GlassPs {
                 if look.classic_corner { 1.0 } else { 0.0 },
                 if look.classic_unfolded { 1.0 } else { 0.0 },
                 if look.live_ink { 1.0 } else { 0.0 },
-                0.,
+                if look.dock_bubble { 1.0 } else { 0.0 },
             ],
             ..Cb::default()
         }

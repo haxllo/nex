@@ -49,6 +49,12 @@ invalidate stale shadows; no owner resize, input or focus change. Honor
 Windows' window shadow and High Contrast policy. Leave the optional optical
 Glass worker and the older opaque-shadow experiment unchanged.
 
+## Studio comparisons (offscreen only)
+
+[Glass Studio](glass-studio.md) renders experimental launcher optics into
+synthetic textures. Its test shader is not selected by a running Nex
+window, and its padded shadow preview is not a native window behavior.
+
 ## GPUI optical launcher preview
 
 The native launcher is the default in a GPUI build. Its material preview is

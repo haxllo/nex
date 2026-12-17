@@ -7,7 +7,7 @@ Desktop Acrylic on its standard window frame. Compact and expanded search,
 All Apps, Clipboard, Power, What's New, Media, the Dock and chooser, AppBar
 and its popups, and the indexing notice are borderless GPUI surfaces. They
 use capture-free Windows host-backdrop Acrylic: a Gaussian-blurred host
-brush with a local tone wash. It samples behind the window, not a screenshot
+brush with no Nex-added color wash. It samples behind the window, not a screenshot
 of the window or an image of the wallpaper.
 
 Acrylic overlays render on the lower composition slot of the **same HWND**.
@@ -17,7 +17,9 @@ gap. Keep the front opaque until the effect factory and first composition
 commit succeed on the current HWND, geometry and DPI. Resizes invalidate
 old receipts, including compact → expanded → compact. The optical Glass
 worker and launcher Acrylic never use the lower slot concurrently. The
-Windows tray menu and common dialogs continue to follow the OS.
+Windows tray menu and common dialogs continue to follow the OS. Settings
+uses the operating system's intrinsic Desktop Acrylic tones, not an added
+Nex palette.
 
 No whole-window frame expansion on borderless surfaces. No additional HWND,
 screen capture, permission prompt, AppBar requirement, or preview flag for

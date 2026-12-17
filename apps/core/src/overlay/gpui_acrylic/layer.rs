@@ -129,7 +129,7 @@ mod gpui_overlay_compositor_tests {
                         wm::WS_POPUP, 0, 0, 760, 60, None, None, None, None).unwrap()
                 };
                 if crate::overlay::bar::native::acrylic_allowed(hwnd.0 as _) {
-                    let top: IDCompositionDevice = unsafe { DCompositionCreateDevice(None) }.unwrap();
+                    let top: IDCompositionDevice = unsafe { DCompositionCreateDevice2(None) }.unwrap();
                     let foreground = unsafe { top.CreateTargetForHwnd(hwnd, true) }.unwrap();
                     let visual = unsafe { top.CreateVisual() }.unwrap();
                     unsafe { foreground.SetRoot(&visual) }.unwrap();

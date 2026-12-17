@@ -185,7 +185,8 @@ non-owning.
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.
 The GPUI strip and window picker share one [Acrylic](overlay-and-glass.md#desktop-acrylic-in-gpui)
-receipt for two compositor clips, a tinted fill and a disjoint input region. They stay solid on
+receipt for two compositor clips and a disjoint input region, without a
+second decorative fill. They stay solid on
 unsupported systems and for Glass. There is no Dock capture. A successful compositor
 commit alone does not establish working blur on the live Dock.
 

@@ -646,7 +646,7 @@ mod gpui_dock_surface_tests {
     use super::*;
 
     #[test]
-    fn strip_and_chooser_keep_an_opaque_fill_for_either_palette() {
+    fn strip_and_chooser_use_only_the_verified_backdrop_or_opaque_fallback() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut theme = Theme::for_mode(mode);
             let expected = theme.bg_raised;
@@ -654,7 +654,7 @@ mod gpui_dock_surface_tests {
             assert_eq!(appearance(theme, false).1, expected);
             let (live, fill) = appearance(theme, true);
             assert_eq!(fill, live.panel_surface);
-            assert!(fill.a > 0. && fill.a < 1.);
+            assert_eq!(fill.a, 0.);
         }
     }
 }

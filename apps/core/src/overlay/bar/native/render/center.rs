@@ -186,11 +186,7 @@ impl Strip {
             .text_size(px(13.))
             .line_height(px(17.))
             .text_color(ink)
-            .bg(if self.surface.live() {
-                crate::overlay::gpui_theme::acrylic_tint(m.light_surface)
-            } else {
-                rgb(m.surface)
-            })
+            .when(!self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)
             .child(clock)
             .child(right.child(controls))

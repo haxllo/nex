@@ -870,11 +870,7 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .when(matches!(self.material, Material::Acrylic { .. }), |s| s.rounded(px(12.)))
-            .bg(if self.backdrop.live() {
-                crate::overlay::gpui_theme::acrylic_tint(self.light)
-            } else {
-                rgb(self.surface)
-            })
+            .when(!self.backdrop.live(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))

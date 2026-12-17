@@ -76,8 +76,9 @@ pub(super) fn palette(mode: ThemeMode) -> Theme {
     }
 }
 
-/// Tint only the substrate. Controls, illustrations, focus rings, and the
-/// action footer keep their own opaque fills and are never group-faded.
+/// Windows owns the material and its inherent tonal response. Do not add
+/// an opaque or tinted GPUI sheet. Controls, focus and the action footer
+/// keep their own fills and are never group-faded.
 pub(super) fn appearance(mode: ThemeMode, acrylic: bool) -> (Theme, gpui::Rgba) {
     let mut t = palette(mode);
     if !acrylic {
@@ -93,9 +94,7 @@ pub(super) fn appearance(mode: ThemeMode, acrylic: bool) -> (Theme, gpui::Rgba) 
             t.focus = rgb(0xacc9ff);
         }
     };
-    // The framed Settings backdrop is already tinted by DWM, unlike the
-    // direct host brush behind the borderless overlays.
-    (t, if mode == ThemeMode::Light { rgba(0xffffff60) } else { rgba(0x0f12185c) })
+    (t, rgba(0))
 }
 
 fn wallpaper() -> gpui::Background {
@@ -194,12 +193,12 @@ mod gpui_settings_studio_tests {
     }
 
     #[test]
-    fn acrylic_tints_the_sheet_not_the_controls() {
+    fn acrylic_does_not_add_a_sheet_or_fade_the_controls() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let (_, solid) = appearance(mode, false);
             let (t, sheet) = appearance(mode, true);
             assert_eq!(solid.a, 1.);
-            assert!(sheet.a > 0. && sheet.a < 1.);
+            assert_eq!(sheet.a, 0.);
             for control in [t.bg_opaque, t.bg_raised, t.sel, t.hover, t.pressed] {
                 assert_eq!(control.a, 1.);
                 assert!(contrast(t.text_dim, control) >= 4.5);

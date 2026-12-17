@@ -85,7 +85,8 @@ Settings previews the choice locally; **Save** applies it to the launcher
 (including All Apps, Clipboard, Media and Power), Dock and window list,
 AppBar and its menus, and the indexing notice. Blur follows each rounded
 surface, including the smaller compact launcher, and does not fill the Dock's
-popup gap. Windows controls backdrop availability.
+popup gap. Nex does not add a fixed color wash. Windows controls backdrop
+availability and the inherent tone of the Settings material.
 On unsupported systems, with transparency disabled or with High Contrast,
 Nex uses a readable solid background instead. System dialogs and the
 Windows tray menu follow Windows. No screen-capture permission is needed.

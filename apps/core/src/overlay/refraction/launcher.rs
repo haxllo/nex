@@ -8,7 +8,7 @@
 mod gate;
 mod geometry;
 mod palette;
-mod source;
+pub(super) mod source;
 #[cfg(test)]
 mod optics_test;
 

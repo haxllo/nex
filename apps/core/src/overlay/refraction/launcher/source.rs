@@ -27,15 +27,15 @@ use windows::{
     core::{Error, Interface, Result, factory},
 };
 
-pub(super) struct Capture {
+pub(in crate::overlay::refraction) struct Capture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     display: (u32, u32),
     closed_token: i64,
     frames_token: i64,
-    pub(super) closed: Receiver<()>,
-    pub(super) frames: Receiver<()>,
+    pub(in crate::overlay::refraction) closed: Receiver<()>,
+    pub(in crate::overlay::refraction) frames: Receiver<()>,
 }
 
 impl Drop for Capture {
@@ -58,7 +58,15 @@ impl Capture {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForMonitor(HMONITOR(view.monitor as _))? };
-        let display = view.crop.display;
+        Self::for_item(gpu, item, view.crop.display, false, || may_capture(view.hwnd, ticket))
+    }
+
+    // Share checked BGRA texture acquisition; callers own source selection and consent.
+    pub(in crate::overlay::refraction) fn for_item(
+        gpu: &Gpu, item: GraphicsCaptureItem, display: (u32, u32),
+        only_this_window: bool, eligible: impl Fn() -> bool,
+    ) -> Result<Self> {
+        if !eligible() { return Err(E_FAIL.into()); }
         let size = item.Size()?;
         if (size.Width as u32, size.Height as u32) != display {
             return Err(E_FAIL.into());
@@ -76,6 +84,12 @@ impl Capture {
         session.SetIsCursorCaptureEnabled(false)?;
         if session.IsCursorCaptureEnabled()? {
             return Err(Error::new(E_FAIL, "cursor exclusion not accepted"));
+        }
+        if only_this_window {
+            // An unsupported property is a hard refusal, not implicit consent to
+            // include owned popups. This surface never falls back to a monitor item.
+            session.SetIncludeSecondaryWindows(false)?;
+            if session.IncludeSecondaryWindows()? { return Err(E_FAIL.into()); }
         }
         // The callbacks only wake the worker. Never queue textures or render
         // on a pool thread; out-of-order callbacks cannot revive an old show.
@@ -101,14 +115,14 @@ impl Capture {
         };
         // The owner may have hidden or lost exclusion while the GPU/frame
         // pool was being allocated. Check again directly at the capture call.
-        if !may_capture(view.hwnd, ticket) {
-            return Err(Error::new(E_FAIL, "launcher retired or lost capture exclusion before start"));
+        if !eligible() {
+            return Err(Error::new(E_FAIL, "source no longer eligible before capture start"));
         }
         capture.session.StartCapture()?;
         Ok(capture)
     }
 
-    pub(super) fn acquire(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+    pub(in crate::overlay::refraction) fn acquire(&self) -> Result<Option<Direct3D11CaptureFrame>> {
         let mut latest = None;
         for _ in 0..2 {
             match self.pool.TryGetNextFrame() {
@@ -125,7 +139,7 @@ impl Capture {
         Ok(latest)
     }
 
-    pub(super) fn texture(&self, frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
+    pub(in crate::overlay::refraction) fn texture(&self, frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
         let content = frame.ContentSize()?;
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };

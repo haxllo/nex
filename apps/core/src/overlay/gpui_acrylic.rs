@@ -6,6 +6,8 @@ mod shadow;
 
 pub(super) fn cloak_shadow(raw: isize, on: bool) { shadow::cloak(raw, on); }
 
+pub(super) fn is_ambient_shadow(owner: isize, candidate: isize) -> bool { shadow::is_attached(owner, candidate) }
+
 use crate::config::PanelBackground;
 use crate::overlay::{bar::native::set_desktop_acrylic, gpui_theme::ThemeMode};
 use gpui::{Context, Window};

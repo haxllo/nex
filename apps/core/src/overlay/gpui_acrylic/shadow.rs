@@ -82,6 +82,17 @@ impl Drop for Shadow {
 }
 
 fn attached(source: HWND) -> HWND { unsafe { GetPropW(source, PROP) } }
+pub(super) fn is_attached(owner: isize, candidate: isize) -> bool {
+    if owner == 0 || candidate == 0 { return false; }
+    let (owner, candidate) = (owner as HWND, candidate as HWND);
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(candidate, &mut pid) != 0
+            && pid == windows_sys::Win32::System::Threading::GetCurrentProcessId()
+            && attached(owner) == candidate && GetWindow(candidate, GW_OWNER) == owner
+            && GetWindowLongW(candidate, GWL_EXSTYLE) as u32 & STYLES == STYLES
+    }
+}
 fn unlink(source: HWND, hwnd: HWND) {
     if attached(source) == hwnd {
         unsafe {

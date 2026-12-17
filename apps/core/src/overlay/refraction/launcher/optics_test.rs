@@ -230,8 +230,8 @@ fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
         let old = render(&device, &context, &shader, &baseline_input, panel, LEGACY_MARGIN, BLUR_PAD,
             scale, &glass_ps::Look::clear(tint), None);
         let modern = render(&device, &context, &shader, &input, panel, 0, pad, scale, &lens, None);
-        let ink = shader.surface_ink(None).unwrap();
-        let live = render(&device, &context, &shader, &input, panel, 0, pad, scale, &lens, Some(&ink));
+        let probe = shader.surface_ink(None).unwrap();
+        let live = render(&device, &context, &shader, &input, panel, 0, pad, scale, &lens, Some(&probe));
         let flat = render(&device, &context, &shader, &input, panel, 0, pad, scale,
             &glass_ps::Look { depth: 0., ..lens }, None);
         let soft = render(&device, &context, &shader, &input, panel, 0, pad, scale,

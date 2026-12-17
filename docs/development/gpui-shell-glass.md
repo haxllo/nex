@@ -8,7 +8,7 @@ Use `NEX_SKIP_STARTUP_SYNC=1` in each test launch.
 
 | Target | Capture-free behavior | Opt-in on a disposable desktop with generated content only |
 | --- | --- | --- |
-| Launcher | Unchanged #744 fallback | `NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-unfolded` plus existing `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` explicitly permits monitor capture. `classic-corner` stays the comparison image. |
+| Launcher | Glass uses clipped native Acrylic, or solid if Windows refuses transparency | `NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-unfolded` plus existing `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` explicitly permits monitor capture. `classic-corner` stays the comparison image. |
 | Dock and group/right-click picker | Glass gives clipped native Acrylic without a Dock opt-in or a qualifying window, with solid when the compositor cannot provide it. | `NEX_GPUI_DOCK_MATERIALS=allow-foreground-window-capture` permits only the currently focused qualified app window while Dock is visible. See [Dock checklist](gpui-dock-glass.md). |
 | AppBar strip | Wallpaper shows through a quiet tinted strip, with no foreground or cursor sampling. | None. The strip intentionally does not refract. |
 | AppBar popovers | Clipped Acrylic or solid; the controls still work. | `NEX_GPUI_APPBAR_POPOVER_GLASS=allow-foreground-window-capture` permits only the previously focused qualified app window while the popover is open. See [AppBar notes](overlay-and-glass.md). |
@@ -23,9 +23,10 @@ Relaunch with the other surface's flag unset to test each consent independently.
 ## Windows pass/fail
 - [ ] Start **without capture flags**. In Settings choose Glass, save, enable
   Dock and AppBar and close Settings. With normal Windows contrast and
-  transparency enabled, expect frost on the Dock and AppBar dropdowns, and
-  desktop translucency through the narrow AppBar strip. Watch a visibly
-  patterned background change behind them; this check needs no capture.
+  transparency enabled, expect frost on the Launcher, Dock and AppBar
+  dropdowns, and translucency through the narrow AppBar strip. Open the
+  compact Launcher, type to expand and open All Apps. These use the same
+  rounded frosted shell; there is no monitor capture.
 - [ ] Turn Windows transparency off. All three faces should become solid but
   remain usable. The Dock's picker gap still passes clicks, and AppBar
   reservation, keyboard and outside-click behavior are unchanged.

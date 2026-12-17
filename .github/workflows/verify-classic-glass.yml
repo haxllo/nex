@@ -7,6 +7,9 @@ on:
       - 'apps/core/src/overlay/glass_ps.rs'
       - 'apps/core/src/overlay/refraction/launcher/optics_test/classic.rs'
       - 'apps/core/src/overlay/refraction/popover.rs'
+      - 'apps/core/src/overlay/refraction/launcher.rs'
+      - 'apps/core/src/overlay/gpui_host/launcher_surface.rs'
+      - 'apps/core/src/overlay/gpui_host/owned_window.rs'
       - 'apps/core/src/overlay/refraction/launcher/optics_test/webview-3.5.2-glass.hlsl'
       - '.github/workflows/verify-classic-glass.yml'
 
@@ -32,6 +35,9 @@ jobs:
         env:
           NEX_TEST_CLASSIC_GLASS_DIR: ${{ github.workspace }}/artifacts/classic-glass
         run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel classic_webview_ -- --nocapture
+      - name: Check Launcher fallback geometry, denied policy and lower-target reservation
+        shell: pwsh
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_launcher_material_ -- --nocapture
       - name: Upload exact revision synthetic optics
         uses: actions/upload-artifact@v4
         with:

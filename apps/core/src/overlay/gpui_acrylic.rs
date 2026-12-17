@@ -174,6 +174,11 @@ impl Request {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_layout(self, layout: Layout) -> Self {
+        Self { layout, ..self }
+    }
+
     pub(super) fn apply(self, role: &str) -> bool {
         let live = self.hwnd != 0 && set_desktop_acrylic(self.hwnd, self.dark);
         if self.dark.is_some() {

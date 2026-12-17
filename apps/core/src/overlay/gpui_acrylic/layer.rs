@@ -135,7 +135,9 @@ mod gpui_overlay_compositor_tests {
                     unsafe { foreground.SetRoot(&visual) }.unwrap();
                     unsafe { top.Commit() }.unwrap();
                     let mut lower = Layer::new(hwnd.0 as _).unwrap();
-                    for h in [60, 417, 60] {
+                    // Representative compact, results, and taller All Apps
+                    // clips, before contracting on the same hidden HWND.
+                    for h in [64, 445, 561, 64] {
                         unsafe {
                             wm::SetWindowPos(hwnd, None, 0, 0, 760, h,
                                 wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE).unwrap()

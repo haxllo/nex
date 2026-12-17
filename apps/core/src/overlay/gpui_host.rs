@@ -4,6 +4,7 @@
 //! is requested. Tao continues to dispatch raw input and auxiliary windows.
 
 pub(super) mod native_dock;
+mod launcher_surface;
 mod owned_contour;
 mod owned_focus;
 mod owned_geometry;
@@ -819,6 +820,7 @@ struct PanelSpike {
     theme: Theme,
     background: crate::config::PanelBackground,
     base_mode: ThemeMode,
+    material_face: launcher_surface::Face,
     surface: Surface,
     policy_revision: usize,
     comparison_theme: Option<ThemeMode>,
@@ -879,12 +881,11 @@ struct PanelSpike {
 impl PanelSpike {
     fn panel_root(&self) -> gpui::Div {
         let mut theme = self.theme;
-        if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
+        if self.material_face == launcher_surface::Face::Frost {
             // Reuse the existing physical 1px stroke, not a second border.
             theme.border = Theme::acrylic_edge();
         }
-        let revealed = self.background == crate::config::PanelBackground::Glass && theme.panel_surface.a == 0.;
-        owned_window::panel(theme, revealed)
+        owned_window::panel(theme, self.material_face == launcher_surface::Face::Lens)
     }
 
     fn new(
@@ -929,6 +930,7 @@ impl PanelSpike {
             theme,
             background: crate::config::PanelBackground::Black,
             base_mode: theme.mode,
+            material_face: launcher_surface::Face::Solid,
             surface: Surface::default(),
             policy_revision: super::gpui_acrylic::revision(),
             notes: Default::default(),
@@ -1229,19 +1231,26 @@ impl PanelSpike {
         cx: &mut Context<Self>,
     ) {
         self.base_mode = mode;
-        let glass = self.background == crate::config::PanelBackground::Glass;
-        let next = if let Some(ink) = palette.live.filter(|_| glass) {
-            Theme::for_mode(ink.mode()).optical_glass()
-        } else if let Some(covered) = palette.covered.filter(|_| glass) {
-            Theme::for_mode(covered.mode())
-        } else if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
-            Theme::for_mode(mode).desktop_acrylic()
-        } else {
-            Theme::for_mode(mode)
-        };
-        if self.theme.mode != next.mode || self.theme.text != next.text
-            || self.theme.panel_surface != next.panel_surface
+        let optics_selected = self.background == crate::config::PanelBackground::Glass
+            && owned_window::optics_selected();
+        let (next, face) = launcher_surface::presentation(
+            mode,
+            palette.live.filter(|_| optics_selected).map(|ink| ink.mode()),
+            palette.covered.filter(|_| optics_selected).map(|ink| ink.mode()),
+            self.style().0 == crate::config::PanelBackground::Acrylic && self.surface.live(),
+        );
+        if self.material_face != face || self.theme.mode != next.mode
+            || self.theme.text != next.text || self.theme.panel_surface != next.panel_surface
         {
+            if self.material_face != face && self.background == crate::config::PanelBackground::Glass {
+                let face_name = match face {
+                    launcher_surface::Face::Solid => "solid",
+                    launcher_surface::Face::Frost => "clipped-acrylic",
+                    launcher_surface::Face::Lens => "optical-glass",
+                };
+                crate::logging::info(&format!("[gpui] Launcher material=glass face={face_name}"));
+            }
+            self.material_face = face;
             self.theme = next;
             // Retheme the existing input, preserving selection, caret and IME.
             self.search
@@ -1253,11 +1262,11 @@ impl PanelSpike {
     fn sync_material_owner(&self) {
         use crate::config::PanelBackground;
         if only_mode() {
-            // The optical worker and the Acrylic visual occupy the same
-            // lower target. Never start Glass until its predecessor dropped.
-            let hold = self.background == PanelBackground::Glass
-                && self.surface.has_layer() && owned_window::optics_selected();
-            owned_window::request_material(if hold { PanelBackground::Black } else { self.background });
+            // Only a GPUI draw, not a geometry message, may enable a lens
+            // after our clipped Acrylic target has been released.
+            let permit = self.background == PanelBackground::Glass
+                && !self.surface.has_layer() && owned_window::optics_selected();
+            owned_window::request_material(self.background, permit);
         }
     }
 
@@ -2651,14 +2660,9 @@ impl Client for PanelSpike {
     }
 
     fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
-        use crate::config::PanelBackground;
-        let background = if self.background == PanelBackground::Acrylic
-            && super::refraction::launcher::retiring()
-        {
-            PanelBackground::Black // hold the opaque cover; never sample the old lens
-        } else {
-            self.background
-        };
+        let background = launcher_surface::acrylic_background(
+            self.background, owned_window::optics_selected(), super::refraction::launcher::retiring(),
+        );
         (background, self.base_mode)
     }
 }
@@ -2667,8 +2671,8 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
-        self.draw_acrylic(window, cx);
         self.sync_material_owner();
+        self.draw_acrylic(window, cx);
         let mut foreground = super::refraction::launcher::foreground();
         if let Some(cover) = foreground.receipt.take()
             && self.background == crate::config::PanelBackground::Glass {

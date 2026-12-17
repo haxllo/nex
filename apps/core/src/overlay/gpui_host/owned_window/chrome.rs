@@ -221,7 +221,7 @@ mod tests {
             owner::hide();
             EDGE.set(Edge::Original);
             for background in [initial, Black, Glass, Acrylic, White, Glass] {
-                owner::request_material(background);
+                owner::request_material(background, false);
                 assert!(owner::apply(owner::ACTIVE.get().unwrap_or(session), false));
                 let current = owner::ACTIVE.get().unwrap();
                 assert_eq!(current.hwnd, session.hwnd);

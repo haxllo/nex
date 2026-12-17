@@ -38,6 +38,7 @@ struct Session {
 thread_local! {
     static ACTIVE: Cell<Option<Session>> = const { Cell::new(None) };
     static STYLE: Cell<PanelBackground> = const { Cell::new(PanelBackground::Black) };
+    static OPTICAL_PERMIT: Cell<bool> = const { Cell::new(false) };
     static EXCLUDED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -49,6 +50,7 @@ pub(super) fn custom_edge() -> bool { chrome::custom() }
 pub(super) fn optics_selected() -> bool {
     chrome::custom() && launcher::requested(PanelBackground::Glass, EXCLUDED.get())
         && !launcher::failed()
+        && super::owner_hwnd().is_some_and(crate::overlay::bar::native::acrylic_allowed)
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {
@@ -57,13 +59,18 @@ pub(super) fn set_capture_excluded(excluded: bool) {
 
 // A live material change may preserve both palette and height. Coalesce with
 // placement instead of changing the window region inside GPUI's state update.
-pub(super) fn request_material(background: PanelBackground) {
-    if STYLE.replace(background) != background
+pub(super) fn request_material(background: PanelBackground, allow_optics: bool) {
+    let style_changed = STYLE.replace(background) != background;
+    let allow_optics = allow_optics && background == PanelBackground::Glass;
+    let previous_permit = OPTICAL_PERMIT.replace(allow_optics);
+    if (style_changed || previous_permit != allow_optics)
         && let Some(mut s) = ACTIVE.get()
     {
-        // Retire the old ticket immediately, including Glass ↔ Acrylic.
-        // A queued frame cannot make the new style transparent before relayout.
-        launcher::stop();
+        // A Glass failure stays latched while the same mode falls back.
+        // Revoking a queued/active lens still retires its exact ticket.
+        if style_changed || (!allow_optics && !launcher::failed()) {
+            launcher::stop();
+        }
         s.applied = None;
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
@@ -110,6 +117,7 @@ pub(super) fn install(hwnd: isize) -> bool {
     unsafe { SetWindowSubclass(hwnd as _, Some(geometry_proc), 0x357, 0) != 0 }
 }
 pub(super) fn hide() {
+    OPTICAL_PERMIT.set(false);
     launcher::stop();
     ACTIVE.set(None);
 }
@@ -270,12 +278,16 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // Eligibility controls the lower tree only. It cannot tear down
         // the owner, or change the frame on a solid Glass/Acrylic fallback.
         let background = STYLE.get();
-        let material = background == PanelBackground::Glass && optics_selected();
+        // A policy/geometry notification can arrive before GPUI's next
+        // draw. Only that draw may permit optics after clipped Acrylic
+        // has released the same lower target.
+        let material = background == PanelBackground::Glass
+            && OPTICAL_PERMIT.get() && optics_selected();
         if reveal || s.background != Some(background) {
             let surface = if material {
                 "solid-until-presented"
             } else if background == PanelBackground::Glass {
-                "solid-no-optical-lens"
+                "capture-free-fallback-requested"
             } else if background == PanelBackground::Acrylic {
                 "clipped-acrylic-requested"
             } else {

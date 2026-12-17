@@ -126,12 +126,23 @@ The historical
 30-DIP outer contact shadow depended on a separate, padded window; it is
 preserved only in the test baseline, not approximated inside the client.
 
-This covers the launcher and its content modes only. No second window,
-work-area change, new focus target, wallpaper substitute, or Gaussian
-stand-in for Glass. Launcher consent applies to none of the other windows.
-The AppBar and Dock have separate policies and opt-ins below; Settings is
-unchanged. Black, White and native capture-free Acrylic are unchanged. `surface=solid-until-presented`
-indicates an eligible request, not proof of a live lens.
+This covers the Launcher and its views only, including the compact bar,
+results, All Apps, Clipboard, Media, Power and What's New. Selecting Glass
+with no optical consent uses clipped Windows Acrylic, not refraction and
+not a wallpaper substitution. It uses the existing rounded Launcher bezel,
+with a solid readable cover until Windows commits the current clip. When
+the OS refuses transparency or enables high contrast, the cover remains
+solid. A failed optical worker can also use Acrylic, but only after its
+queued/active lower-tree reservation is released. The two layers never
+share the lower target. Only a fresh GPUI draw that has released Acrylic
+may permit the optical worker, even if a geometry message arrives first.
+
+No new window, work-area change, focus target or capture permission.
+Launcher consent applies to none of the other windows; AppBar and Dock
+have separate policies and Settings is unchanged. Black, White and Acrylic
+keep their existing behavior. `surface=solid-until-presented` only reports
+an optical request. The Launcher logs `face=clipped-acrylic` for a committed
+native frost face and `face=optical-glass` when the live lens is revealed.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
 and checks the setting before starting. The worker also re-checks its

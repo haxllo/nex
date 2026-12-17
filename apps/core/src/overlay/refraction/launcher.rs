@@ -29,7 +29,7 @@ use crate::config::PanelBackground;
 use crossbeam_channel::{Receiver, Sender, after, never, tick, unbounded};
 use std::{
     cell::{Cell, RefCell},
-    sync::{OnceLock, atomic::{AtomicBool, Ordering}},
+    sync::{OnceLock, atomic::{AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -79,8 +79,34 @@ struct Request {
     ticket: Ticket,
 }
 
+// A queued command is already a possible owner of the lower target.
+// GPUI cannot bind Acrylic while a command is in flight, during a one-shot
+// refresh, or until the worker's Presenter and source have both dropped.
+#[derive(Default)]
+struct LowerSlot(AtomicUsize);
+
+impl LowerSlot {
+    fn reserve(&self) -> Reservation<'_> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Reservation(self)
+    }
+
+    fn occupied(&self) -> bool { self.0.load(Ordering::Acquire) != 0 }
+}
+
+struct Reservation<'a>(&'a LowerSlot);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) { self.0.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+static LOWER_SLOT: LowerSlot = LowerSlot(AtomicUsize::new(0));
+struct Work {
+    request: Request,
+    _slot: Reservation<'static>,
+}
+
 struct Bridge {
-    sender: Sender<Option<Request>>,
+    sender: Sender<Option<Work>>,
     current: Option<Request>,
 }
 
@@ -90,19 +116,18 @@ thread_local! {
     static START_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
-// One optical worker on the sole launcher. A retired ticket is not enough:
-// GPU teardown can lag behind the UI. Keep Acrylic covered until the lower
-// tree and capture session have actually dropped on the worker thread.
-static DRAWING: AtomicBool = AtomicBool::new(false);
-
 pub(crate) fn retiring() -> bool {
-    DRAWING.load(Ordering::Acquire)
+    LOWER_SLOT.occupied()
+}
+
+fn monitor_preview_allowed(value: Option<&str>) -> bool {
+    value == Some("allow-monitor-capture")
 }
 
 pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
     background == PanelBackground::Glass
         && excluded
-        && std::env::var("NEX_GPUI_LAUNCHER_MATERIALS").as_deref() == Ok("allow-monitor-capture")
+        && monitor_preview_allowed(std::env::var("NEX_GPUI_LAUNCHER_MATERIALS").ok().as_deref())
         && super::enabled()
         && crate::overlay::platform::transparency_enabled()
 }
@@ -257,7 +282,8 @@ pub(crate) fn present(
         if let Some(old) = bridge.current.replace(request.clone()) {
             old.ticket.retire();
         }
-        if bridge.sender.send(Some(request)).is_err() {
+        let work = Work { request, _slot: LOWER_SLOT.reserve() };
+        if bridge.sender.send(Some(work)).is_err() {
             *slot = None;
             START_FAILED.set(true);
             crate::logging::warn("[gpui] launcher lens unavailable: worker disconnected");
@@ -265,13 +291,13 @@ pub(crate) fn present(
     });
 }
 
-fn worker(commands: Receiver<Option<Request>>) {
+fn worker(commands: Receiver<Option<Work>>) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         crate::logging::warn("[gpui] launcher lens unavailable: cannot initialize WinRT");
         // Mark every request that gets through the spawn race without ever
         // accepting GPU work or capture. The foreground stays solid.
-        for request in commands.iter().flatten() {
-            request.ticket.fail();
+        for work in commands.iter().flatten() {
+            work.request.ticket.fail();
         }
         return;
     }
@@ -287,21 +313,20 @@ fn worker(commands: Receiver<Option<Request>>) {
         while let Ok(newer) = commands.try_recv() {
             latest = newer.map(|r| (r, None));
         }
-        let Some((mut request, held)) = latest else { continue };
-        DRAWING.store(true, Ordering::Release);
-        let outcome = session(&commands, &mut request, held);
-        DRAWING.store(false, Ordering::Release);
-        match outcome {
-            Ok(SessionStep::Refresh(ink)) => next = Some((request, ink)),
+        let Some((mut work, held)) = latest else { continue };
+        match session(&commands, &mut work, held) {
+            // Keep the reservation while a static backdrop causes the
+            // existing one-shot session refresh.
+            Ok(SessionStep::Refresh(ink)) => next = Some((work, ink)),
             Ok(SessionStep::Switch(value)) => {
-                request.ticket.retire();
+                work.request.ticket.retire();
                 next = value.map(|r| (r, None));
             }
             Err(error) => {
-                request.ticket.fail();
-                if request.ticket.failed() {
+                work.request.ticket.fail();
+                if work.request.ticket.failed() {
                     crate::logging::warn(&format!(
-                        "[gpui] launcher refracting lens stopped: {error}; retaining solid"
+                        "[gpui] launcher refracting lens stopped: {error}; using native fallback"
                     ));
                 }
             }
@@ -329,17 +354,17 @@ fn may_capture(hwnd: isize, ticket: &Ticket) -> bool {
 }
 
 enum SessionStep {
-    Switch(Option<Request>),
+    Switch(Option<Work>),
     Refresh(Option<InkTone>),
 }
 
 fn session(
-    commands: &Receiver<Option<Request>>,
-    request: &mut Request,
+    commands: &Receiver<Option<Work>>,
+    work: &mut Work,
     held_ink: Option<InkTone>,
 ) -> Result<SessionStep, String> {
-    let view = request.view;
-    if !request.ticket.current() || !owner_visible(view.hwnd) {
+    let view = work.request.view;
+    if !work.request.ticket.current() || !owner_visible(view.hwnd) {
         return Ok(SessionStep::Switch(None));
     }
     let hwnd = HWND(view.hwnd as _);
@@ -351,13 +376,13 @@ fn session(
     if let Ok(next) = commands.try_recv() {
         return Ok(SessionStep::Switch(next));
     }
-    if !request.ticket.current() || !owner_visible(view.hwnd) {
+    if !work.request.ticket.current() || !owner_visible(view.hwnd) {
         return Ok(SessionStep::Switch(None));
     }
     let surface_ink = shader.surface_ink(held_ink)?;
     let adapt = view.optics.adapts_ink();
     if adapt && held_ink.is_some() { surface_ink.requalify_placement(); }
-    let source = source::Capture::new(&gpu, view, &request.ticket).map_err(|e| format!("start: {e}"))?;
+    let source = source::Capture::new(&gpu, view, &work.request.ticket).map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
     let mut refresh_after_resize = false;
@@ -369,11 +394,11 @@ fn session(
         crossbeam_channel::select_biased! {
             recv(commands) -> next => {
                 let Some(next) = next.ok().flatten() else { return Ok(SessionStep::Switch(None)) };
-                if (next.view.monitor, next.view.crop.display, next.view.hwnd)
+                if (next.request.view.monitor, next.request.view.crop.display, next.request.view.hwnd)
                     != (view.monitor, view.crop.display, view.hwnd) {
                     return Ok(SessionStep::Switch(Some(next)));
                 }
-                *request = next;
+                *work = next;
                 // Never reuse a pending vote for the old crop. The GPU command
                 // stream orders reuse of the one-byte staging buffer.
                 palette = Watch::default();
@@ -385,20 +410,20 @@ fn session(
                 deadline = after(Duration::from_millis(240));
             }
             recv(deadline) -> _ => {
-                if refresh_after_resize && request.ticket.current() {
+                if refresh_after_resize && work.request.ticket.current() {
                     return Ok(SessionStep::Refresh(surface_ink.tone()));
                 }
                 return Err("no fresh frame".into());
             }
             recv(source.closed) -> _ => return Err("display closed".into()),
             recv(colors) -> _ => {
-                if !owner_visible(view.hwnd) || !request.ticket.current() {
+                if !owner_visible(view.hwnd) || !work.request.ticket.current() {
                     return Ok(SessionStep::Switch(None));
                 }
                 if !capture_excluded(view.hwnd) {
                     return Err("launcher lost capture exclusion".into());
                 }
-                refresh_ink(&gpu, &presenter, &shader, &surface_ink, &request.ticket, &mut palette, view.hwnd)?;
+                refresh_ink(&gpu, &presenter, &shader, &surface_ink, &work.request.ticket, &mut palette, view.hwnd)?;
             }
             recv(source.frames) -> event => {
                 event.map_err(|_| "frame notification closed")?;
@@ -410,11 +435,11 @@ fn session(
                 if !capture_excluded(view.hwnd) {
                     return Err("launcher lost capture exclusion".into());
                 }
-                if !request.ticket.accepts(stamp.Duration) || (adapt && !palette.fresh_frame(stamp.Duration)) {
+                if !work.request.ticket.accepts(stamp.Duration) || (adapt && !palette.fresh_frame(stamp.Duration)) {
                     frame.Close().map_err(|e| format!("release: {e}"))?;
                     continue;
                 }
-                let current = request.view;
+                let current = work.request.view;
                 if size != current.crop.panel {
                     size = current.crop.panel;
                     presenter.resize(size.0, size.1)?;
@@ -423,17 +448,17 @@ fn session(
                 render(&gpu, &presenter, &shader, &surface_ink, current, &texture)?;
                 drop(texture);
                 frame.Close().map_err(|e| format!("release: {e}"))?;
-                if !request.ticket.current() {
+                if !work.request.ticket.current() {
                     continue;
                 }
                 presenter.present()?;
-                if request.ticket.pending() {
+                if work.request.ticket.pending() {
                     unsafe { presenter.dcomp.WaitForCommitCompletion() }
                         .map_err(|e| format!("commit: {e}"))?;
                     deadline = never();
                     refresh_after_resize = false;
                     let ink = surface_ink.tone().ok_or("missing optical ink")?;
-                    if !request.ticket.acknowledge(ink) {
+                    if !work.request.ticket.acknowledge(ink) {
                         continue;
                     }
                     crate::logging::info(&format!(
@@ -587,6 +612,30 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_launcher_material_reserves_the_slot_before_send_and_until_the_last_work_drops() {
+        let slot = LowerSlot::default();
+        assert!(!slot.occupied());
+        let queued = slot.reserve();
+        assert!(slot.occupied());
+        let newer = slot.reserve();
+        drop(queued);
+        assert!(slot.occupied());
+        let refreshing = newer;
+        assert!(slot.occupied());
+        drop(refreshing);
+        assert!(!slot.occupied());
+    }
+
+    #[test]
+    fn gpui_launcher_material_consent_cannot_be_inherited_from_other_surfaces() {
+        assert!(monitor_preview_allowed(Some("allow-monitor-capture")));
+        for value in [None, Some(""), Some("1"), Some("allow-foreground-window-capture")] {
+            assert!(!monitor_preview_allowed(value));
+        }
+        assert!(!requested(PanelBackground::Glass, false));
+    }
 
     #[test]
     fn gpui_classic_corner_profile_is_exact_and_does_not_grant_capture() {

@@ -1,5 +1,8 @@
 //! Per-view Windows Acrylic. The material choice is shared, never the HWND,
 //! receipt, palette or lifetime. A failed request paints the normal solid face.
+mod frost;
+mod layer;
+
 use crate::config::PanelBackground;
 use crate::overlay::{bar::native::set_desktop_acrylic, gpui_theme::ThemeMode};
 use gpui::{Context, Window};
@@ -25,6 +28,14 @@ pub(super) trait Client: Sized + 'static {
 
     fn style(&self) -> (PanelBackground, ThemeMode);
 
+    const NATIVE_FRAME: bool = false;
+
+    fn layout(&self, window: &Window, raw: isize) -> Layout {
+        Layout::single(window, raw, 16)
+    }
+
+    fn material_policy(&self) -> usize { revision() }
+
     fn request(&self, window: &Window) -> Request {
         let (panel, mode) = self.style();
         let hwnd = match HasWindowHandle::window_handle(window).ok().map(|h| h.as_raw()) {
@@ -32,22 +43,32 @@ pub(super) trait Client: Sized + 'static {
             _ => None,
         };
         let mut request = Request::new(hwnd, panel, mode);
+        if !Self::NATIVE_FRAME {
+            request.layout = if request.dark.is_some() {
+                self.layout(window, request.hwnd)
+            } else {
+                Layout::Waiting
+            };
+        }
         if request.dark.is_some() {
-            request.policy = revision();
+            request.policy = self.material_policy();
         }
         request
     }
 
     /// Paint the cover first. A quick A → B → A cannot let the old callback
-    /// open a hole in a new scene, and a destroyed view cannot apply DWM.
+    /// open a hole in a new scene, and a destroyed view cannot install material.
     fn draw_acrylic(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let request = self.request(window);
-        if let Some(ticket) = self.surface().begin(request) {
+        let surface = self.surface();
+        let started = surface.begin(request);
+        let callback = started.or_else(|| surface.pending.then_some(surface.ticket));
+        if let Some(ticket) = callback {
             let weak = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     let current = view.request(window);
-                    if view.surface().finish(ticket, current, |r| r.apply(Self::ROLE)) {
+                    if view.surface().present(ticket, current, started.is_some(), Self::ROLE) {
                         cx.notify();
                     }
                 });
@@ -59,11 +80,70 @@ pub(super) trait Client: Sized + 'static {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layout {
+    NativeFrame,
+    // Do not substitute an HWND-wide DWM effect while geometry settles.
+    Waiting,
+    Overlay(Geometry),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sheet {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) radius_dip: u16,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Geometry {
+    w: i32,
+    h: i32,
+    dpi: u32,
+    sheets: [Option<Sheet>; 2],
+}
+impl Geometry {
+    fn new(w: i32, h: i32, dpi: u32, a: Sheet, b: Option<Sheet>) -> Option<Self> {
+        let inside = |s: Sheet| s.x >= 0 && s.y >= 0 && s.w > 0 && s.h > 0
+            && s.x.checked_add(s.w).is_some_and(|right| right <= w)
+            && s.y.checked_add(s.h).is_some_and(|bottom| bottom <= h);
+        let other = b.is_none_or(|s| inside(s)
+            && (a.y + a.h <= s.y || s.y + s.h <= a.y || a.x + a.w <= s.x || s.x + s.w <= a.x));
+        (dpi != 0 && inside(a) && other).then_some(Self { w, h, dpi, sheets: [Some(a), b] })
+    }
+    fn size(self) -> (i32, i32) { (self.w, self.h) }
+    fn dpi(self) -> u32 { self.dpi }
+    fn sheets(self) -> impl Iterator<Item = Sheet> { self.sheets.into_iter().flatten() }
+}
+impl Layout {
+    /// Bind GPUI viewport and actual physical client size, including DPI.
+    /// No cached clip keyed only by HWND; it would survive compact→results.
+    pub(super) fn measured(window: &Window, raw: isize) -> Option<(i32, i32, u32)> {
+        use windows_sys::Win32::{Foundation::RECT, UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect}};
+        let mut rect = RECT::default();
+        let dpi = unsafe { GetDpiForWindow(raw as _) };
+        let vp = window.viewport_size();
+        let scale = window.scale_factor();
+        let px = |n: gpui::Pixels| (f32::from(n) * scale).round() as i32;
+        (dpi != 0 && unsafe { GetClientRect(raw as _, &mut rect) } != 0
+            && (rect.right, rect.bottom, dpi) == (px(vp.width), px(vp.height), (96. * scale).round() as u32))
+            .then_some((rect.right, rect.bottom, dpi))
+    }
+    pub(super) fn single(window: &Window, raw: isize, radius_dip: u16) -> Self {
+        let Some((w, h, dpi)) = Self::measured(window, raw) else { return Self::Waiting };
+        Self::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip }, None)
+    }
+    pub(super) fn sheets(w: i32, h: i32, dpi: u32, a: Sheet, b: Option<Sheet>) -> Self {
+        Geometry::new(w, h, dpi, a, b).map_or(Self::Waiting, Self::Overlay)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {
     hwnd: isize,
     policy: usize,
     // None = solid. Glass is a different renderer, not an alias for Acrylic.
     dark: Option<bool>,
+    layout: Layout,
 }
 
 impl Request {
@@ -72,6 +152,7 @@ impl Request {
             hwnd: hwnd.unwrap_or_default(),
             policy: 0,
             dark: (panel == PanelBackground::Acrylic).then_some(mode == ThemeMode::Dark),
+            layout: Layout::NativeFrame,
         }
     }
 
@@ -93,6 +174,8 @@ pub(super) struct Surface {
     target: Option<Request>,
     ticket: u64,
     live: bool,
+    pending: bool,
+    layer: Option<layer::Layer>,
 }
 
 impl Surface {
@@ -102,6 +185,7 @@ impl Surface {
             target: Some(request),
             ticket: 0,
             live: request.dark.is_some() && apply(request),
+            ..Default::default()
         }
     }
 
@@ -117,6 +201,8 @@ impl Surface {
         self.live
     }
 
+    pub(super) fn has_layer(&self) -> bool { self.layer.is_some() }
+
     /// Render solid pixels now. Changing DWM before this draw has presented
     /// could reveal the desktop through the previous swap-chain frame.
     pub(super) fn begin(&mut self, request: Request) -> Option<u64> {
@@ -129,10 +215,70 @@ impl Surface {
             return None;
         }
         self.live = false;
+        self.pending = false;
         self.ticket = self.ticket.wrapping_add(1);
         Some(self.ticket)
     }
 
+    fn present(&mut self, ticket: u64, now: Request, start: bool, role: &str) -> bool {
+        if self.ticket != ticket || self.target != Some(now) {
+            if self.ticket == ticket {
+                self.target = None;
+                self.pending = false;
+                return true;
+            }
+            return false;
+        }
+        if now.dark.is_none() || now.layout == Layout::Waiting {
+            self.pending = false;
+            if self.layer.take().is_none() && now.hwnd != 0 && now.layout == Layout::NativeFrame {
+                // Clearing a prior framed Settings request is harmless on the
+                // normal Settings HWND. Overlays never extend the DWM frame.
+                set_desktop_acrylic(now.hwnd, None);
+            }
+            return true;
+        }
+        let Layout::Overlay(geometry) = now.layout else {
+            self.live = now.apply(role);
+            return true;
+        };
+
+        if start {
+            if !super::bar::native::acrylic_allowed(now.hwnd) {
+                self.layer.take();
+                crate::logging::info(&format!("[gpui] {role}: Acrylic disabled by composition or Windows policy"));
+                return true;
+            }
+            let place = (|| -> windows::core::Result<()> {
+                if self.layer.as_ref().is_none_or(|layer| layer.raw != now.hwnd) {
+                    self.layer = Some(layer::Layer::new(now.hwnd)?);
+                }
+                self.layer.as_mut().unwrap().place(geometry)
+            })();
+            if let Err(e) = place {
+                self.layer.take();
+                crate::logging::warn(&format!("[gpui] {role}: Acrylic geometry {geometry:?} rejected: {e}"));
+                return true;
+            }
+        }
+        let Some(layer) = self.layer.as_mut() else { return false };
+        match layer.ready() {
+            Ok(true) => {
+                self.pending = false;
+                self.live = true;
+                crate::logging::info(&format!("[gpui] {role}: clipped compositor Acrylic committed {geometry:?}"));
+            }
+            Ok(false) => self.pending = true,
+            Err(e) => {
+                self.pending = false;
+                self.layer.take();
+                crate::logging::warn(&format!("[gpui] {role}: Acrylic effect/commit not available: {e}"));
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
     pub(super) fn finish(
         &mut self,
         ticket: u64,
@@ -181,6 +327,40 @@ mod gpui_desktop_surface_tests {
         let new_owner = Request::new(Some(2), Acrylic, Dark);
         let reopened = Surface::open(new_owner, |_| false);
         assert!(!reopened.live());
+    }
+
+    #[test]
+    fn compact_to_expanded_cannot_reuse_a_material_receipt() {
+        let full = |w, h, dpi| Layout::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip: 16 }, None);
+        let compact = Request { layout: full(760, 60, 96), ..Request::new(Some(5), Acrylic, Light) };
+        let big = Request { layout: full(760, 417, 96), ..compact };
+        let scaled = Request { layout: full(1_140, 90, 144), ..compact };
+        let mut state = Surface::default();
+        let first = state.begin(compact).unwrap();
+        let next = state.begin(big).unwrap();
+        assert!(!state.finish(first, big, |_| panic!("stale compact")));
+        assert!(state.finish(next, big, |_| true));
+        assert!(state.live());
+        let third = state.begin(scaled).unwrap();
+        assert!(!state.live());
+        assert!(state.finish(third, scaled, |_| true));
+        assert!(state.live());
+        let fourth = state.begin(compact).unwrap();
+        assert!(!state.live());
+        assert!(state.finish(fourth, compact, |_| true));
+    }
+
+    #[test]
+    fn picker_has_exactly_two_non_overlapping_material_clips() {
+        let strip = Sheet { x: 60, y: 128, w: 200, h: 56, radius_dip: 16 };
+        let picker = Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16 };
+        let Layout::Overlay(g) = Layout::sheets(320, 184, 96, strip, Some(picker)) else {
+            panic!("valid Dock layout")
+        };
+        assert_eq!(g.sheets().count(), 2);
+        assert_eq!(strip.y - picker.h, 8);
+        assert_eq!(Layout::sheets(320, 183, 96, strip, Some(picker)), Layout::Waiting);
+        assert_eq!(Layout::sheets(320, 184, 96, strip, Some(Sheet { h: 129, ..picker })), Layout::Waiting);
     }
 
     #[test]

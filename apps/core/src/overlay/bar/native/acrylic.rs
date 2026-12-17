@@ -34,9 +34,14 @@ impl Material {
         }
     }
 
-    #[cfg(windows)]
-    pub(super) fn confirmed(self, hwnd: isize) -> bool {
-        matches!(self, Self::Acrylic { dark, .. } if desktop::Window(hwnd).matches(dark))
+    pub(super) fn style(self, light: bool) -> (crate::config::PanelBackground, crate::overlay::gpui_theme::ThemeMode) {
+        use crate::{config::PanelBackground, overlay::gpui_theme::ThemeMode};
+        let background = if matches!(self, Self::Acrylic { .. }) {
+            PanelBackground::Acrylic
+        } else {
+            PanelBackground::Black
+        };
+        (background, if light { ThemeMode::Light } else { ThemeMode::Dark })
     }
 }
 
@@ -90,6 +95,11 @@ impl Face {
         }
         face
     }
+}
+
+#[cfg(windows)]
+pub(in crate::overlay) fn acrylic_allowed(hwnd: isize) -> bool {
+    desktop::Window(hwnd).allowed()
 }
 
 /// Other rectangular GPUI clients can use the same checked DWM path without

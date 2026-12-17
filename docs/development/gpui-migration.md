@@ -184,10 +184,10 @@ non-owning.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.
-The GPUI strip and window picker share one [Desktop Acrylic](overlay-and-glass.md#desktop-acrylic-in-gpui)
-receipt, a tinted fill and a disjoint input region. They stay solid on
-unsupported systems and for Glass. There is no Dock capture. A positive DWM
-attribute readback alone does not establish working blur on the live Dock.
+The GPUI strip and window picker share one [Acrylic](overlay-and-glass.md#desktop-acrylic-in-gpui)
+receipt for two compositor clips, a tinted fill and a disjoint input region. They stay solid on
+unsupported systems and for Glass. There is no Dock capture. A successful compositor
+commit alone does not establish working blur on the live Dock.
 
 Start on Acrylic with the AppBar off, then switch Black → Acrylic → White →
 Glass without restarting. On supported Windows 11 configurations only
@@ -269,7 +269,7 @@ Windows checks at 100%, 125% and 150% with `NEX_SKIP_STARTUP_SYNC=1`:
   the next hotkey retries in GPUI. Terminal owner loss keeps the tray available
   and restores the Windows taskbar without changing the saved Dock setting.
   It never switches renderers. Restart Nex to try the native owner again.
-  The native launcher uses Windows Desktop Acrylic without capture.
+  The native launcher uses clipped Windows host-backdrop Acrylic without capture.
   Glass remains solid unless the explicitly consented
   [native launcher material preview](overlay-and-glass.md#gpui-launcher-preview)
   is active. This does not opt the Dock or the AppBar into monitor capture.
@@ -314,7 +314,7 @@ layout. Layout changes never request keyboard focus.
    without jumping, keep its footer clear, and not resize by dragging an edge.
 4. Without material flags, start on Glass and then on Acrylic. Check the
    current log for `launcher owner=gpui background=Glass surface=solid`
-   or `Launcher: DWM Desktop Acrylic accepted` on supported Windows 11.
+   or `Launcher: clipped compositor Acrylic committed` on supported Windows 11.
    Switch Black → Glass → Acrylic → White
    and reopen at each step. Expect a readable native fill, consistent corner
    size and no `restoring WebView launcher` or `capture worker spawned`.

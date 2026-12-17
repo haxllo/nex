@@ -163,6 +163,24 @@ pub(super) fn configure(raw: isize) -> bool {
             && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0
     }
 }
+pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
+    use crate::overlay::gpui_acrylic::{Layout, Sheet};
+    let Some((w, h, dpi)) = Layout::measured(window, raw) else { return Layout::Waiting };
+    let Some(area) = HIT.get().filter(|a| (a.width, a.height) == (w, h)) else { return Layout::Waiting };
+    let strip = Sheet {
+        x: super::model::strip_offset_px(w, area.strip_width),
+        y: h - area.strip_height,
+        w: area.strip_width,
+        h: area.strip_height,
+        radius_dip: super::model::RADIUS as u16,
+    };
+    let picker = (area.picker_bottom() > 0).then_some(Sheet {
+        x: 0, y: 0, w, h: area.picker_bottom(),
+        radius_dip: super::model::RADIUS as u16,
+    });
+    Layout::sheets(w, h, dpi, strip, picker)
+}
+
 fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {
     let frame = Rect { left: 0, top: 0, width: area.width, height: area.height };
     let width = area.strip_width.min(area.width);

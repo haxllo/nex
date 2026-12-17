@@ -42,7 +42,7 @@ use gpui::{
 };
 use raw_window_handle::HasWindowHandle;
 
-use super::gpui_acrylic::{Client, Surface};
+use super::gpui_acrylic::{Client, Layout, Surface};
 use super::gpui_artwork::{
     Artwork, ArtworkSlot, TILE_RADIUS_DIP, TileRasterSlot, file_image, folder_image, missing_image,
     remove_icon_assets, web_image,
@@ -1052,9 +1052,7 @@ impl PanelSpike {
         }
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
-        if only_mode() {
-            owned_window::request_material(background);
-        }
+        self.sync_material_owner();
         if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
         }
@@ -1233,6 +1231,16 @@ impl PanelSpike {
             self.search
                 .update(cx, |input, cx| input.set_theme(self.theme, cx));
             cx.notify();
+        }
+    }
+
+    fn sync_material_owner(&self) {
+        use crate::config::PanelBackground;
+        if only_mode() {
+            // The optical worker and the Acrylic visual occupy the same
+            // lower target. Never start Glass until its predecessor dropped.
+            let hold = self.background == PanelBackground::Glass && self.surface.has_layer();
+            owned_window::request_material(if hold { PanelBackground::Black } else { self.background });
         }
     }
 
@@ -2617,6 +2625,14 @@ impl Client for PanelSpike {
         &mut self.surface
     }
 
+    fn layout(&self, window: &Window, raw: isize) -> Layout {
+        if owned_window::custom_edge() {
+            Layout::single(window, raw, 16)
+        } else {
+            Layout::Waiting
+        }
+    }
+
     fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
         use crate::config::PanelBackground;
         let background = if self.background == PanelBackground::Acrylic
@@ -2635,6 +2651,7 @@ impl Render for PanelSpike {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
         self.draw_acrylic(window, cx);
+        self.sync_material_owner();
         self.apply_palette(self.base_mode, cx);
         let theme = self.theme;
         self.prune_result_menu();

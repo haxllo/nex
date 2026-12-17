@@ -2,21 +2,31 @@
 
 ## Desktop Acrylic in GPUI
 
-Choose **Acrylic** in Settings and save. The launcher (all modes), Dock and
-chooser, Settings and indexing notice use `overlay::gpui_acrylic`. AppBar and
-each popup retain their own per-HWND lifetimes. They share a checked Windows
-Desktop Acrylic implementation in `bar/native/acrylic/desktop.rs` and one
-sheet tint. No AppBar enablement, monitor capture, shader or environment
-variable is required. The OS tray menu and common dialogs are Windows UI.
+Choose **Acrylic** in Settings and save. Settings uses checked Windows
+Desktop Acrylic on its standard window frame. Compact and expanded search,
+All Apps, Clipboard, Power, What's New, Media, the Dock and chooser, AppBar
+and its popups, and the indexing notice are borderless GPUI surfaces. They
+use capture-free Windows host-backdrop Acrylic: a Gaussian-blurred host
+brush with a local tone wash. It samples behind the window, not a screenshot
+of the window or an image of the wallpaper.
 
-The GPUI 0.2.2 Windows `Opaque` option disables a competing legacy accent, not
-the premultiplied alpha on the DComp path. Keep a solid cover until a matching
-DWM readback; re-evaluate on policy and theme changes. High Contrast, disabled
-transparency, a non-composited target or rejected request keep the solid face.
-The Dock mask covers only the strip and optional chooser, not their gap.
-A log saying `DWM Desktop Acrylic accepted` confirms attributes, **not** that
-the driver blurred the background. Move a high-contrast window behind every
-surface; a fully clear, dark opaque or unchanging sheet is not a visual pass.
+Acrylic overlays render on the lower composition slot of the **same HWND**.
+Their compositor clips are physical-pixel rectangles with the same rounded
+outline as GPUI. A two-part Dock has two clips so no blur or input fills its
+gap. Keep the front opaque until the effect factory and first composition
+commit succeed on the current HWND, geometry and DPI. Resizes invalidate
+old receipts, including compact → expanded → compact. The optical Glass
+worker and launcher Acrylic never use the lower slot concurrently. The
+Windows tray menu and common dialogs continue to follow the OS.
+
+No whole-window frame expansion on borderless surfaces. No additional HWND,
+screen capture, permission prompt, AppBar requirement, or preview flag for
+Acrylic. Unsupported composition, High Contrast and disabled transparency
+retain a solid face. A log saying `clipped compositor Acrylic committed`
+means the clip and effect submitted, **not** visual verification. Move a
+contrast pattern behind the initial compact launcher, then repeat at expanded
+height and over another app with the Dock and AppBar unfocused. No second
+square layer, rectangular color bleed, or unblurred desktop text.
 
 ## GPUI launcher preview
 

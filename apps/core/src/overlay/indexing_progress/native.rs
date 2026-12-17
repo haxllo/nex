@@ -276,6 +276,11 @@ impl Client for Progress {
         &mut self.surface
     }
 
+    fn layout(&self, window: &Window, raw: isize) -> gpui_acrylic::Layout {
+        if window::owner() as isize != raw { return gpui_acrylic::Layout::Waiting; }
+        gpui_acrylic::Layout::single(window, raw, 12)
+    }
+
     fn style(&self) -> (PanelBackground, ThemeMode) {
         (self.frame.background, self.frame.mode)
     }
@@ -306,7 +311,7 @@ impl Render for Progress {
             .justify_center()
             .gap(px(12.))
             .px(px(20.))
-            .bg(theme.panel_surface)
+            .rounded(px(12.)).overflow_hidden().bg(theme.panel_surface)
             .font_family(LauncherType::family())
             .text_color(theme.text)
             .child(

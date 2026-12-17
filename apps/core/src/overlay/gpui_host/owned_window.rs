@@ -41,6 +41,8 @@ thread_local! {
     static EXCLUDED: Cell<bool> = const { Cell::new(false) };
 }
 
+pub(super) fn custom_edge() -> bool { chrome::custom() }
+
 pub(super) fn set_capture_excluded(excluded: bool) {
     EXCLUDED.set(excluded);
 }
@@ -265,7 +267,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
             let surface = if material {
                 "solid-until-presented"
             } else if background == PanelBackground::Acrylic {
-                "desktop-acrylic-requested"
+                "clipped-acrylic-requested"
             } else {
                 "solid"
             };

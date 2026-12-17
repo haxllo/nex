@@ -81,6 +81,7 @@ lru = "0.12"
 tao = "0.35.3"
 window-vibrancy = "0.7.1"
 windows-numerics = "0.2"
+windows-future = { version = "0.2", optional = true }
 async-channel = { version = "2.5", optional = true }
 gpui = { version = "0.2.2", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
@@ -95,6 +96,9 @@ default = ["gpui-panel"]
 # GPUI builds use the native launcher without a WebView renderer fallback.
 gpui-panel = [
     "windows-sys/Win32_UI_Accessibility", "dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation",
+    "dep:windows-future", "windows/UI_Composition_Desktop", "windows/System",
+    "windows/Graphics_Effects", "windows/Win32_System_WinRT_Composition",
+    "windows/Win32_System_WinRT_Graphics_Direct2D",
     "windows-sys/Win32_System_Performance", "windows/Graphics_Capture", "windows/Graphics_DirectX_Direct3D11",
     "windows/Win32_System_WinRT_Direct3D11", "windows/Win32_System_WinRT_Graphics_Capture",
 ]

@@ -1,7 +1,7 @@
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
 use super::{Event, Frame, Proxy, model, send};
 use crate::config::PanelBackground;
-use crate::overlay::gpui_acrylic::{Client, Surface};
+use crate::overlay::gpui_acrylic::{Client, Layout, Surface};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
     AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
@@ -466,6 +466,10 @@ impl Client for Dock {
 
     fn surface(&mut self) -> &mut Surface {
         &mut self.surface
+    }
+
+    fn layout(&self, window: &Window, raw: isize) -> Layout {
+        super::hwnd::acrylic_layout(window, raw)
     }
 
     fn style(&self) -> (PanelBackground, ThemeMode) {

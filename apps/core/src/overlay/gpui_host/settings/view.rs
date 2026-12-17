@@ -681,6 +681,7 @@ impl Settings {
 
 impl Client for Settings {
     const ROLE: &'static str = "Settings";
+    const NATIVE_FRAME: bool = true;
 
     fn surface(&mut self) -> &mut Surface {
         &mut self.surface

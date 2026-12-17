@@ -1939,12 +1939,6 @@ impl PanelSpike {
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    .when_some(theme.label_plate, |slot, color| {
-                        // A local search-field backing, not an overlay over the
-                        // full launcher. Keep caret, IME and pin positions intact.
-                        slot.relative().child(div().absolute().top(px(12.)).bottom(px(12.))
-                            .left(px(-8.)).right(px(-5.)).rounded(px(10.)).bg(color))
-                    })
                     .child(self.search.clone()),
             )
             .when_some(self.power_snapshot, |bar, snapshot| bar.child(self.power_button(snapshot, cx)))
@@ -2036,7 +2030,7 @@ impl PanelSpike {
                         .truncate()
                         .text_size(px(12.0))
                         .text_color(theme.text)
-                        .child(RESULT_PIN_SAVE_FAILED),
+                        .child(crate::overlay::gpui_widgets::glass_caption(theme, RESULT_PIN_SAVE_FAILED)),
                 )
             })
             .child(
@@ -2059,7 +2053,8 @@ impl PanelSpike {
                             .size(px(26.0))
                             .rounded(theme.r_sm)
                             .cursor_pointer()
-                            .hover(move |button| button.bg(theme.hover_strong))
+                            .when_some(theme.label_plate, |s, c| s.bg(c))
+                            .hover(move |button| button.bg(theme.control_hover(theme.hover_strong)))
                             .child(glyph(icon, 15.0, theme.text_faint))
                             .tooltip(tooltip(theme, label))
                             .on_click(cx.listener(
@@ -2413,15 +2408,17 @@ impl PanelSpike {
     fn app_library_header(&self, page: super::model::AppPage, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let revision = self.rows_revision;
+        use crate::overlay::gpui_widgets::glass_caption;
         let button = |forward: bool, cx: &mut Context<Self>| {
             let enabled = page.adjacent(forward).is_some();
             let label = if forward { "Next" } else { "Previous" };
             div()
                 .id(label)
                 .flex().items_center().h(px(26.)).px(px(10.)).rounded(theme.r_sm)
+                .when_some(theme.label_plate, |s, c| s.bg(c))
                 .when(enabled, |item| {
                     item.text_color(theme.text).cursor_pointer()
-                        .hover(move |style| style.bg(theme.hover))
+                        .hover(move |style| style.bg(theme.control_hover(theme.hover)))
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.change_app_page(revision, forward);
                         }))
@@ -2433,12 +2430,12 @@ impl PanelSpike {
             .flex().items_center().gap(px(8.))
             .flex_shrink_0().h(px(41.)).pt(px(3.)).pl(px(18.)).pr(px(9.))
             .text_size(px(12.5)).line_height(px(16.)).text_color(theme.secondary_label())
-            .child(div().text_size(px(14.)).line_height(px(20.)).text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child("All apps"))
-            .when(page.pages > 0, |row| row.child(format!("{} apps", page.total)))
+            .child(div().text_size(px(14.)).line_height(px(20.)).text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child(glass_caption(theme, "All apps")))
+            .when(page.pages > 0, |row| row.child(glass_caption(theme, format!("{} apps", page.total))))
             .when(page.pages > 1, |row| {
                 row.child(div().flex_1())
                     .child(button(false, cx))
-                    .child(format!("{} / {}", page.index + 1, page.pages))
+                    .child(glass_caption(theme, format!("{} / {}", page.index + 1, page.pages)))
                     .child(button(true, cx))
             })
             .into_any_element()
@@ -2472,9 +2469,8 @@ impl PanelSpike {
             .line_height(px(14.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(self.theme.secondary_label())
-            .flex().items_start()
-            .child(div().text_ellipsis().when_some(self.theme.label_plate, |s, c| s.rounded(px(4.)).bg(c))
-                .child(row.title.clone()))
+            .text_ellipsis()
+            .child(crate::overlay::gpui_widgets::glass_caption(self.theme, row.title.clone()))
             .into_any_element()
     }
 
@@ -2538,14 +2534,14 @@ impl PanelSpike {
                 .px(px(10.0))
                 .text_xs()
                 .text_color(self.theme.text_faint)
-                .child(row.title.clone())
+                .child(crate::overlay::gpui_widgets::glass_caption(self.theme, row.title.clone()))
                 .into_any_element(),
             OverlayRowRole::Status => div()
                 .px(px(10.0))
                 .py(px(4.0))
                 .text_sm()
                 .text_color(self.theme.text_faint)
-                .child(row.title.clone())
+                .child(crate::overlay::gpui_widgets::glass_caption(self.theme, row.title.clone()))
                 .into_any_element(),
             _ => {
                 let thumbnail = row
@@ -2774,8 +2770,8 @@ impl Render for PanelSpike {
                             .text_color(if active { theme.text } else { theme.secondary_label() })
                             .bg(theme.label_plate.unwrap_or_else(|| if active { theme.sel } else { gpui::rgba(0) }))
                             .when(active && theme.label_plate.is_some(), |s| s.bg(theme.bg_raised))
-                            .hover(move |style| style.bg(if theme.label_plate.is_some() { theme.bg_raised } else { theme.hover }))
-                            .active(move |style| style.bg(if theme.label_plate.is_some() { theme.bg_opaque } else { theme.pressed }))
+                            .hover(move |style| style.bg(theme.control_hover(theme.hover)))
+                            .active(move |style| style.bg(theme.control_press()))
                             .child(tab.label())
                             .on_click(cx.listener(
                                 move |this, _: &gpui::ClickEvent, _window, cx| {

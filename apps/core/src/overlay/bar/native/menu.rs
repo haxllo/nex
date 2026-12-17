@@ -566,6 +566,12 @@ fn tab_direction(key: &str, mut modifiers: Modifiers) -> Option<bool> {
 }
 
 impl Menu {
+    fn label_plate(&self) -> Option<Rgba> {
+        self.backdrop.clear_glass_live().then(|| {
+            crate::overlay::gpui_theme::contrast_plate(self.light)
+        })
+    }
+
     fn secondary(&self) -> Rgba {
         rgb(if self.light { 0x51545d } else { 0xbdc0c8 })
     }
@@ -614,9 +620,7 @@ impl Menu {
             .px(px(rhythm::TARGET_PAD))
             .border(px(rhythm::STROKE))
             .border_color(transparent_black())
-            .when(self.backdrop.clear_glass_live(), |s| {
-                s.bg(crate::overlay::gpui_theme::contrast_plate(self.light))
-            });
+            .when_some(self.label_plate(), |s, c| s.bg(c));
         let Some(choice) = self.panel.rows[i].choice else {
             return button;
         };
@@ -656,9 +660,7 @@ impl Menu {
             .gap(px(rhythm::SMALL_GAP))
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(px(15.))
-            .when(self.backdrop.clear_glass_live(), |s| {
-                s.rounded(px(rhythm::RADIUS)).bg(crate::overlay::gpui_theme::contrast_plate(self.light))
-            });
+            .when_some(self.label_plate(), |s, c| s.rounded(px(rhythm::RADIUS)).bg(c));
         if let Some(page) = self.page {
             return self.center_header(header, page, cx);
         }

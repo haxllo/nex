@@ -70,8 +70,9 @@ impl PanelSpike {
             .justify_center()
             .rounded(theme.r_md)
             .cursor_pointer()
-            .hover(|s| s.bg(theme.hover))
-            .active(|s| s.bg(theme.pressed))
+            .when_some(theme.label_plate, |s, c| s.bg(c))
+            .hover(|s| s.bg(theme.control_hover(theme.hover)))
+            .active(|s| s.bg(theme.control_press()))
             .tooltip(tooltip(theme, "Power options (Alt+P)"))
             .child(glyph("power-button.svg", 15., theme.text_faint))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -220,8 +221,9 @@ impl PanelSpike {
                 gpui::rgba(0x00000000)
             })
             .rounded(if back { t.r_md } else { t.r_xl })
-            .hover(|s| s.bg(t.hover))
-            .active(|s| s.bg(t.pressed))
+            .when_some(t.label_plate, |s, c| s.bg(c))
+            .hover(|s| s.bg(t.control_hover(t.hover)))
+            .active(|s| s.bg(t.control_press()))
             .when(back, |b| {
                 b.size(px(34.))
                     .mt(px(16.))
@@ -329,7 +331,9 @@ impl PanelSpike {
                         .text_size(px(13.))
                         .line_height(px(16.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(format!("{} now?", action.label())),
+                        .flex().justify_center()
+                        .child(div().when_some(t.label_plate, |s, c| s.rounded(t.r_sm).bg(c))
+                            .child(format!("{} now?", action.label()))),
                 );
                 row = row
                     .child(self.power_tile(s, 0, Some(action), cx))

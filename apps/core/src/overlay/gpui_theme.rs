@@ -229,6 +229,24 @@ impl Theme {
         t
     }
 
+    /// Hover must not replace a label's local contrast backing with a
+    /// nearly transparent fill. Preserve original colors outside Glass.
+    pub(crate) fn control_hover(self, original: Rgba) -> Rgba {
+        if self.label_plate.is_none() { return original; }
+        match self.mode {
+            ThemeMode::Light => hex(0xeb_ec_f4_ff),
+            ThemeMode::Dark => hex(0x30_31_39_ff),
+        }
+    }
+
+    pub(crate) fn control_press(self) -> Rgba {
+        if self.label_plate.is_none() { return self.pressed; }
+        match self.mode {
+            ThemeMode::Light => hex(0xdb_de_ee_ff),
+            ThemeMode::Dark => hex(0x41_43_4d_ff),
+        }
+    }
+
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
     pub(crate) fn glass_thin(&self) -> Rgba {
         let mut color = self.bg_opaque;
@@ -473,6 +491,8 @@ mod tests {
                 let menu = if mode == ThemeMode::Light { hex(0x51_54_5d_ff) } else { hex(0xbd_c0_c8_ff) };
                 for ink in [live.text, live.text_dim, live.text_faint, menu] {
                     assert_contrast(mode, "glass label", ink, plate, 4.5);
+                    assert_contrast(mode, "glass hover", ink, live.control_hover(live.hover), 4.5);
+                    assert_contrast(mode, "glass press", ink, live.control_press(), 4.5);
                 }
             }
         }

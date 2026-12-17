@@ -335,8 +335,9 @@ impl PanelSpike {
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(t.hover))
-                .active(move |s| s.bg(t.pressed))
+                .when_some(t.label_plate, |s, c| s.bg(c))
+                .hover(move |s| s.bg(t.control_hover(t.hover)))
+                .active(move |s| s.bg(t.control_press()))
                 .child(label)
                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         };
@@ -387,11 +388,11 @@ impl PanelSpike {
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if preview {
+                    .child(crate::overlay::gpui_widgets::glass_caption(t, if preview {
                         "Image preview"
                     } else {
                         "Clipboard history"
-                    }),
+                    })),
             )
             .when(
                 !preview && self.rows.get(selected).is_some_and(|r| r.image_clip),
@@ -413,6 +414,7 @@ impl PanelSpike {
                         .items_center()
                         .gap(px(6.))
                         .text_color(t.secondary_label())
+                        .when_some(t.label_plate, |s, c| s.rounded(t.r_sm).bg(c))
                         .child("Copy")
                         .child(keycap("Enter")),
                 )
@@ -555,6 +557,7 @@ impl PanelSpike {
                 .child(
                     div()
                         .line_clamp(clamp)
+                        .when_some(t.label_plate, |s, c| s.rounded(t.r_sm).bg(c))
                         .text_size(px(if large { 13. } else { 12. }))
                         .line_height(px(if large { 18.2 } else { 16.8 }))
                         .child(if row.image_clip {

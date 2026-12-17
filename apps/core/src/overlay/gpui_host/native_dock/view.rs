@@ -224,9 +224,9 @@ impl Dock {
             .items_center()
             .justify_center()
             .rounded(px(10.))
-            .bg(t.hover)
-            .hover(|s| s.bg(t.hover_strong))
-            .active(|s| s.bg(t.pressed))
+            .bg(t.label_plate.unwrap_or(t.hover))
+            .hover(|s| s.bg(t.control_hover(t.hover_strong)))
+            .active(|s| s.bg(t.control_press()))
             .cursor_pointer()
             .tooltip(tooltip(t, "All apps"))
             .child(
@@ -295,7 +295,7 @@ impl Dock {
             slot = slot.child(img(icon.image.clone()).size(px(model::ART)));
         } else {
             slot = slot.child(
-                div().text_size(px(13.)).child(
+                div().text_size(px(13.)).when_some(t.label_plate, |s, c| s.rounded(t.r_sm).bg(c)).child(
                     g.app
                         .chars()
                         .next()
@@ -380,8 +380,8 @@ impl Dock {
                     div().size(px(4.)).flex_none().rounded_full()
                         .when(self.is_active(target), |dot| dot.bg(t.accent)),
                 )
-                .child(div().min_w_0().truncate().when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c))
-                    .child(w.title.clone()));
+                .child(div().min_w_0().flex_1().truncate()
+                    .child(crate::overlay::gpui_widgets::glass_caption(t, w.title.clone())));
             let close = div()
                 .id(SharedString::from(format!(
                     "close:{}:{}",
@@ -396,8 +396,8 @@ impl Dock {
                 .when_some(t.label_plate, |s, c| s.bg(c))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .hover(|s| s.bg(t.hover_strong).text_color(t.text))
-                .active(|s| s.bg(t.pressed).text_color(t.text))
+                .hover(|s| s.bg(t.control_hover(t.hover_strong)).text_color(t.text))
+                .active(|s| s.bg(t.control_press()).text_color(t.text))
                 .child(
                     div()
                         .flex_none()
@@ -641,7 +641,7 @@ impl Render for Dock {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(t.text_dim)
-                            .child("No running apps"),
+                            .child(crate::overlay::gpui_widgets::glass_caption(t, "No running apps")),
                     )
                 },
                 |s| s.child(items),

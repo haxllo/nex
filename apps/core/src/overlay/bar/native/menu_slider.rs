@@ -84,6 +84,7 @@ impl Menu {
             .border_color(transparent_black())
             .px(px(rhythm::TARGET_PAD))
             .rounded(px(rhythm::RADIUS))
+            .when_some(self.label_plate(), |s, c| s.bg(c))
             .when(self.selected == Some(index), |s| {
                 s.bg(self.hover_fill()).border_color(self.focus_ink())
             })

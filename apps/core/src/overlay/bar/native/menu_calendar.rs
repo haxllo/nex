@@ -37,6 +37,7 @@ impl Menu {
             .rounded(px(rhythm::RADIUS))
             .text_size(px(if direction == 0 { 12. } else { 18. }))
             .cursor_pointer()
+            .when_some(self.label_plate(), |s, c| s.bg(c))
             .hover(move |s| s.bg(hover))
             .child(label)
             .on_click(cx.listener(move |v, _, _, cx| {
@@ -53,7 +54,8 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> Div {
         let cells = cal.month.cells(locale.first, cal.today);
-        let quiet = rgb(if self.light { 0x606269 } else { 0xa4a7ae });
+        let quiet = if self.label_plate().is_some() { self.secondary() }
+            else { rgb(if self.light { 0x606269 } else { 0xa4a7ae }) };
         let accent = rgb(if self.light { 0x2453b6 } else { 0x9dbfff });
         let mut grid = div().pb(px(rhythm::SMALL_GAP)).child(
             div()
@@ -69,6 +71,7 @@ impl Menu {
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(15.))
+                        .when_some(self.label_plate(), |s, c| s.rounded(px(rhythm::RADIUS)).bg(c))
                         .child(locale.title.clone()),
                 )
                 .child(self.month_button("Today", 0, cx))
@@ -90,6 +93,7 @@ impl Menu {
             .items_center()
             .h(px(24.))
             .text_color(quiet)
+            .when_some(self.label_plate(), |s, c| s.rounded(px(rhythm::RADIUS)).bg(c))
             .text_size(px(11.));
         for i in 0..7 {
             weekdays = weekdays
@@ -112,6 +116,7 @@ impl Menu {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .when_some(self.label_plate(), |s, c| s.bg(c))
                             .when(!d.current, |s| s.text_color(quiet).text_size(px(11.)))
                             .when(d.today, |s| {
                                 s.bg(accent)
@@ -152,7 +157,8 @@ impl Menu {
                 s.text_color(rgb(if self.light { 0x9e2526 } else { 0xffaaa8 }))
             })
             .child(label);
-        let mut content = div().min_w_0().flex_1().flex().flex_col().gap(px(1.));
+        let mut content = div().min_w_0().flex_1().flex().flex_col().gap(px(1.))
+            .when_some(self.label_plate(), |s, c| s.rounded(px(rhythm::RADIUS)).bg(c));
         if let Some(meta) = &row.meta {
             content = content.child(
                 div()

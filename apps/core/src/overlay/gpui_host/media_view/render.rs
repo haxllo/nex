@@ -1,5 +1,6 @@
 //! Player layout and input hit targets; dimensions mirror the WebView media selectors.
 use super::*;
+use crate::overlay::gpui_widgets::glass_caption;
 
 impl PanelSpike {
     /// Keep the IME's real input entity mounted and focused even when invisible.
@@ -40,6 +41,7 @@ impl PanelSpike {
             .right(px(8.))
             .flex()
             .items_center()
+            .when_some(t.label_plate, |s, c| s.rounded_full().bg(c))
             .children(m.sessions.iter().filter(|_| m.sessions.len() > 1).map(|s| {
                 let key = s.key.clone();
                 let active = self
@@ -260,7 +262,7 @@ impl PanelSpike {
                                     div().w(px(2.)).h(px(h)).rounded(px(1.)).bg(t.accent)
                                 }),
                             ))
-                            .child("Now playing"),
+                            .child(glass_caption(t, "Now playing")),
                     )
                     .child(
                         div()
@@ -268,14 +270,14 @@ impl PanelSpike {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .line_height(px(20.))
                             .truncate()
-                            .child(title.to_owned()),
+                            .child(glass_caption(t, title.to_owned())),
                     )
                     .child(
                         div()
                             .text_size(px(12.5))
                             .text_color(t.text_dim)
                             .truncate()
-                            .child(artist),
+                            .child(glass_caption(t, artist)),
                     )
                     .child(self.media_rail(
                         Rail::Progress,
@@ -291,7 +293,7 @@ impl PanelSpike {
                             .justify_between()
                             .text_size(px(11.))
                             .text_color(t.text_faint)
-                            .child(time_label(pos))
+                            .child(glass_caption(t, time_label(pos)))
                             .child(if m.live {
                                 div()
                                     .px(px(6.))
@@ -304,7 +306,7 @@ impl PanelSpike {
                                     .child("LIVE")
                                     .into_any_element()
                             } else {
-                                div().child(time_label(m.duration_secs)).into_any_element()
+                                glass_caption(t, time_label(m.duration_secs))
                             }),
                     )
                     .child(middle),
@@ -332,15 +334,16 @@ impl PanelSpike {
             .flex()
             .justify_center()
             .items_center()
+            .when_some(t.label_plate, |s, c| s.bg(c))
             .when(primary, |b| b.bg(t.text))
             .hover(move |b| {
                 if primary {
                     b.opacity(0.88)
                 } else {
-                    b.bg(t.sel)
+                    b.bg(t.control_hover(t.sel))
                 }
             })
-            .active(move |b| if primary { b.opacity(0.76) } else { b.bg(t.pressed) })
+            .active(move |b| if primary { b.opacity(0.76) } else { b.bg(t.control_press()) })
             .child(glyph(icon, 18., if primary { t.bg_opaque } else { t.text }))
             .tooltip(tooltip(t, label))
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
@@ -394,7 +397,7 @@ impl PanelSpike {
                     .relative()
                     .w_full()
                     .h(px(4.))
-                    .bg(t.track)
+                    .bg(t.label_plate.unwrap_or(t.track))
                     .rounded_full()
                     .child(div().h_full().w(p).rounded_full().bg(t.accent))
                     .when(enabled, |b| {

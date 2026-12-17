@@ -49,7 +49,7 @@ These are the keys people change first.
 | `max_results` | `20` | Rows shown per query, 5 to 100 |
 | `show_files` | `true` | Include files in results |
 | `show_folders` | `true` | Include folders in results |
-| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` is the refracting Launcher lab preview only. It stays solid without explicit test consent, rather than substituting Acrylic; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
+| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` uses the capture-free fallback described below unless live refraction is explicitly enabled for testing; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
@@ -90,6 +90,13 @@ availability and the inherent tone of the Settings material.
 On unsupported systems, with transparency disabled or with High Contrast,
 Nex uses a readable solid background instead. System dialogs and the
 Windows tray menu follow Windows. No screen-capture permission is needed.
+
+Choosing **Liquid Glass** does not start capture. Without a separate test opt-in,
+the Launcher (including All Apps), Dock and AppBar menus use native Acrylic
+when available, or solid backgrounds when Windows cannot provide Acrylic. The
+AppBar strip uses capture-free wallpaper translucency when available. Settings
+does not use live refraction. For source scopes and synthetic test steps, see
+the [native Glass preview guide](../development/gpui-shell-glass.md).
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

@@ -300,3 +300,172 @@ fn gpui_launcher_depth_tracks_local_rim_light_without_tint_or_ink_flicker() {
         std::fs::write(dir.join("launcher-depth.txt"), log).unwrap();
     }
 }
+
+
+// Measure only inside the fully covered surface, not the actual 1 px alpha
+// silhouette. A profile reads inward through straight sides or the 16 DIP
+// round corner. Rates are encoded luminance levels per DIP, not device px.
+fn relief_profile(f: Frame, im: &Image, corner: bool, opposite: bool) -> Vec<(f32, f32)> {
+    let mut samples = Vec::new();
+    for i in 0..(25. * f.scale).ceil() as u32 {
+        let p = (i as f32 + 0.5) / f.scale;
+        let (x, y, d) = if corner {
+            let radius = CORNER_RADIUS;
+            let d = if p < radius { radius - std::f32::consts::SQRT_2 * (radius - p) } else { p };
+            (i, i, d)
+        } else {
+            (f.panel.0 / 2, i, p)
+        };
+        let pixel = if opposite { im.at(f.panel.0 - 1 - x, f.panel.1 - 1 - y) } else { im.at(x, y) };
+        if pixel[3] == 255 && d >= 0.75 {
+            samples.push((d, luma(pixel) * 255.));
+        }
+    }
+    assert!(samples.len() > 12);
+    samples
+}
+
+fn relief_slope(v: &[(f32, f32)]) -> (f32, f32) {
+    let delta: Vec<f32> = v.windows(2)
+        .map(|s| (s[1].1 - s[0].1) / (s[1].0 - s[0].0)).collect();
+    let max = delta.iter().map(|x| x.abs()).fold(0., f32::max);
+    let step = delta.windows(2).map(|s| (s[1] - s[0]).abs()).fold(0., f32::max);
+    (max, step)
+}
+
+fn dark_ramp(f: Frame, lamp_x: Option<f32>) -> Image {
+    f.pixels(|x, y| {
+        let flat_gradient = 12. + 12. * x.clamp(0., 1.) + 7. * y.clamp(0., 1.);
+        let lobe = lamp_x.map_or(0., |position| {
+            let py = y * f.panel.1 as f32 / f.scale;
+            let soft = (-((x - position).powi(2) / 0.012 + (py + 14.).powi(2) / 78.)).exp();
+            85. * soft * (-py / 3.).clamp(0., 1.)
+        });
+        let encoded = (flat_gradient + lobe).round() as u8;
+        [encoded, encoded, encoded, 255]
+    })
+}
+
+fn dark_grid(f: Frame) -> Image {
+    f.pixels(|x, y| {
+        let axis = |p: f32, count: f32| {
+            let cell = p.rem_euclid(1. / count) * count;
+            (1. - (cell - 0.5).abs() / 0.16).clamp(0., 1.)
+        };
+        let line = axis(x, 56.).max(axis(y, f.panel.1 as f32 / (f.scale * 14.)));
+        let base = 24. + 15. * x.clamp(0., 1.);
+        let v = (base + 31. * line) as u8;
+        [v, v, v, 255]
+    })
+}
+
+fn diagonal_ray_is_continuous(f: Frame, map: &Image) {
+    let mut last = None::<f32>;
+    for i in ((7.0 * f.scale).ceil() as u32)..(25.0 * f.scale).ceil() as u32 {
+        // This path crosses the corner's optical turn, not the straight edge
+        // in the map check above. Verify one direction on opposite corners.
+        let unpack = |[yh, xl, xh, yl]: Pixel| {
+            let word = |hi, lo| ((hi as u16 * 256 + lo as u16) as f32 / 65535. - 0.5) * 256.;
+            (word(xh, xl), word(yh, yl))
+        };
+        let (x, y) = unpack(map.at(i, i));
+        let (a, b) = unpack(map.at(f.panel.0 - 1 - i, f.panel.1 - 1 - i));
+        assert!(x >= -0.006 && y >= -0.006 && a <= 0.006 && b <= 0.006, "bend reversed around a corner");
+        assert!((x - y).abs() < 0.7 && (a - b).abs() < 0.7, "rounded turn stopped following its diagonal");
+        let projected = (x + y) * std::f32::consts::FRAC_1_SQRT_2;
+        if let Some(prev) = last {
+            assert!(projected <= prev + 0.12 && prev - projected <= 1.7 / f.scale,
+                "corner shoulder stripes/jumps: {prev:.2} → {projected:.2}");
+        }
+        last = Some(projected);
+    }
+}
+
+#[test]
+fn gpui_launcher_depth_has_smooth_dark_relief_no_second_rim_and_local_light() {
+    let rig = Rig::new();
+    let out = std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out { std::fs::create_dir_all(dir).unwrap(); }
+    let mut report = String::from(
+        "Dark relief: exact WARP production shader on generated black/constant-gradient/grid textures.\n\
+         Radial values exclude the real AA silhouette. No user desktop pixels or capture.\n");
+    for dpi in [96, 120, 144] {
+        for height in [64, 418] {
+            let f = Frame::new(dpi, height);
+            let black = f.pixels(|_, _| [0, 0, 0, 255]);
+            let near = dark_ramp(f, None);
+            let ink = rig.shader.surface_ink(None).unwrap();
+            let b = rig.draw(f, &black, &ink, false);
+            assert_eq!(ink.tone(), Some(InkTone::White), "a new purely black scene must not choose black ink");
+            assert_eq!(b.at(f.panel.0 / 2, f.panel.1 / 2), [0, 0, 0, 255], "black body gained tint");
+
+            let left = relief_profile(f, &b, true, false);
+            let opposite = relief_profile(f, &b, true, true);
+            let peak = |r: &[(f32, f32)]| r.iter().map(|v| v.1).fold(0., f32::max);
+            let light_peak = peak(&left);
+            assert!((10.0..=23.0).contains(&light_peak), "black relief either invisible or too strong: {light_peak}");
+            assert!(peak(&opposite) <= 2., "the dark-side rim acquired an artificial line");
+            // Only one band above a small display-scale relief threshold.
+            let rises = left.windows(2).filter(|v| v[0].1 <= 4. && v[1].1 > 4.).count();
+            assert!(rises <= 1, "double lobe on black rim");
+
+            let text_black = rig.shader.surface_ink(Some(InkTone::Black)).unwrap();
+            let held = rig.draw(f, &black, &text_black, false);
+            let shaded = rig.draw(f, &near, &ink, false);
+            let shaded_black = rig.draw(f, &near, &text_black, false);
+            contrast(f, &held, InkTone::Black);
+            contrast(f, &shaded, InkTone::White);
+            contrast(f, &shaded_black, InkTone::Black);
+            let mut maxima = (0_f32, 0_f32);
+            for pane in [&b, &held, &shaded, &shaded_black] {
+                for corner in [false, true] {
+                    let (slope, step) = relief_slope(&relief_profile(f, pane, corner, false));
+                    maxima.0 = maxima.0.max(slope);
+                    maxima.1 = maxima.1.max(step);
+                    assert!(slope <= 6.6 && step <= 5.0, "hard inner seam at {dpi} DPI/{height} DIP corner={corner}: slope {slope:.2}, derivative jump {step:.2}");
+                }
+            }
+
+            let mut frames = vec![];
+            let mut centroids = vec![];
+            let mut min_peak = f32::INFINITY;
+            for lamp in [0.26, 0.50, 0.74] {
+                let lit = rig.draw(f, &dark_ramp(f, Some(lamp)), &ink, false);
+                let (cx, strength) = light_center(f, &shaded, &lit);
+                assert!((cx - lamp).abs() <= 0.095 && strength > 0.012, "quiet dark glint missing or stuck: {cx:.2}/{strength:.3}");
+                assert_eq!(lit.at(f.panel.0 / 2, f.panel.1 / 2), shaded.at(f.panel.0 / 2, f.panel.1 / 2));
+                frames.push(lit);
+                centroids.push(cx);
+                min_peak = min_peak.min(strength);
+            }
+            let map = rig.draw(f, &black, &ink, true);
+            diagonal_ray_is_continuous(f, &map);
+            let line = format!(
+                "{}% {height} DIP: black corner relief {light_peak:.1}/255, max slope {:.2}/DIP, max derivative change {:.2}/DIP, dark light centers {centroids:.2?}, weakest glint {:.1}/255.\n",
+                dpi * 100 / 96, maxima.0, maxima.1, 255. * min_peak,
+            );
+            eprint!("{line}");
+            report.push_str(&line);
+            if let Some(dir) = &out
+                && dpi == 144 {
+                let grid = dark_grid(f);
+                let bent = rig.draw(f, &grid, &ink, false);
+                let (w, h) = f.panel;
+                // Black; dark gradient with low light moving left/middle/right;
+                // then grid source and grid through the rounded optics.
+                let sheet = image::RgbaImage::from_fn(w, h * 6, |x, y| {
+                    let iy = y % h;
+                    let (pixel, backdrop) = match y / h {
+                        0 => (b.at(x, iy), black.at(x + f.pad, iy + f.pad)),
+                        1..=3 => (frames[(y / h - 1) as usize].at(x, iy), near.at(x + f.pad, iy + f.pad)),
+                        4 => ([0; 4], grid.at(x + f.pad, iy + f.pad)),
+                        _ => (bent.at(x, iy), grid.at(x + f.pad, iy + f.pad)),
+                    };
+                    composite(pixel, backdrop)
+                });
+                sheet.save(dir.join(format!("launcher-depth-dark-relief-{height}dip.png"))).unwrap();
+            }
+        }
+    }
+    if let Some(dir) = out { std::fs::write(dir.join("launcher-depth-dark-relief.txt"), report).unwrap(); }
+}

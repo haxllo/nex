@@ -26,8 +26,8 @@ DepthLook DepthProfile(float shortSide)
     l.tilt = lerp(2.80, 3.30, pane);
     l.thickness = lerp(0.58, 0.60, pane);
     l.diffusion = lerp(1.90, 2.05, pane);
-    l.ambient = lerp(0.09, 0.15, pane);
-    l.bounce = lerp(0.07, 0.13, pane);
+    l.ambient = lerp(0.10, 0.17, pane);
+    l.bounce = lerp(0.08, 0.14, pane);
     l.sheenWidth = lerp(1.8, 2.8, pane);
     l.darkWidth = lerp(4.5, 7.0, pane);
     return l;
@@ -88,21 +88,32 @@ float3 DepthLighting(float3 body, float2 original, float2 normal, float d, float
     float3 nearby = DepthSample(edge - normal * (0.34 * l.width + 2.0) * s, 3.75 + scaleMip);
     float outerL = dot(env, LUMA_W);
     float nearL = dot(nearby, LUMA_W);
-    float rising = smoothstep(0.025, 0.40, outerL - nearL);
+    // Low-contrast highlights deserve a response, not a black/off cliff.
+    // The soft source taps still suppress individual pixels and sharp edges.
+    float dark = 1.0 - smoothstep(0.08, 0.50, max(outerL, nearL));
+    float rising = smoothstep(lerp(0.025, 0.012, dark),
+                              lerp(0.38, 0.28, dark), outerL - nearL);
     float falling = smoothstep(0.025, 0.44, nearL - outerL);
-    // Deliberately leave a subtle key on flat scenes so a black pane still
-    // has form. It is much quieter than a painted opaque stroke.
-    float key = 0.018 * pow(max(0.0, dot(normal, float2(-0.61, -0.79))), 2.0);
-    float light = l.ambient * rising * (0.60 + 0.40 * outerL);
-    float lip = DepthGaussian((d - 0.7) / (l.sheenWidth * 0.70));
-    float bloom = DepthGaussian((d - 1.8) / (l.sheenWidth * 2.10));
-    float3 softWhite = lerp(float3(0.93, 0.93, 0.93), env, 0.28);
-    // A neutral thin lip and a larger softer color bounce are separate.
-    // The color appears only where the material has a local lamp to reflect.
-    body = lerp(body, float3(1.0, 1.0, 1.0), (key + light * 0.72) * lip);
-    body = lerp(body, softWhite, (0.24 * key + l.bounce * rising) * bloom);
-    float inner = DepthGaussian((d - 0.72 * l.darkWidth) / l.darkWidth);
-    body *= 1.0 - (0.015 + 0.062 * falling) * inner;
+
+    // A fixed, neutral grazing key gives a black pane gentle curvature.
+    // It is a broad one-sided roll, not a line around the window, and
+    // dims as scene light takes over. A black scene has no moving glint.
+    float ndl = max(0.0, dot(normal, float2(-0.61, -0.79)));
+    float key = lerp(0.006, 0.058, dark) * ndl * ndl;
+    float local = rising * (0.64 * l.ambient * (0.62 + 0.38 * outerL) + 0.70 * l.bounce);
+    // One roll through the rim, not a bright lip followed by a separate
+    // bright band. Slightly broaden the grazing lobe at round corners.
+    float arc = 2.0 * abs(normal.x * normal.y);
+    float sheen = (0.9 * l.sheenWidth + 0.6) * (1.0 + 0.18 * arc);
+    float roll = DepthGaussian((d - 2.2) / sheen);
+    float strength = key + local;
+    float tintFromScene = 0.28 * local / max(0.0001, strength);
+    float3 lightColor = lerp(float3(1.0, 1.0, 1.0), env, tintFromScene);
+    body = lerp(body, lightColor, roll * strength);
+    // Dry down gradually from the contour. Don't draw another dark line
+    // inside the highlight or let a luma threshold trace the corner.
+    float inner = DepthGaussian(d / l.darkWidth);
+    body *= 1.0 - (0.013 + 0.040 * falling) * inner;
     return body;
 }
 
@@ -134,6 +145,18 @@ DepthRay DepthTrace(float2 at)
     return ray;
 }
 
+// Protect the one held ink on the same optical plane. Fading the full
+// correction from zero over 4–10.5 DIP made a visible bright band on dark
+// scenes, even though the refracted source coordinates were continuous.
+// A conservative small relaxation at the very edge leaves some separation
+// without making a different backdrop start a few pixels into the pane.
+float3 DepthReadableSheet(float3 body, float ink, float d)
+{
+    if (ink <= 0.5) return body;
+    float weight = lerp(0.85, 1.0, smoothstep(0.0, 15.0, d));
+    return lerp(body, ReadableBody(body, ink), weight);
+}
+
 float4 PSLauncherDepth(float4 pos : SV_Position) : SV_Target
 {
     float s = uShape.w;
@@ -147,9 +170,11 @@ float4 PSLauncherDepth(float4 pos : SV_Position) : SV_Target
     if (coverage <= 0.0) return 0.0;
     SoftFootprint footprint = BalancedFootprint(dx, dy, ray.look.diffusion * s);
     float3 rgb = TapBalanced(redirect, footprint);
-    rgb = DepthLighting(rgb, original, ray.normal, max(0.0, ray.depth), s, ray.look);
-    if (uOpt.z > 0.5)
-        rgb = lerp(rgb, ReadableBody(rgb, uOpt.z), smoothstep(4.0, 10.5, ray.depth));
+    float d = max(0.0, ray.depth);
+    rgb = DepthReadableSheet(rgb, uOpt.z, d);
+    // Place the grazing light on top of the readable optical sheet. It
+    // no longer disappears when the scene tone meets the ink limiter.
+    rgb = DepthLighting(rgb, original, ray.normal, d, s, ray.look);
     return float4(rgb * coverage, coverage);
 }
 

@@ -162,6 +162,28 @@ on an explicitly authorized disposable Windows desktop using generated
 content. The existing monitor consent, WGC indicator, crop/affinity/cursor
 checks, no-frame-readback rule, and solid recovery are unchanged.
 
+A later Depth iteration separates two effects on dark scenes. Uniform black
+has no features to refract and no moving highlight. It gets a subtle neutral
+grazing light on one side only, with a black center. Real low-contrast
+gradients can produce a moving light response. Both use one wide, curved
+rim lobe rather than stacked bright strokes. When an open launcher holds
+dark ink and the scene turns black, its existing luminance correction still
+keeps text readable. It now relaxes by at most 15% at the very edge, easing
+to the body over 15 DIP, instead of switching the correction on over a
+6.5-DIP band. The correction remains scene-dependent, with no fixed pane
+tint. The ray geometry, radius, diffusion and capture gate are unchanged.
+
+The `launcher-depth-dark-relief-*.png` sheets show (top to bottom) an
+initially black backdrop, three positions of a soft light just outside a
+dark-gradient scene, and a generated fine grid before/after refraction.
+WARP also measures slopes and the first-derivative change along straight
+sides and rounded corners, and checks that the inward ray remains continuous
+without a direction reversal along the corner. It does not exercise a live
+Windows capture or companion window. The Launcher still has no exterior
+Glass shadow: an optical layer inside the existing HWND would be clipped
+by the native input region, and the Acrylic companion does not have the
+independent capture-isolation controls a refracting surface would require.
+
 ### Synthetic A/B evidence
 
 The Windows CI artifact `nex-glass-optics-ab-<revision>` contains generated

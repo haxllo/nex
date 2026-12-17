@@ -51,37 +51,6 @@ Glass worker and the older opaque-shadow experiment unchanged.
 
 ## GPUI optical launcher preview
 
-### Launcher Depth experiment
-
-Depth is a separate, Launcher-only comparison profile selected with
-`NEX_GPUI_LAUNCHER_GLASS_PROFILE=depth-preview`. This variable selects optics
-only; it cannot start capture. Unset it and restart to compare the preceding
-GPUI optical profile in the same build. With monitor opt-in absent, both
-profiles are solid when Liquid Glass is selected. Acrylic is unchanged.
-
-The expanded pane uses the [synthetic Glass Studio](https://github.com/haxllo/nex/pull/739)
-Depth geometry: a 25%-of-short-side shoulder capped at 62 DIP, finite-angle
-Snell redirection fading to a 1× center, and 2.05-DIP diffusion. The
-64-DIP compact panel uses the gentler Rolled profile (30% shoulder, 1.90-DIP
-diffusion). Values interpolate smoothly over 78–210 DIP instead of changing
-on a view switch. The low-frequency source taps track nearby ambient light
-at the rim, plus a soft inner shade. There is no fixed pane tint, center
-magnification, chromatic fringe or drawn foreground border. The existing
-held one-bit ink with local contrast protection and actual control fills
-remains. **There is no outside contact shadow in the live renderer.** Studio's
-synthetic exterior shadow has not been validated for Windows input,
-clipping or capture exclusion and is not packaged as this effect.
-
-CI uses the exact live pixel entry on generated inputs plus a separately
-compiled test-only coordinate tracer. The `launcher-depth-*.png` sheets
-read top to bottom: generated backdrop, prior optical profile, live Depth
-shader with the same source and caption polarity. The sheets are synthetic,
-not interactive screenshots. No cursor contents, desktop pixels, or selected
-monitor are used for these tests. A live review, if appropriate, is only
-on an explicitly authorized disposable Windows desktop using generated
-content. The existing monitor consent, WGC indicator, crop/affinity/cursor
-checks, no-frame-readback rule, and solid recovery are unchanged.
-
 The native launcher is the default in a GPUI build. Its material preview is
 **not** on by default: it requires an explicit process-local
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
@@ -161,6 +130,37 @@ pointer or text, no black rectangle, switching in and out of both materials,
 and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
 the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
+
+### Launcher Depth experiment
+
+Depth is a separate, Launcher-only comparison profile selected with
+`NEX_GPUI_LAUNCHER_GLASS_PROFILE=depth-preview`. This variable selects optics
+only; it cannot start capture. Unset it and restart to compare the preceding
+GPUI optical profile in the same build. With monitor opt-in absent, both
+profiles are solid when Liquid Glass is selected. Acrylic is unchanged.
+
+The expanded pane uses the [synthetic Glass Studio](https://github.com/haxllo/nex/pull/739)
+Depth geometry: a 25%-of-short-side shoulder capped at 62 DIP, finite-angle
+Snell redirection fading to a 1× center, and 2.05-DIP diffusion. The
+64-DIP compact panel uses the gentler Rolled profile (30% shoulder, 1.90-DIP
+diffusion). Values interpolate smoothly over 78–210 DIP instead of changing
+on a view switch. The low-frequency source taps track nearby ambient light
+at the rim, plus a soft inner shade. There is no fixed pane tint, center
+magnification, chromatic fringe or drawn foreground border. The existing
+held one-bit ink with local contrast protection and actual control fills
+remains. **There is no outside contact shadow in the live renderer.** Studio's
+synthetic exterior shadow has not been validated for Windows input,
+clipping or capture exclusion and is not packaged as this effect.
+
+CI uses the exact live pixel entry on generated inputs plus a separately
+compiled test-only coordinate tracer. The `launcher-depth-*.png` sheets
+read top to bottom: generated backdrop, prior optical profile, live Depth
+shader with the same source and caption polarity. The sheets are synthetic,
+not interactive screenshots. No cursor contents, desktop pixels, or selected
+monitor are used for these tests. A live review, if appropriate, is only
+on an explicitly authorized disposable Windows desktop using generated
+content. The existing monitor consent, WGC indicator, crop/affinity/cursor
+checks, no-frame-readback rule, and solid recovery are unchanged.
 
 ### Synthetic A/B evidence
 

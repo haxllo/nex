@@ -2,12 +2,27 @@
 //! receipt, palette or lifetime. A failed request paints the normal solid face.
 mod frost;
 mod layer;
+mod shadow;
+
+pub(super) fn cloak_shadow(raw: isize, on: bool) { shadow::cloak(raw, on); }
 
 use crate::config::PanelBackground;
 use crate::overlay::{bar::native::set_desktop_acrylic, gpui_theme::ThemeMode};
 use gpui::{Context, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A physical-pixel outline for rounded clients without an existing edge.
+pub(super) fn outline(radius_dip: f32) -> impl gpui::IntoElement {
+    use gpui::{Bounds, canvas, prelude::*, px};
+    canvas(|_, _, _| (), move |_, _, window, _| {
+        let b = Bounds::new(Default::default(), window.viewport_size());
+        window.paint_quad(gpui::quad(
+            b, px(radius_dip), gpui::rgba(0), px(1. / window.scale_factor()),
+            super::gpui_theme::Theme::acrylic_edge(), Default::default(),
+        ));
+    }).absolute().inset_0()
+}
 
 static POLICY: AtomicUsize = AtomicUsize::new(0);
 
@@ -177,6 +192,7 @@ pub(super) struct Surface {
     live: bool,
     pending: bool,
     layer: Option<layer::Layer>,
+    shadow: Option<shadow::Shadow>,
 }
 
 impl Surface {
@@ -231,6 +247,7 @@ impl Surface {
             }
             return false;
         }
+        if start { self.shadow.take(); }
         if now.dark.is_none() || now.layout == Layout::Waiting {
             self.pending = false;
             if self.layer.take().is_none() && now.hwnd != 0 && now.layout == Layout::NativeFrame {
@@ -268,6 +285,7 @@ impl Surface {
             Ok(true) => {
                 self.pending = false;
                 self.live = true;
+                self.shadow = shadow::Shadow::new(now.hwnd, geometry);
                 crate::logging::info(&format!("[gpui] {role}: clipped compositor Acrylic committed {geometry:?}"));
             }
             Ok(false) => self.pending = true,

@@ -30,6 +30,25 @@ contrast pattern behind the initial compact launcher, then repeat at expanded
 height and over another app with the Dock and AppBar unfocused. No second
 square layer, rectangular color bleed, or unblurred desktop text.
 
+### Edge and exterior shadow
+
+Acrylic has no added body tint. The launcher reuses its existing physical
+one-pixel stroke with a neutral edge to stay recognisable on both white and
+black; the neutral edge is important because a black shadow cannot be seen on
+a black background. The Dock, its picker, AppBar menus and the indexing notice
+also retain a bounded edge. Do not give the full-width AppBar strip a floating
+shadow over its reserved work area. Settings keeps its native Windows frame
+and shadow.
+
+A rounded Acrylic client can have a small exterior-only alpha shadow on a
+nonactivating, click-through owned Win32 window. The mask is clear over every
+painted sample of GPUI and the Dock picker gap. Paint it above the source's
+HWND so its darkness cannot feed the host-backdrop brush behind that HWND.
+The screen work-area bounds cap uploads. Geometry changes and hide/cloak
+invalidate stale shadows; no owner resize, input or focus change. Honor
+Windows' window shadow and High Contrast policy. Leave the optional optical
+Glass worker and the older opaque-shadow experiment unchanged.
+
 ## GPUI launcher preview
 
 The native launcher is the default in a GPUI build. Its material preview is

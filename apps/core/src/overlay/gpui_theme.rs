@@ -208,6 +208,10 @@ impl Theme {
         }
     }
 
+    /// Neutral narrow edge. A black shadow cannot separate black on black,
+    /// so this one stroke does that work without grading the whole backdrop.
+    pub(crate) fn acrylic_edge() -> Rgba { hex(0x7d_7d_7d_eb) }
+
     /// Let the verified composition layer do the separation. No fixed
     /// black, white or accent wash over Windows' own backdrop; only the
     /// foreground ink changes. Local hover and focus fills remain.

@@ -289,7 +289,8 @@ impl Client for Progress {
 impl Render for Progress {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = Theme::for_mode(self.frame.mode);
-        let theme = if self.draw_acrylic(window, cx) {
+        let acrylic = self.draw_acrylic(window, cx);
+        let theme = if acrylic {
             base.desktop_acrylic()
         } else {
             base
@@ -312,6 +313,7 @@ impl Render for Progress {
             .gap(px(12.))
             .px(px(20.))
             .rounded(px(12.)).overflow_hidden().bg(theme.panel_surface)
+            .when(acrylic, |s| s.relative().child(gpui_acrylic::outline(12.)))
             .font_family(LauncherType::family())
             .text_color(theme.text)
             .child(

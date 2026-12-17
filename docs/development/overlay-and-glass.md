@@ -111,7 +111,7 @@ Only existing interactive controls retain their intentional fills.
 Compact and expanded placements vote on their own first accepted crop,
 holding the previous polarity only inside the new crop’s hysteresis.
 The previous geometry cannot acknowledge the new frame. If WGC does not
-emit a fresh frame within 64 ms after placement changes, the worker can
+emit a fresh frame within the existing 240 ms after placement changes, the worker can
 refresh once using the same already-authorized monitor and crop checks.
 It does not reuse a stale image, retain an uncropped display mirror or
 sample beyond the new bounds. A safety cover can still be visible while

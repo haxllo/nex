@@ -370,11 +370,10 @@ fn session(
                 palette = Watch::default();
                 surface_ink.requalify_placement();
                 // Exclusion can leave the monitor feed unchanged on resize.
-                // Give the active pool several frames; on an otherwise static
-                // screen request one fresh receipt instead of leaving the
-                // safe foreground cover up for the old quarter-second wait.
+                // Keep the established one-shot bounded refresh unchanged.
+                // No old crop is used merely to avoid an opaque cover.
                 refresh_after_resize = true;
-                deadline = after(Duration::from_millis(64));
+                deadline = after(Duration::from_millis(240));
             }
             recv(deadline) -> _ => {
                 if refresh_after_resize && request.ticket.current() {

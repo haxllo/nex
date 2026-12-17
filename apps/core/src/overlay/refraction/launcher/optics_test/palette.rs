@@ -163,8 +163,15 @@ fn classic_webview_palette_qualifies_the_first_expanded_frame_on_the_same_scene(
 
         compact.retire();
         let expanded = Ticket::new(110);
-        assert!(!compact.acknowledge(InkTone::Black) && !expanded.accepts(101));
-        assert_eq!(expanded.ink(), None, "new UI reveal precedes the new geometry");
+        assert!(!compact.acknowledge(InkTone::Black));
+        // A static excluded desktop has no matching input before the
+        // established one-shot refresh. No stale or same-timestamp input
+        // can replace the cover. The moving case starts at the first newer
+        // accepted frame below, using the same renderer and ticket.
+        for stale in [101, 109, 110] {
+            assert!(!expanded.accepts(stale));
+            assert!(matches!(expanded.frame(), super::super::gate::InkFrame::Solid));
+        }
         r.panel.1 = large;
         let large_scene = scene_at_height(&r);
         // Negative control: reuse of the preceding vote yields the bright

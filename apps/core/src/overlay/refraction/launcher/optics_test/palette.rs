@@ -190,6 +190,8 @@ fn classic_webview_palette_qualifies_the_first_expanded_frame_on_the_same_scene(
         assert!(expanded.acknowledge(ink.tone().unwrap()));
         assert_eq!(expanded.ink(), Some(InkTone::White));
 
+        let expanded_center = r.center(&expanded_first)[0];
+        let stale_center = r.center(&old)[0];
         expanded.retire();
         let contracted = Ticket::new(120);
         r.panel.1 = small;
@@ -201,14 +203,15 @@ fn classic_webview_palette_qualifies_the_first_expanded_frame_on_the_same_scene(
         assert_eq!(compact_again.pixels, compact_first.pixels);
         assert!(contracted.acknowledge(InkTone::Black));
         eprintln!("{dpi} DPI same-scene compact→expanded→compact: first frame center 239→{}/255→239; stale expanded vote was {}/255; bare ink {mixed_contrast:.2}:1",
-            r.center(&expanded_first)[0], r.center(&old)[0]);
+            expanded_center, stale_center);
     }
 }
 
 #[test]
 fn classic_webview_palette_flag_off_keeps_the_reference_draw_and_original_ink() {
     let mut r = Rig::new(144);
-    r.look.live_ink = false;
+    r.look = super::super::profile_look(PanelBackground::Glass, super::super::LauncherOptics::ClassicCorner).unwrap();
+    assert!(!r.look.live_ink && !r.look.classic_unfolded);
     let dark = r.scene(|_, _| 13);
     let original_ink = r.shader.surface_ink(Some(InkTone::Black)).unwrap();
     let reference = r.draw(&dark, &original_ink);

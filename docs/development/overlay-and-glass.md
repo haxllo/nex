@@ -107,6 +107,16 @@ The gentler luminance-only guard retains texture while keeping bare primary,
 dim and faint labels readable on mixed scenery. No per-label shape, new
 whole-window tint, stronger rim, additional exposure or changed capture gate.
 Only existing interactive controls retain their intentional fills.
+
+Compact and expanded placements vote on their own first accepted crop,
+holding the previous polarity only inside the new crop’s hysteresis.
+The previous geometry cannot acknowledge the new frame. If WGC does not
+emit a fresh frame within 64 ms after placement changes, the worker can
+refresh once using the same already-authorized monitor and crop checks.
+It does not reuse a stale image, retain an uncropped display mirror or
+sample beyond the new bounds. A safety cover can still be visible while
+fresh WGC input or a composition commit is delayed. WARP uses the exact
+crop and tone paths but cannot prove a flash-free live Windows animation.
 The historical
 30-DIP outer contact shadow depended on a separate, padded window; it is
 preserved only in the test baseline, not approximated inside the client.

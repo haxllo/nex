@@ -355,11 +355,13 @@ pub(crate) struct SurfaceInk {
     target: ID3D11RenderTargetView,
     staging: ID3D11Texture2D,
     tone: Cell<Option<InkTone>>,
+    requalify_placement: Cell<bool>,
 }
 
 impl SurfaceInk {
     pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
     pub(crate) fn set_tone(&self, next: InkTone) { self.tone.set(Some(next)); }
+    pub(crate) fn requalify_placement(&self) { self.requalify_placement.set(true); }
 }
 
 pub struct GlassPs {
@@ -482,7 +484,7 @@ impl GlassPs {
             .map_err(|e| format!("ink target: {e}"))?;
         Ok(SurfaceInk {
             ps, result, target: target.ok_or("missing ink target")?,
-            staging, tone: Cell::new(held),
+            staging, tone: Cell::new(held), requalify_placement: Cell::new(false),
         })
     }
 
@@ -688,16 +690,21 @@ impl GlassPs {
             let mut cb =
                 self.glass_cb(buffer, panel, margin, pad, radius_css, scale, look, (rw, rh));
             if let Some(ink) = ink {
-                let tone = match ink.tone() {
-                    Some(tone) => tone,
-                    None => {
-                        // Keep the initial vote on the worker. Only the
-                        // first material frame waits for this binary word.
-                        self.stage_ink(ink, &region.full, &cb);
-                        let tone = self.read_ink(ink, true)?.ok_or("missing initial ink vote")?;
-                        ink.tone.set(Some(tone));
-                        tone
-                    }
+                let prior = ink.tone();
+                let requalify = ink.requalify_placement.replace(false);
+                let tone = if let Some(tone) = prior.filter(|_| !requalify) {
+                    tone
+                } else {
+                    // The first accepted image of a changed geometry must
+                    // qualify its own palette before revealing. Use the
+                    // old vote as hysteresis, not as the new crop’s ink.
+                    // Only this one-byte geometry receipt may wait, and
+                    // only on the optical worker, never for GPUI input.
+                    cb.opt[2] = prior.map_or(0., |tone| tone as u8 as f32);
+                    self.stage_ink(ink, &region.full, &cb);
+                    let selected = self.read_ink(ink, true)?.ok_or("missing placement ink vote")?;
+                    ink.tone.set(Some(selected));
+                    selected
                 };
                 cb.opt[2] = tone as u8 as f32;
                 self.retained_glass.set(Some(cb));

@@ -347,6 +347,7 @@ fn session(
         return Ok(SessionStep::Switch(None));
     }
     let surface_ink = shader.surface_ink(held_ink)?;
+    if held_ink.is_some() { surface_ink.requalify_placement(); }
     let source = source::Capture::new(&gpu, view, &request.ticket).map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
@@ -367,11 +368,13 @@ fn session(
                 // Never reuse a pending vote for the old crop. The GPU command
                 // stream orders reuse of the one-byte staging buffer.
                 palette = Watch::default();
-                // An excluded launcher can resize without any changed pixels
-                // in WGC's monitor feed. Prefer the existing source; if it
-                // stalls, reopen it once to obtain a fresh initial frame.
+                surface_ink.requalify_placement();
+                // Exclusion can leave the monitor feed unchanged on resize.
+                // Give the active pool several frames; on an otherwise static
+                // screen request one fresh receipt instead of leaving the
+                // safe foreground cover up for the old quarter-second wait.
                 refresh_after_resize = true;
-                deadline = after(Duration::from_millis(240));
+                deadline = after(Duration::from_millis(64));
             }
             recv(deadline) -> _ => {
                 if refresh_after_resize && request.ticket.current() {

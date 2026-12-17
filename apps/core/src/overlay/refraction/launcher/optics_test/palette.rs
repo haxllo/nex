@@ -135,3 +135,65 @@ fn classic_webview_palette_preserves_the_dark_majority_and_holds_the_ambiguous_b
     r.shader.queue_ink_probe(&rgb).unwrap();
     assert_eq!(wait_hint(&r.shader, &rgb), InkTone::Black);
 }
+
+
+#[test]
+fn classic_webview_palette_qualifies_the_first_expanded_frame_on_the_same_scene() {
+    use super::super::gate::Ticket;
+    for dpi in [96, 120, 144] {
+        let mut r = Rig::new(dpi);
+        let small = (64. * r.scale).round() as u32;
+        let large = (418. * r.scale).round() as u32;
+        // These are the same world pixels at the same upper-left anchor.
+        // Expansion uncovers the dark field underneath a bright 78-DIP band.
+        let scene_at_height = |rig: &Rig| {
+            let logical_height = rig.panel.1 as f32 / rig.scale;
+            rig.scene(|_, y| if y * logical_height < 78. { 239 } else { 13 })
+        };
+
+        r.panel.1 = small;
+        let compact = Ticket::new(100);
+        let ink = r.shader.surface_ink(None).unwrap();
+        let small_scene = scene_at_height(&r);
+        assert!(compact.accepts(101));
+        let compact_first = r.draw(&small_scene, &ink);
+        assert_eq!(r.center(&compact_first), [239, 239, 239, 255]);
+        assert_eq!(ink.tone(), Some(InkTone::Black));
+        assert!(compact.acknowledge(InkTone::Black));
+
+        compact.retire();
+        let expanded = Ticket::new(110);
+        assert!(!compact.acknowledge(InkTone::Black) && !expanded.accepts(101));
+        assert_eq!(expanded.ink(), None, "new UI reveal precedes the new geometry");
+        r.panel.1 = large;
+        let large_scene = scene_at_height(&r);
+        // Negative control: reuse of the preceding vote yields the bright
+        // gray first frame the user saw. Never acknowledged as a placement.
+        let old = r.draw(&large_scene, &ink);
+        assert!(r.center(&old)[0] > 100);
+        assert!(expanded.accepts(111));
+        ink.requalify_placement();
+        let expanded_first = r.draw(&large_scene, &ink);
+        assert_eq!(expanded_first.size, r.panel);
+        assert_eq!(r.center(&expanded_first), [13, 13, 13, 255], "stale wash on first expanded frame");
+        assert_eq!(expanded_first.at(0, 0), [0; 4]);
+        assert_eq!(ink.tone(), Some(InkTone::White));
+        let mixed_contrast = r.assert_readable(&expanded_first, InkTone::White);
+        assert_eq!(expanded.ink(), None, "renderer receipt bypassed the top frame");
+        assert!(expanded.acknowledge(ink.tone().unwrap()));
+        assert_eq!(expanded.ink(), Some(InkTone::White));
+
+        expanded.retire();
+        let contracted = Ticket::new(120);
+        r.panel.1 = small;
+        assert!(!expanded.accepts(121) && !contracted.accepts(111));
+        assert_eq!(contracted.ink(), None);
+        ink.requalify_placement();
+        let compact_again = r.draw(&small_scene, &ink);
+        assert_eq!(ink.tone(), Some(InkTone::Black));
+        assert_eq!(compact_again.pixels, compact_first.pixels);
+        assert!(contracted.acknowledge(InkTone::Black));
+        eprintln!("{dpi} DPI same-scene compact→expanded→compact: first frame center 239→{}/255→239; stale expanded vote was {}/255; bare ink {mixed_contrast:.2}:1",
+            r.center(&expanded_first)[0], r.center(&old)[0]);
+    }
+}

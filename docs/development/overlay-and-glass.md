@@ -621,7 +621,43 @@ A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
 
-## Glass on the bar: one capture, two presenters
+## Native AppBar: wallpaper strip, optional optical popovers
+
+The native Glass strip is an alpha-tinted menu bar, not a magnifier. Its controls
+are drawn once in the ordinary GPUI tree. It doesn't capture the monitor, read
+wallpaper files or change Shell AppBar reservation. The scrim and status inks
+maintain contrast with bright and dark wallpaper; composition off, reduced
+transparency or high contrast use the existing solid face.
+
+With Glass selected, the normal dropdown fallback is Windows' clipped Desktop
+Acrylic (solid if the compositor cannot provide it). To explicitly opt into
+**local capture of the entire previously focused application window** while a
+dropdown is open, on a *disposable synthetic Windows desktop only*, set:
+
+```powershell
+$env:NEX_GPUI_APPBAR_POPOVER_GLASS = 'allow-foreground-window-capture'
+```
+
+Then start Nex. Nothing opts in implicitly: launcher monitor consent does not
+apply. Only the popup's measured and bounded region is copied to the GPU lens.
+The capture item is one external window, never a monitor. Windows must confirm
+cursor and secondary-window capture are both off; its normal capture indicator
+is retained. Windows can refuse this or omit unsupported API properties. No
+frames, paths or window names are logged or written to disk. There's no image
+readback, synthetic wallpaper substitute or screen-sharing change.
+
+This preview conservatively refuses shell/Explorer, Nex, layered or ambiguous
+windows. A partially covered background, unknown bounds, loss of foreground or
+policy, or changed source geometry retires optics. On wallpaper/unsupported
+sources the dropdown uses clipped capture-free Acrylic; with transparency off
+it uses solid. These are **not refraction**. The worker checks after placement
+and the popup remains covered until the lower-tree frame is committed. The
+ClassicUnfolded profile uses the popup's 12-DIP corners and fixed theme-matched
+ink protection, not the Launcher's adaptive palette. Close the popup to release
+its source; unset the variable and restart to remove the opt-in. Settings and
+launcher opt-ins are unchanged; no release/default cutover.
+
+## Historical WebView Glass on the bar: one capture, two presenters
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.
 

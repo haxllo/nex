@@ -19,6 +19,7 @@ pub(super) fn invalidate() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Material {
     Solid,
+    Glass { settings: usize },
     Acrylic { dark: bool, settings: usize },
 }
 
@@ -32,6 +33,18 @@ impl Material {
         } else {
             Self::Solid
         }
+    }
+
+    pub(super) fn saved(bg: crate::config::PanelBackground, dark: bool) -> Self {
+        use crate::config::PanelBackground as B;
+        if bg == B::Glass { Self::Glass { settings: revision() } }
+        else { Self::requested(bg == B::Acrylic, dark) }
+    }
+
+    pub(super) fn popup_style(self, light: bool, fallback: bool) -> (crate::config::PanelBackground, crate::overlay::gpui_theme::ThemeMode) {
+        let (mut bg, mode) = self.style(light);
+        if matches!(self, Self::Glass { .. }) && fallback { bg = crate::config::PanelBackground::Acrylic; }
+        (bg, mode)
     }
 
     pub(super) fn style(self, light: bool) -> (crate::config::PanelBackground, crate::overlay::gpui_theme::ThemeMode) {
@@ -148,6 +161,21 @@ mod gpui_acrylic_tests {
         }
     }
 
+    #[test]
+    fn glass_never_enables_lens_or_acrylic_on_strip_and_only_frosts_fallback_popups() {
+        use crate::config::PanelBackground as B;
+        for light in [false,true] {
+            let glass=Material::saved(B::Glass,!light);
+            assert_ne!(glass.style(light).0,B::Acrylic);
+            assert_ne!(glass.popup_style(light,false).0,B::Acrylic);
+            assert_eq!(glass.popup_style(light,true).0,B::Acrylic);
+            for bg in [B::Black,B::White,B::Acrylic] {
+                let m=Material::saved(bg,!light);
+                assert_eq!(m.style(light),m.popup_style(light,true));
+                assert_eq!(m.style(light),m.popup_style(light,false));
+            }
+        }
+    }
     #[test]
     fn every_window_needs_its_own_matching_readback() {
         for dark in [true, false] {

@@ -6,7 +6,7 @@
 //! mirror tick. It never waits for a frame. An old size, even A -> B -> A, and
 //! a previous show each own different readiness flags. Opaque until proven.
 mod gate;
-mod geometry;
+pub(super) mod geometry;
 mod palette;
 pub(super) mod source;
 #[cfg(test)]
@@ -174,7 +174,7 @@ pub(crate) fn stop() {
 
 // WGC timestamps use the compositor's QPC clock in 100 ns units. A frame
 // queued before this exact placement must never open the foreground gate.
-fn now_qpc() -> Option<i64> {
+pub(super) fn now_qpc() -> Option<i64> {
     use windows_sys::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
@@ -543,7 +543,7 @@ fn render(
     draw
 }
 
-fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTargetView, String> {
+pub(super) fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTargetView, String> {
     let back: ID3D11Texture2D =
         unsafe { presenter.swapchain.GetBuffer(0) }.map_err(|e| format!("buffer: {e}"))?;
     let mut target = None;
@@ -553,6 +553,11 @@ fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTarge
     }
     .map_err(|e| format!("target: {e}"))?;
     target.ok_or_else(|| "empty target".into())
+}
+
+pub(super) fn classic_unfolded_look() -> glass_ps::Look {
+    profile_look(PanelBackground::Glass, LauncherOptics::ClassicUnfolded)
+        .expect("Glass always has an optical preset")
 }
 
 fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {

@@ -543,3 +543,32 @@ fn classic_webview_unfolded_expansion_keeps_a_fixed_line_single() {
         visual.save(dir.join("classic-unfolded-expansion-150pct.png")).unwrap();
     }
 }
+
+// Same shader, 12-DIP contour and held ink actually used by the separate AppBar
+// popup. Inputs are generated pixels; no WGC, HWND or monitor is opened.
+#[test]
+fn classic_webview_appbar_popover_follows_source_inside_rounded_sheet() {
+    let rig = Rig::new();
+    let look = super::super::classic_unfolded_look();
+    for (dpi, size_dip) in [(96,(244,272)),(120,(308,254)),(144,(350,430))] {
+        let scale = dpi as f32 / 96.;
+        let panel = ((size_dip.0 as f32*scale).round() as u32,(size_dip.1 as f32*scale).round() as u32);
+        // A maximized app may start exactly at the reserved work-area edge:
+        // symmetric filter support then shrinks instead of sampling the bar.
+        for pad in [0, (58.*scale).ceil() as u32] {
+            let frame = Frame {dpi,scale,panel,pad};
+            let input = frame.art(|x,_| {let v=if x< size_dip.0 as f32*0.5 {38} else {208};[v,v,v,255]});
+            for tone in [glass_ps::InkTone::Black,glass_ps::InkTone::White] {
+                let held = rig.glass.surface_ink(Some(tone)).unwrap();
+                let img = render_from(&rig.dev,&rig.ctx,&rig.glass,&input,panel,|src,rtv| {
+                    rig.glass.draw_with_surface_ink(src,None,input.size,panel,panel,0,pad,12.,scale,&look,rtv,Some(&held)).unwrap();
+                });
+                assert_eq!(img.at(0,0)[3],0);
+                let left=img.at(panel.0/4,panel.1/2);
+                let right=img.at(panel.0*3/4,panel.1/2);
+                assert_eq!((left[3],right[3]),(255,255));
+                assert!(right[1].saturating_sub(left[1])>=8, "{dpi} {pad}: {left:?} / {right:?}");
+            }
+        }
+    }
+}

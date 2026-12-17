@@ -10,10 +10,10 @@ fn divider(ink: Rgba) -> Div {
 }
 
 impl Strip {
-    pub(super) fn center_strip(&self) -> Div {
+    pub(super) fn center_strip(&self, wallpaper: bool) -> Div {
         let m = &self.model;
         let ink = rgb(m.ink);
-        let tones = Tones::new(m.light_surface);
+        let tones = if wallpaper { Tones::on_wallpaper(m.light_surface) } else { Tones::new(m.light_surface) };
         let accent = rgb(if m.light_surface { 0x5659ce } else { 0x9498ff });
         let layout = center_layout(self.band.w, self.band.dpi);
         let brand = self
@@ -180,13 +180,13 @@ impl Strip {
             .px(px(SIDE_INSET))
             .whitespace_nowrap()
             .overflow_hidden()
-            .border_b_1()
-            .border_color(alpha(ink, 0.13))
+            .when(!wallpaper, |s| s.border_b_1().border_color(alpha(ink, 0.13)))
             .font_family(LauncherType::family())
             .text_size(px(13.))
             .line_height(px(17.))
             .text_color(ink)
-            .when(!self.surface.live(), |s| s.bg(rgb(m.surface)))
+            .when(wallpaper, |s| s.bg(alpha(rgb(if m.light_surface { 0xffffff } else { 0 }), super::appearance::WALLPAPER_SCRIM)))
+            .when(!wallpaper && !self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)
             .child(clock)
             .child(right.child(controls))

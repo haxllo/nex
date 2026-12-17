@@ -1,7 +1,7 @@
 //! Physical pixels only. The monitor and the measured client can both have
 //! negative virtual-screen coordinates; the texture never does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Crop {
+pub(in crate::overlay::refraction) struct Crop {
     pub display: (u32, u32),
     pub panel: (u32, u32),
     pub left: u32,
@@ -10,7 +10,7 @@ pub(super) struct Crop {
 }
 
 impl Crop {
-    pub(super) fn measure(
+    pub(in crate::overlay::refraction) fn measure(
         (left, top, right, bottom): (i32, i32, i32, i32),
         (x, y, w, h): (i32, i32, i32, i32),
         desired_pad: u32,
@@ -39,7 +39,7 @@ impl Crop {
         })
     }
 
-    pub(super) fn size(self) -> (u32, u32) {
+    pub(in crate::overlay::refraction) fn size(self) -> (u32, u32) {
         (self.panel.0 + 2 * self.pad, self.panel.1 + 2 * self.pad)
     }
 }

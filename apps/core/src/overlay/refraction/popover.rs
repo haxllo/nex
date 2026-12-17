@@ -1,0 +1,229 @@
+//! A popup can opt in to live optics for its lifetime, on its own lower DComp
+//! tree. It never owns a strip, a shell reservation, a screenshot or a monitor
+//! capture. Without a single certified window underneath, use Desktop Acrylic.
+use super::{
+    BLUR_PAD, Gpu, HWND, Presenter,
+    external::{Capture, External, Rect},
+    glass_ps,
+    launcher::{classic_unfolded_look, geometry::Crop, material_target, now_qpc},
+};
+use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+use windows::Win32::{
+    Graphics::Direct3D11::D3D11_BOX,
+    System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+};
+
+const STARTING: u8 = 0;
+const LIVE: u8 = 1;
+const COVER: u8 = 2;
+const COVERED: u8 = 3;
+const FALLBACK: u8 = 4;
+pub(in crate::overlay) fn enabled() -> bool {
+    consent(
+        std::env::var("NEX_GPUI_APPBAR_POPOVER_GLASS")
+            .ok()
+            .as_deref(),
+    ) && super::enabled()
+}
+fn consent(value: Option<&str>) -> bool {
+    value == Some("allow-foreground-window-capture")
+}
+
+pub(in crate::overlay) struct Optic {
+    state: Arc<AtomicU8>,
+    _stop: Sender<()>,
+}
+impl Optic {
+    pub(in crate::overlay) fn start(
+        owner: isize,
+        prev: isize,
+        physical: (i32, i32, i32, i32),
+        dpi: u32,
+        light: bool,
+        current: impl Fn() -> bool + Send + 'static,
+        wake: async_channel::Sender<()>,
+    ) -> Option<Self> {
+        if !enabled() || !current() {
+            return None;
+        }
+        let (x, y, w, h) = physical;
+        let sheet = Rect {
+            l: x,
+            t: y,
+            r: x.checked_add(w)?,
+            b: y.checked_add(h)?,
+        };
+        let state = Arc::new(AtomicU8::new(STARTING));
+        let (tx, stop) = bounded::<()>(0);
+        let flag = state.clone();
+        std::thread::Builder::new()
+            .name("nex-popover-glass".into())
+            .spawn(move || {
+                if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
+                    // Drop the DComp tree, all source frames and WGC before asking
+                    // for Desktop Acrylic on the same lower tree.
+                    let _ = session(
+                        owner, prev, sheet, dpi, light, &current, &stop, &flag, &wake,
+                    );
+                    unsafe { RoUninitialize() };
+                }
+                flag.store(FALLBACK, Ordering::Release);
+                let _ = wake.try_send(());
+            })
+            .ok()?;
+        Some(Self { state, _stop: tx })
+    }
+    pub(in crate::overlay) fn live(&self) -> bool {
+        self.state.load(Ordering::Acquire) == LIVE
+    }
+    pub(in crate::overlay) fn fallback(&self) -> bool {
+        self.state.load(Ordering::Acquire) == FALLBACK
+    }
+    pub(in crate::overlay) fn covering(&self) -> bool {
+        self.state.load(Ordering::Acquire) == COVER
+    }
+    pub(in crate::overlay) fn covered(&self) {
+        let _ = self
+            .state
+            .compare_exchange(COVER, COVERED, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session(
+    owner: isize,
+    prev: isize,
+    sheet: Rect,
+    dpi: u32,
+    light: bool,
+    current: &impl Fn() -> bool,
+    stop: &Receiver<()>,
+    state: &AtomicU8,
+    wake: &async_channel::Sender<()>,
+) -> Result<(), String> {
+    if !current() || !(96..=768).contains(&dpi) {
+        return Err("ineligible placement".into());
+    }
+    let ext = External::measure(prev, owner, &[sheet]).ok_or("no unobstructed source")?;
+    let (w, h) = sheet.size().ok_or("empty sheet")?;
+    let b = ext.bounds;
+    let crop = Crop::measure(
+        (b.l, b.t, b.r, b.b),
+        (sheet.l, sheet.t, w as i32, h as i32),
+        (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32,
+    )
+    .ok_or("partial source")?;
+    let (cw, ch) = crop.size();
+    let sample = Rect {
+        l: b.l + crop.left as i32,
+        t: b.t + crop.top as i32,
+        r: b.l + (crop.left + cw) as i32,
+        b: b.t + (crop.top + ch) as i32,
+    };
+    let eligible = || current() && ext.is_current(owner, &[sample]);
+    if !eligible() {
+        return Err("covered sample".into());
+    }
+    let gpu = Gpu::acquire(HWND(owner as _))?;
+    let shader = glass_ps::GlassPs::new(&gpu.device, &gpu.context)?;
+    let surface_ink = shader.surface_ink(Some(if light {
+        glass_ps::InkTone::Black
+    } else {
+        glass_ps::InkTone::White
+    }))?;
+    let look = classic_unfolded_look();
+    let presenter = Presenter::bind(&gpu.device, HWND(owner as _), w, h, false)?;
+    let mut last = now_qpc().ok_or("no compositor clock")?;
+    let source = Capture::new(&gpu, ext, eligible).map_err(|e| e.to_string())?;
+    let region = D3D11_BOX {
+        left: crop.left,
+        top: crop.top,
+        right: crop.left + cw,
+        bottom: crop.top + ch,
+        front: 0,
+        back: 1,
+    };
+    let mut deadline = after(Duration::from_secs(2));
+    // An unchanged source can stop producing frames. Still revoke on occlusion,
+    // source move, dismissal, policy changes and Alt+Tab.
+    let pulse = tick(Duration::from_millis(80));
+    let result = (|| -> Result<(), String> {
+        loop {
+            crossbeam_channel::select_biased! {
+                recv(stop) -> _ => break,
+                recv(source.closed) -> _ => break,
+                recv(deadline) -> _ => break,
+                recv(pulse) -> _ => { if !eligible() {break;} },
+                recv(source.frames) -> msg => {
+                    if msg.is_err() || !eligible() {break;}
+                    let Some(frame)=source.acquire().map_err(|e|e.to_string())? else {continue};
+                    let stamp=frame.SystemRelativeTime().map_err(|e|e.to_string())?.Duration;
+                    if stamp<=last {frame.Close().map_err(|e|e.to_string())?;continue}
+                    last=stamp;
+                    let texture=source.texture(&frame).map_err(|e|e.to_string())?;
+                    let target=material_target(&gpu,&presenter)?;
+                    let draw=shader.draw_with_surface_ink(&texture,Some(&region),(cw,ch),(w,h),(w,h),0,crop.pad,12.,dpi as f32/96.,&look,&target,Some(&surface_ink));
+                    shader.unbind();
+                    draw?;
+                    drop(texture); drop(target);
+                    frame.Close().map_err(|e|e.to_string())?;
+                    if !current() {break;}
+                    presenter.present()?;
+                    if state.load(Ordering::Acquire)==STARTING {
+                        unsafe {presenter.dcomp.WaitForCommitCompletion()}.map_err(|e|e.to_string())?;
+                        if !eligible() {break;}
+                        state.store(LIVE,Ordering::Release);
+                        let _=wake.try_send(());
+                        deadline=never();
+                        crate::logging::info("[gpui] AppBar dropdown: ClassicUnfolded live, external-window only, cursor off");
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    // Stop the capture first. The last committed lower-tree surface can remain
+    // while GPUI submits an opaque cover; no new source pixels are acquired.
+    drop(source);
+    if state.load(Ordering::Acquire) == LIVE && current() {
+        state.store(COVER, Ordering::Release);
+        let _ = wake.try_send(());
+        for _ in 0..15 {
+            if state.load(Ordering::Acquire) == COVERED {
+                unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+                break;
+            }
+            if !current()
+                || stop.recv_timeout(Duration::from_millis(16))
+                    != Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            {
+                break;
+            }
+        }
+    }
+    result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn launcher_monitor_consent_is_never_dropdown_consent() {
+        for value in [
+            None,
+            Some("allow-monitor-capture"),
+            Some("1"),
+            Some("true"),
+            Some(""),
+        ] {
+            assert!(!consent(value));
+        }
+        assert!(consent(Some("allow-foreground-window-capture")));
+    }
+}

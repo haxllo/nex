@@ -1,6 +1,7 @@
 //! Visual roles only: these values must never change the AppBar reservation
 //! or popup routing. The palette follows the actual surface,
 //! not the Windows light/dark preference (Black and White can override it).
+pub(super) const WALLPAPER_SCRIM: f32 = 0.72;
 pub(super) const CONTROL: f32 = 24.;
 pub(super) const RADIUS: f32 = 4.;
 pub(super) const HOVER: f32 = 0.075;
@@ -30,6 +31,25 @@ impl Tones {
                 low_battery: 0xff8a65,
                 microphone: 0xff9f0a,
                 camera: 0x30d158,
+            }
+        }
+    }
+    // Use stronger status inks on the scrim: busy wallpaper is not a fixed
+    // neutral fill. Keep the meaning of indicator colors and disabled state.
+    pub(super) fn on_wallpaper(light: bool) -> Self {
+        if light {
+            Self {
+                off: 0.90,
+                low_battery: 0x52200f,
+                microphone: 0x482800,
+                camera: 0x06371b,
+            }
+        } else {
+            Self {
+                off: 0.92,
+                low_battery: 0xffd9c9,
+                microphone: 0xffe5b8,
+                camera: 0xc5ffcd,
             }
         }
     }
@@ -79,6 +99,28 @@ mod gpui_bar_appearance_tests {
             assert!(contrast(tones.low_battery, bg) >= 4.5);
             for dot in [tones.microphone, tones.camera] {
                 assert!(contrast(dot, bg) >= 4.5);
+            }
+        }
+    }
+    #[test]
+    fn wallpaper_strip_ink_holds_over_opposite_luminance_even_when_pressed() {
+        for light in [true, false] {
+            let ink = base_ink(light);
+            let tones = Tones::on_wallpaper(light);
+            let base = if light { 0xffffff } else { 0 };
+            for wallpaper in [0, 0xffffff, 0xff00ff, 0x00ff7f] {
+                let surface = blend(base, wallpaper, WALLPAPER_SCRIM);
+                for fill in [0., HOVER, PRESSED].map(|a| blend(ink, surface, a)) {
+                    for text in [
+                        ink,
+                        blend(ink, fill, tones.off),
+                        tones.low_battery,
+                        tones.microphone,
+                        tones.camera,
+                    ] {
+                        assert!(contrast(text, fill) >= 4.5, "{text:x} on {fill:x}");
+                    }
+                }
             }
         }
     }

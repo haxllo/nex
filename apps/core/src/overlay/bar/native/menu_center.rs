@@ -68,7 +68,7 @@ impl Menu {
         row: &Row,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ink = rgb(self.ink);
+        let ink = self.body_ink();
         let home = page == Page::Home;
         let section = self.section(row.separator);
         let (icon, chevron) = match row.choice {

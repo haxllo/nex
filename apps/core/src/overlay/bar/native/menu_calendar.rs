@@ -53,7 +53,7 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> Div {
         let cells = cal.month.cells(locale.first, cal.today);
-        let quiet = rgb(if self.light { 0x606269 } else { 0xa4a7ae });
+        let quiet = if self.optical_face { self.secondary() } else { rgb(if self.light { 0x606269 } else { 0xa4a7ae }) };
         let accent = rgb(if self.light { 0x2453b6 } else { 0x9dbfff });
         let mut grid = div().pb(px(rhythm::SMALL_GAP)).child(
             div()

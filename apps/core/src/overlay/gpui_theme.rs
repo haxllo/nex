@@ -429,6 +429,14 @@ mod tests {
     }
 
     #[test]
+    fn acrylic_single_edge_separates_the_sheet_on_flat_black_and_white() {
+        for backdrop in [hex(0x00_00_00_ff), hex(0xff_ff_ff_ff)] {
+            let line = over_opaque(Theme::acrylic_edge(), backdrop);
+            assert_contrast(ThemeMode::Dark, "Acrylic neutral edge", line, backdrop, 3.);
+        }
+    }
+
+    #[test]
     fn desktop_acrylic_uses_no_decorative_wash_and_strengthens_ink() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let base = Theme::for_mode(mode);

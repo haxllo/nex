@@ -149,9 +149,9 @@ does not start capture or change its bounds. The log reports
 profile variable to compare the #738 preset in the same binary. Remove
 the capture opt-in and restart after the session.
 
-The old source transfer was signed and can reverse normally at the rim; do not
-replace that effect with a monotone, flatter bend. The candidate leaves
-the signed straight-edge source map, body zoom and body mip unchanged.
+The original Classic Corner profile intentionally retains WebView's signed
+normal reversal. It leaves the signed straight-edge source map, body zoom
+and body mip unchanged.
 Only the wider optical rounded-box normal’s local C² tangent join
 changes, inside the same measured 16-DIP outline. The original static
 directional light and outline ramp stay; there is no dynamic lighting.
@@ -167,6 +167,32 @@ historical material pass, not a recreated CSS screenshot. Legacy ink
 and text are not painted in the proofs; existing GPUI semantic ink
 and no-label-background policy are unchanged. The opt-in native candidate
 does not restore the adaptive decorative wash or padded outer shadow.
+
+### Classic Unfolded optical A/B
+
+A bright line under the old lens can appear twice: the old inward sample
+offset falls faster than one screen pixel per pixel of depth across much
+of the rim. Its sample position first moves backward, then forward as the
+shoulder blends into the body. More blur does not fix that fold.
+
+The independent `classic-unfolded` Launcher profile keeps Classic Corner's
+rounded direction, original thin directional light, 1.03× body zoom and
+2-DIP target softness. It replaces only the source distance with a compact
+smootherstep shoulder and small outer lip that meet the unchanged center
+smoothly. No other surface, palette, accessibility fallback, or capture
+eligibility changes. The original `classic-corner` remains available to
+compare. This preview does not represent Apple's private optical renderer.
+
+In synthetic CI, `classic-unfolded-*-*dip.png` puts the generated source,
+Classic Corner, and Classic Unfolded in that order. Dark scenes occupy
+rows 1–3, bright scenes rows 4–6. The report checks signed two-dimensional
+source steps, a single marker line's repeated crossings, corner coverage,
+and center invariance across both Launcher sizes and 100/125/150%. These
+generated images do not verify actual Windows backdrop capture. Test live
+only under the existing disposable-desktop conditions above: the profile
+selector is `NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-unfolded` and a valid
+presentation reports `profile=ClassicUnfolded`. The separate existing
+material flag remains the only capture consent.
 
 ### Synthetic A/B evidence
 

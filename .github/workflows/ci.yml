@@ -216,7 +216,7 @@ jobs:
         env:
           NEX_TEST_SYNTHETIC_GLASS_DIR: ${{ github.workspace }}/artifacts/glass-optics-ab
         run: |
-          cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses
+          cargo test --locked -p nex --lib --no-default-features --features gpui-panel overlay::refraction::launcher::optics_test -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content -LiteralPath (Join-Path $env:NEX_TEST_SYNTHETIC_GLASS_DIR 'measurements.txt')
 

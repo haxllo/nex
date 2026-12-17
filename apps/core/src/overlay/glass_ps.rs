@@ -23,7 +23,7 @@
 
 #![allow(dead_code)]
 
-use std::ffi::c_void;
+use std::{cell::Cell, ffi::c_void};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D};
@@ -35,10 +35,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RENDER_TARGET_VIEW_DESC,
     D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
     D3D11_RTV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 
 mod embedded {
     // Written by `build.rs`. Empty when the build machine could not run the
@@ -47,6 +48,7 @@ mod embedded {
     pub const PS_CROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_crop.dxbc"));
     pub const PS_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_down.dxbc"));
     pub const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.dxbc"));
+    pub const PS_INK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_ink.dxbc"));
 }
 
 /// Highest mip of the frost pyramid the shader will ask for.
@@ -320,6 +322,27 @@ unsafe fn srv_mip(
     view.ok_or_else(|| "region srv came back empty".to_string())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InkTone {
+    White = 1,
+    Black = 2,
+}
+
+/// A 1×1 R8 surface holds only the categorical ink decision. Never stage
+/// an image, RGB sample, histogram, or luma. The mode stays latched while
+/// the matching foreground and material are exposed together.
+pub(crate) struct SurfaceInk {
+    ps: ID3D11PixelShader,
+    result: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    staging: ID3D11Texture2D,
+    tone: Cell<Option<InkTone>>,
+}
+
+impl SurfaceInk {
+    pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
+}
+
 pub struct GlassPs {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -410,6 +433,38 @@ impl GlassPs {
         })
     }
 
+    /// Only the native optical launcher creates this classifier, after the
+    /// scope/visibility/exclusion checks for the already authorized session.
+    pub(crate) fn surface_ink(&self, held: Option<InkTone>) -> Result<SurfaceInk, String> {
+        let ps = unsafe { shader_ps(&self.dev, embedded::PS_INK, "PSSurfaceInk")? };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1, Height: 1, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as _,
+            ..Default::default()
+        };
+        let texture = |desc: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D, String> {
+            let mut out = None;
+            unsafe { self.dev.CreateTexture2D(desc, None, Some(&mut out)) }
+                .map_err(|e| format!("ink surface: {e}"))?;
+            out.ok_or_else(|| "missing ink surface".into())
+        };
+        let result = texture(&desc)?;
+        let staging = texture(&D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING, BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as _,
+            ..desc
+        })?;
+        let mut target = None;
+        unsafe { self.dev.CreateRenderTargetView(&result, None, Some(&mut target)) }
+            .map_err(|e| format!("ink target: {e}"))?;
+        Ok(SurfaceInk {
+            ps, result, target: target.ok_or("missing ink target")?,
+            staging, tone: Cell::new(held),
+        })
+    }
+
     /// Draw the material into `target` (the composition swap chain's buffer).
     ///
     /// `source` is a pre-cropped texture or a live GPU surface with a
@@ -435,6 +490,26 @@ impl GlassPs {
         scale: f32,
         look: &Look,
         target: &ID3D11RenderTargetView,
+    ) -> Result<(), String> {
+        self.draw_with_surface_ink(source, source_box, source_size, buffer, panel, margin,
+            pad, radius_css, scale, look, target, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_with_surface_ink(
+        &self,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
     ) -> Result<(), String> {
         let (rw, rh) = source_size;
         if rw == 0 || rh == 0 {
@@ -487,8 +562,33 @@ impl GlassPs {
             ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 0.0]);
             // `glass_cb` reads the region's size, and this borrow is live: pass
             // the size rather than start a second borrow inside it.
-            let cb =
+            let mut cb =
                 self.glass_cb(buffer, panel, margin, pad, radius_css, scale, look, (rw, rh));
+            if let Some(ink) = ink {
+                let tone = match ink.tone() {
+                    Some(tone) => tone,
+                    None => {
+                        // This one blocking one-byte read is on the optical
+                        // worker, never GPUI. Steady frames skip analysis.
+                        self.pass(&ink.ps, &ink.target, 1, 1, &region.full, &cb);
+                        self.unbind();
+                        ctx.CopyResource(&ink.staging, &ink.result);
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        ctx.Map(&ink.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .map_err(|e| format!("ink readback: {e}"))?;
+                        let category = *mapped.pData.cast::<u8>();
+                        ctx.Unmap(&ink.staging, 0);
+                        let tone = match category {
+                            0 => InkTone::White,
+                            255 => InkTone::Black,
+                            _ => return Err("unrecognized optical ink decision".into()),
+                        };
+                        ink.tone.set(Some(tone));
+                        tone
+                    }
+                };
+                cb.opt[2] = tone as u8 as f32;
+            }
             self.pass(
                 &self.ps_glass,
                 target,

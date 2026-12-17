@@ -136,8 +136,6 @@ pub(crate) struct Theme {
     pub bg_opaque: Rgba,
     pub bg_raised: Rgba,
     pub panel_surface: Rgba,
-    /// Only small foreground controls can use this. Never a sheet background.
-    pub label_plate: Option<Rgba>,
 
     // Text
     pub text: Rgba,
@@ -223,32 +221,14 @@ impl Theme {
         theme
     }
 
-    /// The material itself and its sole edge live on the lower tree.
-    /// Only foreground ink and interactive affordances live here.
+
+    /// The presented optical sheet owns the entire material and silhouette.
+    /// Labels and symbols share the chosen ink; ordinary text paints no fill.
     pub(crate) fn optical_glass(self) -> Self {
         let mut t = self.with_glass_ink(1.);
         t.panel_surface.a = 0.;
         t.border.a = 0.;
-        t.label_plate = Some(contrast_plate(t.mode == ThemeMode::Light));
         t
-    }
-
-    /// Hover must not replace a label's local contrast backing with a
-    /// nearly transparent fill. Preserve original colors outside Glass.
-    pub(crate) fn control_hover(self, original: Rgba) -> Rgba {
-        if self.label_plate.is_none() { return original; }
-        match self.mode {
-            ThemeMode::Light => hex(0xeb_ec_f4_ff),
-            ThemeMode::Dark => hex(0x30_31_39_ff),
-        }
-    }
-
-    pub(crate) fn control_press(self) -> Rgba {
-        if self.label_plate.is_none() { return self.pressed; }
-        match self.mode {
-            ThemeMode::Light => hex(0xdb_de_ee_ff),
-            ThemeMode::Dark => hex(0x41_43_4d_ff),
-        }
     }
 
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
@@ -286,13 +266,6 @@ impl Theme {
         self.text_faint = mix(self.text_faint, target, amount * 0.85);
         self
     }
-}
-
-/// The compositor cannot report local luminance without reading the desktop.
-/// A small, neutral backing immediately under the ink preserves contrast on
-/// mixed wallpaper. This is never a full surface tint or a backdrop filter.
-pub(crate) fn contrast_plate(light: bool) -> Rgba {
-    if light { hex(0xff_ff_ff_d6) } else { hex(0x00_00_00_c8) }
 }
 
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
@@ -478,6 +451,21 @@ mod tests {
     }
 
     #[test]
+    fn live_optics_uses_shared_ink_without_any_label_or_panel_background() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let base = Theme::for_mode(mode);
+            let optical = base.optical_glass();
+            assert_eq!(optical.panel_surface.a, 0.);
+            assert_eq!(optical.border.a, 0.);
+            assert_eq!(optical.mode, mode);
+            // Controls maintain a distinct hover/selection/focus signal.
+            assert_eq!(optical.hover, base.hover);
+            assert_eq!(optical.sel, base.sel);
+            assert_eq!(optical.focus, base.focus);
+        }
+    }
+
+    #[test]
     fn desktop_acrylic_uses_no_decorative_wash_and_strengthens_ink() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let base = Theme::for_mode(mode);
@@ -493,36 +481,6 @@ mod tests {
             assert_eq!(live.hover, base.hover);
             assert_eq!(live.focus, base.focus);
             assert_eq!(live.search_focus_border().a, base.search_focus_border().a);
-        }
-    }
-
-    #[test]
-    fn gpui_optical_glass_labels_keep_contrast_at_both_extremes() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let base = Theme::for_mode(mode);
-            assert!(base.label_plate.is_none());
-            let live = base.optical_glass();
-            for wallpaper in [hex(0x00_00_00_ff), hex(0xff_ff_ff_ff), hex(0x79_8e_38_ff)] {
-                let plate = over_opaque(live.label_plate.unwrap(), wallpaper);
-                let menu = if mode == ThemeMode::Light { hex(0x51_54_5d_ff) } else { hex(0xbd_c0_c8_ff) };
-                for ink in [live.text, live.text_dim, live.text_faint, menu] {
-                    assert_contrast(mode, "glass label", ink, plate, 4.5);
-                    assert_contrast(mode, "glass hover", ink, live.control_hover(live.hover), 4.5);
-                    assert_contrast(mode, "glass press", ink, live.control_press(), 4.5);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn optical_glass_has_no_full_sheet_or_second_border() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let base = Theme::for_mode(mode);
-            let glass = base.optical_glass();
-            assert_eq!(glass.panel_surface.a, 0.);
-            assert_eq!(glass.border.a, 0.);
-            assert_eq!(base.panel_surface.a, 1.);
-            assert_eq!(glass.text.a, 1.);
         }
     }
 
@@ -550,7 +508,6 @@ impl Theme {
                 bg_opaque: hex(0x12_12_12_ff),
                 bg_raised: hex(0x1b_1b_1b_ff),
                 panel_surface: hex(0x12_12_12_ff),
-                label_plate: None,
                 text: hex(0xc8_c8_c8_ff),
                 text_dim: hex(0xb0_b0_b0_ff),
                 text_faint: hex(0x88_88_88_ff),
@@ -594,7 +551,6 @@ impl Theme {
                 bg_opaque: hex(0xfa_fa_fa_ff),
                 bg_raised: hex(0xff_ff_ff_ff),
                 panel_surface: hex(0xfa_fa_fa_ff),
-                label_plate: None,
                 text: hex(0x37_37_37_ff),
                 text_dim: hex(0x52_52_52_ff),
                 text_faint: hex(0x73_73_73_ff),

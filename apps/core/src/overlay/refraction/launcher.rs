@@ -13,6 +13,17 @@ mod optics_test;
 
 use self::{gate::Ticket, geometry::Crop};
 use super::{BLUR_PAD, CORNER_RADIUS, Gpu, HWND, Presenter, glass_ps};
+use crate::overlay::gpui_theme::ThemeMode;
+use glass_ps::InkTone;
+
+impl InkTone {
+    pub(crate) fn mode(self) -> ThemeMode {
+        match self {
+            Self::White => ThemeMode::Dark,
+            Self::Black => ThemeMode::Light,
+        }
+    }
+}
 use crate::config::PanelBackground;
 use crossbeam_channel::{Receiver, Sender, after, never, unbounded};
 use std::{
@@ -47,7 +58,7 @@ struct Bridge {
 
 thread_local! {
     static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
-    static LAST: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) };
+    static LAST: Cell<(Option<InkTone>, bool, bool)> = const { Cell::new((None, false, false)) };
     static START_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -69,15 +80,17 @@ pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
 }
 
 pub(crate) fn changed() -> bool {
-    let now = (live(), retiring(), failed());
+    let now = (ink(), retiring(), failed());
     LAST.replace(now) != now
 }
 
-pub(crate) fn live() -> bool {
+pub(crate) fn live() -> bool { ink().is_some() }
+
+pub(crate) fn ink() -> Option<InkTone> {
     BRIDGE.with_borrow(|slot| {
         slot.as_ref()
             .and_then(|bridge| bridge.current.as_ref())
-            .is_some_and(|request| request.ticket.live())
+            .and_then(|request| request.ticket.ink())
     })
 }
 
@@ -205,22 +218,22 @@ fn worker(commands: Receiver<Option<Request>>) {
         let mut latest = match next.take() {
             Some(request) => Some(request),
             None => match commands.recv() {
-                Ok(value) => value,
+                Ok(value) => value.map(|r| (r, None)),
                 Err(_) => break,
             },
         };
         while let Ok(newer) = commands.try_recv() {
-            latest = newer;
+            latest = newer.map(|r| (r, None));
         }
-        let Some(mut request) = latest else { continue };
+        let Some((mut request, held)) = latest else { continue };
         DRAWING.store(true, Ordering::Release);
-        let outcome = session(&commands, &mut request);
+        let outcome = session(&commands, &mut request, held);
         DRAWING.store(false, Ordering::Release);
         match outcome {
-            Ok(SessionStep::Refresh) => next = Some(request),
+            Ok(SessionStep::Refresh(ink)) => next = Some((request, ink)),
             Ok(SessionStep::Switch(value)) => {
                 request.ticket.retire();
-                next = value;
+                next = value.map(|r| (r, None));
             }
             Err(error) => {
                 request.ticket.fail();
@@ -255,12 +268,13 @@ fn may_capture(hwnd: isize, ticket: &Ticket) -> bool {
 
 enum SessionStep {
     Switch(Option<Request>),
-    Refresh,
+    Refresh(Option<InkTone>),
 }
 
 fn session(
     commands: &Receiver<Option<Request>>,
     request: &mut Request,
+    held_ink: Option<InkTone>,
 ) -> Result<SessionStep, String> {
     let view = request.view;
     if !request.ticket.current() || !owner_visible(view.hwnd) {
@@ -278,6 +292,7 @@ fn session(
     if !request.ticket.current() || !owner_visible(view.hwnd) {
         return Ok(SessionStep::Switch(None));
     }
+    let surface_ink = shader.surface_ink(held_ink)?;
     let source = source::Capture::new(&gpu, view, &request.ticket).map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
@@ -299,7 +314,7 @@ fn session(
             }
             recv(deadline) -> _ => {
                 if refresh_after_resize && request.ticket.current() {
-                    return Ok(SessionStep::Refresh);
+                    return Ok(SessionStep::Refresh(surface_ink.tone()));
                 }
                 return Err("no fresh frame".into());
             }
@@ -324,7 +339,7 @@ fn session(
                     presenter.resize(size.0, size.1)?;
                 }
                 let texture = source.texture(&frame).map_err(|e| format!("surface: {e}"))?;
-                render(&gpu, &presenter, &shader, current, &texture)?;
+                render(&gpu, &presenter, &shader, &surface_ink, current, &texture)?;
                 drop(texture);
                 frame.Close().map_err(|e| format!("release: {e}"))?;
                 if !request.ticket.current() {
@@ -336,7 +351,8 @@ fn session(
                         .map_err(|e| format!("commit: {e}"))?;
                     deadline = never();
                     refresh_after_resize = false;
-                    if !request.ticket.acknowledge() {
+                    let ink = surface_ink.tone().ok_or("missing optical ink")?;
+                    if !request.ticket.acknowledge(ink) {
                         continue;
                     }
                     crate::logging::info(&format!(
@@ -353,6 +369,7 @@ fn render(
     gpu: &Gpu,
     presenter: &Presenter,
     shader: &glass_ps::GlassPs,
+    surface_ink: &glass_ps::SurfaceInk,
     view: View,
     source: &ID3D11Texture2D,
 ) -> Result<(), String> {
@@ -375,7 +392,7 @@ fn render(
     }
     .map_err(|e| format!("target: {e}"))?;
     let look = launcher_look(view.background).ok_or("opaque style")?;
-    let draw = shader.draw(
+    let draw = shader.draw_with_surface_ink(
         source,
         Some(&region),
         crop.size(),
@@ -387,6 +404,7 @@ fn render(
         view.dpi as f32 / 96.0,
         &look,
         &target.ok_or("empty target")?,
+        Some(surface_ink),
     );
     shader.unbind();
     draw

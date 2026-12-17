@@ -134,6 +134,7 @@ fn render(
     pad: u32,
     scale: f32,
     look: &glass_ps::Look,
+    ink: Option<&glass_ps::SurfaceInk>,
 ) -> Image {
     let size = (panel.0 + 2 * margin, panel.1 + 2 * margin);
     let base = D3D11_TEXTURE2D_DESC {
@@ -154,8 +155,8 @@ fn render(
     }, None);
     let mut target = None;
     unsafe { device.CreateRenderTargetView(&output, None, Some(&mut target)) }.unwrap();
-    shader.draw(&source, None, input.size, size, panel, margin, pad, CORNER_RADIUS, scale,
-        look, &target.unwrap()).unwrap();
+    shader.draw_with_surface_ink(&source, None, input.size, size, panel, margin, pad, CORNER_RADIUS,
+        scale, look, &target.unwrap(), ink).unwrap();
     shader.unbind();
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     let mut pixels = Vec::with_capacity((size.0 * size.1) as usize);
@@ -181,8 +182,7 @@ fn composite(out: Pixel, backdrop: Pixel) -> image::Rgba<u8> {
     ])
 }
 
-#[test]
-fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
+fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
     let mut device = None;
     let mut context = None;
     unsafe {
@@ -192,12 +192,17 @@ fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
             D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context),
         )
     }.unwrap();
-    let (device, context) = (device.unwrap(), context.unwrap());
+    (device.unwrap(), context.unwrap())
+}
+
+#[test]
+fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
+    let (device, context) = warp();
     let shader = glass_ps::GlassPs::new(&device, &context).unwrap();
     let lens = launcher_look(PanelBackground::Glass).unwrap();
     let export = std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &export { std::fs::create_dir_all(dir).unwrap(); }
-    let mut metrics = String::from("Rows: unmodified synthetic backdrop | pre-#706 WebView | untinted GPUI.\nCaptured wallpapers, real desktop pixels, and user data: none. Tested with the actual production shader on WARP.\nHistorical center tint/ink are computed from the synthetic tile fixture; the native render has no frame-wide color wash.\n");
+    let mut metrics = String::from("Rows: unmodified synthetic backdrop | pre-#706 WebView | untinted optical control | live GPUI contrast.\nCaptured wallpapers, real desktop pixels, and user data: none. Tested with the actual production shader on WARP.\nHistorical center tint/ink are computed from the synthetic tile fixture; the native render has no frame-wide color wash.\n");
     for homogeneous in [0, 255] {
         let (_, light, ink) = webview_still(Image { pixels: vec![[homogeneous; 4]; 256], size: (16, 16) });
         assert_eq!(light, homogeneous == 255);
@@ -223,12 +228,14 @@ fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
         // actual 44 physical px outer margin, fixed 58-px crop pad and lens.
         const LEGACY_MARGIN: u32 = super::super::SHADOW_MARGIN;
         let old = render(&device, &context, &shader, &baseline_input, panel, LEGACY_MARGIN, BLUR_PAD,
-            scale, &glass_ps::Look::clear(tint));
-        let modern = render(&device, &context, &shader, &input, panel, 0, pad, scale, &lens);
+            scale, &glass_ps::Look::clear(tint), None);
+        let modern = render(&device, &context, &shader, &input, panel, 0, pad, scale, &lens, None);
+        let ink = shader.surface_ink(None).unwrap();
+        let live = render(&device, &context, &shader, &input, panel, 0, pad, scale, &lens, Some(&ink));
         let flat = render(&device, &context, &shader, &input, panel, 0, pad, scale,
-            &glass_ps::Look { depth: 0., ..lens });
+            &glass_ps::Look { depth: 0., ..lens }, None);
         let soft = render(&device, &context, &shader, &input, panel, 0, pad, scale,
-            &glass_ps::Look { blur: 5.6, ..lens });
+            &glass_ps::Look { blur: 5.6, ..lens }, None);
 
         // Same silhouetted body, without the pre-#706 outside-shadow layer.
         assert_eq!(modern.at(0, 0)[3], 0);
@@ -271,13 +278,16 @@ fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
             // Leave the historical outside contact shadow visible on its row.
             let m = LEGACY_MARGIN;
             let (ow, oh) = old.size;
-            let picture = image::RgbaImage::from_fn(ow, 3 * oh, |x, row| {
+            let picture = image::RgbaImage::from_fn(ow, 4 * oh, |x, row| {
                 let y = row % oh;
                 let back = input.at(x + pad - m, y + pad - m);
                 match row / oh {
                     0 => composite([0; 4], back),
                     1 => composite(old.at(x, y), back),
-                    _ if x >= m && x < m + w && y >= m && y < m + h => composite(modern.at(x - m, y - m), back),
+                    2 if x >= m && x < m + w && y >= m && y < m + h =>
+                        composite(modern.at(x - m, y - m), back),
+                    3 if x >= m && x < m + w && y >= m && y < m + h =>
+                        composite(live.at(x - m, y - m), back),
                     _ => composite([0; 4], back),
                 }
             });
@@ -286,5 +296,83 @@ fn gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses() {
     }
     if let Some(dir) = export {
         std::fs::write(dir.join("measurements.txt"), metrics).unwrap();
+    }
+}
+
+#[test]
+fn gpui_optical_ink_keeps_a_bare_foreground_readable_when_the_scene_changes() {
+    use crate::overlay::gpui_theme::Theme;
+    use glass_ps::InkTone;
+    let (device, context) = warp();
+    let shader = glass_ps::GlassPs::new(&device, &context).unwrap();
+    let lens = launcher_look(PanelBackground::Glass).unwrap();
+    let panel = (980, 80); // compact Launcher at 125%
+    let pad = 73;
+    let size = (panel.0 + 2 * pad, panel.1 + 2 * pad);
+    let scene = |low: u8, high: u8, block: u32| Image {
+        size,
+        pixels: (0..size.0 * size.1).map(|i| {
+            let v = if (i % size.0) / block % 2 == 0 { low } else { high };
+            [v, v, v, 255]
+        }).collect(),
+    };
+    let draw = |source: &Image, opt: Option<&glass_ps::SurfaceInk>| {
+        render(&device, &context, &shader, source, panel, 0, pad, 1.25, &lens, opt)
+    };
+    let linear = |v: f32| {
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let read_body = |im: &Image, mode: InkTone| {
+        let theme = Theme::for_mode(mode.mode()).optical_glass();
+        let luma = |[r, g, b]: [f32; 3]| {
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let worst = [theme.text, theme.text_dim, theme.text_faint].into_iter().map(|fg| {
+            let fg = luma([fg.r, fg.g, fg.b]);
+            (12..panel.1 - 12).flat_map(|y| (12..panel.0 - 12).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let [b, g, r, a] = im.at(x, y);
+                    assert_eq!(a, 255);
+                    let bg = luma([r as f32 / 255., g as f32 / 255., b as f32 / 255.]);
+                    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+                }).fold(f32::INFINITY, f32::min)
+        }).fold(f32::INFINITY, f32::min);
+        assert!(worst >= 4.5, "{mode:?} foreground contrast dipped to {worst}");
+        eprintln!("synthetic {mode:?} held-ink scene: worst label contrast {worst:.2}:1");
+        let y = panel.1 / 2;
+        let (mut lo, mut hi) = (u8::MAX, 0);
+        for x in (panel.0 / 4)..(3 * panel.0 / 4) {
+            let v = im.at(x, y)[0];
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        hi - lo
+    };
+
+    for (stable, opposite, expect) in [
+        (scene(12, 12, 24), scene(147, 242, 24), InkTone::White),
+        (scene(242, 242, 24), scene(5, 120, 24), InkTone::Black),
+    ] {
+        let ink = shader.surface_ink(None).unwrap();
+        let opt = draw(&stable, Some(&ink));
+        assert_eq!(ink.tone(), Some(expect));
+        let raw = draw(&stable, None);
+        assert_eq!(opt.at(panel.0 / 2, panel.1 / 2), raw.at(panel.0 / 2, panel.1 / 2));
+        read_body(&opt, expect);
+
+        // A moving opposite scene does not change the ink behind the UI's
+        // back, or switch to Frost. The existing two-DIP optics still retain
+        // real detail, while all the normal bare label tones remain readable.
+        let moved = draw(&opposite, Some(&ink));
+        assert_eq!(ink.tone(), Some(expect));
+        assert!(read_body(&moved, expect) >= 10, "opposite scene lost texture");
+        assert_eq!(moved.at(0, 0)[3], 0);
+        let old_rim = draw(&opposite, None);
+        assert_eq!(moved.at(panel.0 / 2, 0), old_rim.at(panel.0 / 2, 0));
+    }
+    for busy in [scene(8, 248, 13), scene(8, 248, size.0 / 2)] {
+        let ink = shader.surface_ink(None).unwrap();
+        let mixed = draw(&busy, Some(&ink));
+        assert!(read_body(&mixed, ink.tone().unwrap()) > 20, "busy scene went flat");
     }
 }

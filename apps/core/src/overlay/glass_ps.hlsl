@@ -273,6 +273,65 @@ float4 ApplyLens(uint i, float4 base, float2 pos)
     return o;
 }
 
+// Use relative, linear luminance for foreground legibility. These passes
+// are only enabled by the opted-in native launcher; historical shader
+// renders keep uOpt.z = 0 and never sample an ink decision.
+float3 LinearRgb(float3 rgb)
+{
+    return lerp(rgb / 12.92, pow((rgb + 0.055) / 1.055, 2.4), step(0.04045, rgb));
+}
+
+float3 EncodedRgb(float3 rgb)
+{
+    return lerp(rgb * 12.92, 1.055 * pow(rgb, 1.0 / 2.4) - 0.055, step(0.0031308, rgb));
+}
+
+// A tiny one-pixel R8 target sees only the categorical ink decision. The
+// samples and their aggregate never leave the GPU, including when WGC is on.
+float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
+{
+    float2 size = 2.0 * uShape.xy * uShape.w;
+    float blacks = 0.0, whites = 0.0;
+    [loop] for (int y = 0; y < 8; ++y)
+    {
+        [loop] for (int x = 0; x < 8; ++x)
+        {
+            float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            float lit = dot(LinearRgb(rgb), LUMA_W);
+            // Choose the ink which needs the smallest visible lightness
+            // correction. Work in roughly perceptual space for this score.
+            float perceived = sqrt(lit);
+            blacks += max(0.0, sqrt(0.24) - perceived);
+            whites += max(0.0, perceived - sqrt(0.125));
+        }
+    }
+    return (blacks <= whites) ? 1.0 : 0.0;   // black ink, or white ink
+}
+
+// Fit only the part of the scene that conflicts with the held ink. Flat
+// bright and dark scenes that match their adaptive polarity are untouched.
+// A monotonic knee preserves detail when an opposite scene moves through;
+// this is a luminance-dependent optical transfer, not a colored sheet.
+float3 ReadableBody(float3 rgb, float ink)
+{
+    float3 lin = LinearRgb(rgb);
+    float before = dot(lin, LUMA_W);
+    // Preserve a slope even on an opposite checkerboard. A hard clamp
+    // would remove all detail and read as a flat gray background.
+    if (ink > 1.5 && before < 0.42)
+    {
+        float lifted = 0.24 + before * (0.42 - 0.24) / 0.42;
+        return EncodedRgb(lerp(lin, 1.0, (lifted - before) / (1.0 - before)));
+    }
+    if (ink < 1.5 && before > 0.07)
+    {
+        float softened = 0.07 + (before - 0.07) * (0.125 - 0.07) / (1.0 - 0.07);
+        return EncodedRgb(lin * (softened / before));
+    }
+    return rgb;
+}
+
 float4 PSGlass(float4 pos : SV_Position) : SV_Target
 {
     const float s = uShape.w;
@@ -420,6 +479,12 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float shade = exp(-dz * dz) * uC.w * aa * (1.0 - lit);
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
+        [branch] if (uOpt.z > 0.5)
+        {
+            // Keep the outer directional glint and the rounded lens ramp.
+            // No extra panel, per-label mask, or wider frost kernel.
+            c = lerp(c, ReadableBody(c, uOpt.z), smoothstep(2.0, 8.5, DE));
+        }
         col = c;
     }
 

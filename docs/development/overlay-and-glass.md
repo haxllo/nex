@@ -56,7 +56,8 @@ The native launcher is the default in a GPUI build. Its material preview is
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
 Windows desktop without private content. This grants the preview access to
 **the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
-read back to the CPU or transmitted by this path. Remove the opt-in and
+read back to the CPU or transmitted by this path. The worker reads only
+one transient binary ink decision from the GPU when the scene starts. Remove the opt-in and
 restart to disable it. A GPUI build never starts the legacy DXGI worker,
 including during rollback or recovery.
 
@@ -74,9 +75,16 @@ The old WebView painted no container tint: its lower shader applied a
 3–12% scene-adaptive wash, and the page selected its own light/dark ink
 using worst contrast across a 4×4 tile grid, a 300-ms dwell, a 500-ms
 cooldown and a quantized 5%-step luminance ramp. The new preview leaves
-out that whole-panel wash as requested. It uses native system-palette
-foreground ink and small neutral supports only where needed instead of
-reading the live scene into CPU memory for adaptive ink. The historical
+out that whole-panel wash. The GPU chooses one black- or white-ink palette
+for the launcher as a whole. Only that categorical choice reaches the
+foreground; no scene samples, image, tile map, histogram, or luminance
+statistics are read to the CPU, stored, logged, or sent. The choice stays
+latched while the optical session is open so a moving scene cannot flicker
+the text. A gentle luminance-only transfer protects contrast where the
+held ink conflicts with the backdrop, fades toward the perimeter, and
+does not fill shapes behind labels. The same 2-DIP detail, directional
+rim and geometry remain. Only existing interactive controls get fills.
+The historical
 30-DIP outer contact shadow depended on a separate, padded window; it is
 preserved only in the test baseline, not approximated inside the client.
 
@@ -111,14 +119,17 @@ visual pass.
 ### Synthetic A/B evidence
 
 The Windows CI artifact `nex-glass-optics-ab-<revision>` contains generated
-rows: unmodified source, historical WebView optics, and untinted GPUI
-optics at 100%, 125%, and 150%. Also includes 150% expanded size. The
+rows: unmodified source, historical WebView optics, the untinted optical
+control, and current GPUI contrast treatment at 100%, 125%, and 150%. Also includes 150% expanded size. The
 GPU test compares tilt polarity at both edges against zero depth, checks
 the 16-DIP antialias ramp and transparent corners, measures center detail
 vs a 5.6-DIP frost control and verifies that the center difference is only
 the legacy wash. Historical adaptive ink is calculated from synthetic
-tiles for reference; the image rows isolate the lens, not the text or
-window manager. The historical row includes the old external shadow.
+tiles for reference; the image rows isolate the lens, not a screenshot
+of the foreground or window manager. Additional WARP checks classify
+flat dark and light scenes, then keep that ink fixed while bright, dark,
+busy and split scenes pass underneath. They check center detail, rim
+stability and contrast of body, secondary and faint text. The historical row includes the old external shadow.
 
 To reproduce offscreen on Windows, run
 `cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses`.

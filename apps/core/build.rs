@@ -128,6 +128,7 @@ fn compile_glass_shaders() {
     // Keep in step with the passes in `overlay::glass_ps`.
     let shaders = [
         ("ps_glass.dxbc", "PSGlass", "ps_5_0"),
+        ("ps_ink.dxbc", "PSSurfaceInk", "ps_5_0"),
         ("ps_crop.dxbc", "PSCrop", "ps_5_0"),
         ("ps_down.dxbc", "PSDown", "ps_5_0"),
         ("vs_main.dxbc", "VSMain", "vs_5_0"),

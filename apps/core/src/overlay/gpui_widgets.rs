@@ -276,7 +276,6 @@ pub(crate) fn result_row_with_icon(
                 .flex_1()
                 .min_w(px(0.0))
                 .when(list, |text| text.gap(px(2.0)))
-                .when(theme.label_plate.is_some(), |text| text.items_start())
                 .child(
                     div()
                         .text_sm()
@@ -292,7 +291,6 @@ pub(crate) fn result_row_with_icon(
                             ))
                         })
                         .text_color(theme.text)
-                        .when_some(theme.label_plate, |s, c| s.max_w_full().rounded(px(4.)).bg(c))
                         .text_ellipsis()
                         .when(search, |title| title.truncate())
                         .when(
@@ -326,26 +324,12 @@ pub(crate) fn result_row_with_icon(
                                     .truncate()
                             })
                             .text_color(theme.secondary_label())
-                            .when_some(theme.label_plate, |s, c| s.max_w_full().rounded(px(4.)).bg(c))
                             .text_ellipsis()
                             .child(subtitle),
                     )
                 }),
         )
         .when_some(trailing, |element, trailing| element.child(trailing))
-}
-
-/// A backing for a single line of ink, sized to that line rather than a
-/// stretched parent. Never cover artwork or the empty span in a wide row.
-pub(crate) fn glass_caption(theme: Theme, text: impl Into<SharedString>) -> AnyElement {
-    let text: SharedString = text.into();
-    if let Some(color) = theme.label_plate {
-        div().flex().min_w_0().child(
-            div().min_w_0().truncate().rounded(theme.r_xs).bg(color).child(text)
-        ).into_any_element()
-    } else {
-        text.into_any_element()
-    }
 }
 
 /// The runtime reads the shared query when it accepts results. Publish
@@ -810,9 +794,6 @@ impl Render for SearchInput {
             .relative()
             .size(px(20.0))
             .flex_shrink_0()
-            .when_some(self.theme.label_plate, |s, c| s.child(
-                div().absolute().left(px(-4.)).top(px(-4.)).size(px(28.)).rounded(px(7.)).bg(c)
-            ))
             .when(mix < 1.0, |slot| slot.child(mark("search.svg", 1.0 - mix)))
             .when(mix > 0.0, |slot| slot.child(mark("search-command.svg", mix)));
         div()
@@ -863,17 +844,6 @@ impl InputViewport {
             .min(caret_x)
             .clamp(px(0.0), max_scroll);
         Self { bounds, scroll_x }
-    }
-
-    /// Bound a Glass ink support to the actual shaped text, including
-    /// ghost completion and the caret. Never shade the empty search row.
-    fn ink_bounds(self, end: Pixels) -> Bounds<Pixels> {
-        let right = (self.screen_x(end) + CARET_WIDTH + px(5.))
-            .max(self.bounds.left()).min(self.bounds.right());
-        Bounds::from_corners(
-            point(self.bounds.left(), self.bounds.top()),
-            point(right, self.bounds.bottom()),
-        )
     }
 
     fn line_x_at(self, position: Point<Pixels>) -> Option<Pixels> {
@@ -1107,15 +1077,6 @@ impl Element for SearchInputElement {
         );
         let line = prepaint.line.take().expect("prepainted line");
         let viewport = prepaint.viewport;
-        let input = self.input.read(cx);
-        if !input.boxed && let Some(color) = input.theme.label_plate {
-            let end = prepaint.ghost.as_ref().map_or(line.width, |(offset, ghost)| {
-                line.width.max(offset.x + ghost.width)
-            });
-            window.paint_quad(gpui::quad(
-                viewport.ink_bounds(end), px(5.), color, px(0.), gpui::rgba(0), Default::default(),
-            ));
-        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(selection) = prepaint.selection.take() {
                 window.paint_quad(selection);
@@ -1420,17 +1381,6 @@ mod tests {
         assert_eq!(viewport.screen_x(px(79.0)), px(170.0));
         assert_eq!(viewport.line_x_at(point(px(204.0), px(35.0))), None);
         assert_eq!(viewport.line_x_at(point(px(135.0), px(51.0))), None);
-    }
-
-    #[test]
-    fn gpui_glass_query_support_follows_ink_without_tinting_the_whole_row() {
-        let bounds = Bounds::new(point(px(32.), px(16.)), size(px(510.), px(28.)));
-        let v = InputViewport::following_caret(bounds, px(12.), px(12.), px(0.));
-        assert_eq!(v.ink_bounds(px(12.)).size.width, px(19.));
-        assert_eq!(v.ink_bounds(px(132.)).size.width, px(139.)); // with completion
-        let scrolled = InputViewport::following_caret(bounds, px(640.), px(640.), px(0.));
-        assert_eq!(scrolled.ink_bounds(px(640.)), bounds);
-        assert_eq!(v.line_x_at(point(px(452.), px(20.))), Some(px(420.)));
     }
 
     #[test]

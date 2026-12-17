@@ -1221,10 +1221,11 @@ impl PanelSpike {
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.base_mode = mode;
-        let next = if self.background == crate::config::PanelBackground::Glass
-            && super::refraction::launcher::live()
-        {
-            Theme::for_mode(mode).optical_glass()
+        let ink = (self.background == crate::config::PanelBackground::Glass)
+            .then(super::refraction::launcher::ink)
+            .flatten();
+        let next = if let Some(ink) = ink {
+            Theme::for_mode(ink.mode()).optical_glass()
         } else if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
             Theme::for_mode(mode).desktop_acrylic()
         } else {
@@ -2035,7 +2036,7 @@ impl PanelSpike {
                         .truncate()
                         .text_size(px(12.0))
                         .text_color(theme.text)
-                        .child(crate::overlay::gpui_widgets::glass_caption(theme, RESULT_PIN_SAVE_FAILED)),
+                        .child(RESULT_PIN_SAVE_FAILED),
                 )
             })
             .child(
@@ -2058,8 +2059,7 @@ impl PanelSpike {
                             .size(px(26.0))
                             .rounded(theme.r_sm)
                             .cursor_pointer()
-                            .when_some(theme.label_plate, |s, c| s.bg(c))
-                            .hover(move |button| button.bg(theme.control_hover(theme.hover_strong)))
+                            .hover(move |button| button.bg(theme.hover_strong))
                             .child(glyph(icon, 15.0, theme.text_faint))
                             .tooltip(tooltip(theme, label))
                             .on_click(cx.listener(
@@ -2254,7 +2254,6 @@ impl PanelSpike {
                     .flex_col()
                     .items_center()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .when_some(theme.label_plate, |s, c| s.rounded(px(5.)).bg(c))
                     .child(label_line(first))
                     .when_some(second, |label, line| label.child(label_line(line))),
             )
@@ -2413,17 +2412,15 @@ impl PanelSpike {
     fn app_library_header(&self, page: super::model::AppPage, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let revision = self.rows_revision;
-        use crate::overlay::gpui_widgets::glass_caption;
         let button = |forward: bool, cx: &mut Context<Self>| {
             let enabled = page.adjacent(forward).is_some();
             let label = if forward { "Next" } else { "Previous" };
             div()
                 .id(label)
                 .flex().items_center().h(px(26.)).px(px(10.)).rounded(theme.r_sm)
-                .when_some(theme.label_plate, |s, c| s.bg(c))
                 .when(enabled, |item| {
                     item.text_color(theme.text).cursor_pointer()
-                        .hover(move |style| style.bg(theme.control_hover(theme.hover)))
+                        .hover(move |style| style.bg(theme.hover))
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.change_app_page(revision, forward);
                         }))
@@ -2435,12 +2432,12 @@ impl PanelSpike {
             .flex().items_center().gap(px(8.))
             .flex_shrink_0().h(px(41.)).pt(px(3.)).pl(px(18.)).pr(px(9.))
             .text_size(px(12.5)).line_height(px(16.)).text_color(theme.secondary_label())
-            .child(div().text_size(px(14.)).line_height(px(20.)).text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child(glass_caption(theme, "All apps")))
-            .when(page.pages > 0, |row| row.child(glass_caption(theme, format!("{} apps", page.total))))
+            .child(div().text_size(px(14.)).line_height(px(20.)).text_color(theme.text).font_weight(gpui::FontWeight::SEMIBOLD).child("All apps"))
+            .when(page.pages > 0, |row| row.child(format!("{} apps", page.total)))
             .when(page.pages > 1, |row| {
                 row.child(div().flex_1())
                     .child(button(false, cx))
-                    .child(glass_caption(theme, format!("{} / {}", page.index + 1, page.pages)))
+                    .child(format!("{} / {}", page.index + 1, page.pages))
                     .child(button(true, cx))
             })
             .into_any_element()
@@ -2460,8 +2457,7 @@ impl PanelSpike {
             .text_size(px(12.5))
             .line_height(px(20.0))
             .text_color(self.theme.secondary_label())
-            .child(div().when_some(self.theme.label_plate, |s, c| s.rounded(px(6.)).bg(c).px(px(6.)))
-                .child(message.into()))
+            .child(message.into())
             .into_any_element()
     }
 
@@ -2475,7 +2471,7 @@ impl PanelSpike {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(self.theme.secondary_label())
             .text_ellipsis()
-            .child(crate::overlay::gpui_widgets::glass_caption(self.theme, row.title.clone()))
+            .child(row.title.clone())
             .into_any_element()
     }
 
@@ -2539,14 +2535,14 @@ impl PanelSpike {
                 .px(px(10.0))
                 .text_xs()
                 .text_color(self.theme.text_faint)
-                .child(crate::overlay::gpui_widgets::glass_caption(self.theme, row.title.clone()))
+                .child(row.title.clone())
                 .into_any_element(),
             OverlayRowRole::Status => div()
                 .px(px(10.0))
                 .py(px(4.0))
                 .text_sm()
                 .text_color(self.theme.text_faint)
-                .child(crate::overlay::gpui_widgets::glass_caption(self.theme, row.title.clone()))
+                .child(row.title.clone())
                 .into_any_element(),
             _ => {
                 let thumbnail = row
@@ -2631,8 +2627,6 @@ impl PanelSpike {
     }
 }
 
-// A single HWND has one available lower tree. While a consented worker
-// owns it (including asynchronous teardown), no host brush may bind it.
 impl Client for PanelSpike {
     const ROLE: &'static str = "Launcher";
 
@@ -2747,10 +2741,9 @@ impl Render for PanelSpike {
                             .h(px(26.0)).px(px(10.0)).flex().items_center()
                             .text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if active { theme.text } else { theme.secondary_label() })
-                            .bg(theme.label_plate.unwrap_or_else(|| if active { theme.sel } else { gpui::rgba(0) }))
-                            .when(active && theme.label_plate.is_some(), |s| s.bg(theme.bg_raised))
-                            .hover(move |style| style.bg(theme.control_hover(theme.hover)))
-                            .active(move |style| style.bg(theme.control_press()))
+                            .bg(if active { theme.sel } else { gpui::rgba(0) })
+                            .hover(move |style| style.bg(theme.hover))
+                            .active(move |style| style.bg(theme.pressed))
                             .child(tab.label())
                             .on_click(cx.listener(
                                 move |this, _: &gpui::ClickEvent, _window, cx| {

@@ -30,7 +30,7 @@ contrast pattern behind the initial compact launcher, then repeat at expanded
 height and over another app with the Dock and AppBar unfocused. No second
 square layer, rectangular color bleed, or unblurred desktop text.
 
-## GPUI launcher preview
+## GPUI optical launcher preview
 
 The native launcher is the default in a GPUI build. Its material preview is
 **not** on by default: it requires an explicit process-local
@@ -43,25 +43,44 @@ including during rollback or recovery.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
-HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
-Glass only. The GPUI text and controls stay on
-top. No second window, work-area change, new focus target or wallpaper
-substitute. Neither the AppBar nor the Dock is an input to this feature.
-Live Glass uses a bright neutral wash with dark GPUI controls,
-independent of the Windows theme. Black, White, and a failed or disabled material capture still use their normal
-opaque palette. The native launcher keeps its 16-DIP edge across these changes
-where composition supports it. `surface=solid-until-presented` indicates an
-eligible request, not proof of a live material.
+HWND. It draws the pre-WebView-retirement Snell lens with the original
+circular 16-DIP silhouette, 2-DIP center frost, thickness 2.4, 42.1%
+shoulder capped at 44 DIP, 1.03 center zoom, capped subpixel dispersion,
+1.32 saturation, -135° light and the original specular/shade falloffs.
+At higher DPI the surrounding source pad scales with the lens; it still
+never crosses outputs. The foreground stays transparent except its ink
+and controls, and never paints a second outline over the shader.
+
+The old WebView painted no container tint: its lower shader applied a
+3–12% scene-adaptive wash, and the page selected its own light/dark ink
+using worst contrast across a 4×4 tile grid, a 300-ms dwell, a 500-ms
+cooldown and a quantized 5%-step luminance ramp. The new preview leaves
+out that whole-panel wash as requested. It uses native system-palette
+foreground ink and small neutral supports only where needed instead of
+reading the live scene into CPU memory for adaptive ink. The historical
+30-DIP outer contact shadow depended on a separate, padded window; it is
+preserved only in the test baseline, not approximated inside the client.
+
+This covers the launcher and its content modes only. No second window,
+work-area change, new focus target, wallpaper substitute, or Gaussian
+stand-in for Glass. Settings, AppBar, Dock and other windows continue to
+use their solid fallback when Glass is selected. Black, White and native
+capture-free Acrylic are unchanged. `surface=solid-until-presented`
+indicates an eligible request, not proof of a live lens.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
-and checks the setting before starting. A presentation needs a matching
-monitor-sized source, a compositor timestamp after the current placement,
-and a successful swap-chain present and composition commit. Hiding, changing
-the request or losing the native owner invalidates old acknowledgements.
-Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`),
-High Contrast, disabled transparency, a missing shader or a failed source
-keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
-presented`, not the legacy worker's log.
+and checks the setting before starting. The worker also re-checks its
+own exclusion before opening capture and before processing each frame.
+A presentation needs a matching monitor-sized source, a compositor
+timestamp after the current placement, and a successful swap-chain
+present and composition commit. On an excluded window changing size on
+an otherwise static desktop, the worker can restart that same already
+authorized source once if no fresh frame arrives. It never reuses a stale
+one. Hiding, changing materials or losing ownership invalidates old tickets.
+Unsupported composition, failed exclusion readback, High Contrast,
+disabled transparency, a missing shader or a failed source keeps the
+launcher opaque. Look for `[gpui] launcher material=Glass refracting lens
+presented`, not a legacy renderer line.
 
 A present proves the renderer ran, **not** that a particular driver returned
 live pixels behind the excluded window. Check a moving pattern, no reflected
@@ -69,6 +88,25 @@ pointer or text, no black rectangle, switching in and out of both materials,
 and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
 the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
+
+### Synthetic A/B evidence
+
+The Windows CI artifact `nex-glass-optics-ab-<revision>` contains generated
+rows: unmodified source, historical WebView optics, and untinted GPUI
+optics at 100%, 125%, and 150%. Also includes 150% expanded size. The
+GPU test compares tilt polarity at both edges against zero depth, checks
+the 16-DIP antialias ramp and transparent corners, measures center detail
+vs a 5.6-DIP frost control and verifies that the center difference is only
+the legacy wash. Historical adaptive ink is calculated from synthetic
+tiles for reference; the image rows isolate the lens, not the text or
+window manager. The historical row includes the old external shadow.
+
+To reproduce offscreen on Windows, run
+`cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses`.
+Set `NEX_TEST_SYNTHETIC_GLASS_DIR` to an output folder to retain the PNGs
+and numeric results. This test reads only its own generated render targets
+and never opens a window, sets a capture opt-in, or samples the desktop.
+It is not the disposable desktop presentation test.
 
 ## What renders what (legacy launcher)
 

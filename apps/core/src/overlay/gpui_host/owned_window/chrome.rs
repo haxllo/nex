@@ -55,7 +55,7 @@ pub(super) fn custom() -> bool {
 pub(in crate::overlay::gpui_host) fn panel(t: Theme) -> Div {
     let root = div().size_full().overflow_hidden().border_1();
     if custom() && crate::overlay::refraction::launcher::live() {
-        // Both the tint and the antialiased edge are on the lower tree.
+        // The lens body, lighting and antialiased edge are on the lower tree.
         // Painting a second edge here would double its fractional coverage.
         return root;
     }

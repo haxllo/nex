@@ -8,6 +8,8 @@
 mod gate;
 mod geometry;
 mod source;
+#[cfg(test)]
+mod optics_test;
 
 use self::{gate::Ticket, geometry::Crop};
 use super::{BLUR_PAD, CORNER_RADIUS, Gpu, HWND, Presenter, glass_ps};
@@ -45,7 +47,8 @@ struct Bridge {
 
 thread_local! {
     static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
-    static LAST: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    static LAST: Cell<(bool, bool, bool)> = const { Cell::new((false, false, false)) };
+    static START_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 // One optical worker on the sole launcher. A retired ticket is not enough:
@@ -66,7 +69,7 @@ pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
 }
 
 pub(crate) fn changed() -> bool {
-    let now = (live(), retiring());
+    let now = (live(), retiring(), failed());
     LAST.replace(now) != now
 }
 
@@ -78,7 +81,14 @@ pub(crate) fn live() -> bool {
     })
 }
 
+pub(crate) fn failed() -> bool {
+    START_FAILED.get() || BRIDGE.with_borrow(|slot| {
+        slot.as_ref().and_then(|b| b.current.as_ref()).is_some_and(|r| r.ticket.failed())
+    })
+}
+
 pub(crate) fn stop() {
+    START_FAILED.set(false);
     BRIDGE.with_borrow_mut(|slot| {
         if let Some(bridge) = slot
             && let Some(request) = bridge.current.take()
@@ -116,12 +126,26 @@ pub(crate) fn present(
     if background != PanelBackground::Glass {
         return stop();
     }
+    if failed() {
+        // Do not continuously reopen Windows capture if the GPU or source
+        // failed. Restart is allowed after hiding or leaving this material.
+        return;
+    }
     let display = (bounds.left, bounds.top, bounds.right, bounds.bottom);
-    let Some(crop) = Crop::measure(display, client, BLUR_PAD) else {
-        return stop();
+    // The original 58 px catches the lens neighborhood at 96 DPI; scale
+    // the padded neighborhood, not the crop origin or the visible contour.
+    let pad = (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32;
+    let Some(crop) = Crop::measure(display, client, pad) else {
+        stop();
+        START_FAILED.set(true);
+        crate::logging::warn("[gpui] launcher lens unavailable: capture crop does not fit the monitor");
+        return;
     };
     let Some(after_qpc) = now_qpc() else {
-        return stop();
+        stop();
+        START_FAILED.set(true);
+        crate::logging::warn("[gpui] launcher lens unavailable: no compositor clock");
+        return;
     };
     let view = View {
         hwnd,
@@ -138,7 +162,8 @@ pub(crate) fn present(
                 .spawn(move || worker(commands))
                 .is_err()
             {
-                crate::logging::warn("[gpui] launcher material: no worker, keeping solid");
+                START_FAILED.set(true);
+                crate::logging::warn("[gpui] launcher lens unavailable: no worker");
                 return;
             }
             *slot = Some(Bridge {
@@ -159,13 +184,20 @@ pub(crate) fn present(
         }
         if bridge.sender.send(Some(request)).is_err() {
             *slot = None;
+            START_FAILED.set(true);
+            crate::logging::warn("[gpui] launcher lens unavailable: worker disconnected");
         }
     });
 }
 
 fn worker(commands: Receiver<Option<Request>>) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-        crate::logging::warn("[gpui] launcher material: WinRT unavailable, keeping solid");
+        crate::logging::warn("[gpui] launcher lens unavailable: cannot initialize WinRT");
+        // Mark every request that gets through the spawn race without ever
+        // accepting GPU work or capture. The foreground stays solid.
+        for request in commands.iter().flatten() {
+            request.ticket.fail();
+        }
         return;
     }
     let mut next = None;
@@ -184,12 +216,20 @@ fn worker(commands: Receiver<Option<Request>>) {
         DRAWING.store(true, Ordering::Release);
         let outcome = session(&commands, &mut request);
         DRAWING.store(false, Ordering::Release);
-        request.ticket.retire();
         match outcome {
-            Ok(value) => next = value,
-            Err(error) => crate::logging::warn(&format!(
-                "[gpui] launcher material unavailable, keeping solid: {error}"
-            )),
+            Ok(SessionStep::Refresh) => next = Some(request),
+            Ok(SessionStep::Switch(value)) => {
+                request.ticket.retire();
+                next = value;
+            }
+            Err(error) => {
+                request.ticket.fail();
+                if request.ticket.failed() {
+                    crate::logging::warn(&format!(
+                        "[gpui] launcher refracting lens stopped: {error}; retaining solid"
+                    ));
+                }
+            }
         }
     }
     unsafe { RoUninitialize() };
@@ -200,13 +240,31 @@ fn owner_visible(hwnd: isize) -> bool {
         && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
 }
 
+fn capture_excluded(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    let mut affinity = 0;
+    (unsafe { GetWindowDisplayAffinity(hwnd as _, &mut affinity) != 0 })
+        && affinity == WDA_EXCLUDEFROMCAPTURE
+}
+
+fn may_capture(hwnd: isize, ticket: &Ticket) -> bool {
+    ticket.current() && owner_visible(hwnd) && capture_excluded(hwnd)
+}
+
+enum SessionStep {
+    Switch(Option<Request>),
+    Refresh,
+}
+
 fn session(
     commands: &Receiver<Option<Request>>,
     request: &mut Request,
-) -> Result<Option<Request>, String> {
+) -> Result<SessionStep, String> {
     let view = request.view;
     if !request.ticket.current() || !owner_visible(view.hwnd) {
-        return Ok(None);
+        return Ok(SessionStep::Switch(None));
     }
     let hwnd = HWND(view.hwnd as _);
     let gpu = Gpu::acquire(hwnd)?;
@@ -215,33 +273,46 @@ fn session(
     let presenter = Presenter::bind(&gpu.device, hwnd, w, h, false)?;
     // Do not begin a session if a hide arrived during slow GPU setup.
     if let Ok(next) = commands.try_recv() {
-        return Ok(next);
+        return Ok(SessionStep::Switch(next));
     }
     if !request.ticket.current() || !owner_visible(view.hwnd) {
-        return Ok(None);
+        return Ok(SessionStep::Switch(None));
     }
-    let source = source::Capture::new(&gpu, view).map_err(|e| format!("start: {e}"))?;
+    let source = source::Capture::new(&gpu, view, &request.ticket).map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
+    let mut refresh_after_resize = false;
     loop {
         crossbeam_channel::select_biased! {
             recv(commands) -> next => {
-                let Some(next) = next.ok().flatten() else { return Ok(None) };
+                let Some(next) = next.ok().flatten() else { return Ok(SessionStep::Switch(None)) };
                 if (next.view.monitor, next.view.crop.display, next.view.hwnd)
                     != (view.monitor, view.crop.display, view.hwnd) {
-                    return Ok(Some(next));
+                    return Ok(SessionStep::Switch(Some(next)));
                 }
                 *request = next;
-                deadline = after(Duration::from_secs(2));
+                // An excluded launcher can resize without any changed pixels
+                // in WGC's monitor feed. Prefer the existing source; if it
+                // stalls, reopen it once to obtain a fresh initial frame.
+                refresh_after_resize = true;
+                deadline = after(Duration::from_millis(240));
             }
-            recv(deadline) -> _ => return Err("no fresh frame".into()),
+            recv(deadline) -> _ => {
+                if refresh_after_resize && request.ticket.current() {
+                    return Ok(SessionStep::Refresh);
+                }
+                return Err("no fresh frame".into());
+            }
             recv(source.closed) -> _ => return Err("display closed".into()),
             recv(source.frames) -> event => {
                 event.map_err(|_| "frame notification closed")?;
                 let Some(frame) = source.acquire().map_err(|e| format!("frame: {e}"))? else { continue };
                 let stamp = frame.SystemRelativeTime().map_err(|e| format!("timestamp: {e}"))?;
                 if !owner_visible(view.hwnd) {
-                    return Ok(None);
+                    return Ok(SessionStep::Switch(None));
+                }
+                if !capture_excluded(view.hwnd) {
+                    return Err("launcher lost capture exclusion".into());
                 }
                 if !request.ticket.accepts(stamp.Duration) {
                     frame.Close().map_err(|e| format!("release: {e}"))?;
@@ -264,11 +335,12 @@ fn session(
                     unsafe { presenter.dcomp.WaitForCommitCompletion() }
                         .map_err(|e| format!("commit: {e}"))?;
                     deadline = never();
+                    refresh_after_resize = false;
                     if !request.ticket.acknowledge() {
                         continue;
                     }
                     crate::logging::info(&format!(
-                        "[gpui] launcher material={:?} presented {}x{}px dpi={} lower-tree cursor=off",
+                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off",
                         current.background, size.0, size.1, current.dpi
                     ));
                 }
@@ -321,14 +393,14 @@ fn render(
 }
 
 fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
-    // Dark ink lets the material lift dark pixels instead of darkening the
-    // entire scene for white ink. The neutral wash keeps a readable floor
-    // on black while allowing the real backdrop to color and move the sheet.
-    let mut look = match background {
-        PanelBackground::Glass => glass_ps::Look::clear([0.94, 0.94, 0.94, 0.56]),
-        _ => return None,
-    };
-    look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
+    if background != PanelBackground::Glass {
+        return None;
+    }
+    // The WebView launcher before #706 called this exact constructor in
+    // Engine::present_shader. Keep its Snell bend, shoulder, center detail,
+    // subtle dispersion and light. Remove only the historical adaptive wash.
+    let mut look = glass_ps::Look::clear([0.; 4]);
+    look.shadow[0] = 0.; // same-HWND client has no outside shadow bounds
     Some(look)
 }
 
@@ -337,21 +409,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpui_neutral_materials_brighten_midtones_and_keep_dark_ink_legible() {
-        assert!(launcher_look(PanelBackground::Black).is_none());
-        assert!(launcher_look(PanelBackground::White).is_none());
-        let lens = launcher_look(PanelBackground::Glass).unwrap();
-        assert!(!requested(PanelBackground::Acrylic, true));
-        assert!(launcher_look(PanelBackground::Acrylic).is_none());
-        assert!(lens.depth > 0. && lens.zoom > 1. && lens.dispersion > 0.);
-        {
-            let [wash, _, _, alpha] = lens.tint;
-            let output = |sample| wash * alpha + sample * (1. - alpha);
-            assert!(output(0.5) > 0.73);
-            assert!(output(1.) - output(0.) > 0.35);
-            // The darkest possible body sample still reads with black ink.
-            let lum = ((output(0.) + 0.055) / 1.055_f32).powf(2.4);
-            assert!((lum + 0.05) / 0.05 >= 4.5);
+    fn gpui_optical_launcher_preserves_historical_optics_without_a_panel_wash() {
+        use PanelBackground::*;
+        assert!(!requested(Acrylic, true));
+        assert!(!requested(Glass, false));
+        for panel in [Black, White, Acrylic] {
+            assert!(launcher_look(panel).is_none());
         }
+        let lens = launcher_look(Glass).unwrap();
+        assert_eq!(lens.tint, [0.; 4]);
+        assert_eq!((lens.depth, lens.bezel, lens.max_bezel), (2.4, 0.421, 44.));
+        assert_eq!((lens.blur, lens.zoom, lens.dispersion), (2., 1.03, 0.05));
+        assert_eq!((lens.saturate, lens.lum, lens.contrast), (1.32, 1., 1.));
+        assert_eq!((lens.rim, lens.rim_width, lens.shade), (0.25, 0.35, 0.03));
+        assert_eq!((lens.rim_frost, lens.light), (0.12, -135.));
+        assert_eq!(lens.shadow[0], 0.);
+        assert_eq!(CORNER_RADIUS, 16.);
     }
 }

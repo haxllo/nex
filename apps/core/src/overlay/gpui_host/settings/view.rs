@@ -591,6 +591,10 @@ impl Settings {
             return row.flex_col().gap(px(3.)).pt(px(4.)).pb(px(9.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
                 .child(choices)
+                .when(self.draft.edit.panel_background == crate::config::PanelBackground::Glass, |r| {
+                    r.child(div().text_size(px(13.)).text_color(t.text_dim)
+                        .child("Launcher optical preview only. Without its explicit capture opt-in, Nex stays solid."))
+                })
                 .into_any_element();
         }
         let mut row = row.items_center().justify_between().min_h(px(52.)).py(px(6.)).gap(px(12.))

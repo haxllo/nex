@@ -49,7 +49,7 @@ These are the keys people change first.
 | `max_results` | `20` | Rows shown per query, 5 to 100 |
 | `show_files` | `true` | Include files in results |
 | `show_folders` | `true` | Include folders in results |
-| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` is separate from Acrylic and needs the optical preview for refraction; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
+| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` is the refracting Launcher lab preview only. It stays solid without explicit test consent, rather than substituting Acrylic; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |

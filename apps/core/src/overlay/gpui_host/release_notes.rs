@@ -69,10 +69,12 @@ fn blocks(body: &[Block], theme: Theme, drawer: bool) -> impl Iterator<Item = An
     body.iter().map(move |block| match block {
         Block::Copy(line) => div()
             .text_color(theme.text_dim)
+            .when_some(theme.label_plate, |s, c| s.rounded(theme.r_sm).bg(c))
             .child(rich(line, theme))
             .into_any_element(),
         Block::Subhead(line) => div()
             .font_weight(FontWeight::SEMIBOLD)
+            .when_some(theme.label_plate, |s, c| s.rounded(theme.r_sm).bg(c))
             .child(rich(line, theme))
             .into_any_element(),
         Block::Bullet(line) => div()
@@ -91,7 +93,9 @@ fn blocks(body: &[Block], theme: Theme, drawer: bool) -> impl Iterator<Item = An
                         }),
                 ),
             )
-            .child(div().min_w(px(0.)).flex_1().child(rich(line, theme)))
+            .child(div().min_w(px(0.)).flex_1()
+                .when_some(theme.label_plate, |s, c| s.rounded(theme.r_sm).bg(c))
+                .child(rich(line, theme)))
             .into_any_element(),
     })
 }
@@ -148,10 +152,10 @@ impl PanelSpike {
             .pl(px(8.))
             .pr(px(10.))
             .rounded(t.r_md)
-            .bg(t.kbd_bg)
+            .bg(t.label_plate.unwrap_or(t.kbd_bg))
             .border_1()
             .border_color(t.border)
-            .hover(move |s| s.bg(t.sel))
+            .hover(move |s| s.bg(t.control_hover(t.sel)))
             .cursor_pointer()
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
@@ -233,6 +237,7 @@ impl PanelSpike {
         let heading = div()
             .flex()
             .items_baseline()
+            .when_some(t.label_plate, |s, c| s.rounded(t.r_sm).bg(c))
             .justify_between()
             .gap(px(12.))
             .child(
@@ -312,7 +317,8 @@ impl PanelSpike {
                                 12.,
                                 t.text_faint,
                             ))
-                            .child(rich(name, t))
+                            .child(div().when_some(t.label_plate, |s, c| s.rounded(t.r_sm).bg(c))
+                                .child(rich(name, t)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.notes.expanded.remove(&i) {
                                     this.notes.expanded.insert(i);
@@ -342,7 +348,7 @@ impl PanelSpike {
             .py(px(12.))
             .px(px(13.))
             .rounded(px(10.))
-            .bg(t.hover)
+            .bg(t.label_plate.unwrap_or(t.hover))
             .border_1()
             .border_color(t.border)
             .text_size(px(11.5))

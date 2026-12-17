@@ -1,5 +1,9 @@
 //! The tool window belongs to GPUI. The Tao owner alone grants/revokes
 //! composition; its permission check never hands an HWND to page content.
+use super::super::{
+    owned_contour::{self, Contour},
+    owned_geometry::Rect,
+};
 use std::sync::{Mutex, atomic::Ordering};
 static CLICK_AREA: Mutex<Option<super::model::HitArea>> = Mutex::new(None);
 thread_local! { static HIT:std::cell::Cell<Option<super::model::HitArea>>=const {std::cell::Cell::new(None)};}
@@ -159,8 +163,6 @@ pub(super) fn configure(raw: isize) -> bool {
             && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0
     }
 }
-/use super::super::{owned_contour::{self, Contour}, owned_geometry::Rect};
-
 fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {
     let frame = Rect { left: 0, top: 0, width: area.width, height: area.height };
     let width = area.strip_width.min(area.width);

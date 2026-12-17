@@ -2,7 +2,7 @@
 //! receipt, palette or lifetime. A failed request paints the normal solid face.
 use crate::config::PanelBackground;
 use crate::overlay::{bar::native::set_desktop_acrylic, gpui_theme::ThemeMode};
-use gpui::{Context, Window, prelude::*};
+use gpui::{Context, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

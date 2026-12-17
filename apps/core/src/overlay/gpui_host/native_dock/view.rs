@@ -484,7 +484,8 @@ impl Client for Dock {
 // gap is excluded from the HWND, never covered with the backdrop.
 fn appearance(base: Theme, live: bool) -> (Theme, gpui::Rgba) {
     if live {
-        let theme = base.desktop_acrylic();
+        let mut theme = base.desktop_acrylic();
+        theme.border = Theme::acrylic_edge();
         (theme, theme.panel_surface)
     } else {
         (base, solid_surface(base))

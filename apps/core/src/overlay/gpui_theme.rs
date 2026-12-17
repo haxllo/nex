@@ -438,7 +438,8 @@ mod tests {
             };
             assert!(foreground);
             assert_eq!(live.hover, base.hover);
-            assert_eq!(live.search_focus_border(), base.search_focus_border());
+            assert_eq!(live.focus, base.focus);
+            assert_eq!(live.search_focus_border().a, base.search_focus_border().a);
         }
     }
 

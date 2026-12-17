@@ -432,7 +432,7 @@ fn gpui_launcher_depth_has_smooth_dark_relief_no_second_rim_and_local_light() {
             for lamp in [0.26, 0.50, 0.74] {
                 let lit = rig.draw(f, &dark_ramp(f, Some(lamp)), &ink, false);
                 let (cx, strength) = light_center(f, &shaded, &lit);
-                assert!((cx - lamp).abs() <= 0.095 && strength > 0.012, "quiet dark glint missing or stuck: {cx:.2}/{strength:.3}");
+                assert!((cx - lamp).abs() <= 0.095 && strength >= 5.0 / 255., "dark glint too faint or stuck at {dpi} DPI/{height} DIP from lamp {lamp:.2}: {cx:.2}/{strength:.4}");
                 assert_eq!(lit.at(f.panel.0 / 2, f.panel.1 / 2), shaded.at(f.panel.0 / 2, f.panel.1 / 2));
                 frames.push(lit);
                 centroids.push(cx);

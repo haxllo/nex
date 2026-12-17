@@ -91,8 +91,10 @@ float3 DepthLighting(float3 body, float2 original, float2 normal, float d, float
     // Low-contrast highlights deserve a response, not a black/off cliff.
     // The soft source taps still suppress individual pixels and sharp edges.
     float dark = 1.0 - smoothstep(0.08, 0.50, max(outerL, nearL));
-    float rising = smoothstep(lerp(0.025, 0.012, dark),
-                              lerp(0.38, 0.28, dark), outerL - nearL);
+    // Recover actual dim-scene gradient contrast without turning up the
+    // fixed key or the maximum lobe strength. Zero contrast still emits no glint.
+    float gradient = (outerL - nearL) * lerp(1.0, 1.95, dark);
+    float rising = smoothstep(0.017, 0.34, gradient);
     float falling = smoothstep(0.025, 0.44, nearL - outerL);
 
     // A fixed, neutral grazing key gives a black pane gentle curvature.

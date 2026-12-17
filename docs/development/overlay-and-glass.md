@@ -165,7 +165,9 @@ checks, no-frame-readback rule, and solid recovery are unchanged.
 A later Depth iteration separates two effects on dark scenes. Uniform black
 has no features to refract and no moving highlight. It gets a subtle neutral
 grazing light on one side only, with a black center. Real low-contrast
-gradients can produce a moving light response. Both use one wide, curved
+gradients can produce a moving light response. Only that local signal gains
+sensitivity in the dark; the fixed key and maximum brightness do not increase.
+Both use one wide, curved
 rim lobe rather than stacked bright strokes. When an open launcher holds
 dark ink and the scene turns black, its existing luminance correction still
 keeps text readable. It now relaxes by at most 15% at the very edge, easing

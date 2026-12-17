@@ -593,7 +593,7 @@ impl Settings {
                 .child(choices)
                 .when(self.draft.edit.panel_background == crate::config::PanelBackground::Glass, |r| {
                     r.child(div().text_size(px(13.)).text_color(t.text_dim)
-                        .child("Launcher optical preview only. Without its explicit capture opt-in, Nex stays solid."))
+                        .child("Uses Acrylic without capture. Live refraction requires a separate preview opt-in."))
                 })
                 .into_any_element();
         }

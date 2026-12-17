@@ -49,7 +49,7 @@ These are the keys people change first.
 | `max_results` | `20` | Rows shown per query, 5 to 100 |
 | `show_files` | `true` | Include files in results |
 | `show_folders` | `true` | Include folders in results |
-| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` is separate from Acrylic and needs the optical preview for refraction; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
+| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` provides a lighter blur and highlighted rim; actual refraction requires a separate optical launcher preview; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
@@ -90,6 +90,17 @@ availability and the inherent tone of the Settings material.
 On unsupported systems, with transparency disabled or with High Contrast,
 Nex uses a readable solid background instead. System dialogs and the
 Windows tray menu follow Windows. No screen-capture permission is needed.
+
+Choose **Liquid Glass** to use **Clear Glass** on those same Nex windows.
+It's a lighter blur with a light-catching edge, not a camera or screen
+capture. The center has no added color tint. Some labels and controls have
+their own backgrounds for contrast. Settings shows which preview is
+available. Save applies it across Nex; Revert undoes the preview. As with
+Acrylic, unsupported effects leave a solid, usable window.
+
+Clear Glass does **not** bend the desktop. Only the separate optical launcher
+preview can refract it. That preview requires explicit permission to capture
+the whole monitor; simply selecting the theme doesn't grant that permission.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

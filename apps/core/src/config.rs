@@ -1322,7 +1322,7 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str("dock_auto_hide = ");
     text.push_str(if cfg.dock_auto_hide { "true" } else { "false" });
     text.push('\n');
-    text.push_str("# Panel background: glass (live refraction) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
+    text.push_str("# Panel background: glass (clear blur, optical launcher preview optional) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
     text.push_str("panel_background = ");
     text.push_str(&json_string(cfg.panel_background.as_str()));
     text.push('\n');

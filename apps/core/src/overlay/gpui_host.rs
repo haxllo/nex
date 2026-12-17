@@ -2774,8 +2774,8 @@ impl Render for PanelSpike {
                             .text_color(if active { theme.text } else { theme.secondary_label() })
                             .bg(theme.label_plate.unwrap_or_else(|| if active { theme.sel } else { gpui::rgba(0) }))
                             .when(active && theme.label_plate.is_some(), |s| s.bg(theme.bg_raised))
-                            .hover(move |style| style.bg(theme.hover))
-                            .active(move |style| style.bg(theme.pressed))
+                            .hover(move |style| style.bg(if theme.label_plate.is_some() { theme.bg_raised } else { theme.hover }))
+                            .active(move |style| style.bg(if theme.label_plate.is_some() { theme.bg_opaque } else { theme.pressed }))
                             .child(tab.label())
                             .on_click(cx.listener(
                                 move |this, _: &gpui::ClickEvent, _window, cx| {

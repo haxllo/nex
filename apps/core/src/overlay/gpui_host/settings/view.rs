@@ -598,10 +598,10 @@ impl Settings {
                     r.child(div().text_size(px(13.))
                         .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c))
                         .child(if self.surface.clear_glass_live() {
-                        "Settings: Clear Glass • blur and edge lighting, no refraction."
-                    } else {
-                        "Settings: solid until Clear Glass is available."
-                    }))
+                            "Settings: Clear Glass • blur and edge lighting, no refraction."
+                        } else {
+                            "Settings: solid until Clear Glass is available."
+                        }))
                 })
                 .into_any_element();
         }

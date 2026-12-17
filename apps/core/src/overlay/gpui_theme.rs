@@ -194,7 +194,7 @@ pub(crate) struct Theme {
 /// A single tint for all GPUI sheets. This is a foreground wash over real
 /// DWM Acrylic, never a substitute for the OS backdrop.
 pub(crate) fn acrylic_tint(light: bool) -> Rgba {
-    if light { hex(0xff_ff_ff_60) } else { hex(0x0f_12_18_5c) }
+    if light { hex(0xff_ff_ff_a6) } else { hex(0x0f_12_18_b0) }
 }
 
 impl Theme {
@@ -218,7 +218,7 @@ impl Theme {
     /// secondary fills retain their own alpha and crisp text. Never return a
     /// clear fill, even over a driver that accepts Acrylic but draws no frost.
     pub(crate) fn desktop_acrylic(self) -> Self {
-        let mut theme = self.with_glass_ink(0.68);
+        let mut theme = self.with_glass_ink(0.90);
         theme.panel_surface = acrylic_tint(self.mode == ThemeMode::Light);
         theme
     }
@@ -435,7 +435,7 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let base = Theme::for_mode(mode);
             let live = base.desktop_acrylic();
-            assert!((0.35..0.4).contains(&live.panel_surface.a));
+            assert!((0.64..0.70).contains(&live.panel_surface.a));
             assert_eq!(live.bg_opaque, base.bg_opaque);
             assert_eq!(live.bg_raised, base.bg_raised);
             let foreground = match mode {
@@ -443,9 +443,12 @@ mod tests {
                 ThemeMode::Dark => live.text.r > base.text.r,
             };
             assert!(foreground);
-            let panel = over_opaque(live.panel_surface, base.bg);
-            for label in [live.text, live.text_dim, live.text_faint] {
-                assert_contrast(mode, "acrylic label", label, panel, 4.5);
+            // Blur alone cannot tame a whole white editor or black image.
+            for behind in [hex(0x00_00_00_ff), base.bg, hex(0xff_ff_ff_ff)] {
+                let panel = over_opaque(live.panel_surface, behind);
+                for label in [live.text, live.text_dim, live.text_faint] {
+                    assert_contrast(mode, "acrylic label", label, panel, 4.5);
+                }
             }
         }
     }

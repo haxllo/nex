@@ -93,7 +93,9 @@ pub(super) fn appearance(mode: ThemeMode, acrylic: bool) -> (Theme, gpui::Rgba) 
             t.focus = rgb(0xacc9ff);
         }
     };
-    (t, crate::overlay::gpui_theme::acrylic_tint(mode == ThemeMode::Light))
+    // The framed Settings backdrop is already tinted by DWM, unlike the
+    // direct host brush behind the borderless overlays.
+    (t, if mode == ThemeMode::Light { rgba(0xffffff60) } else { rgba(0x0f12185c) })
 }
 
 fn wallpaper() -> gpui::Background {

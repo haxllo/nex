@@ -106,9 +106,10 @@ impl Geometry {
         let inside = |s: Sheet| s.x >= 0 && s.y >= 0 && s.w > 0 && s.h > 0
             && s.x.checked_add(s.w).is_some_and(|right| right <= w)
             && s.y.checked_add(s.h).is_some_and(|bottom| bottom <= h);
+        if dpi == 0 || !inside(a) { return None; }
         let other = b.is_none_or(|s| inside(s)
             && (a.y + a.h <= s.y || s.y + s.h <= a.y || a.x + a.w <= s.x || s.x + s.w <= a.x));
-        (dpi != 0 && inside(a) && other).then_some(Self { w, h, dpi, sheets: [Some(a), b] })
+        other.then_some(Self { w, h, dpi, sheets: [Some(a), b] })
     }
     fn size(self) -> (i32, i32) { (self.w, self.h) }
     fn dpi(self) -> u32 { self.dpi }
@@ -193,6 +194,7 @@ impl Surface {
         if self.target.is_some_and(|r| r.dark.is_some()) {
             self.target = None;
             self.live = false;
+            self.pending = false;
             self.ticket = self.ticket.wrapping_add(1);
         }
     }

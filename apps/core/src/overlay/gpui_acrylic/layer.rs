@@ -108,6 +108,57 @@ impl Layer {
     }
 }
 
+#[cfg(test)]
+mod gpui_overlay_compositor_tests {
+    use super::*;
+    use crate::overlay::gpui_acrylic::Sheet;
+    use windows::Win32::{UI::WindowsAndMessaging as wm, Graphics::DirectComposition::*};
+    use windows::core::w;
+
+    #[test]
+    fn hidden_overlay_can_rebind_its_clip_without_a_second_hwnd_or_frame() {
+        // Use only a hidden app-owned HWND. No pixels, focus, shell state, or
+        // user policy are sampled or changed. VM composition may be missing;
+        // in that case the prerequisite check documents the solid fallback.
+        std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
+            unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+            {
+                let hwnd = unsafe {
+                    wm::CreateWindowExW(wm::WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None,
+                        wm::WS_POPUP, 0, 0, 760, 60, None, None, None, None).unwrap()
+                };
+                if crate::overlay::bar::native::acrylic_allowed(hwnd.0 as _) {
+                    let top: IDCompositionDevice = unsafe { DCompositionCreateDevice(None) }.unwrap();
+                    let foreground = unsafe { top.CreateTargetForHwnd(hwnd, true) }.unwrap();
+                    let visual = unsafe { top.CreateVisual() }.unwrap();
+                    unsafe { foreground.SetRoot(&visual) }.unwrap();
+                    unsafe { top.Commit() }.unwrap();
+                    let mut lower = Layer::new(hwnd.0 as _).unwrap();
+                    for h in [60, 417, 60] {
+                        unsafe {
+                            wm::SetWindowPos(hwnd, None, 0, 0, 760, h,
+                                wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE).unwrap()
+                        };
+                        let full = Sheet { x: 0, y: 0, w: 760, h, radius_dip: 16 };
+                        let geometry = Geometry::new(760, h, 96, full, None).unwrap();
+                        lower.place(geometry).unwrap();
+                        assert!(!unsafe { wm::IsWindowVisible(hwnd) }.as_bool());
+                    }
+                    drop(lower);
+                    // Removing Nex's material leaves GPUI's top slot usable.
+                    unsafe { foreground.SetRoot(&visual) }.unwrap();
+                    unsafe { top.Commit() }.unwrap();
+                } else {
+                    eprintln!("Windows composition or system transparency unavailable on this runner");
+                }
+                unsafe { wm::DestroyWindow(hwnd) }.unwrap();
+            }
+            unsafe { RoUninitialize() };
+        }).join().unwrap();
+    }
+}
+
 impl Drop for Layer {
     fn drop(&mut self) {
         // COM target identity, not a naked HWND. Drop cannot clear another

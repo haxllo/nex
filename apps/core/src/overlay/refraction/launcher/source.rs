@@ -1,7 +1,7 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
 //! Keep the OS capture indicator, accept only matching monitor-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
-use super::{Gpu, View};
+use super::{Gpu, Ticket, View, may_capture};
 use crossbeam_channel::{Receiver, bounded};
 use windows::{
     Foundation::TypedEventHandler,
@@ -48,7 +48,10 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub(super) fn new(gpu: &Gpu, view: View) -> Result<Self> {
+    pub(super) fn new(gpu: &Gpu, view: View, ticket: &Ticket) -> Result<Self> {
+        if !may_capture(view.hwnd, ticket) {
+            return Err(Error::new(E_FAIL, "launcher not current, visible and capture-excluded"));
+        }
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(E_NOTIMPL.into());
         }
@@ -96,6 +99,11 @@ impl Capture {
             closed,
             frames,
         };
+        // The owner may have hidden or lost exclusion while the GPU/frame
+        // pool was being allocated. Check again directly at the capture call.
+        if !may_capture(view.hwnd, ticket) {
+            return Err(Error::new(E_FAIL, "launcher retired or lost capture exclusion before start"));
+        }
         capture.session.StartCapture()?;
         Ok(capture)
     }

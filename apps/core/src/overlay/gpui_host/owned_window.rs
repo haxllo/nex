@@ -48,6 +48,7 @@ pub(super) fn custom_edge() -> bool { chrome::custom() }
 /// determine whether to reserve the lower target for true refraction.
 pub(super) fn optics_selected() -> bool {
     chrome::custom() && launcher::requested(PanelBackground::Glass, EXCLUDED.get())
+        && !launcher::failed()
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {
@@ -269,7 +270,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // Eligibility controls the lower tree only. It cannot tear down
         // the owner, or change the frame on a solid Glass/Acrylic fallback.
         let background = STYLE.get();
-        let material = chrome::custom() && launcher::requested(background, EXCLUDED.get());
+        let material = background == PanelBackground::Glass && optics_selected();
         if reveal || s.background != Some(background) {
             let surface = if material {
                 "solid-until-presented"
@@ -293,7 +294,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 dpi,
                 background,
             );
-        } else {
+        } else if background != PanelBackground::Glass || !launcher::failed() {
             launcher::stop();
         }
         s.background = Some(background);

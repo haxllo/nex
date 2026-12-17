@@ -77,21 +77,29 @@ specular rim. Dispersion, center magnification, color grading and the old
 palette wash are disabled. The GPUI text and controls stay on
 top. No second window, work-area change, new focus target or wallpaper
 substitute. Neither the AppBar nor the Dock is an input to this feature.
-Live Glass uses the same neutral label supports as Clear Glass. Black,
-White, and a failed optical worker use their opaque palette. The native launcher keeps its 16-DIP edge across these changes
+Live Glass uses the same neutral label supports as Clear Glass. If the
+optical source fails, the native launcher tries capture-free Clear Glass
+after the optical worker releases its composition slot. It does not
+reopen a failed capture repeatedly while the launcher is up. Black and
+White remain opaque. The launcher keeps its 16-DIP edge across these changes
 where composition supports it. `surface=solid-until-presented` indicates an
 eligible request, not proof of a live material.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
-and checks the setting before starting. A presentation needs a matching
+and checks the setting before starting. It also reads back the launcher
+HWND exclusion directly before starting and on each received frame. A
+presentation needs a matching
 monitor-sized source, a compositor timestamp after the current placement,
-and a successful swap-chain present and composition commit. Hiding, changing
-the request or losing the native owner invalidates old acknowledgements.
+and a successful swap-chain present and composition commit. An inactive
+desktop may not send a new monitor frame after a resize of an excluded
+launcher. The opt-in worker can re-open the same authorized source once for
+that placement; it never unlocks a previous frame. Hiding, changing the
+request or losing the native owner invalidates old acknowledgements.
 Missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`) prevents capture;
 the capture-free path can still be used. Unsupported composition, High
-Contrast, disabled transparency, a missing shader or a failed source
-keep the optical path solid. Look for `[gpui] launcher material=Glass
-presented`, not the legacy worker's log.
+Contrast and disabled transparency still retain opaque pixels. Look for
+`[gpui] launcher material=Glass refracting lens presented`, not a legacy
+worker message or a capture-free Clear Glass receipt.
 
 A present proves the renderer ran, **not** that a particular driver returned
 live pixels behind the excluded window. Check a moving pattern, no reflected

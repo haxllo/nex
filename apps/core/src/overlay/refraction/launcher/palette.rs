@@ -4,19 +4,19 @@
 use std::time::{Duration, Instant};
 use super::{glass_ps::InkTone, gate::CoverToken};
 
-pub(super) const PULSE: Duration = Duration::from_millis(40);
-pub(super) const PROBE_TIMEOUT: Duration = Duration::from_millis(240);
-pub(super) const COVER_TIMEOUT: Duration = Duration::from_millis(400);
+pub(in crate::overlay::refraction) const PULSE: Duration = Duration::from_millis(40);
+pub(in crate::overlay::refraction) const PROBE_TIMEOUT: Duration = Duration::from_millis(240);
+pub(in crate::overlay::refraction) const COVER_TIMEOUT: Duration = Duration::from_millis(400);
 const INTERVAL: Duration = Duration::from_millis(200);
 const DWELL: Duration = Duration::from_millis(280);
 const FRESH: Duration = Duration::from_millis(160);
 const COOLDOWN: Duration = Duration::from_millis(900);
 
 #[derive(Clone, Copy)]
-pub(super) struct Probe {
+pub(in crate::overlay::refraction) struct Probe {
     stamp: i64,
     captured: Instant,
-    pub(super) queued: Instant,
+    pub(in crate::overlay::refraction) queued: Instant,
 }
 
 struct Candidate {
@@ -27,34 +27,34 @@ struct Candidate {
 }
 
 #[derive(Default)]
-pub(super) struct Watch {
+pub(in crate::overlay::refraction) struct Watch {
     latest: Option<(i64, Instant)>,
     used: Option<i64>,
     last_probe: Option<Instant>,
     locked: Option<Instant>,
     candidate: Option<Candidate>,
-    pub(super) pending: Option<Probe>,
-    pub(super) handoff: Option<(CoverToken, Instant)>,
+    pub(in crate::overlay::refraction) pending: Option<Probe>,
+    pub(in crate::overlay::refraction) handoff: Option<(CoverToken, Instant)>,
 }
 
 impl Watch {
-    pub(super) fn fresh_frame(&self, stamp: i64) -> bool {
+    pub(in crate::overlay::refraction) fn fresh_frame(&self, stamp: i64) -> bool {
         self.latest.is_none_or(|(seen, _)| stamp > seen)
     }
 
-    pub(super) fn note_frame(&mut self, stamp: i64, now: Instant) {
+    pub(in crate::overlay::refraction) fn note_frame(&mut self, stamp: i64, now: Instant) {
         if self.fresh_frame(stamp) {
             self.latest = Some((stamp, now));
         }
     }
 
-    pub(super) fn active(&self) -> bool {
+    pub(in crate::overlay::refraction) fn active(&self) -> bool {
         self.pending.is_some() || self.handoff.is_some() || self.candidate.is_some()
             || (self.latest.zip(self.used).is_some_and(|((stamp, _), used)| stamp > used)
                 || (self.latest.is_some() && self.used.is_none()))
     }
 
-    pub(super) fn start_probe(&mut self, now: Instant) -> bool {
+    pub(in crate::overlay::refraction) fn start_probe(&mut self, now: Instant) -> bool {
         if self.pending.is_some() || self.handoff.is_some()
             || self.locked.is_some_and(|until| now < until)
             || self.last_probe.is_some_and(|last| now.duration_since(last) < INTERVAL)
@@ -69,7 +69,7 @@ impl Watch {
         true
     }
 
-    pub(super) fn hint(&mut self, result: InkTone, held: InkTone, now: Instant) {
+    pub(in crate::overlay::refraction) fn hint(&mut self, result: InkTone, held: InkTone, now: Instant) {
         let Some(frame) = self.pending.take() else { return };
         if result == held {
             self.candidate = None;
@@ -81,7 +81,7 @@ impl Watch {
         self.candidate = Some(Candidate { tone: result, since, frame, count });
     }
 
-    pub(super) fn ready(&mut self, now: Instant) -> Option<InkTone> {
+    pub(in crate::overlay::refraction) fn ready(&mut self, now: Instant) -> Option<InkTone> {
         if self.handoff.is_some() || self.pending.is_some() { return None; }
         let v = self.candidate.as_ref()?;
         let (latest, _) = self.latest?;
@@ -97,7 +97,7 @@ impl Watch {
         (safe && now.duration_since(v.since) >= DWELL).then_some(v.tone)
     }
 
-    pub(super) fn switched(&mut self, now: Instant) {
+    pub(in crate::overlay::refraction) fn switched(&mut self, now: Instant) {
         self.handoff = None;
         self.pending = None;
         self.candidate = None;

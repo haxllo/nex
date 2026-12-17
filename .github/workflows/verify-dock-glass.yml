@@ -1,0 +1,38 @@
+name: Verify Dock Classic Glass (synthetic)
+
+on:
+  pull_request:
+    paths:
+      - 'apps/core/src/overlay/refraction/dock/**'
+      - 'apps/core/src/overlay/refraction/dock.rs'
+      - 'apps/core/src/overlay/refraction/external.rs'
+      - 'apps/core/src/overlay/gpui_host/native_dock/**'
+      - '.github/workflows/verify-dock-glass.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dock-glass-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dock-optics:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Render real Dock compositor with synthetic pixels only
+        shell: pwsh
+        env:
+          NEX_TEST_DOCK_GLASS_DIR: ${{ github.workspace }}/artifacts/dock-glass
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_dock_classic_warp -- --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nex-dock-classic-glass-${{ github.event.pull_request.head.sha }}
+          path: artifacts/dock-glass/
+          if-no-files-found: error

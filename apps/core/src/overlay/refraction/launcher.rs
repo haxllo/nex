@@ -5,9 +5,9 @@
 //! The UI sends measured geometry and polls one acknowledgement on its existing
 //! mirror tick. It never waits for a frame. An old size, even A -> B -> A, and
 //! a previous show each own different readiness flags. Opaque until proven.
-mod gate;
+pub(super) mod gate;
 pub(super) mod geometry;
-mod palette;
+pub(super) mod palette;
 pub(super) mod source;
 #[cfg(test)]
 mod optics_test;
@@ -118,6 +118,7 @@ pub(crate) fn live() -> bool { ink().is_some() }
 pub(crate) struct PaletteCover(Ticket, CoverToken);
 
 impl PaletteCover {
+    pub(super) fn new(ticket: Ticket, token: CoverToken) -> Self { Self(ticket, token) }
     pub(crate) fn painted(self) { self.0.cover_painted(self.1); }
 }
 
@@ -314,7 +315,7 @@ fn owner_visible(hwnd: isize) -> bool {
         && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
 }
 
-fn capture_excluded(hwnd: isize) -> bool {
+pub(super) fn capture_excluded(hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };

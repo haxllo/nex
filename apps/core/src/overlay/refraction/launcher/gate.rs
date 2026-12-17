@@ -16,33 +16,33 @@ const COVERED_BLACK: u64 = 8;
 const SERIAL: u64 = MASK + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CoverToken(u64);
+pub(in crate::overlay::refraction) struct CoverToken(u64);
 
 impl CoverToken {
-    pub(super) fn tone(self) -> InkTone {
+    pub(in crate::overlay::refraction) fn tone(self) -> InkTone {
         if self.0 & MASK == WAIT_WHITE { InkTone::White } else { InkTone::Black }
     }
     fn covered(self) -> u64 { self.0 + 2 }
 }
 
-pub(super) enum InkFrame {
+pub(in crate::overlay::refraction) enum InkFrame {
     Solid,
     Live(InkTone),
     Cover(InkTone, Option<CoverToken>),
 }
 
 #[derive(Clone)]
-pub(super) struct Ticket {
+pub(in crate::overlay::refraction) struct Ticket {
     after_qpc: i64,
     state: Arc<AtomicU64>,
 }
 
 impl Ticket {
-    pub(super) fn new(after_qpc: i64) -> Self {
+    pub(in crate::overlay::refraction) fn new(after_qpc: i64) -> Self {
         Self { after_qpc, state: Arc::new(AtomicU64::new(PENDING)) }
     }
 
-    pub(super) fn frame(&self) -> InkFrame {
+    pub(in crate::overlay::refraction) fn frame(&self) -> InkFrame {
         let state = self.state.load(Ordering::Acquire);
         match state & MASK {
             LIVE_WHITE => InkFrame::Live(InkTone::White),
@@ -55,26 +55,26 @@ impl Ticket {
         }
     }
 
-    pub(super) fn ink(&self) -> Option<InkTone> {
+    pub(in crate::overlay::refraction) fn ink(&self) -> Option<InkTone> {
         if let InkFrame::Live(ink) = self.frame() { Some(ink) } else { None }
     }
 
     #[cfg(test)]
-    pub(super) fn live(&self) -> bool { self.ink().is_some() }
+    pub(in crate::overlay::refraction) fn live(&self) -> bool { self.ink().is_some() }
 
-    pub(super) fn pending(&self) -> bool { self.state.load(Ordering::Acquire) == PENDING }
+    pub(in crate::overlay::refraction) fn pending(&self) -> bool { self.state.load(Ordering::Acquire) == PENDING }
 
-    pub(super) fn current(&self) -> bool {
+    pub(in crate::overlay::refraction) fn current(&self) -> bool {
         !matches!(self.state.load(Ordering::Acquire) & MASK, RETIRED | FAILED)
     }
 
-    pub(super) fn accepts(&self, stamp: i64) -> bool { stamp > self.after_qpc && self.current() }
+    pub(in crate::overlay::refraction) fn accepts(&self, stamp: i64) -> bool { stamp > self.after_qpc && self.current() }
 
-    pub(super) fn acknowledge(&self, ink: InkTone) -> bool {
+    pub(in crate::overlay::refraction) fn acknowledge(&self, ink: InkTone) -> bool {
         self.change(PENDING, ink as u64)
     }
 
-    pub(super) fn arm_cover(&self, next: InkTone) -> Option<CoverToken> {
+    pub(in crate::overlay::refraction) fn arm_cover(&self, next: InkTone) -> Option<CoverToken> {
         let state = self.state.load(Ordering::Acquire);
         let (current, next_state) = match next {
             InkTone::White => (LIVE_BLACK, WAIT_WHITE),
@@ -85,34 +85,34 @@ impl Ticket {
         self.change(state, next).then_some(CoverToken(next))
     }
 
-    pub(super) fn cover_painted(&self, token: CoverToken) -> bool {
+    pub(in crate::overlay::refraction) fn cover_painted(&self, token: CoverToken) -> bool {
         self.change(token.0, token.covered())
     }
 
-    pub(super) fn protected_by(&self, token: CoverToken) -> bool {
+    pub(in crate::overlay::refraction) fn protected_by(&self, token: CoverToken) -> bool {
         self.state.load(Ordering::Acquire) == token.covered()
     }
 
-    pub(super) fn reveal_covered(&self, token: CoverToken) -> bool {
+    pub(in crate::overlay::refraction) fn reveal_covered(&self, token: CoverToken) -> bool {
         self.change(token.covered(), (token.0 & !MASK) | token.tone() as u64)
     }
 
     // The worker has not touched the lower frame if the cover was never
     // acknowledged. On that timeout, return to the known old ink rather
     // than leave a permanent covering panel after a suspended frame clock.
-    pub(super) fn cancel_unpainted(&self, token: CoverToken, previous: InkTone) -> bool {
+    pub(in crate::overlay::refraction) fn cancel_unpainted(&self, token: CoverToken, previous: InkTone) -> bool {
         self.change(token.0, (token.0 & !MASK) | previous as u64)
     }
 
-    pub(super) fn failed(&self) -> bool { self.state.load(Ordering::Acquire) == FAILED }
+    pub(in crate::overlay::refraction) fn failed(&self) -> bool { self.state.load(Ordering::Acquire) == FAILED }
 
-    pub(super) fn fail(&self) {
+    pub(in crate::overlay::refraction) fn fail(&self) {
         let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
             (!matches!(state & MASK, RETIRED | FAILED)).then_some(FAILED)
         });
     }
 
-    pub(super) fn retire(&self) { self.state.store(RETIRED, Ordering::Release); }
+    pub(in crate::overlay::refraction) fn retire(&self) { self.state.store(RETIRED, Ordering::Release); }
 
     fn change(&self, from: u64, to: u64) -> bool {
         self.state.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()

@@ -1,7 +1,10 @@
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
 use super::{Event, Frame, Proxy, model, send};
 use crate::config::PanelBackground;
-use crate::overlay::gpui_acrylic::{Client, Layout, Surface};
+use crate::overlay::{
+    gpui_acrylic::{Client, Layout, Surface},
+    refraction::dock::{self, Face, Glass},
+};
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
     AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
@@ -25,6 +28,8 @@ pub(super) struct Dock {
     icons: HashMap<String, CachedIcon>,
     frame: Frame,
     surface: Surface,
+    glass: Glass,
+    acrylic_background: PanelBackground,
     menu: Option<String>,
     menu_explicit: bool,
     picker_id: u64,
@@ -39,6 +44,8 @@ impl Dock {
             icons: HashMap::new(),
             frame: Frame::default(),
             surface: Surface::default(),
+            glass: Glass::default(),
+            acrylic_background: PanelBackground::Black,
             menu: None,
             menu_explicit: false,
             picker_id: 0,
@@ -49,6 +56,7 @@ impl Dock {
     }
     pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
         if self.frame.style_revision != f.style_revision {
+            self.glass.stop();
             self.announced = None;
         }
         let new_epoch = self.frame.epoch != f.epoch;
@@ -58,6 +66,7 @@ impl Dock {
             super::DISMISSED_PICKER.load(Ordering::Acquire),
         );
         if new_epoch || new_foreground || clicked_outside {
+            self.glass.stop();
             self.clear_picker();
             self.press = Default::default();
             self.announced = None;
@@ -102,13 +111,17 @@ impl Dock {
         cx.notify();
         (count, rows)
     }
+    pub(super) fn stop_lens(&mut self) { self.glass.stop(); }
+
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
+        self.glass.stop();
         self.clear_picker();
         for (_, icon) in self.icons.drain() {
             icon.release(cx)
         }
     }
     fn clear_picker(&mut self) {
+        if self.menu.is_some() { self.glass.stop(); }
         super::forget_picker(std::mem::take(&mut self.picker_id));
         self.menu = None;
         self.menu_explicit = false;
@@ -121,6 +134,7 @@ impl Dock {
         if path.is_none() {
             self.clear_picker();
         } else {
+            if self.menu.is_none() { self.glass.stop(); }
             self.menu = path;
             self.picker_id = super::new_picker();
             if !self.menu_explicit && self.pointer_watch.is_none() {
@@ -473,15 +487,12 @@ impl Client for Dock {
     }
 
     fn style(&self) -> (PanelBackground, ThemeMode) {
-        (
-            self.frame.background.unwrap_or(PanelBackground::Black),
-            self.frame.mode.unwrap_or(ThemeMode::Dark),
-        )
+        (self.acrylic_background, self.frame.mode.unwrap_or(ThemeMode::Dark))
     }
 }
 
-// The strip and chooser share one window, one receipt and one fill. Their
-// gap is excluded from the HWND, never covered with the backdrop.
+// Native Acrylic has one owner/commit. Optical Glass has separate ink
+// for each sheet but shares one transparent lower tree and keeps the gap clear.
 fn appearance(base: Theme, live: bool) -> (Theme, gpui::Rgba) {
     if live {
         let mut theme = base.desktop_acrylic();
@@ -496,16 +507,73 @@ fn solid_surface(theme: Theme) -> gpui::Rgba {
     gpui::Rgba { a: 1., ..theme.bg_raised }
 }
 
+fn optical_appearance(fallback: (Theme, gpui::Rgba), face: &Face) -> (Theme, gpui::Rgba) {
+    if let Some(ink) = face.live {
+        let theme = Theme::for_mode(ink.mode()).optical_glass();
+        (theme, theme.panel_surface)
+    } else if let Some(ink) = face.covered {
+        appearance(Theme::for_mode(ink.mode()), false)
+    } else {
+        fallback
+    }
+}
+
+fn acrylic_background(
+    panel: PanelBackground, preview: bool, wants_lens: bool, worker_holds_slot: bool,
+) -> PanelBackground {
+    match (panel, preview, wants_lens, worker_holds_slot) {
+        (PanelBackground::Acrylic, _, _, true) => PanelBackground::Black,
+        (PanelBackground::Glass, true, false, false) => PanelBackground::Acrylic,
+        _ => panel,
+    }
+}
+
 impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
-        let (t, fill) = appearance(base, self.draw_acrylic(window, cx));
         let epoch = self.frame.epoch;
+        let raw = super::HWND_NATIVE.load(Ordering::Acquire);
+        let background = self.frame.background.unwrap_or(PanelBackground::Black);
+        let preview = background == PanelBackground::Glass && dock::explicitly_enabled();
+        let plan = if preview {
+            super::hwnd::optical_plan(window, raw, epoch, self.menu.is_some())
+        } else {
+            None
+        };
+        self.glass.select(plan);
+        self.acrylic_background = acrylic_background(
+            background, preview, self.glass.wants_lens(), self.glass.busy(),
+        );
+        let fallback = appearance(base, self.draw_acrylic(window, cx));
+        if !self.surface.has_layer() && !self.surface.live()
+            && let Some(optical) = self.glass.startable()
+        {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |dock, _| {
+                    if !dock.surface.has_layer() && !dock.surface.live()
+                        && super::hwnd::optical_plan(window, raw, epoch, dock.menu.is_some()) == Some(optical)
+                    {
+                        // The exact solid cover has now been submitted.
+                        dock.glass.start(optical);
+                    }
+                });
+            });
+            window.request_animation_frame();
+        }
+        let [mut strip_face, mut picker_face] = self.glass.faces();
+        let (t, fill) = optical_appearance(fallback, &strip_face);
+        let (picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
+        // This callback follows submission of each opaque cover, not
+        // a future scene or another sheet's palette.
+        for receipt in [strip_face.receipt.take(), picker_face.receipt.take()].into_iter().flatten() {
+            window.on_next_frame(move |_, _| receipt.painted());
+            window.request_animation_frame();
+        }
         // This callback is registered DURING draw. The next display tick can
         // acknowledge this scene only after the current draw/present turn.
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
-        let raw = super::HWND_NATIVE.load(Ordering::Acquire);
         let width = (f32::from(viewport.width) * scale).round() as i32;
         let height = (f32::from(viewport.height) * scale).round() as i32;
         let key = (epoch, width, height);
@@ -565,10 +633,11 @@ impl Render for Dock {
                     .min_h_0()
                     .flex_1()
                     .rounded(px(model::RADIUS))
-                    .bg(fill)
+                    .bg(picker_fill)
                     .border_1()
-                    .border_color(t.border)
-                    .child(self.chooser(g, t, cx)),
+                    .border_color(picker_theme.border)
+                    .text_color(picker_theme.text)
+                    .child(self.chooser(g, picker_theme, cx)),
             );
         }
         let items = div()
@@ -645,6 +714,19 @@ impl Render for Dock {
 #[cfg(test)]
 mod gpui_dock_surface_tests {
     use super::*;
+
+    #[test]
+    fn optical_preview_fallback_never_competes_for_the_lower_tree() {
+        use PanelBackground::{Acrylic, Black, Glass, White};
+        // Shipping behavior: opt-in is Dock-specific and Glass-only.
+        for panel in [Acrylic, Black, Glass, White] {
+            assert_eq!(acrylic_background(panel, false, false, false), panel);
+        }
+        assert_eq!(acrylic_background(Glass, true, false, false), Acrylic);
+        assert_eq!(acrylic_background(Glass, true, false, true), Glass);
+        assert_eq!(acrylic_background(Glass, true, true, false), Glass);
+        assert_eq!(acrylic_background(Acrylic, false, false, true), Black);
+    }
 
     #[test]
     fn strip_and_chooser_use_only_the_verified_backdrop_or_opaque_fallback() {

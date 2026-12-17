@@ -125,9 +125,9 @@ preserved only in the test baseline, not approximated inside the client.
 
 This covers the launcher and its content modes only. No second window,
 work-area change, new focus target, wallpaper substitute, or Gaussian
-stand-in for Glass. Settings, AppBar, Dock and other windows continue to
-use their solid fallback when Glass is selected. Black, White and native
-capture-free Acrylic are unchanged. `surface=solid-until-presented`
+stand-in for Glass. Launcher consent applies to none of the other windows.
+The AppBar and Dock have separate policies and opt-ins below; Settings is
+unchanged. Black, White and native capture-free Acrylic are unchanged. `surface=solid-until-presented`
 indicates an eligible request, not proof of a live lens.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
@@ -620,6 +620,24 @@ prepared dock is revealed only after the current page reports its layout.
 A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
+
+## Native GPUI Dock optical preview
+
+The native Dock and its grouped-window picker can reuse the ClassicUnfolded
+profile without changing the Launcher or the taskbar lease. Each face has its
+own circular-corner optical geometry and adaptive foreground ink, but both
+are composited into the same transparent lower tree. The strip's placement
+and the input-free gap are unchanged; there is no extra capture or input
+window.
+
+`NEX_GPUI_DOCK_MATERIALS=allow-foreground-window-capture` is a separate explicit
+preview permission for eligible foreign foreground windows on disposable
+test desktops. The Launcher-only monitor flag cannot authorize it. The Dock
+never substitutes a wallpaper or monitor capture; it falls back to clipped
+native Acrylic (or solid when transparency is unavailable) whenever one
+verified window cannot provide both padded crops. The Windows capture
+indicator remains enabled and cursor/secondary windows stay disabled.
+See [the Dock preview checklist](gpui-dock-glass.md).
 
 ## Native AppBar: wallpaper strip, optional optical popovers
 

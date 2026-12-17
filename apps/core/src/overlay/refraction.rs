@@ -23,6 +23,8 @@
 #[cfg(feature = "gpui-panel")]
 pub(crate) mod launcher;
 #[cfg(feature = "gpui-panel")]
+pub(crate) mod dock;
+#[cfg(feature = "gpui-panel")]
 mod external;
 #[cfg(feature = "gpui-panel")]
 pub(in crate::overlay) mod popover;

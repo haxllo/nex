@@ -227,6 +227,19 @@ jobs:
           path: artifacts/glass-optics-ab/
           if-no-files-found: error
 
+      - name: Render launcher Glass Studio directions
+        shell: pwsh
+        env:
+          NEX_TEST_GLASS_STUDIO_DIR: ${{ github.workspace }}/artifacts/glass-studio
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel glass_studio_warp_maps_light_shadows_and_publishes_comparison -- --nocapture
+
+      - name: Upload synthetic Glass Studio comparisons
+        uses: actions/upload-artifact@v4
+        with:
+          name: nex-glass-studio-${{ github.event.pull_request.head.sha || github.sha }}
+          path: artifacts/glass-studio/
+          if-no-files-found: error
+
       # This test writes synthetic data to the disposable runner clipboard.
       - name: Test clipboard history restore on Windows
         timeout-minutes: 10

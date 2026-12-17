@@ -122,19 +122,26 @@ fn base64(bytes: &[u8]) -> String {
 /// at start instead of failing the build.
 fn compile_glass_shaders() {
     println!("cargo:rerun-if-changed=src/overlay/glass_ps.hlsl");
+    println!("cargo:rerun-if-changed=src/overlay/glass_studio.hlsl");
     let Ok(out) = std::env::var("OUT_DIR") else { return };
     let out = PathBuf::from(out);
     let src = std::fs::read("src/overlay/glass_ps.hlsl").unwrap_or_default();
+    let mut studio_source = src.clone();
+    studio_source.push(b'\n');
+    studio_source.extend(std::fs::read("src/overlay/glass_studio.hlsl").unwrap_or_default());
     // Keep in step with the passes in `overlay::glass_ps`.
     let shaders = [
         ("ps_glass.dxbc", "PSGlass", "ps_5_0"),
+        ("ps_glass_studio.dxbc", "PSGlassStudio", "ps_5_0"),
         ("ps_ink.dxbc", "PSSurfaceInk", "ps_5_0"),
         ("ps_crop.dxbc", "PSCrop", "ps_5_0"),
         ("ps_down.dxbc", "PSDown", "ps_5_0"),
         ("vs_main.dxbc", "VSMain", "vs_5_0"),
     ];
     for (file, entry, target) in shaders {
-        let bytes = match compile(&src, entry, target, 1 << 15) {
+        // The studio bytecode is embedded only by the synthetic test binary.
+        let source = if entry == "PSGlassStudio" { &studio_source } else { &src };
+        let bytes = match compile(source, entry, target, 1 << 15) {
             Ok(bytes) => bytes,
             Err(why) => {
                 for line in format!("glass shader {entry} was not compiled at build time: {why}").lines() {

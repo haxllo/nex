@@ -48,6 +48,8 @@ mod embedded {
     pub const PS_CROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_crop.dxbc"));
     pub const PS_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_down.dxbc"));
     pub const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.dxbc"));
+    #[cfg(test)]
+    pub const PS_STUDIO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass_studio.dxbc"));
     pub const PS_INK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_ink.dxbc"));
 }
 
@@ -517,6 +519,56 @@ impl GlassPs {
         target: &ID3D11RenderTargetView,
         ink: Option<&SurfaceInk>,
     ) -> Result<(), String> {
+        self.draw_pass(source, source_box, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, ink, &self.ps_glass, [0.; 4])
+    }
+
+    #[cfg(test)]
+    pub(super) fn studio_shader(&self) -> Result<ID3D11PixelShader, String> {
+        unsafe { shader_ps(&self.dev, embedded::PS_STUDIO, "PSGlassStudio") }
+    }
+
+    #[cfg(test)]
+    // The experiment deliberately has no entry point receiving live WGC
+    // source boxes, desktop coordinates, backdrop HWNDs, or GUI handles.
+    pub(super) fn draw_studio_fixture(
+        &self,
+        source: &ID3D11Texture2D,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
+        shader: &ID3D11PixelShader,
+        options: [f32; 4],
+    ) -> Result<(), String> {
+        self.draw_pass(source, None, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, ink, shader, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass(
+        &self,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
+        shader: &ID3D11PixelShader,
+        options: [f32; 4],
+    ) -> Result<(), String> {
         let (rw, rh) = source_size;
         if rw == 0 || rh == 0 {
             return Err("[nex][glass] empty backdrop".into());
@@ -595,8 +647,9 @@ impl GlassPs {
                 };
                 cb.opt[2] = tone as u8 as f32;
             }
+            cb.lens_a = options;
             self.pass(
-                &self.ps_glass,
+                shader,
                 target,
                 buffer.0,
                 buffer.1,

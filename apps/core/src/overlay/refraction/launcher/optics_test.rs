@@ -11,6 +11,8 @@ use windows::Win32::{
     },
 };
 
+mod studio;
+
 type Pixel = [u8; 4]; // premultiplied BGRA for rendered outputs
 const COLOR: Pixel = [47, 112, 183, 255];
 
@@ -136,6 +138,23 @@ fn render(
     look: &glass_ps::Look,
     ink: Option<&glass_ps::SurfaceInk>,
 ) -> Image {
+    render_pass(device, context, shader, input, panel, margin, pad, scale, look, ink, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pass(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    shader: &glass_ps::GlassPs,
+    input: &Image,
+    panel: (u32, u32),
+    margin: u32,
+    pad: u32,
+    scale: f32,
+    look: &glass_ps::Look,
+    ink: Option<&glass_ps::SurfaceInk>,
+    studio: Option<(&ID3D11PixelShader, [f32; 4])>,
+) -> Image {
     let size = (panel.0 + 2 * margin, panel.1 + 2 * margin);
     let base = D3D11_TEXTURE2D_DESC {
         Width: size.0, Height: size.1, MipLevels: 1, ArraySize: 1,
@@ -155,8 +174,13 @@ fn render(
     }, None);
     let mut target = None;
     unsafe { device.CreateRenderTargetView(&output, None, Some(&mut target)) }.unwrap();
-    shader.draw_with_surface_ink(&source, None, input.size, size, panel, margin, pad, CORNER_RADIUS,
-        scale, look, &target.unwrap(), ink).unwrap();
+    let target = target.unwrap();
+    match studio {
+        Some((pass, options)) => shader.draw_studio_fixture(&source, input.size, size, panel, margin,
+            pad, CORNER_RADIUS, scale, look, &target, ink, pass, options).unwrap(),
+        None => shader.draw_with_surface_ink(&source, None, input.size, size, panel, margin,
+            pad, CORNER_RADIUS, scale, look, &target, ink).unwrap(),
+    };
     shader.unbind();
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     let mut pixels = Vec::with_capacity((size.0 * size.1) as usize);

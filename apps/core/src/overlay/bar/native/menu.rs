@@ -875,6 +875,9 @@ impl Render for Menu {
             .font_family(LauncherType::family())
             .text_size(px(13.))
             .line_height(px(18.))
+            .when(self.backdrop.live(), |s| {
+                s.relative().child(crate::overlay::gpui_acrylic::outline(12.))
+            })
             .child(self.header(cx))
             .child(self.divider())
             .child(list)

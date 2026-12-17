@@ -878,7 +878,12 @@ struct PanelSpike {
 
 impl PanelSpike {
     fn panel_root(&self) -> gpui::Div {
-        owned_window::panel(self.theme)
+        let mut theme = self.theme;
+        if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
+            // Reuse the existing physical 1px stroke, not a second border.
+            theme.border = Theme::acrylic_edge();
+        }
+        owned_window::panel(theme)
     }
 
     fn new(

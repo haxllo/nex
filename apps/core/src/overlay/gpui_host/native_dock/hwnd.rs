@@ -116,10 +116,14 @@ pub(super) fn foreground() -> Option<super::model::WindowOwner> {
 
 pub(super) fn cloak(raw: isize, on: bool) -> bool {
     let flag = i32::from(on);
-    raw != 0
+    let ok = raw != 0
         && unsafe {
             DwmSetWindowAttribute(raw as _, DWMWA_CLOAK as u32, &flag as *const i32 as _, 4) >= 0
-        }
+        };
+    if raw != 0 && (ok || on) {
+        crate::overlay::gpui_acrylic::cloak_shadow(raw, on);
+    }
+    ok
 }
 pub(super) fn conceal(raw: isize) {
     if raw != 0 && !cloak(raw, true) {

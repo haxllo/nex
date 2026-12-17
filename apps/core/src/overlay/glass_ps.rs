@@ -35,11 +35,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RENDER_TARGET_VIEW_DESC,
     D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_USAGE_STAGING,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
     D3D11_RTV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC}};
 
 mod embedded {
     // Written by `build.rs`. Empty when the build machine could not run the
@@ -97,6 +97,8 @@ pub struct Look {
     pub classic_corner: bool,
     /// Bounded, one-to-one Classic sampling, independent of palette/light.
     pub classic_unfolded: bool,
+    /// Per-profile live ink; the archived and original optical profiles keep their exact palette.
+    pub live_ink: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -124,6 +126,7 @@ impl Look {
             balance_frost: false,
             classic_corner: false,
             classic_unfolded: false,
+            live_ink: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -180,6 +183,7 @@ impl Look {
             balance_frost: false,
             classic_corner: false,
             classic_unfolded: false,
+            live_ink: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -222,6 +226,7 @@ impl Look {
             balance_frost: false,
             classic_corner: false,
             classic_unfolded: false,
+            live_ink: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -352,18 +357,21 @@ pub(crate) enum InkTone {
 }
 
 /// A 1×1 R8 surface holds only the categorical ink decision. Never stage
-/// an image, RGB sample, histogram, or luma. The mode stays latched while
-/// the matching foreground and material are exposed together.
+/// an image, RGB sample, histogram, or luma. Only a matching foreground
+/// receipt can change the mode exposed on the composition swap chain.
 pub(crate) struct SurfaceInk {
     ps: ID3D11PixelShader,
     result: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
     staging: ID3D11Texture2D,
     tone: Cell<Option<InkTone>>,
+    requalify_placement: Cell<bool>,
 }
 
 impl SurfaceInk {
     pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
+    pub(crate) fn set_tone(&self, next: InkTone) { self.tone.set(Some(next)); }
+    pub(crate) fn requalify_placement(&self) { self.requalify_placement.set(true); }
 }
 
 pub struct GlassPs {
@@ -381,6 +389,7 @@ pub struct GlassPs {
     region: std::cell::RefCell<Option<Region>>,
     /// What the last frame was drawn for, so a steady frame can say so.
     crop_key: std::cell::Cell<Option<(u32, u32, u32, u32, u32, u32)>>,
+    retained_glass: Cell<Option<Cb>>,
 }
 
 impl GlassPs {
@@ -453,6 +462,7 @@ impl GlassPs {
             smp_ani: smp_ani.ok_or("anisotropic sampler came back empty")?,
             region: std::cell::RefCell::new(None),
             crop_key: std::cell::Cell::new(None),
+            retained_glass: Cell::new(None),
         })
     }
 
@@ -484,8 +494,69 @@ impl GlassPs {
             .map_err(|e| format!("ink target: {e}"))?;
         Ok(SurfaceInk {
             ps, result, target: target.ok_or("missing ink target")?,
-            staging, tone: Cell::new(held),
+            staging, tone: Cell::new(held), requalify_placement: Cell::new(false),
         })
+    }
+
+    fn stage_ink(&self, ink: &SurfaceInk, srv: &ID3D11ShaderResourceView, cb: &Cb) {
+        unsafe {
+            self.pass(&ink.ps, &ink.target, 1, 1, srv, cb);
+            self.unbind();
+            self.ctx.CopyResource(&ink.staging, &ink.result);
+            // This tiny copy can be the only command queued on a still
+            // desktop. Submit it without a GPU wait so idle polling works.
+            self.ctx.Flush();
+        }
+    }
+
+    fn read_ink(&self, ink: &SurfaceInk, blocking: bool) -> Result<Option<InkTone>, String> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let flags = if blocking { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
+        unsafe {
+            match self.ctx.Map(&ink.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) {
+                Ok(()) => {}
+                Err(e) if !blocking && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+                Err(e) => return Err(format!("ink readback: {e}")),
+            }
+            let category = *mapped.pData.cast::<u8>();
+            self.ctx.Unmap(&ink.staging, 0);
+            match category {
+                0 => Ok(Some(InkTone::White)),
+                255 => Ok(Some(InkTone::Black)),
+                _ => Err("unrecognized binary optical ink vote".into()),
+            }
+        }
+    }
+
+    // Use the existing accepted, GPU-only crop. Caller only queues once
+    // per fresh placement frame at bounded cadence, never after hide.
+    pub(crate) fn queue_ink_probe(&self, ink: &SurfaceInk) -> Result<(), String> {
+        let slot = self.region.borrow();
+        let region = slot.as_ref().ok_or("no optical crop for ink vote")?;
+        let mut cb = self.retained_glass.get().ok_or("no retained optical placement")?;
+        cb.opt[2] = ink.tone().ok_or("no current optical ink")? as u8 as f32;
+        self.stage_ink(ink, &region.full, &cb);
+        Ok(())
+    }
+
+    pub(crate) fn poll_ink_probe(&self, ink: &SurfaceInk) -> Result<Option<InkTone>, String> {
+        self.read_ink(ink, false)
+    }
+
+    // Change the readable transfer, not the sampled source or optics.
+    // This handles an already accepted static desktop without restarting
+    // monitor capture or waiting for Windows to emit another frame.
+    pub(crate) fn redraw_retained(&self, target: &ID3D11RenderTargetView, next: InkTone) -> Result<(), String> {
+        let slot = self.region.borrow();
+        let region = slot.as_ref().ok_or("no optical crop to repaint")?;
+        let mut cb = self.retained_glass.get().ok_or("no retained optical placement")?;
+        cb.opt[2] = next as u8 as f32;
+        unsafe {
+            self.ctx.ClearRenderTargetView(target, &[0.0; 4]);
+            self.pass(&self.ps_glass, target, cb.win[0] as u32, cb.win[1] as u32, &region.full, &cb);
+        }
+        self.unbind();
+        Ok(())
     }
 
     /// Draw the material into `target` (the composition swap chain's buffer).
@@ -629,29 +700,26 @@ impl GlassPs {
             let mut cb =
                 self.glass_cb(buffer, panel, margin, pad, radius_css, scale, look, (rw, rh));
             if let Some(ink) = ink {
-                let tone = match ink.tone() {
-                    Some(tone) => tone,
-                    None => {
-                        // This one blocking one-byte read is on the optical
-                        // worker, never GPUI. Steady frames skip analysis.
-                        self.pass(&ink.ps, &ink.target, 1, 1, &region.full, &cb);
-                        self.unbind();
-                        ctx.CopyResource(&ink.staging, &ink.result);
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        ctx.Map(&ink.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                            .map_err(|e| format!("ink readback: {e}"))?;
-                        let category = *mapped.pData.cast::<u8>();
-                        ctx.Unmap(&ink.staging, 0);
-                        let tone = match category {
-                            0 => InkTone::White,
-                            255 => InkTone::Black,
-                            _ => return Err("unrecognized optical ink decision".into()),
-                        };
-                        ink.tone.set(Some(tone));
-                        tone
-                    }
+                let prior = ink.tone();
+                let requalify = ink.requalify_placement.replace(false);
+                let tone = if let Some(tone) = prior.filter(|_| !requalify) {
+                    tone
+                } else {
+                    // The first accepted image of a changed geometry must
+                    // qualify its own palette before revealing. Use the
+                    // old vote as hysteresis, not as the new crop’s ink.
+                    // Only this one-byte geometry receipt may wait, and
+                    // only on the optical worker, never for GPUI input.
+                    cb.opt[2] = prior.map_or(0., |tone| tone as u8 as f32);
+                    self.stage_ink(ink, &region.full, &cb);
+                    let selected = self.read_ink(ink, true)?.ok_or("missing placement ink vote")?;
+                    ink.tone.set(Some(selected));
+                    selected
                 };
                 cb.opt[2] = tone as u8 as f32;
+                self.retained_glass.set(look.live_ink.then_some(cb));
+            } else {
+                self.retained_glass.set(None);
             }
             self.pass(
                 profile_shader,
@@ -707,7 +775,8 @@ impl GlassPs {
             classic: [
                 if look.classic_corner { 1.0 } else { 0.0 },
                 if look.classic_unfolded { 1.0 } else { 0.0 },
-                0., 0.,
+                if look.live_ink { 1.0 } else { 0.0 },
+                0.,
             ],
             ..Cb::default()
         }

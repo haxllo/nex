@@ -57,7 +57,7 @@ The native launcher is the default in a GPUI build. Its material preview is
 Windows desktop without private content. This grants the preview access to
 **the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
 read back to the CPU or transmitted by this path. The worker reads only
-one transient binary ink decision from the GPU when the scene starts. Remove the opt-in and
+transient binary ink decisions from the GPU, once at start and at bounded cadence on fresh frames. Remove the opt-in and
 restart to disable it. A GPUI build never starts the legacy DXGI worker,
 including during rollback or recovery.
 
@@ -90,15 +90,35 @@ The old WebView painted no container tint: its lower shader applied a
 3–12% scene-adaptive wash, and the page selected its own light/dark ink
 using worst contrast across a 4×4 tile grid, a 300-ms dwell, a 500-ms
 cooldown and a quantized 5%-step luminance ramp. The new preview leaves
-out that whole-panel wash. The GPU chooses one black- or white-ink palette
-for the launcher as a whole. Only that categorical choice reaches the
-foreground; no scene samples, image, tile map, histogram, or luminance
-statistics are read to the CPU, stored, logged, or sent. The choice stays
-latched while the optical session is open so a moving scene cannot flicker
-the text. A gentle luminance-only transfer protects contrast where the
-held ink conflicts with the backdrop, fades toward the perimeter, and
-does not fill shapes behind labels. The same 2-DIP detail, directional
-rim and geometry remain. Only existing interactive controls get fills.
+out that whole-panel wash. The GPU chooses one black- or white-ink palette for the launcher as a whole.
+Only that binary choice reaches the foreground; no image, image sample,
+luminance, statistic, or histogram is read to the CPU, stored, logged or sent.
+The combined `classic-unfolded` profile can vote on new accepted frames up
+to five times per second, with a non-blocking one-byte poll. The original
+`classic-corner` comparison and the no-profile default retain their original
+fixed vote and transfer. A distinct crop owns the vote in the combined path.
+The vote holds the foreground in ambiguous mixtures and favors white ink
+on a dark-majority pane, so a bright island does not lift the whole scene.
+The worker rejects stale votes, waits for stability, and holds the current
+ink while motion is inconclusive. A still may settle from one fresh vote;
+moving scenes require two matching votes. Brief changes cannot continually
+flip the palette. A confirmed switch waits for the existing safe GPUI cover
+before revealing the newly presented matching ink and lens. The cover is
+transient and may be visible on a polarity change; it is not a glass tint.
+The gentler luminance-only guard retains texture while keeping bare primary,
+dim and faint labels readable on mixed scenery. No per-label shape, new
+whole-window tint, stronger rim, additional exposure or changed capture gate.
+Only existing interactive controls retain their intentional fills.
+
+With `classic-unfolded`, each compact or expanded placement votes on its own first accepted crop,
+holding the previous polarity only inside the new crop’s hysteresis.
+The previous geometry cannot acknowledge the new frame. If WGC does not
+emit a fresh frame within the existing 240 ms after placement changes, the worker can
+refresh once using the same already-authorized monitor and crop checks.
+It does not reuse a stale image, retain an uncropped display mirror or
+sample beyond the new bounds. A safety cover can still be visible while
+fresh WGC input or a composition commit is delayed. WARP uses the exact
+crop and tone paths but cannot prove a flash-free live Windows animation.
 The historical
 30-DIP outer contact shadow depended on a separate, padded window; it is
 preserved only in the test baseline, not approximated inside the client.
@@ -175,13 +195,15 @@ offset falls faster than one screen pixel per pixel of depth across much
 of the rim. Its sample position first moves backward, then forward as the
 shoulder blends into the body. More blur does not fix that fold.
 
-The independent `classic-unfolded` Launcher profile keeps Classic Corner's
+The combined `classic-unfolded` Launcher profile keeps Classic Corner's
 rounded direction, original thin directional light, 1.03× body zoom and
-2-DIP target softness. It replaces only the source distance with a compact
-smootherstep shoulder and small outer lip that meet the unchanged center
-smoothly. No other surface, palette, accessibility fallback, or capture
-eligibility changes. The original `classic-corner` remains available to
-compare. This preview does not represent Apple's private optical renderer.
+2-DIP target softness. The optical change replaces the source distance with
+a compact smootherstep shoulder and small outer lip that meet the unchanged
+center smoothly. The same opt-in also selects the adaptive ink path described
+above. Other surfaces, default optics, accessibility fallback and capture
+eligibility are unchanged. The original `classic-corner` still provides its
+existing optics and held ink during expansion for direct comparison. This
+preview does not represent Apple's private optical renderer.
 
 In synthetic CI, `classic-unfolded-*-*dip.png` puts the generated source,
 Classic Corner, and Classic Unfolded in that order. Dark scenes occupy

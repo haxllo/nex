@@ -52,9 +52,9 @@ pub(super) fn custom() -> bool {
 /// The 1-DIP layout inset stays put (e.g. the compact query still has 58
 /// DIP). Only the *visible* stroke is one physical pixel. A single quad
 /// composites the stroke over the fill, then covers the rounded edge once.
-pub(in crate::overlay::gpui_host) fn panel(t: Theme) -> Div {
+pub(in crate::overlay::gpui_host) fn panel(t: Theme, revealed: bool) -> Div {
     let root = div().size_full().overflow_hidden().border_1();
-    if custom() && crate::overlay::refraction::launcher::live() {
+    if custom() && revealed {
         // The lens body, lighting and antialiased edge are on the lower tree.
         // Painting a second edge here would double its fractional coverage.
         return root;

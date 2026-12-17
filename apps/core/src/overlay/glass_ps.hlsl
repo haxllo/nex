@@ -45,7 +45,7 @@ cbuffer CB : register(b0)
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
-    float4 uClassic; // x = refined rounded-box join, y = monotone Classic shoulder (Launcher A/B)
+    float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -398,7 +398,7 @@ float3 EncodedRgb(float3 rgb)
 
 // A tiny one-pixel R8 target sees only the categorical ink decision. The
 // samples and their aggregate never leave the GPU, including when WGC is on.
-float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
+float BaselineSceneInk()
 {
     float2 size = 2.0 * uShape.xy * uShape.w;
     float blacks = 0.0, whites = 0.0;
@@ -419,11 +419,46 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
     return (blacks <= whites) ? 1.0 : 0.0;   // black ink, or white ink
 }
 
-// Fit only the part of the scene that conflicts with the held ink. Flat
-// bright and dark scenes that match their adaptive polarity are untouched.
-// A monotonic knee preserves detail when an opposite scene moves through;
-// this is a luminance-dependent optical transfer, not a colored sheet.
-float3 ReadableBody(float3 rgb, float ink)
+float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
+{
+    // The unmodified #741 profile keeps its exact one-shot vote.
+    [branch] if (uClassic.z <= 0.5) return BaselineSceneInk();
+    float2 size = 2.0 * uShape.xy * uShape.w;
+    float blackCost = 0.0, whiteCost = 0.0, dark = 0.0, bright = 0.0;
+    [loop] for (int y = 0; y < 8; ++y)
+    {
+        [loop] for (int x = 0; x < 8; ++x)
+        {
+            float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            float lit = dot(LinearRgb(rgb), LUMA_W);
+            float perceptual = sqrt(lit);
+            blackCost += max(0.0, sqrt(0.213) - perceptual);
+            // A bright accent can be locally compressed. Do not let it
+            // make the much larger dark area underneath the pane turn gray.
+            whiteCost += min(0.28, max(0.0, perceptual - sqrt(0.145)));
+            dark += 1.0 - smoothstep(0.12, 0.23, lit);
+            bright += smoothstep(0.20, 0.38, lit);
+        }
+    }
+    dark /= 64.0;
+    bright /= 64.0;
+    float advantage = (whiteCost - blackCost) / 64.0;
+    // Previous ink is supplied only as the same categorical value the
+    // worker already knows. Uncertain mixtures hold the current ink;
+    // choosing black takes a clearly brighter scene, not a bright tile.
+    if (uOpt.z > 1.5)
+        return (dark >= 0.60 || (dark >= 0.45 && advantage < 0.026) || advantage < -0.038) ? 0.0 : 1.0;
+    if (uOpt.z > 0.5)
+        return (dark < 0.28 && (bright >= 0.54 || (dark < 0.14 && advantage > 0.070)) && advantage > 0.031) ? 1.0 : 0.0;
+    return (dark < 0.43 && (bright >= 0.48 || (dark < 0.14 && advantage > 0.065)) && advantage > 0.012) ? 1.0 : 0.0;
+}
+
+// A soft monotone toe applies only when the held foreground would
+// otherwise become illegible. Its caps are based on the actual dim
+// label tokens, not a decorative panel color. The residual slope keeps
+// bright and dark texture visible inside the tone limit.
+float3 BaselineReadableBody(float3 rgb, float ink)
 {
     float3 lin = LinearRgb(rgb);
     float before = dot(lin, LUMA_W);
@@ -437,6 +472,26 @@ float3 ReadableBody(float3 rgb, float ink)
     if (ink < 1.5 && before > 0.07)
     {
         float softened = 0.07 + (before - 0.07) * (0.125 - 0.07) / (1.0 - 0.07);
+        return EncodedRgb(lin * (softened / before));
+    }
+    return rgb;
+}
+
+float3 ReadableBody(float3 rgb, float ink)
+{
+    [branch] if (uClassic.z <= 0.5) return BaselineReadableBody(rgb, ink);
+    float3 lin = LinearRgb(rgb);
+    float before = dot(lin, LUMA_W);
+    if (ink > 1.5 && before < 0.36)
+    {
+        float d = 0.36 - before;
+        float lifted = 0.36 - (0.25 * d + 0.75 * d / (1.0 + d / 0.09634)); // minimum 0.213
+        return EncodedRgb(lerp(lin, 1.0, (lifted - before) / (1.0 - before)));
+    }
+    if (ink < 1.5 && before > 0.07)
+    {
+        float d = before - 0.07;
+        float softened = 0.07 + 0.07 * d + 0.93 * d / (1.0 + d / 0.01077); // maximum 0.145
         return EncodedRgb(lin * (softened / before));
     }
     return rgb;

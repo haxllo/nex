@@ -883,7 +883,8 @@ impl PanelSpike {
             // Reuse the existing physical 1px stroke, not a second border.
             theme.border = Theme::acrylic_edge();
         }
-        owned_window::panel(theme)
+        let revealed = self.background == crate::config::PanelBackground::Glass && theme.panel_surface.a == 0.;
+        owned_window::panel(theme, revealed)
     }
 
     fn new(
@@ -1220,12 +1221,19 @@ impl PanelSpike {
     }
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.apply_foreground(mode, super::refraction::launcher::foreground(), cx);
+    }
+
+    fn apply_foreground(
+        &mut self, mode: ThemeMode, palette: super::refraction::launcher::ForegroundPalette,
+        cx: &mut Context<Self>,
+    ) {
         self.base_mode = mode;
-        let ink = (self.background == crate::config::PanelBackground::Glass)
-            .then(super::refraction::launcher::ink)
-            .flatten();
-        let next = if let Some(ink) = ink {
+        let glass = self.background == crate::config::PanelBackground::Glass;
+        let next = if let Some(ink) = palette.live.filter(|_| glass) {
             Theme::for_mode(ink.mode()).optical_glass()
+        } else if let Some(covered) = palette.covered.filter(|_| glass) {
+            Theme::for_mode(covered.mode())
         } else if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
             Theme::for_mode(mode).desktop_acrylic()
         } else {
@@ -2661,7 +2669,15 @@ impl Render for PanelSpike {
         // for Media, Power, Clipboard and What's New.
         self.draw_acrylic(window, cx);
         self.sync_material_owner();
-        self.apply_palette(self.base_mode, cx);
+        let mut foreground = super::refraction::launcher::foreground();
+        if let Some(cover) = foreground.receipt.take()
+            && self.background == crate::config::PanelBackground::Glass {
+            // In GPUI 0.2.2 this callback precedes the *next* frame draw,
+            // after this covered frame was submitted by the platform.
+            window.on_next_frame(move |_, _| cover.painted());
+            window.request_animation_frame();
+        }
+        self.apply_foreground(self.base_mode, foreground, cx);
         let theme = self.theme;
         self.prune_result_menu();
         if let Some((surface, height)) = self.secondary_surface() {

@@ -1,115 +1,171 @@
-//! A distinct ticket for every placement, even if the next one has the
-//! same geometry. Cancel is terminal and beats a concurrent stale present.
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
-
+//! Each crop and each polarity handoff owns an exact receipt. No cover from
+//! an older placement or earlier A→B→A can open the current optical sheet.
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use super::glass_ps::InkTone;
 
-const PENDING: u8 = 0;
-const LIVE_WHITE: u8 = InkTone::White as u8;
-const LIVE_BLACK: u8 = InkTone::Black as u8;
-const RETIRED: u8 = 3;
-const FAILED: u8 = 4;
+const MASK: u64 = 0xff;
+const PENDING: u64 = 0;
+const LIVE_WHITE: u64 = InkTone::White as u64;
+const LIVE_BLACK: u64 = InkTone::Black as u64;
+const RETIRED: u64 = 3;
+const FAILED: u64 = 4;
+const WAIT_WHITE: u64 = 5;
+const WAIT_BLACK: u64 = 6;
+const COVERED_WHITE: u64 = 7;
+const COVERED_BLACK: u64 = 8;
+const SERIAL: u64 = MASK + 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CoverToken(u64);
+
+impl CoverToken {
+    pub(super) fn tone(self) -> InkTone {
+        if self.0 & MASK == WAIT_WHITE { InkTone::White } else { InkTone::Black }
+    }
+    fn covered(self) -> u64 { self.0 + 2 }
+}
+
+pub(super) enum InkFrame {
+    Solid,
+    Live(InkTone),
+    Cover(InkTone, Option<CoverToken>),
+}
 
 #[derive(Clone)]
 pub(super) struct Ticket {
     after_qpc: i64,
-    state: Arc<AtomicU8>,
+    state: Arc<AtomicU64>,
 }
 
 impl Ticket {
     pub(super) fn new(after_qpc: i64) -> Self {
-        Self {
-            after_qpc,
-            state: Arc::new(AtomicU8::new(PENDING)),
+        Self { after_qpc, state: Arc::new(AtomicU64::new(PENDING)) }
+    }
+
+    pub(super) fn frame(&self) -> InkFrame {
+        let state = self.state.load(Ordering::Acquire);
+        match state & MASK {
+            LIVE_WHITE => InkFrame::Live(InkTone::White),
+            LIVE_BLACK => InkFrame::Live(InkTone::Black),
+            WAIT_WHITE => InkFrame::Cover(InkTone::White, Some(CoverToken(state))),
+            WAIT_BLACK => InkFrame::Cover(InkTone::Black, Some(CoverToken(state))),
+            COVERED_WHITE => InkFrame::Cover(InkTone::White, None),
+            COVERED_BLACK => InkFrame::Cover(InkTone::Black, None),
+            _ => InkFrame::Solid,
         }
     }
 
     pub(super) fn ink(&self) -> Option<InkTone> {
-        match self.state.load(Ordering::Acquire) {
-            LIVE_WHITE => Some(InkTone::White),
-            LIVE_BLACK => Some(InkTone::Black),
-            _ => None,
-        }
+        if let InkFrame::Live(ink) = self.frame() { Some(ink) } else { None }
     }
 
+    #[cfg(test)]
     pub(super) fn live(&self) -> bool { self.ink().is_some() }
 
+    pub(super) fn pending(&self) -> bool { self.state.load(Ordering::Acquire) == PENDING }
+
     pub(super) fn current(&self) -> bool {
-        matches!(self.state.load(Ordering::Acquire), PENDING | LIVE_WHITE | LIVE_BLACK)
+        !matches!(self.state.load(Ordering::Acquire) & MASK, RETIRED | FAILED)
     }
 
-    pub(super) fn accepts(&self, stamp: i64) -> bool {
-        stamp > self.after_qpc && self.current()
-    }
+    pub(super) fn accepts(&self, stamp: i64) -> bool { stamp > self.after_qpc && self.current() }
 
     pub(super) fn acknowledge(&self, ink: InkTone) -> bool {
-        self.state
-            .compare_exchange(PENDING, ink as u8, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.change(PENDING, ink as u64)
     }
 
-    pub(super) fn failed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == FAILED
+    pub(super) fn arm_cover(&self, next: InkTone) -> Option<CoverToken> {
+        let state = self.state.load(Ordering::Acquire);
+        let (current, next_state) = match next {
+            InkTone::White => (LIVE_BLACK, WAIT_WHITE),
+            InkTone::Black => (LIVE_WHITE, WAIT_BLACK),
+        };
+        if state & MASK != current { return None; }
+        let next = (state & !MASK).checked_add(SERIAL)? | next_state;
+        self.change(state, next).then_some(CoverToken(next))
     }
+
+    pub(super) fn cover_painted(&self, token: CoverToken) -> bool {
+        self.change(token.0, token.covered())
+    }
+
+    pub(super) fn protected_by(&self, token: CoverToken) -> bool {
+        self.state.load(Ordering::Acquire) == token.covered()
+    }
+
+    pub(super) fn reveal_covered(&self, token: CoverToken) -> bool {
+        self.change(token.covered(), (token.0 & !MASK) | token.tone() as u64)
+    }
+
+    // The worker has not touched the lower frame if the cover was never
+    // acknowledged. On that timeout, return to the known old ink rather
+    // than leave a permanent covering panel after a suspended frame clock.
+    pub(super) fn cancel_unpainted(&self, token: CoverToken, previous: InkTone) -> bool {
+        self.change(token.0, (token.0 & !MASK) | previous as u64)
+    }
+
+    pub(super) fn failed(&self) -> bool { self.state.load(Ordering::Acquire) == FAILED }
 
     pub(super) fn fail(&self) {
-        // An error from an old, canceled WGC session cannot poison a newer
-        // placement: stopping a show or changing its geometry is terminal.
         let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            matches!(state, PENDING | LIVE_WHITE | LIVE_BLACK).then_some(FAILED)
+            (!matches!(state & MASK, RETIRED | FAILED)).then_some(FAILED)
         });
     }
 
-    pub(super) fn retire(&self) {
-        self.state.store(RETIRED, Ordering::Release);
+    pub(super) fn retire(&self) { self.state.store(RETIRED, Ordering::Release); }
+
+    fn change(&self, from: u64, to: u64) -> bool {
+        self.state.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use InkTone::{Black, White};
 
     #[test]
-    fn no_old_frame_or_late_completion_can_reopen_a_retired_placement() {
-        let first = Ticket::new(201);
-        let pending = first.clone();
-        assert!(!pending.accepts(200));
-        assert!(!pending.accepts(201));
-        assert!(!first.live());
-        assert!(pending.accepts(202));
-        first.retire(); // hide or re-layout while the GPU was busy
-        let reopened = Ticket::new(203);
-        assert!(!pending.acknowledge(InkTone::Black));
-        assert!(!pending.accepts(204));
-        assert!(!reopened.live());
-        assert!(!reopened.accepts(202));
-        assert!(reopened.accepts(205));
-        assert!(reopened.acknowledge(InkTone::Black));
-        assert!(reopened.live());
-        assert_eq!(reopened.ink(), Some(InkTone::Black));
-        assert!(!reopened.acknowledge(InkTone::White));
-        assert_eq!(reopened.ink(), Some(InkTone::Black));
-        reopened.retire(); // failed or closed source after a successful frame
-        assert!(!reopened.live());
-        assert!(!reopened.acknowledge(InkTone::Black));
+    fn gpui_glass_placement_denies_stale_frames_and_late_receipts() {
+        let a = Ticket::new(201);
+        assert!(!a.accepts(201));
+        assert!(a.accepts(202));
+        assert!(a.acknowledge(Black));
+        let cover = a.arm_cover(White).unwrap();
+        assert!(!a.live());
+        a.retire();
+        assert!(!a.cover_painted(cover));
+        assert!(!a.reveal_covered(cover));
+        a.fail();
+        assert!(!a.failed());
+        let b = Ticket::new(203);
+        assert!(!b.accepts(203));
+        assert!(b.accepts(204));
+        assert!(!b.cover_painted(cover));
     }
 
     #[test]
-    fn failure_only_belongs_to_the_current_optical_placement() {
-        let old = Ticket::new(201);
-        let fresh = Ticket::new(203);
-        old.retire();
-        old.fail();
-        assert!(!old.failed());
-        assert!(fresh.acknowledge(InkTone::Black));
-        fresh.fail();
-        assert!(fresh.failed());
-        assert!(!fresh.live());
-        assert!(!fresh.accepts(205));
-        assert!(!fresh.acknowledge(InkTone::Black));
-        assert!(Ticket::new(206).accepts(207));
+    fn gpui_glass_requires_cover_and_matching_generation_before_new_ink() {
+        let ticket = Ticket::new(0);
+        assert!(ticket.acknowledge(Black));
+        let a = ticket.arm_cover(White).unwrap();
+        assert!(matches!(ticket.frame(), InkFrame::Cover(White, Some(_))));
+        assert!(!ticket.reveal_covered(a));
+        assert!(ticket.cover_painted(a));
+        assert!(matches!(ticket.frame(), InkFrame::Cover(White, None)));
+        assert!(!ticket.cancel_unpainted(a, Black));
+        assert!(ticket.reveal_covered(a));
+        assert_eq!(ticket.ink(), Some(White));
+
+        let b = ticket.arm_cover(Black).unwrap();
+        assert!(ticket.cover_painted(b) && ticket.reveal_covered(b));
+        let c = ticket.arm_cover(White).unwrap();
+        assert_ne!(a, c);
+        assert!(!ticket.cover_painted(a));
+        assert!(!ticket.reveal_covered(c));
+        assert!(ticket.cancel_unpainted(c, Black));
+        assert_eq!(ticket.ink(), Some(Black));
+        assert!(!ticket.cover_painted(c));
+        ticket.fail();
+        assert!(ticket.failed() && !ticket.current());
     }
 }

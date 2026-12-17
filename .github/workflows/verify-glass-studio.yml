@@ -1,0 +1,36 @@
+name: Verify Glass Studio (synthetic)
+
+on:
+  pull_request:
+    paths:
+      - 'apps/core/src/overlay/glass_studio.hlsl'
+      - 'apps/core/src/overlay/refraction/launcher/optics_test/studio.rs'
+      - '.github/workflows/verify-glass-studio.yml'
+
+concurrency:
+  group: glass-studio-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  studio:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # This command renders generated input on WARP. No desktop session
+      # or capture opt-in is necessary, and no build is installed or shipped.
+      - name: Render and measure launcher optics
+        shell: pwsh
+        env:
+          NEX_TEST_GLASS_STUDIO_DIR: ${{ github.workspace }}/artifacts/glass-studio
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel glass_studio_warp_maps_light_shadows_and_publishes_comparison -- --nocapture
+      - name: Upload synthetic Glass Studio comparisons
+        uses: actions/upload-artifact@v4
+        with:
+          name: nex-glass-studio-${{ github.event.pull_request.head.sha || github.sha }}
+          path: artifacts/glass-studio/
+          if-no-files-found: error

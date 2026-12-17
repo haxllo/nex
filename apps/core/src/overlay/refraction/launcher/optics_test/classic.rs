@@ -334,3 +334,115 @@ fn classic_webview_live_held_ink_stays_legible_without_a_label_backing() {
         }
     }
 }
+
+fn in_visible_body(f: Frame, x: u32, y: u32) -> bool {
+    // Keep both forward-difference neighbors inside the painted face.
+    let qx = (((x as f32 + 0.5) - f.panel.0 as f32 * 0.5) / f.scale).abs()
+        - (f.panel.0 as f32 * 0.5 / f.scale - CORNER_RADIUS);
+    let qy = (((y as f32 + 0.5) - f.panel.1 as f32 * 0.5) / f.scale).abs()
+        - (f.panel.1 as f32 * 0.5 / f.scale - CORNER_RADIUS);
+    qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - CORNER_RADIUS < -1.55 / f.scale
+}
+
+fn signed_minimum(f: Frame, map: &Image) -> (f32, usize) {
+    let (mut min, mut folds) = (f32::INFINITY, 0);
+    // Include straight sides and diagonal/corner joins at every DPI.
+    for y in (1..f.panel.1 - 2).step_by(2) {
+        for x in (1..f.panel.0 - 2).step_by(2) {
+            if !in_visible_body(f, x, y) { continue; }
+            let c = decode(map.at(x, y));
+            let a = decode(map.at(x + 1, y));
+            let b = decode(map.at(x, y + 1));
+            let dx = [1. + (a[0] - c[0]) * f.scale, (a[1] - c[1]) * f.scale];
+            let dy = [(b[0] - c[0]) * f.scale, 1. + (b[1] - c[1]) * f.scale];
+            let det = dx[0] * dy[1] - dx[1] * dy[0];
+            min = min.min(det);
+            if det < 0. { folds += 1; }
+        }
+    }
+    (min, folds)
+}
+
+fn stripe_crossings(f: Frame, map: &Image, stripe: f32) -> usize {
+    let mut last = None;
+    let mut hits = 0;
+    let y = f.panel.1 / 2;
+    for x in 1..=(f.b() * f.scale).floor() as u32 {
+        let u = (x as f32 + 0.5) / f.scale + decode(map.at(x, y))[0];
+        let above = u >= stripe;
+        if last.is_some_and(|before| before != above) { hits += 1; }
+        last = Some(above);
+    }
+    hits
+}
+
+#[test]
+fn classic_webview_unfolded_shoulder_preserves_a_single_line_and_corner() {
+    let rig = Rig::new();
+    let historical = profile_look(PanelBackground::Glass, LauncherOptics::ClassicCorner).unwrap();
+    let unfolded = profile_look(PanelBackground::Glass, LauncherOptics::ClassicUnfolded).unwrap();
+    let output = std::env::var_os("NEX_TEST_CLASSIC_GLASS_DIR")
+        .or_else(|| std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR")).map(std::path::PathBuf::from);
+    if let Some(dir) = &output { std::fs::create_dir_all(dir).unwrap(); }
+    let mut report = String::from("Synthetic only: signed source-map determinants and crossings (not apparent brightness).\n");
+    for dpi in [96, 120, 144] {
+        for height in [64, 418] {
+            let f = Frame::new(dpi, height);
+            let flat = f.art(|_, _| [103, 103, 103, 255]);
+            let old = rig.fixture(f, &flat, &historical, true, 0);
+            let new = rig.fixture(f, &flat, &unfolded, true, 0);
+            let (before, count_before) = signed_minimum(f, &old);
+            let (after, count_after) = signed_minimum(f, &new);
+            assert!(before < -1. && count_before > 0, "missing historical fold");
+            assert!(after > 0.10 && count_after == 0, "single optical path folds: {after}");
+            let stripe = f.b() * 0.90 + 392. * (1. - 1. / historical.zoom);
+            let a = stripe_crossings(f, &old, stripe);
+            let b = stripe_crossings(f, &new, stripe);
+            assert_eq!((a, b), (2, 1), "one source stripe must not produce a second copy");
+            let (w, h) = f.panel;
+            // Center (zoom included) and analytic corner coverage stay exactly
+            // on the same rails. Light and grading remain those of #741.
+            assert_eq!(old.at(w / 2, h / 2), new.at(w / 2, h / 2));
+            let q0 = rig.draw(f, &flat, &historical);
+            let q1 = rig.draw(f, &flat, &unfolded);
+            assert_eq!(q0.at(w / 2, h / 2), q1.at(w / 2, h / 2));
+            assert!(q0.pixels.iter().zip(&q1.pixels).all(|(a, b)| a[3] == b[3]));
+            assert_eq!(q1.at(0, 0)[3], 0);
+            let [move_x, zero] = sample(&new, f, 3., height as f32 / 2.);
+            let lateral = move_x - (392. - 3.) * (1. - 1. / unfolded.zoom);
+            assert!(lateral >= 0.25 * f.b() && zero.abs() < 0.06, "visible inward bend was lost");
+            let row = format!("{}% {height} DIP: minimum signed J {before:.3} -> {after:.3}, reversed samples {count_before} -> {count_after}, key stripe crossings {a} -> {b}, early rim travel {lateral:.1} DIP\n", dpi * 100 / 96);
+            eprint!("{row}");
+            report.push_str(&row);
+
+            // Dark and bright scenes exercise the same production shader. The
+            // colored registration line points out a duplicated source without
+            // relying on a blur or ramp-contrast metric to infer its position.
+            if let Some(dir) = &output {
+                let mut sheet = image::RgbaImage::new(w, 6 * h);
+                for (set, bright) in [false, true].into_iter().enumerate() {
+                    let scene = f.art(|x, y| {
+                        let line = |p: f32| (1. - (p.rem_euclid(23.) - 11.5).abs() / 1.1).max(0.);
+                        let (floor, grid, wave, key) = if bright { (213., -71., 12., -112.) } else { (27., 62., 14., 116.) };
+                        let bg = floor + grid * line(x).max(line(y)) + wave * ((x + 0.7 * y) * 0.067).sin();
+                        let marker = key * (1. - (x - stripe).abs() / 2.4).max(0.);
+                        let ch = |gain: f32| (bg + marker * gain).round().clamp(0., 255.) as u8;
+                        [ch(0.36), ch(0.9), ch(0.2), 255]
+                    });
+                    let a = rig.draw(f, &scene, &historical);
+                    let b = rig.draw(f, &scene, &unfolded);
+                    for y in 0..h { for x in 0..w {
+                        let back = scene.at(x + f.pad, y + f.pad);
+                        sheet.put_pixel(x, (3 * set as u32) * h + y, composite([0; 4], back));
+                        sheet.put_pixel(x, (3 * set as u32 + 1) * h + y, composite(a.at(x, y), back));
+                        sheet.put_pixel(x, (3 * set as u32 + 2) * h + y, composite(b.at(x, y), back));
+                    }}
+                }
+                sheet.save(dir.join(format!("classic-unfolded-{}pct-{height}dip.png", dpi * 100 / 96))).unwrap();
+            }
+        }
+    }
+    if let Some(dir) = &output {
+        std::fs::write(dir.join("classic-unfolded-measurements.txt"), report).unwrap();
+    }
+}

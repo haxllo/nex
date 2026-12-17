@@ -95,6 +95,8 @@ pub struct Look {
     pub balance_frost: bool,
     /// Compact smoothing of the historical rounded-box direction only.
     pub classic_corner: bool,
+    /// Bounded, one-to-one Classic sampling, independent of palette/light.
+    pub classic_unfolded: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -121,6 +123,7 @@ impl Look {
             rim_frost: 0.12,
             balance_frost: false,
             classic_corner: false,
+            classic_unfolded: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -176,6 +179,7 @@ impl Look {
             rim_frost: 1.0,
             balance_frost: false,
             classic_corner: false,
+            classic_unfolded: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -217,6 +221,7 @@ impl Look {
             rim_frost: 0.0,
             balance_frost: false,
             classic_corner: false,
+            classic_unfolded: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -699,7 +704,11 @@ impl GlassPs {
             // x: 0 = cut the corners here (the window itself does not round),
             // y: the share of the frost left at the edge
             opt: [0.0, look.rim_frost, 0.0, if look.balance_frost { 1.0 } else { 0.0 }],
-            classic: [if look.classic_corner { 1.0 } else { 0.0 }, 0., 0., 0.],
+            classic: [
+                if look.classic_corner { 1.0 } else { 0.0 },
+                if look.classic_unfolded { 1.0 } else { 0.0 },
+                0., 0.,
+            ],
             ..Cb::default()
         }
     }

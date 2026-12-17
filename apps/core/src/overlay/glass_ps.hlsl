@@ -45,7 +45,7 @@ cbuffer CB : register(b0)
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
-    float4 uClassic; // x = refined historical rounded-box join (Launcher preview)
+    float4 uClassic; // x = refined rounded-box join, y = monotone Classic shoulder (Launcher A/B)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -261,6 +261,25 @@ float RimShift(float t, float B, float T)
     return T * tan(inc - refr);
 }
 
+// Opt-in Classic shoulder. Preserve the historical sign, shoulder extent
+// and zoom, but carry light inward along a bounded one-to-one path rather
+// than letting the large Snell offset sweep back over the same backdrop.
+// Both lobes and their first two derivatives vanish at their inner ends.
+// The straight inward map's slope is bounded below by
+// 1/zoom - 1.875 * (.36 + .025/.38), positive for Classic's 1.03 zoom.
+float WindowRimShift(float t, float B, float depth)
+{
+    if (uClassic.y <= 0.5)
+        return RimShift(t, B, B * depth);
+    float a = saturate(t);
+    float b = saturate(t / 0.38);
+    // The small lobe rounds the outside lip; the broad one joins the
+    // original center image gradually over the full, existing shoulder.
+    float ea = 1.0 - a * a * a * (10.0 + a * (-15.0 + 6.0 * a));
+    float eb = 1.0 - b * b * b * (10.0 + b * (-15.0 + 6.0 * b));
+    return B * saturate(depth / 2.4) * (0.36 * ea + 0.025 * eb);
+}
+
 float SigmaToLod(float sigmaDevice)
 {
     return min(log2(max(1.0, 1.2 * sigmaDevice)), MAX_LOD);
@@ -455,7 +474,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
 
     // The read position without dispersion and its footprint (how far it moves per output pixel). Taken here, outside every branch,
     // for all pixels: screen derivatives are not allowed inside varying flow control. Outside the shape t = 0, so v stays continuous.
-    float2 v0 = -n * ((uExt.y == 2.0) ? 0.0 : RimShift(saturate(D / B), B, B * uA.x));
+    float2 v0 = -n * ((uExt.y == 2.0) ? 0.0 : WindowRimShift(saturate(D / B), B, uA.x));
     if (uA.w != 1.0) v0 += -p * (1.0 - 1.0 / uA.w);
     float2 q0 = pos.xy + uExt.z + v0 * s;
     // ddx_fine / ddy_fine (the pixel's own row pair / column pair), not ddx / ddy: those are allowed to take one value for the whole 2 x 2
@@ -485,11 +504,10 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     if (cov > 0.0)
     {
         // STEP 1: rim width B and thickness T
-        float T = B * uA.x;
         float t = saturate(D / B);
 
         // STEP 2 + 3: rim shift (inward) and zoom term; dispersion scales the WHOLE vector per channel
-        float rim = (uExt.y == 2.0) ? 0.0 : RimShift(t, B, T);
+        float rim = (uExt.y == 2.0) ? 0.0 : WindowRimShift(t, B, uA.x);
         float2 v = -n * rim;
         if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
         if (uExt.y == 1.0) return float4(v.x, v.y, rim, B);
@@ -628,7 +646,7 @@ float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
     float2 ignore;
     float D = -ShapeDist(p, h, r, ignore);
     float2 n = ClassicWindowNormal(p, h, r, B);
-    float2 v = -n * RimShift(saturate(D / B), B, B * uA.x);
+    float2 v = -n * WindowRimShift(saturate(D / B), B, uA.x);
     if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
     uint2 outBits = (uint2)round(saturate(0.5 + v / 384.0) * 65535);
     return float4(outBits.x >> 8, outBits.x & 255, outBits.y >> 8, outBits.y & 255) / 255.0;

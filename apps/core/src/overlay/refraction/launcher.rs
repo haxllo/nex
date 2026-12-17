@@ -50,11 +50,16 @@ struct View {
 enum LauncherOptics {
     OpticalBaseline,
     ClassicCorner,
+    ClassicUnfolded,
 }
 
 impl LauncherOptics {
     fn parse(value: Option<&str>) -> Self {
-        if value == Some("classic-corner") { Self::ClassicCorner } else { Self::OpticalBaseline }
+        match value {
+            Some("classic-corner") => Self::ClassicCorner,
+            Some("classic-unfolded") => Self::ClassicUnfolded,
+            _ => Self::OpticalBaseline,
+        }
     }
 
     fn for_process() -> Self {
@@ -433,7 +438,8 @@ fn render(
 
 fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {
     let mut look = launcher_look(background)?;
-    look.classic_corner = optics == LauncherOptics::ClassicCorner;
+    look.classic_corner = matches!(optics, LauncherOptics::ClassicCorner | LauncherOptics::ClassicUnfolded);
+    look.classic_unfolded = optics == LauncherOptics::ClassicUnfolded;
     Some(look)
 }
 
@@ -469,7 +475,15 @@ mod tests {
         assert!(profile_look(Acrylic, selected).is_none());
         assert!(!profile_look(Glass, OpticalBaseline).unwrap().classic_corner);
         let look = profile_look(Glass, selected).unwrap();
-        assert!(look.classic_corner && look.balance_frost);
+        assert!(look.classic_corner && look.balance_frost && !look.classic_unfolded);
+        let unfolded = LauncherOptics::parse(Some("classic-unfolded"));
+        assert_eq!(unfolded, ClassicUnfolded);
+        assert!(profile_look(Acrylic, unfolded).is_none());
+        assert!(!requested(Glass, false));
+        let unfolded = profile_look(Glass, unfolded).unwrap();
+        assert!(unfolded.classic_corner && unfolded.classic_unfolded && unfolded.balance_frost);
+        assert_eq!((unfolded.zoom, unfolded.blur, unfolded.light, unfolded.tint),
+                   (look.zoom, look.blur, look.light, look.tint));
         assert_eq!(look.tint, [0.; 4]);
         assert_eq!(look.shadow[0], 0.);
         assert_eq!((look.depth, look.zoom, look.blur, look.light, look.rim), (2.4, 1.03, 2., -135., 0.25));

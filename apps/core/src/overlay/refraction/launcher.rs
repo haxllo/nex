@@ -8,6 +8,8 @@
 mod gate;
 mod geometry;
 mod source;
+#[cfg(test)]
+mod optics_test;
 
 use self::{gate::Ticket, geometry::Crop};
 use super::{BLUR_PAD, CORNER_RADIUS, Gpu, HWND, Presenter, glass_ps};

@@ -48,6 +48,16 @@ The separate Settings monitor-capture experiment is NOT included. The
 ordinary Settings path is not an optical lens, including when the launcher
 lens is enabled. No OS menus or system dialogs are changed.
 
+### Offscreen optical check
+
+On Windows, `cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_untinted_launcher_lens -- --nocapture`
+draws generated stripes through the compiled launcher pixel shader on the
+D3D11 software rasterizer. With the same mask and lighting it compares a
+zero-depth control to the actual lens, checks outer-corner transparency and
+checks the center color against a known input. This test opens no window
+and never starts screen capture. It cannot validate an actual compositor
+handoff or driver.
+
 ## Optical GPUI launcher preview
 
 The native launcher is the default in a GPUI build. Its optical preview is

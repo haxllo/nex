@@ -159,7 +159,7 @@ fn match_softness(rig: &Rig, f: Frame, map: &Image, original: &glass_ps::Look, c
     let band = 10.;
     let mut levels = [[0; 4]; 5];
     for phase in 0..4 {
-        let mk = |axis: [f32; 2], rate| f.art(|x, y| {
+        let mk = |axis: [f32; 2], rate: f32| f.art(|x, y| {
             let t = (axis[0] * x + axis[1] * y) / (band * rate) + phase as f32 * 0.25;
             let v = (119. + 71. * (t * std::f32::consts::TAU).sin()).round() as u8;
             [v, v, v, 255]

@@ -1,9 +1,34 @@
 # The overlay and the glass material
 
-The legacy panel is a native window hosting a WebView2 control. Everything visible inside
-it is HTML, CSS, and JavaScript. The glass material behind it is drawn separately,
-by a GPU renderer. The relevant modules are `overlay::host`, `overlay::glass_ps`,
-`overlay::refraction`, `overlay::icons`, and `overlay::platform`.
+## Desktop Acrylic in GPUI
+
+Choose **Acrylic** in Settings and save. Settings uses checked Windows
+Desktop Acrylic on its standard window frame. Compact and expanded search,
+All Apps, Clipboard, Power, What's New, Media, the Dock and chooser, AppBar
+and its popups, and the indexing notice are borderless GPUI surfaces. They
+use capture-free Windows host-backdrop Acrylic: a Gaussian-blurred host
+brush with no Nex-added color wash. It samples behind the window, not a screenshot
+of the window or an image of the wallpaper.
+
+Acrylic overlays render on the lower composition slot of the **same HWND**.
+Their compositor clips are physical-pixel rectangles with the same rounded
+outline as GPUI. A two-part Dock has two clips so no blur or input fills its
+gap. Keep the front opaque until the effect factory and first composition
+commit succeed on the current HWND, geometry and DPI. Resizes invalidate
+old receipts, including compact → expanded → compact. The optical Glass
+worker and launcher Acrylic never use the lower slot concurrently. The
+Windows tray menu and common dialogs continue to follow the OS. Settings
+uses the operating system's intrinsic Desktop Acrylic tones, not an added
+Nex palette.
+
+No whole-window frame expansion on borderless surfaces. No additional HWND,
+screen capture, permission prompt, AppBar requirement, or preview flag for
+Acrylic. Unsupported composition, High Contrast and disabled transparency
+retain a solid face. A log saying `clipped compositor Acrylic committed`
+means the clip and effect submitted, **not** visual verification. Move a
+contrast pattern behind the initial compact launcher, then repeat at expanded
+height and over another app with the Dock and AppBar unfocused. No second
+square layer, rectangular color bleed, or unblurred desktop text.
 
 ## GPUI launcher preview
 
@@ -11,22 +36,19 @@ The native launcher is the default in a GPUI build. Its material preview is
 **not** on by default: it requires an explicit process-local
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
 Windows desktop without private content. This grants the preview access to
-**the whole monitor** containing the launcher while it is visible in Glass
-or Acrylic. Windows' capture indicator stays enabled. No frames are saved,
+**the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
 read back to the CPU or transmitted by this path. Remove the opt-in and
 restart to disable it. A GPUI build never starts the legacy DXGI worker,
-including during rollback or recovery. Those compatibility pages are solid.
-The feature-off build keeps its existing legacy renderer.
+including during rollback or recovery.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
 HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
-Glass and wider, flat frost for Acrylic. The GPUI text and controls stay on
+Glass only. The GPUI text and controls stay on
 top. No second window, work-area change, new focus target or wallpaper
 substitute. Neither the AppBar nor the Dock is an input to this feature.
-Live Glass and Acrylic use a bright neutral wash with dark GPUI controls,
-independent of the Windows theme. This avoids tinting the whole backdrop
-Black, White, and a failed or disabled material capture still use their normal
+Live Glass uses a bright neutral wash with dark GPUI controls,
+independent of the Windows theme. Black, White, and a failed or disabled material capture still use their normal
 opaque palette. The native launcher keeps its 16-DIP edge across these changes
 where composition supports it. `surface=solid-until-presented` indicates an
 eligible request, not proof of a live material.
@@ -39,7 +61,7 @@ the request or losing the native owner invalidates old acknowledgements.
 Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`),
 High Contrast, disabled transparency, a missing shader or a failed source
 keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
-presented` or `material=Acrylic presented`, not the legacy worker's log.
+presented`, not the legacy worker's log.
 
 A present proves the renderer ran, **not** that a particular driver returned
 live pixels behind the excluded window. Check a moving pattern, no reflected
@@ -49,6 +71,8 @@ the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
 
 ## What renders what (legacy launcher)
+
+Historical WebView architecture follows. It is not the current GPUI path.
 
 The Settings button is an action, not a second embedded editor. In a GPUI
 build it opens [native Settings](gpui-migration.md#native-settings-535)

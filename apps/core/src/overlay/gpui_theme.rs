@@ -208,6 +208,15 @@ impl Theme {
         }
     }
 
+    /// Let the verified composition layer do the separation. No fixed
+    /// black, white or accent wash over Windows' own backdrop; only the
+    /// foreground ink changes. Local hover and focus fills remain.
+    pub(crate) fn desktop_acrylic(self) -> Self {
+        let mut theme = self.with_glass_ink(0.9);
+        theme.panel_surface.a = 0.0;
+        theme
+    }
+
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
     pub(crate) fn glass_thin(&self) -> Rgba {
         let mut color = self.bg_opaque;
@@ -412,6 +421,25 @@ mod tests {
                     3.0,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn desktop_acrylic_uses_no_decorative_wash_and_strengthens_ink() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let base = Theme::for_mode(mode);
+            let live = base.desktop_acrylic();
+            assert_eq!(live.panel_surface.a, 0.0);
+            assert_eq!(live.bg_opaque, base.bg_opaque);
+            assert_eq!(live.bg_raised, base.bg_raised);
+            let foreground = match mode {
+                ThemeMode::Light => live.text.r < base.text.r,
+                ThemeMode::Dark => live.text.r > base.text.r,
+            };
+            assert!(foreground);
+            assert_eq!(live.hover, base.hover);
+            assert_eq!(live.focus, base.focus);
+            assert_eq!(live.search_focus_border().a, base.search_focus_border().a);
         }
     }
 

@@ -1,5 +1,7 @@
 use super::model::{Choice, Draft, Field, Page};
 use super::studio;
+use super::surface;
+use crate::overlay::gpui_acrylic::{Client, Request, Surface};
 use super::watch;
 use crate::overlay::host::gpui_recording::Lease;
 use raw_window_handle::HasWindowHandle;
@@ -123,6 +125,8 @@ impl CaptureEcho {
 pub(super) struct Settings {
     draft: Draft,
     system: SystemTheme,
+    surface: Surface,
+    _policy_task: Task<()>,
     events: Sender<OverlayEvent>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -169,8 +173,23 @@ impl Settings {
         window.on_window_should_close(cx, move |_, cx| {
             editor.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true)
         });
+        let changes = surface::changes();
+        let policy_task = cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                if this.update(cx, |view, cx| {
+                    view.system = crate::overlay::platform::detect_system_theme();
+                    view.surface.invalidate();
+                    cx.notify();
+                }).is_err() { break; }
+            }
+        });
+        let panel = draft.edit.panel_background;
+        let mode = ThemeMode::for_panel(panel, system, None);
+        let request = Request::new(super::hwnd(window), panel, mode);
         Self {
             draft, system, events, focus,
+            surface: Surface::open(request, |r| r.apply(Self::ROLE)),
+            _policy_task: policy_task,
             scroll: ScrollHandle::new(),
             page: Page::Desktop,
             selected: None,
@@ -660,9 +679,24 @@ impl Settings {
     }
 }
 
+impl Client for Settings {
+    const ROLE: &'static str = "Settings";
+    const NATIVE_FRAME: bool = true;
+
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
+        let panel = self.draft.edit.panel_background;
+        (panel, ThemeMode::for_panel(panel, self.system, None))
+    }
+}
+
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = studio::palette(ThemeMode::for_panel(self.draft.edit.panel_background, self.system, None));
+        let (_, mode) = self.style();
+        let (t, fill) = studio::appearance(mode, self.draw_acrylic(window, cx));
         let viewport = window.viewport_size();
         let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
         let mut navigation = div().flex().items_center().justify_center().gap(px(3.))
@@ -707,7 +741,7 @@ impl Render for Settings {
             footer = footer.child(self.button(Action::Revert, "Revert", t, cx))
                 .child(self.button(Action::Save, "Save", t, cx));
         }
-        div().size_full().flex().flex_col().bg(t.bg_opaque)
+        div().size_full().flex().flex_col().bg(fill)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|view, _, _, _| view.echo.pending = None))

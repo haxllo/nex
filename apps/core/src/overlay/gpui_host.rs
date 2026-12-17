@@ -42,6 +42,7 @@ use gpui::{
 };
 use raw_window_handle::HasWindowHandle;
 
+use super::gpui_acrylic::{Client, Layout, Surface};
 use super::gpui_artwork::{
     Artwork, ArtworkSlot, TILE_RADIUS_DIP, TileRasterSlot, file_image, folder_image, missing_image,
     remove_icon_assets, web_image,
@@ -816,6 +817,10 @@ enum SecondarySurface {
 
 struct PanelSpike {
     theme: Theme,
+    background: crate::config::PanelBackground,
+    base_mode: ThemeMode,
+    surface: Surface,
+    policy_revision: usize,
     comparison_theme: Option<ThemeMode>,
     notes: release_notes::Page,
     power_snapshot: Option<PowerSnapshot>,
@@ -916,6 +921,10 @@ impl PanelSpike {
         cx.observe(&results_bar, |_, _, cx| cx.notify()).detach();
         Self {
             theme,
+            background: crate::config::PanelBackground::Black,
+            base_mode: theme.mode,
+            surface: Surface::default(),
+            policy_revision: super::gpui_acrylic::revision(),
             notes: Default::default(),
             power_snapshot: None,
             power_focus: cx.focus_handle(),
@@ -1036,11 +1045,14 @@ impl PanelSpike {
         }
         self.pin_show_id = show_id;
         self.host_visible = visible;
+        if self.background != background {
+            self.background = background;
+            // Changing Black to dark Acrylic need not change the ink or rows.
+            cx.notify();
+        }
         self.sync_power(visible, power_snapshot, cx);
         self.sync_notes(visible, notes_change, cx);
-        if only_mode() {
-            owned_window::request_material(background);
-        }
+        self.sync_material_owner();
         if self.notes_open() && query != self.query.as_ref() {
             self.close_notes(cx);
         }
@@ -1177,7 +1189,9 @@ impl PanelSpike {
             }
         }
         // A posted placement can switch frame ownership without changing size.
-        if owned_window::edge_changed() {
+        let revision = super::gpui_acrylic::revision();
+        if owned_window::edge_changed() || self.policy_revision != revision {
+            self.policy_revision = revision;
             self.refresh_palette_from_host(cx);
             cx.notify();
         }
@@ -1201,10 +1215,13 @@ impl PanelSpike {
     }
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.base_mode = mode;
         let next = if super::refraction::launcher::live() {
             // The optical renderer lifts the backdrop for dark ink.
             // Keep opaque and failed-capture palettes tied to the host theme.
             Theme::for_mode(ThemeMode::Light).with_glass_ink(1.0)
+        } else if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
+            Theme::for_mode(mode).desktop_acrylic()
         } else {
             Theme::for_mode(mode)
         };
@@ -1214,6 +1231,16 @@ impl PanelSpike {
             self.search
                 .update(cx, |input, cx| input.set_theme(self.theme, cx));
             cx.notify();
+        }
+    }
+
+    fn sync_material_owner(&self) {
+        use crate::config::PanelBackground;
+        if only_mode() {
+            // The optical worker and the Acrylic visual occupy the same
+            // lower target. Never start Glass until its predecessor dropped.
+            let hold = self.background == PanelBackground::Glass && self.surface.has_layer();
+            owned_window::request_material(if hold { PanelBackground::Black } else { self.background });
         }
     }
 
@@ -2591,8 +2618,41 @@ impl PanelSpike {
     }
 }
 
+impl Client for PanelSpike {
+    const ROLE: &'static str = "Launcher";
+
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn layout(&self, window: &Window, raw: isize) -> Layout {
+        if owned_window::custom_edge() {
+            Layout::single(window, raw, 16)
+        } else {
+            Layout::Waiting
+        }
+    }
+
+    fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
+        use crate::config::PanelBackground;
+        let background = if self.background == PanelBackground::Acrylic
+            && super::refraction::launcher::retiring()
+        {
+            PanelBackground::Black // hold the opaque cover; never sample the old lens
+        } else {
+            self.background
+        };
+        (background, self.base_mode)
+    }
+}
+
 impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // All launcher modes use panel_root(), including the early returns
+        // for Media, Power, Clipboard and What's New.
+        self.draw_acrylic(window, cx);
+        self.sync_material_owner();
+        self.apply_palette(self.base_mode, cx);
         let theme = self.theme;
         self.prune_result_menu();
         if let Some((surface, height)) = self.secondary_surface() {
@@ -2759,7 +2819,10 @@ pub(crate) fn spawn(
                         appears_transparent: true,
                         ..Default::default()
                     }),
-                    window_background: WindowBackgroundAppearance::Transparent,
+                    // GPUI's Transparent installs ACCENT_ENABLE_TRANSPARENTGRADIENT
+                    // over DWM. Opaque keeps that accent disabled; the actual DComp
+                    // target still clears to transparent black for our shaped face.
+                    window_background: WindowBackgroundAppearance::Opaque,
                     // Never steal focus from the real panel.
                     focus: false,
                     show: false,

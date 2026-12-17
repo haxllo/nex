@@ -387,10 +387,8 @@ impl Default for QuickLaunchConfig {
 pub enum PanelBackground {
     /// Live refraction over the captured desktop.
     Glass,
-    /// The same backdrop capture and the same silhouette, with the lens
-    /// stages switched off: a frosted, tinted sheet of the desktop behind the
-    /// panel. Corners come from the shared `CORNER_RADIUS` mask, so an acrylic
-    /// panel and a glass one have the same outline.
+    /// Windows Desktop Acrylic across GPUI windows. Unlike the optional
+    /// optical Glass preview it never requests monitor capture.
     Acrylic,
     #[default]
     Black,

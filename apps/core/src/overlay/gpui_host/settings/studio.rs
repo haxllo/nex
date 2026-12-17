@@ -1,5 +1,6 @@
-//! Settings is always an opaque, readable control surface. The small illustrations
-//! describe the draft; they never capture the screen or report Explorer state.
+//! The window may have its own verified Desktop Acrylic backdrop. The small
+//! illustrations describe the draft; they never capture the screen or report
+//! Explorer state.
 use super::model::{Page, Values};
 use crate::config::PanelBackground;
 use crate::overlay::gpui_chrome::glyph;
@@ -73,6 +74,27 @@ pub(super) fn palette(mode: ThemeMode) -> Theme {
             ..base
         },
     }
+}
+
+/// Windows owns the material and its inherent tonal response. Do not add
+/// an opaque or tinted GPUI sheet. Controls, focus and the action footer
+/// keep their own fills and are never group-faded.
+pub(super) fn appearance(mode: ThemeMode, acrylic: bool) -> (Theme, gpui::Rgba) {
+    let mut t = palette(mode);
+    if !acrylic {
+        return (t, t.bg_opaque);
+    }
+    match mode {
+        ThemeMode::Light => {
+            t.text_dim = rgb(0x404755);
+            t.focus = rgb(0x174998);
+        }
+        ThemeMode::Dark => {
+            t.text_dim = rgb(0xc7ced9);
+            t.focus = rgb(0xacc9ff);
+        }
+    };
+    (t, rgba(0))
 }
 
 fn wallpaper() -> gpui::Background {
@@ -168,6 +190,21 @@ mod gpui_settings_studio_tests {
     fn contrast(a: Rgba, b: Rgba) -> f32 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn acrylic_does_not_add_a_sheet_or_fade_the_controls() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let (_, solid) = appearance(mode, false);
+            let (t, sheet) = appearance(mode, true);
+            assert_eq!(solid.a, 1.);
+            assert_eq!(sheet.a, 0.);
+            for control in [t.bg_opaque, t.bg_raised, t.sel, t.hover, t.pressed] {
+                assert_eq!(control.a, 1.);
+                assert!(contrast(t.text_dim, control) >= 4.5);
+                assert!(contrast(t.focus, control) >= 3.);
+            }
+        }
     }
 
     #[test]

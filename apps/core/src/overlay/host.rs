@@ -386,6 +386,9 @@ mod gpui_settings_handoff_tests {
 pub(crate) enum UiCommand {
     /// Re-push the current [`ShimState`] snapshot to the page.
     Apply,
+    /// Windows changed composition, palette, accessibility or display policy.
+    #[cfg(feature = "gpui-panel")]
+    MaterialPolicy,
     /// Watchdog tick carrying the microsecond stamp of when it was sent
     /// (CIQ-236). The delay between send and handling is the UI thread being
     /// unavailable, which is what a slow show actually looks like.
@@ -795,8 +798,31 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     Event::UserEvent(UiCommand::DockMode { on: true, retry_generation: None }),
                 other => other,
             };
+            // Apply has several owner-specific early exits below. A progress
+            // notice is independent of the launcher, AppBar and Dock owners.
+            #[cfg(feature = "gpui-panel")]
+            if progress_window_visible && matches!(&event, Event::UserEvent(UiCommand::Apply))
+                && let Some(window) = &progress_window
+            {
+                window.refresh_style(&state);
+            }
             match event {
                 Event::UserEvent(cmd) => match cmd {
+                #[cfg(feature = "gpui-panel")]
+                UiCommand::MaterialPolicy => {
+                    super::platform::invalidate_look_cache();
+                    let theme = super::platform::detect_look().1;
+                    if let Ok(mut s) = state.lock() {
+                        s.theme = theme;
+                    }
+                    super::gpui_acrylic::invalidate();
+                    super::gpui_host::settings::invalidate_material();
+                    native_dock::refresh(&state);
+                    native_dock::wake_if_open();
+                    if let Some(window) = &progress_window {
+                        window.refresh_style(&state);
+                    }
+                }
                 #[cfg(feature = "gpui-panel")]
                 UiCommand::NativeShowRejected(_) => unreachable!("rejection normalized at dispatch"),
                 #[cfg(feature = "gpui-panel")]
@@ -1881,7 +1907,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 }
                             }
                             if let Some(window) = &progress_window {
-                                window.show(progress);
+                                window.show(progress, &state);
                                 progress_window_visible = true;
                                 crate::logging::info(&format!(
                                     "[nex] indexing_progress_window shown discovered={} elapsed_ms={}",
@@ -3822,6 +3848,20 @@ unsafe extern "system" fn instance_signal_subclass(
         if msg == ctx.msg_quit {
             let _ = ctx.event_tx.send(OverlayEvent::ExternalQuit);
             return 0;
+        }
+        // Every surface must notice policy changes even when AppBar is off.
+        // Queue a wake only; each GPUI view owns its HWND and DWM calls.
+        #[cfg(feature = "gpui-panel")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE,
+                WM_THEMECHANGED,
+            };
+            if (msg == WM_SETTINGCHANGE && wparam != SPI_SETWORKAREA as usize)
+                || matches!(msg, WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE)
+            {
+                try_send_ui(&ctx.proxy, UiCommand::MaterialPolicy);
+            }
         }
         if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
             // Theme or accent changed: the next show re-reads the registry.

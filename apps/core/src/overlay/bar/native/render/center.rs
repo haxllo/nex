@@ -186,7 +186,7 @@ impl Strip {
             .text_size(px(13.))
             .line_height(px(17.))
             .text_color(ink)
-            .when(!self.face.show_backdrop(), |s| s.bg(rgb(m.surface)))
+            .when(!self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)
             .child(clock)
             .child(right.child(controls))

@@ -34,9 +34,14 @@ impl Material {
         }
     }
 
-    #[cfg(windows)]
-    pub(super) fn confirmed(self, hwnd: isize) -> bool {
-        matches!(self, Self::Acrylic { dark, .. } if desktop::Window(hwnd).matches(dark))
+    pub(super) fn style(self, light: bool) -> (crate::config::PanelBackground, crate::overlay::gpui_theme::ThemeMode) {
+        use crate::{config::PanelBackground, overlay::gpui_theme::ThemeMode};
+        let background = if matches!(self, Self::Acrylic { .. }) {
+            PanelBackground::Acrylic
+        } else {
+            PanelBackground::Black
+        };
+        (background, if light { ThemeMode::Light } else { ThemeMode::Dark })
     }
 }
 
@@ -90,6 +95,27 @@ impl Face {
         }
         face
     }
+}
+
+#[cfg(windows)]
+pub(in crate::overlay) fn acrylic_allowed(hwnd: isize) -> bool {
+    desktop::Window(hwnd).allowed()
+}
+
+/// Other rectangular GPUI clients can use the same checked DWM path without
+/// creating or enabling an AppBar. None removes a previous backdrop. Call
+/// only with the client's own HWND and while its content is fully opaque.
+#[cfg(windows)]
+pub(in crate::overlay) fn set_desktop_acrylic(hwnd: isize, dark: Option<bool>) -> bool {
+    let window = desktop::Window(hwnd);
+    let Some(dark) = dark else {
+        window.clear();
+        return false;
+    };
+    // A display or policy change can invalidate a previously live backdrop.
+    // Clear even on eligibility failure, not just on a rejected install.
+    let material = Material::requested(true, dark);
+    Face::Replacing(material).resolve(material, &window).show_backdrop()
 }
 
 #[cfg(test)]

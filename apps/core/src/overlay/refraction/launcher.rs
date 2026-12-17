@@ -15,6 +15,7 @@ use crate::config::PanelBackground;
 use crossbeam_channel::{Receiver, Sender, after, never, unbounded};
 use std::{
     cell::{Cell, RefCell},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use windows::Win32::{
@@ -44,11 +45,20 @@ struct Bridge {
 
 thread_local! {
     static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
-    static LAST: Cell<bool> = const { Cell::new(false) };
+    static LAST: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+// One optical worker on the sole launcher. A retired ticket is not enough:
+// GPU teardown can lag behind the UI. Keep Acrylic covered until the lower
+// tree and capture session have actually dropped on the worker thread.
+static DRAWING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn retiring() -> bool {
+    DRAWING.load(Ordering::Acquire)
 }
 
 pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
-    !background.is_opaque()
+    background == PanelBackground::Glass
         && excluded
         && std::env::var("NEX_GPUI_LAUNCHER_MATERIALS").as_deref() == Ok("allow-monitor-capture")
         && super::enabled()
@@ -56,7 +66,7 @@ pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
 }
 
 pub(crate) fn changed() -> bool {
-    let now = live();
+    let now = (live(), retiring());
     LAST.replace(now) != now
 }
 
@@ -103,6 +113,9 @@ pub(crate) fn present(
     dpi: u32,
     background: PanelBackground,
 ) {
+    if background != PanelBackground::Glass {
+        return stop();
+    }
     let display = (bounds.left, bounds.top, bounds.right, bounds.bottom);
     let Some(crop) = Crop::measure(display, client, BLUR_PAD) else {
         return stop();
@@ -168,7 +181,9 @@ fn worker(commands: Receiver<Option<Request>>) {
             latest = newer;
         }
         let Some(mut request) = latest else { continue };
+        DRAWING.store(true, Ordering::Release);
         let outcome = session(&commands, &mut request);
+        DRAWING.store(false, Ordering::Release);
         request.ticket.retire();
         match outcome {
             Ok(value) => next = value,
@@ -311,7 +326,6 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
     // on black while allowing the real backdrop to color and move the sheet.
     let mut look = match background {
         PanelBackground::Glass => glass_ps::Look::clear([0.94, 0.94, 0.94, 0.56]),
-        PanelBackground::Acrylic => glass_ps::Look::acrylic([0.94, 0.94, 0.94, 0.63]),
         _ => return None,
     };
     look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
@@ -327,11 +341,11 @@ mod tests {
         assert!(launcher_look(PanelBackground::Black).is_none());
         assert!(launcher_look(PanelBackground::White).is_none());
         let lens = launcher_look(PanelBackground::Glass).unwrap();
-        let frost = launcher_look(PanelBackground::Acrylic).unwrap();
+        assert!(!requested(PanelBackground::Acrylic, true));
+        assert!(launcher_look(PanelBackground::Acrylic).is_none());
         assert!(lens.depth > 0. && lens.zoom > 1. && lens.dispersion > 0.);
-        assert!(frost.depth == 0. && frost.zoom == 1. && frost.dispersion == 0.);
-        assert!(frost.blur > 4. * lens.blur);
-        for [wash, _, _, alpha] in [lens.tint, frost.tint] {
+        {
+            let [wash, _, _, alpha] = lens.tint;
             let output = |sample| wash * alpha + sample * (1. - alpha);
             assert!(output(0.5) > 0.73);
             assert!(output(1.) - output(0.) > 0.35);

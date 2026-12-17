@@ -49,7 +49,7 @@ These are the keys people change first.
 | `max_results` | `20` | Rows shown per query, 5 to 100 |
 | `show_files` | `true` | Include files in results |
 | `show_folders` | `true` | Include folders in results |
-| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` refracts the desktop behind the panel and bends at its edges; `acrylic` frosts the same backdrop with no lens — a tinted, evenly blurred sheet; `black` and `white` are opaque. |
+| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` is separate from Acrylic and needs the optical preview for refraction; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
@@ -77,9 +77,19 @@ Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
 is visible; revealing it at the edge does not bring back the Windows taskbar.
 
 In GPUI builds the native Dock stays active when you switch between Black,
-White, Acrylic and Liquid Glass. The Dock and its window list currently use
-a solid light or dark background, even when the launcher uses a material
-effect. Switching the theme does not hand the taskbar back to Windows.
+White, Acrylic and Liquid Glass. Changing the theme does not hand the
+taskbar back to Windows.
+
+In Settings → Launcher → **Appearance across Nex**, choose **Acrylic**.
+Settings previews the choice locally; **Save** applies it to the launcher
+(including All Apps, Clipboard, Media and Power), Dock and window list,
+AppBar and its menus, and the indexing notice. Blur follows each rounded
+surface, including the smaller compact launcher, and does not fill the Dock's
+popup gap. Nex does not add a fixed color wash. Windows controls backdrop
+availability and the inherent tone of the Settings material.
+On unsupported systems, with transparency disabled or with High Contrast,
+Nex uses a readable solid background instead. System dialogs and the
+Windows tray menu follow Windows. No screen-capture permission is needed.
 
 The old **Hide Windows taskbar** switch is no longer needed. Previously
 active legacy replacement settings are recognised only in compatible

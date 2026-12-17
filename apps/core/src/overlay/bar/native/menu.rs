@@ -3,13 +3,14 @@
 //! to the underlying app. No browser, shell reservation or global key hook here.
 use super::{
     Band, Events, Hit, Reply,
-    acrylic::{Face, Material},
+    acrylic::Material,
     center::Page,
     menu_model::{self, Choice, Panel, Rail},
     menu_policy::{self, Rect},
     window as win,
 };
-use crate::overlay::{gpui_theme::LauncherType, tray};
+use crate::config::PanelBackground;
+use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_theme::{LauncherType, ThemeMode}, tray};
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -381,7 +382,8 @@ pub(super) fn request(
 }
 
 struct Menu {
-    face: Face,
+    backdrop: Surface,
+    material: Material,
     page: Option<Page>,
     calendar: Option<super::calendar::Calendar>,
     confirming: bool,
@@ -671,8 +673,26 @@ impl Menu {
     }
 }
 
+impl Client for Menu {
+    const ROLE: &'static str = "AppBar dropdown";
+
+    fn surface(&mut self) -> &mut Surface { &mut self.backdrop }
+    fn style(&self) -> (PanelBackground, ThemeMode) { self.material.style(self.light) }
+    fn material_policy(&self) -> usize { super::acrylic::revision() }
+    fn layout(&self, window: &Window, raw: isize) -> Layout {
+        if self.done || !self.lifetime.live.load(Ordering::Acquire)
+            || raw != self.lifetime.hwnd.load(Ordering::Acquire)
+            || !win::owned(raw, self.lifetime.token)
+        {
+            return Layout::Waiting;
+        }
+        Layout::single(window, raw, 12)
+    }
+}
+
 impl Render for Menu {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.draw_acrylic(w, cx);
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
         if !self.drawing
             && !self.done
@@ -849,7 +869,8 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .when(!self.face.show_backdrop(), |s| s.bg(rgb(self.surface)))
+            .when(matches!(self.material, Material::Acrylic { .. }), |s| s.rounded(px(12.)))
+            .when(!self.backdrop.live(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))
@@ -907,7 +928,8 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     last_set: None,
                     focus: cx.focus_handle(),
                     scroll: ScrollHandle::new(),
-                    face: Face::Solid,
+                    backdrop: Surface::default(),
+                    material: req.material,
                     surface: req.surface,
                     ink: req.ink,
                     light: req.light,
@@ -947,9 +969,6 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     4,
                 )
             };
-            // Each dropdown is an independent HWND. Never trust the strip's
-            // result or replace the system's antialiased contour with a region.
-            v.face = v.face.prepare(hwnd, req.material, "dropdown");
             cx.notify();
             Some(hwnd)
         })

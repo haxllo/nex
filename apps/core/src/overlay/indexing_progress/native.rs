@@ -4,11 +4,13 @@
 mod window;
 
 use crate::{
+    config::PanelBackground,
     indexing_progress::FullPassSnapshot,
     overlay::{
         bar,
+        gpui_acrylic::{self, Client, Surface},
         gpui_theme::{LauncherType, Theme, ThemeMode},
-        model, platform,
+        model,
     },
 };
 use async_channel::{Receiver, Sender};
@@ -28,7 +30,25 @@ use windows_sys::Win32::Foundation::HWND;
 struct Frame {
     pass: FullPassSnapshot,
     mode: ThemeMode,
+    background: PanelBackground,
+    policy: usize,
     done: bool,
+}
+
+impl Frame {
+    fn with_style(self, background: PanelBackground, system: model::Theme, policy: usize) -> Self {
+        Self {
+            mode: ThemeMode::for_panel(background, system, None),
+            background,
+            policy,
+            ..self
+        }
+    }
+
+    fn themed(self, state: &model::SharedState) -> Self {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        self.with_style(s.panel_background, s.theme, gpui_acrylic::revision())
+    }
 }
 
 struct Mailbox {
@@ -78,12 +98,21 @@ impl ProgressWindow {
         Ok(Self)
     }
 
-    pub(crate) fn show(&self, pass: FullPassSnapshot) {
-        let mode = match platform::detect_look().1 {
-            model::Theme::Light => ThemeMode::Light,
-            model::Theme::Dark => ThemeMode::Dark,
+    pub(crate) fn show(&self, pass: FullPassSnapshot, state: &model::SharedState) {
+        let initial = Frame {
+            pass,
+            mode: ThemeMode::Dark,
+            background: PanelBackground::Black,
+            policy: 0,
+            done: false,
         };
-        MAIL.set(Some(Frame { pass, mode, done: false }));
+        MAIL.set(Some(initial.themed(state)));
+    }
+
+    pub(crate) fn refresh_style(&self, state: &model::SharedState) {
+        if let Some(frame) = MAIL.current() {
+            MAIL.set(Some(frame.themed(state)));
+        }
     }
 
     pub(crate) fn update(&self, pass: FullPassSnapshot) {
@@ -191,6 +220,7 @@ fn create(cx: &mut App, frame: Frame) -> Option<(WindowHandle<Progress>, isize)>
 
 struct Progress {
     frame: Frame,
+    surface: Surface,
     detail: SharedString,
     started: Instant,
     motion: bool,
@@ -200,6 +230,7 @@ impl Progress {
     fn new(frame: Frame) -> Self {
         Self {
             frame,
+            surface: Surface::default(),
             detail: detail(frame.pass),
             started: Instant::now(),
             motion: crate::overlay::platform::animations_enabled(),
@@ -238,9 +269,31 @@ fn segment(width: f32, elapsed: f32, done: bool, motion: bool) -> (f32, f32) {
     (left, width * 0.38)
 }
 
+impl Client for Progress {
+    const ROLE: &'static str = "Indexing";
+
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn layout(&self, window: &Window, raw: isize) -> gpui_acrylic::Layout {
+        if window::owner() as isize != raw { return gpui_acrylic::Layout::Waiting; }
+        gpui_acrylic::Layout::single(window, raw, 12)
+    }
+
+    fn style(&self) -> (PanelBackground, ThemeMode) {
+        (self.frame.background, self.frame.mode)
+    }
+}
+
 impl Render for Progress {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_mode(self.frame.mode);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let base = Theme::for_mode(self.frame.mode);
+        let theme = if self.draw_acrylic(window, cx) {
+            base.desktop_acrylic()
+        } else {
+            base
+        };
         let label = if self.frame.done {
             "Indexing complete"
         } else {
@@ -258,7 +311,7 @@ impl Render for Progress {
             .justify_center()
             .gap(px(12.))
             .px(px(20.))
-            .bg(theme.bg_opaque)
+            .rounded(px(12.)).overflow_hidden().bg(theme.panel_surface)
             .font_family(LauncherType::family())
             .text_color(theme.text)
             .child(
@@ -306,7 +359,31 @@ mod gpui_indexing_progress_tests {
         indexed: 9_821,
         elapsed_ms: 42_000,
     };
-    const FRAME: Frame = Frame { pass: PASS, mode: ThemeMode::Dark, done: false };
+    const FRAME: Frame = Frame {
+        pass: PASS,
+        mode: ThemeMode::Dark,
+        background: PanelBackground::Black,
+        policy: 0,
+        done: false,
+    };
+
+    #[test]
+    fn gpui_notice_rethemes_in_place_without_restarting_completion() {
+        let mail = Mailbox::new();
+        mail.set(Some(FRAME));
+        mail.advance(PASS, true);
+        let done = mail.current().unwrap();
+        let acrylic = done.with_style(PanelBackground::Acrylic, model::Theme::Dark, 0);
+        assert_ne!(acrylic, done);
+        let revised = acrylic.with_style(PanelBackground::Acrylic, model::Theme::Dark, 1);
+        assert_ne!(revised, acrylic);
+        mail.set(Some(revised));
+        mail.advance(PASS, false);
+        assert!(mail.current().unwrap().done);
+        let white = revised.with_style(PanelBackground::White, model::Theme::Dark, 1);
+        assert_eq!(white.mode, ThemeMode::Light);
+        assert_eq!(white.pass, PASS);
+    }
 
     #[test]
     fn cold_loop_observes_cancellation_not_a_stale_show_or_finish() {

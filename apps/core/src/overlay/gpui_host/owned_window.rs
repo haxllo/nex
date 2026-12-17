@@ -41,6 +41,8 @@ thread_local! {
     static EXCLUDED: Cell<bool> = const { Cell::new(false) };
 }
 
+pub(super) fn custom_edge() -> bool { chrome::custom() }
+
 pub(super) fn set_capture_excluded(excluded: bool) {
     EXCLUDED.set(excluded);
 }
@@ -262,7 +264,13 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         let background = STYLE.get();
         let material = chrome::custom() && launcher::requested(background, EXCLUDED.get());
         if reveal || s.background != Some(background) {
-            let surface = if material { "solid-until-presented" } else { "solid" };
+            let surface = if material {
+                "solid-until-presented"
+            } else if background == PanelBackground::Acrylic {
+                "clipped-acrylic-requested"
+            } else {
+                "solid"
+            };
             crate::logging::info(&format!(
                 "[gpui] launcher owner=gpui background={background:?} surface={surface}"
             ));

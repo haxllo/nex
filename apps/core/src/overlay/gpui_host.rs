@@ -1216,16 +1216,18 @@ impl PanelSpike {
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.base_mode = mode;
-        let next = if super::refraction::launcher::live() {
-            // The optical renderer lifts the backdrop for dark ink.
-            // Keep opaque and failed-capture palettes tied to the host theme.
-            Theme::for_mode(ThemeMode::Light).with_glass_ink(1.0)
+        let next = if self.background == crate::config::PanelBackground::Glass
+            && (super::refraction::launcher::live() || self.surface.clear_glass_live())
+        {
+            Theme::for_mode(mode).clear_glass()
         } else if self.background == crate::config::PanelBackground::Acrylic && self.surface.live() {
             Theme::for_mode(mode).desktop_acrylic()
         } else {
             Theme::for_mode(mode)
         };
-        if self.theme.mode != next.mode || self.theme.text != next.text {
+        if self.theme.mode != next.mode || self.theme.text != next.text
+            || self.theme.panel_surface != next.panel_surface
+        {
             self.theme = next;
             // Retheme the existing input, preserving selection, caret and IME.
             self.search
@@ -1239,7 +1241,8 @@ impl PanelSpike {
         if only_mode() {
             // The optical worker and the Acrylic visual occupy the same
             // lower target. Never start Glass until its predecessor dropped.
-            let hold = self.background == PanelBackground::Glass && self.surface.has_layer();
+            let hold = self.background == PanelBackground::Glass
+                && self.surface.has_layer() && owned_window::optics_selected();
             owned_window::request_material(if hold { PanelBackground::Black } else { self.background });
         }
     }
@@ -1936,6 +1939,12 @@ impl PanelSpike {
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
+                    .when_some(theme.label_plate, |slot, color| {
+                        // A local search-field backing, not an overlay over the
+                        // full launcher. Keep caret, IME and pin positions intact.
+                        slot.relative().child(div().absolute().top(px(12.)).bottom(px(12.))
+                            .left(px(-8.)).right(px(-5.)).rounded(px(10.)).bg(color))
+                    })
                     .child(self.search.clone()),
             )
             .when_some(self.power_snapshot, |bar, snapshot| bar.child(self.power_button(snapshot, cx)))
@@ -2245,6 +2254,7 @@ impl PanelSpike {
                     .flex_col()
                     .items_center()
                     .font_weight(gpui::FontWeight::MEDIUM)
+                    .when_some(theme.label_plate, |s, c| s.rounded(px(5.)).bg(c))
                     .child(label_line(first))
                     .when_some(second, |label, line| label.child(label_line(line))),
             )
@@ -2448,7 +2458,8 @@ impl PanelSpike {
             .text_size(px(12.5))
             .line_height(px(20.0))
             .text_color(self.theme.secondary_label())
-            .child(message.into())
+            .child(div().when_some(self.theme.label_plate, |s, c| s.rounded(px(6.)).bg(c).px(px(6.)))
+                .child(message.into()))
             .into_any_element()
     }
 
@@ -2461,8 +2472,9 @@ impl PanelSpike {
             .line_height(px(14.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(self.theme.secondary_label())
-            .text_ellipsis()
-            .child(row.title.clone())
+            .flex().items_start()
+            .child(div().text_ellipsis().when_some(self.theme.label_plate, |s, c| s.rounded(px(4.)).bg(c))
+                .child(row.title.clone()))
             .into_any_element()
     }
 
@@ -2618,6 +2630,36 @@ impl PanelSpike {
     }
 }
 
+// A single HWND has one available lower tree. While a consented worker
+// owns it (including asynchronous teardown), no host brush may bind it.
+fn launcher_backdrop(
+    panel: crate::config::PanelBackground,
+    optics: bool,
+    worker_bound: bool,
+) -> crate::config::PanelBackground {
+    use crate::config::PanelBackground::*;
+    match panel {
+        Glass if optics || worker_bound => Black,
+        Acrylic if worker_bound => Black,
+        other => other,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gpui_lens_and_host_materials_never_claim_the_same_slot() {
+    use crate::config::PanelBackground::*;
+    assert_eq!(launcher_backdrop(Glass, false, false), Glass);
+    assert_eq!(launcher_backdrop(Glass, true, false), Black);
+    for selected in [false, true] {
+        for panel in [Glass, Acrylic] {
+            assert_eq!(launcher_backdrop(panel, selected, true), Black);
+        }
+        assert_eq!(launcher_backdrop(Acrylic, selected, false), Acrylic);
+        assert_eq!(launcher_backdrop(White, selected, false), White);
+    }
+}
+
 impl Client for PanelSpike {
     const ROLE: &'static str = "Launcher";
 
@@ -2635,13 +2677,11 @@ impl Client for PanelSpike {
 
     fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
         use crate::config::PanelBackground;
-        let background = if self.background == PanelBackground::Acrylic
-            && super::refraction::launcher::retiring()
-        {
-            PanelBackground::Black // hold the opaque cover; never sample the old lens
-        } else {
-            self.background
-        };
+        let background = launcher_backdrop(
+            self.background,
+            self.background == PanelBackground::Glass && owned_window::optics_selected(),
+            super::refraction::launcher::retiring(),
+        );
         (background, self.base_mode)
     }
 }
@@ -2650,7 +2690,7 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
-        self.draw_acrylic(window, cx);
+        self.draw_material(window, cx);
         self.sync_material_owner();
         self.apply_palette(self.base_mode, cx);
         let theme = self.theme;
@@ -2732,7 +2772,8 @@ impl Render for PanelSpike {
                             .h(px(26.0)).px(px(10.0)).flex().items_center()
                             .text_size(px(12.5)).font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if active { theme.text } else { theme.secondary_label() })
-                            .bg(if active { theme.sel } else { gpui::rgba(0) })
+                            .bg(theme.label_plate.unwrap_or_else(|| if active { theme.sel } else { gpui::rgba(0) }))
+                            .when(active && theme.label_plate.is_some(), |s| s.bg(theme.bg_raised))
                             .hover(move |style| style.bg(theme.hover))
                             .active(move |style| style.bg(theme.pressed))
                             .child(tab.label())

@@ -18,6 +18,12 @@ use windows::{
 };
 
 const FROST_DIP: f32 = 18.0;
+const CLEAR_DIP: f32 = 5.6;
+
+fn sigma(dpi: u32, clear_glass: bool) -> f32 {
+    let base = if clear_glass { CLEAR_DIP } else { FROST_DIP };
+    base * dpi as f32 / 96.
+}
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct Frost {
     sigma: f32,
@@ -48,15 +54,15 @@ impl IGraphicsEffectD2D1Interop_Impl for Frost_Impl {
     ) -> Result<()> { Err(E_INVALIDARG.into()) }
 }
 
-fn descriptor(source: IGraphicsEffectSource, dpi: u32) -> IGraphicsEffect {
-    Frost { sigma: FROST_DIP * dpi as f32 / 96., source }.into()
+fn descriptor(source: IGraphicsEffectSource, dpi: u32, clear_glass: bool) -> IGraphicsEffect {
+    Frost { sigma: sigma(dpi, clear_glass), source }.into()
 }
 
 pub(super) fn create(
-    compositor: &Compositor, input: &CompositionBackdropBrush, dpi: u32,
+    compositor: &Compositor, input: &CompositionBackdropBrush, dpi: u32, clear_glass: bool,
 ) -> Result<(CompositionEffectFactory, CompositionEffectBrush)> {
     let param = CompositionEffectSourceParameter::Create(h!("Desktop"))?;
-    let factory = compositor.CreateEffectFactory(&descriptor(param.cast()?, dpi))?;
+    let factory = compositor.CreateEffectFactory(&descriptor(param.cast()?, dpi, clear_glass))?;
     let brush = factory.CreateBrush()?;
     brush.SetSourceParameter(h!("Desktop"), input)?;
     Ok((factory, brush))
@@ -72,7 +78,11 @@ mod gpui_frost_tests {
             unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
             {
                 let input = CompositionEffectSourceParameter::Create(h!("Desktop")).unwrap();
-                let d = descriptor(input.cast().unwrap(), 144);
+                let d = descriptor(input.cast().unwrap(), 144, false);
+                let clear = descriptor(input.cast().unwrap(), 144, true);
+                let glass: IGraphicsEffectD2D1Interop = clear.cast().unwrap();
+                let amount = unsafe { glass.GetProperty(0).unwrap().GetSingle().unwrap() };
+                assert!((amount - 8.4).abs() < 0.001);
                 let abi: IGraphicsEffectD2D1Interop = d.cast().unwrap();
                 unsafe {
                     assert_eq!(abi.GetEffectId().unwrap(), CLSID_D2D1GaussianBlur);

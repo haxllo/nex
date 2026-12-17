@@ -276,6 +276,7 @@ pub(crate) fn result_row_with_icon(
                 .flex_1()
                 .min_w(px(0.0))
                 .when(list, |text| text.gap(px(2.0)))
+                .when(theme.label_plate.is_some(), |text| text.items_start())
                 .child(
                     div()
                         .text_sm()
@@ -291,6 +292,7 @@ pub(crate) fn result_row_with_icon(
                             ))
                         })
                         .text_color(theme.text)
+                        .when_some(theme.label_plate, |s, c| s.max_w_full().rounded(px(4.)).bg(c))
                         .text_ellipsis()
                         .when(search, |title| title.truncate())
                         .when(
@@ -324,6 +326,7 @@ pub(crate) fn result_row_with_icon(
                                     .truncate()
                             })
                             .text_color(theme.secondary_label())
+                            .when_some(theme.label_plate, |s, c| s.max_w_full().rounded(px(4.)).bg(c))
                             .text_ellipsis()
                             .child(subtitle),
                     )

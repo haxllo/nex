@@ -613,7 +613,10 @@ impl Menu {
             .items_center()
             .px(px(rhythm::TARGET_PAD))
             .border(px(rhythm::STROKE))
-            .border_color(transparent_black());
+            .border_color(transparent_black())
+            .when(self.backdrop.clear_glass_live(), |s| {
+                s.bg(crate::overlay::gpui_theme::contrast_plate(self.light))
+            });
         let Some(choice) = self.panel.rows[i].choice else {
             return button;
         };
@@ -652,7 +655,10 @@ impl Menu {
             .items_center()
             .gap(px(rhythm::SMALL_GAP))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(15.));
+            .text_size(px(15.))
+            .when(self.backdrop.clear_glass_live(), |s| {
+                s.rounded(px(rhythm::RADIUS)).bg(crate::overlay::gpui_theme::contrast_plate(self.light))
+            });
         if let Some(page) = self.page {
             return self.center_header(header, page, cx);
         }
@@ -692,7 +698,7 @@ impl Client for Menu {
 
 impl Render for Menu {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.draw_acrylic(w, cx);
+        self.draw_material(w, cx);
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
         if !self.drawing
             && !self.done
@@ -869,7 +875,7 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .when(matches!(self.material, Material::Acrylic { .. }), |s| s.rounded(px(12.)))
+            .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
             .when(!self.backdrop.live(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
             .font_family(LauncherType::family())
@@ -1153,7 +1159,9 @@ mod gpui_controls_lease_tests {
             lease.palette = (acrylic.surface, false, acrylic.material);
             assert!(!lease.changed(&acrylic, false));
             assert!(lease.changed(&glass, false));
-            for mode in [B::Black, B::White, B::Glass] {
+            assert!(matches!(glass.material, super::Material::ClearGlass { .. }));
+            assert_eq!(glass.material.style(glass.light_surface).0, B::Glass);
+            for mode in [B::Black, B::White] {
                 assert_eq!(sample(mode).material, super::Material::Solid);
             }
         }

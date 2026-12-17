@@ -1,6 +1,7 @@
-//! Per-view Windows Acrylic. The material choice is shared, never the HWND,
+//! Capture-free Windows materials. The material choice is shared, never the HWND,
 //! receipt, palette or lifetime. A failed request paints the normal solid face.
 mod frost;
+mod specular;
 mod layer;
 
 use crate::config::PanelBackground;
@@ -43,9 +44,15 @@ pub(super) trait Client: Sized + 'static {
             _ => None,
         };
         let mut request = Request::new(hwnd, panel, mode);
-        if !Self::NATIVE_FRAME {
+        request.framed = Self::NATIVE_FRAME;
+        if !Self::NATIVE_FRAME || request.clear_glass {
             request.layout = if request.dark.is_some() {
-                self.layout(window, request.hwnd)
+                if Self::NATIVE_FRAME {
+                    // A real Windows caption is outside the client. DWM owns its corners.
+                    Layout::single(window, request.hwnd, 0)
+                } else {
+                    self.layout(window, request.hwnd)
+                }
             } else {
                 Layout::Waiting
             };
@@ -58,7 +65,7 @@ pub(super) trait Client: Sized + 'static {
 
     /// Paint the cover first. A quick A → B → A cannot let the old callback
     /// open a hole in a new scene, and a destroyed view cannot install material.
-    fn draw_acrylic(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn draw_material(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let request = self.request(window);
         let surface = self.surface();
         let started = surface.begin(request);
@@ -142,7 +149,10 @@ impl Layout {
 pub(super) struct Request {
     hwnd: isize,
     policy: usize,
-    // None = solid. Glass is a different renderer, not an alias for Acrylic.
+    // Clear Glass only approximates the edge using light. A refracting
+    // launcher takes the optical worker instead; never bind both trees.
+    clear_glass: bool,
+    framed: bool,
     dark: Option<bool>,
     layout: Layout,
 }
@@ -152,12 +162,16 @@ impl Request {
         Self {
             hwnd: hwnd.unwrap_or_default(),
             policy: 0,
-            dark: (panel == PanelBackground::Acrylic).then_some(mode == ThemeMode::Dark),
+            clear_glass: panel == PanelBackground::Glass,
+            framed: true,
+            dark: matches!(panel, PanelBackground::Acrylic | PanelBackground::Glass)
+                .then_some(mode == ThemeMode::Dark),
             layout: Layout::NativeFrame,
         }
     }
 
     pub(super) fn apply(self, role: &str) -> bool {
+        if self.clear_glass { return false; }
         let live = self.hwnd != 0 && set_desktop_acrylic(self.hwnd, self.dark);
         if self.dark.is_some() {
             if live {
@@ -185,7 +199,7 @@ impl Surface {
         Self {
             target: Some(request),
             ticket: 0,
-            live: request.dark.is_some() && apply(request),
+            live: !request.clear_glass && request.dark.is_some() && apply(request),
             ..Default::default()
         }
     }
@@ -204,6 +218,10 @@ impl Surface {
     }
 
     pub(super) fn has_layer(&self) -> bool { self.layer.is_some() }
+
+    pub(super) fn clear_glass_live(&self) -> bool {
+        self.live && self.target.is_some_and(|r| r.clear_glass)
+    }
 
     /// Render solid pixels now. Changing DWM before this draw has presented
     /// could reveal the desktop through the previous swap-chain frame.
@@ -241,25 +259,32 @@ impl Surface {
             return true;
         }
         let Layout::Overlay(geometry) = now.layout else {
+            self.layer.take();
             self.live = now.apply(role);
             return true;
         };
 
+        let material = if now.clear_glass { "Clear Glass (no refraction)" } else { "Acrylic" };
         if start {
+            if now.clear_glass && now.framed && self.layer.is_none() {
+                // Remove Desktop Acrylic and its frame margins before binding
+                // the client-only optical approximation. No stacked backdrop.
+                set_desktop_acrylic(now.hwnd, None);
+            }
             if !super::bar::native::acrylic_allowed(now.hwnd) {
                 self.layer.take();
-                crate::logging::info(&format!("[gpui] {role}: Acrylic disabled by composition or Windows policy"));
+                crate::logging::info(&format!("[gpui] {role}: {material} disabled by composition or Windows policy"));
                 return true;
             }
             let place = (|| -> windows::core::Result<()> {
                 if self.layer.as_ref().is_none_or(|layer| layer.raw != now.hwnd) {
                     self.layer = Some(layer::Layer::new(now.hwnd)?);
                 }
-                self.layer.as_mut().unwrap().place(geometry)
+                self.layer.as_mut().unwrap().place(geometry, now.clear_glass)
             })();
             if let Err(e) = place {
                 self.layer.take();
-                crate::logging::warn(&format!("[gpui] {role}: Acrylic geometry {geometry:?} rejected: {e}"));
+                crate::logging::warn(&format!("[gpui] {role}: {material} geometry {geometry:?} rejected: {e}"));
                 return true;
             }
         }
@@ -268,13 +293,13 @@ impl Surface {
             Ok(true) => {
                 self.pending = false;
                 self.live = true;
-                crate::logging::info(&format!("[gpui] {role}: clipped compositor Acrylic committed {geometry:?}"));
+                crate::logging::info(&format!("[gpui] {role}: clipped compositor {material} committed {geometry:?}"));
             }
             Ok(false) => self.pending = true,
             Err(e) => {
                 self.pending = false;
                 self.layer.take();
-                crate::logging::warn(&format!("[gpui] {role}: Acrylic effect/commit not available: {e}"));
+                crate::logging::warn(&format!("[gpui] {role}: {material} effect/commit not available: {e}"));
             }
         }
         true
@@ -312,7 +337,7 @@ mod gpui_desktop_surface_tests {
         let on = Request::new(Some(1), Acrylic, Dark);
         let mut s = Surface::open(off, |_| panic!("solid startup cannot touch DWM"));
         assert_eq!(off, Request::new(Some(1), White, Light));
-        assert_eq!(off, Request::new(Some(1), Glass, Dark));
+        assert_ne!(off, Request::new(Some(1), Glass, Dark));
         let first = s.begin(on).unwrap();
         let revert = s.begin(off).unwrap();
         let last = s.begin(on).unwrap();
@@ -329,6 +354,30 @@ mod gpui_desktop_surface_tests {
         let new_owner = Request::new(Some(2), Acrylic, Dark);
         let reopened = Surface::open(new_owner, |_| false);
         assert!(!reopened.live());
+    }
+
+    #[test]
+    fn same_hwnd_and_palette_still_require_a_separate_glass_commit() {
+        let geom = Layout::sheets(760, 60, 96, Sheet {
+            x: 0, y: 0, w: 760, h: 60, radius_dip: 16,
+        }, None);
+        let clear = Request { layout: geom, ..Request::new(Some(9), Glass, Dark) };
+        let frost = Request { layout: geom, ..Request::new(Some(9), Acrylic, Dark) };
+        let mut s = Surface::open(Request::new(Some(9), Glass, Dark), |_| {
+            panic!("a framed Glass client must never install Desktop Acrylic")
+        });
+        assert!(!s.live());
+        let old = s.begin(clear).unwrap();
+        let pending = s.begin(frost).unwrap();
+        assert!(!s.finish(old, clear, |_| panic!("stale clear")));
+        assert!(s.finish(pending, frost, |_| true));
+        assert!(!s.clear_glass_live());
+        let renewed = s.begin(clear).unwrap();
+        assert!(!s.live());
+        assert!(s.finish(renewed, clear, |_| true));
+        assert!(s.clear_glass_live());
+        s.invalidate();
+        assert!(!s.live() && !s.clear_glass_live());
     }
 
     #[test]

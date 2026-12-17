@@ -54,8 +54,8 @@ pub(super) fn custom() -> bool {
 /// composites the stroke over the fill, then covers the rounded edge once.
 pub(in crate::overlay::gpui_host) fn panel(t: Theme) -> Div {
     let root = div().size_full().overflow_hidden().border_1();
-    if custom() && crate::overlay::refraction::launcher::live() {
-        // Both the tint and the antialiased edge are on the lower tree.
+    if custom() && t.label_plate.is_some() {
+        // Clear Glass and true refraction paint the rim only on the lower tree.
         // Painting a second edge here would double its fractional coverage.
         return root;
     }

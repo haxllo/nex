@@ -530,7 +530,8 @@ impl Settings {
         let mut button = div().id(("settings-action", id))
             .h(px(32.)).flex().items_center().justify_center()
             .text_size(px(13.)).line_height(px(18.)).font_weight(FontWeight::MEDIUM)
-            .rounded(px(7.)).border_1().border_color(border).bg(bg).text_color(fg);
+            .rounded(px(7.)).border_1().border_color(border).bg(bg).text_color(fg)
+            .when_some(t.label_plate.filter(|_| tab && !selected), |s, c| s.bg(c));
         if let Some(material) = sample {
             button = button.w_full().h(px(78.)).flex_col().gap(px(5.)).p(px(6.))
                 .child(studio::swatch(material))
@@ -589,15 +590,29 @@ impl Settings {
                 choices = choices.child(self.button(Action::Choose(choice), choice.label(), t, cx));
             }
             return row.flex_col().gap(px(3.)).pt(px(4.)).pb(px(9.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
+                .when(t.label_plate.is_some(), |s| s.items_start())
+                .child(div().font_weight(FontWeight::MEDIUM)
+                    .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c)).child(field.title()))
                 .child(choices)
+                .when(self.draft.edit.panel_background == crate::config::PanelBackground::Glass, |r| {
+                    r.child(div().text_size(px(13.))
+                        .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c))
+                        .child(if self.surface.clear_glass_live() {
+                        "Settings: Clear Glass • blur and edge lighting, no refraction."
+                    } else {
+                        "Settings: solid until Clear Glass is available."
+                    }))
+                })
                 .into_any_element();
         }
         let mut row = row.items_center().justify_between().min_h(px(52.)).py(px(6.)).gap(px(12.))
             .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
+                .when(t.label_plate.is_some(), |s| s.items_start())
+                .child(div().font_weight(FontWeight::MEDIUM)
+                    .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c)).child(field.title()))
                 .when_some(hint, |b, hint| {
-                    b.child(div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text_dim).child(hint))
+                    b.child(div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text_dim)
+                        .when_some(t.label_plate, |s, c| s.max_w_full().rounded(px(5.)).bg(c)).child(hint))
                 }));
         if field.is_toggle() {
             row = row.child(self.button(Action::Step(field, true), &value, t, cx));
@@ -611,7 +626,8 @@ impl Settings {
             let count = matches!(field, Field::Pins | Field::Results);
             row = row.child(div().flex().items_center().flex_shrink_0()
                 .child(self.button(Action::Step(field, false), if count { "−" } else { "‹" }, t, cx))
-                .child(div().w(px(if count { 40. } else { 98. })).text_center().text_size(px(13.)).child(value))
+                .child(div().w(px(if count { 40. } else { 98. })).text_center().text_size(px(13.))
+                    .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c)).child(value))
                 .child(self.button(Action::Step(field, true), if count { "+" } else { "›" }, t, cx)));
         }
         row.into_any_element()
@@ -624,6 +640,7 @@ impl Settings {
             .py(px(8.)).gap(px(12.))
             .border_b_1().border_color(t.divider)
             .child(div().flex().flex_col().flex_1().min_w(px(0.)).gap(px(2.))
+                .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c))
                 .child(div().font_weight(FontWeight::MEDIUM).child("Launcher shortcut"))
                 .child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_dim)
                     .child(if recording { "Press your shortcut. Escape cancels." }
@@ -637,7 +654,8 @@ impl Settings {
         let detail = if count == 1 { "1 location".into() } else { format!("{count} locations") };
         div().flex().items_center().gap(px(8.)).flex_shrink_0().min_h(px(52.))
             .py(px(8.)).border_b_1().border_color(t.divider)
-            .child(div().flex_1().min_w(px(0.)).text_color(t.text_dim).child(detail))
+            .child(div().flex_1().min_w(px(0.)).text_color(t.text_dim)
+                .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c)).child(detail))
             .child(self.button(Action::Paste, "Paste path", t, cx))
             .child(self.button(Action::Browse, "Add folder", t, cx))
             .into_any_element()
@@ -651,6 +669,7 @@ impl Settings {
             .py(px(6.)).border_b_1().border_color(t.divider)
             .child(glyph("command-folder.svg", 15., t.text_dim))
             .child(div().flex_1().min_w(px(0.)).text_size(px(12.5))
+                .when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c))
                 .id(("root-path", id)).whitespace_nowrap().overflow_x_scroll().child(folder.path.clone()))
             .child(self.button(Action::Remove(id), "Remove", t, cx))
             .into_any_element()
@@ -696,7 +715,8 @@ impl Client for Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (_, mode) = self.style();
-        let (t, fill) = studio::appearance(mode, self.draw_acrylic(window, cx));
+        let (t, fill) = studio::appearance(mode, self.draw_material(window, cx));
+        let t = if self.surface.clear_glass_live() { t.clear_glass() } else { t };
         let viewport = window.viewport_size();
         let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
         let mut navigation = div().flex().items_center().justify_center().gap(px(3.))
@@ -715,7 +735,9 @@ impl Render for Settings {
                 BodyRow::Section(label) => div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD)
                     .when(index == 0, |b| b.pt(px(19.)).pb(px(8.)).text_size(px(25.)).line_height(px(31.)))
                     .when(index != 0, |b| b.pt(px(16.)).pb(px(3.)).text_size(px(16.)).line_height(px(21.)))
-                    .child(label).into_any_element(),
+                    .when(t.label_plate.is_some(), |s| s.flex().items_center())
+                    .child(div().when_some(t.label_plate, |s, c| s.rounded(px(6.)).bg(c)).child(label))
+                    .into_any_element(),
                 BodyRow::Field(field) => self.row(field, t, cx),
                 BodyRow::Shortcut => self.shortcut(t, cx),
                 BodyRow::FolderTools => self.folder_tools(t, cx),

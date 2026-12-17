@@ -30,9 +30,27 @@ contrast pattern behind the initial compact launcher, then repeat at expanded
 height and over another app with the Dock and AppBar unfocused. No second
 square layer, rectangular color bleed, or unblurred desktop text.
 
-## GPUI launcher preview
+## Clear Glass (no refraction)
 
-The native launcher is the default in a GPUI build. Its material preview is
+Selecting **Liquid Glass** previews the client area of Settings; Save
+applies the selection across Nex. The ordinary **Clear Glass** fallback is
+not a desktop lens. It composes a lighter 5.6-DIP host blur (versus 18 DIP
+in Acrylic overlays) with a directional highlight and an inner shade only
+at each sheet edge. No additive panel tint, displacement, window capture
+or extra HWND. Local text and controls can use a small neutral backing to
+stay readable over mixed backgrounds. A committed effect is logged as
+`Clear Glass (no refraction)`. Unsupported composition and Windows privacy
+or transparency restrictions retain opaque pixels.
+
+This path covers Settings, all launcher modes, the Dock and picker, AppBar
+and menus, and the indexing notice. Only one lower tree may own each window.
+The separate Settings monitor-capture experiment is NOT included. The
+ordinary Settings path is not an optical lens, including when the launcher
+lens is enabled. No OS menus or system dialogs are changed.
+
+## Optical GPUI launcher preview
+
+The native launcher is the default in a GPUI build. Its optical preview is
 **not** on by default: it requires an explicit process-local
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
 Windows desktop without private content. This grants the preview access to
@@ -43,13 +61,14 @@ including during rollback or recovery.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
-HWND. It draws the rounded 16-DIP silhouette, with bend and dispersion for
-Glass only. The GPUI text and controls stay on
+HWND. It uses the pre-WebView-retirement D3D11 refraction shader with the
+rounded 16-DIP contour, a refracting shoulder, a softer center and a restrained
+specular rim. Dispersion, center magnification, color grading and the old
+palette wash are disabled. The GPUI text and controls stay on
 top. No second window, work-area change, new focus target or wallpaper
 substitute. Neither the AppBar nor the Dock is an input to this feature.
-Live Glass uses a bright neutral wash with dark GPUI controls,
-independent of the Windows theme. Black, White, and a failed or disabled material capture still use their normal
-opaque palette. The native launcher keeps its 16-DIP edge across these changes
+Live Glass uses the same neutral label supports as Clear Glass. Black,
+White, and a failed optical worker use their opaque palette. The native launcher keeps its 16-DIP edge across these changes
 where composition supports it. `surface=solid-until-presented` indicates an
 eligible request, not proof of a live material.
 
@@ -58,9 +77,10 @@ and checks the setting before starting. A presentation needs a matching
 monitor-sized source, a compositor timestamp after the current placement,
 and a successful swap-chain present and composition commit. Hiding, changing
 the request or losing the native owner invalidates old acknowledgements.
-Unsupported composition, missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`),
-High Contrast, disabled transparency, a missing shader or a failed source
-keeps the launcher readable and solid. Look for `[gpui] launcher material=Glass
+Missing exclusion (including `NEX_GPUI_SPIKE_CAPTURE=1`) prevents capture;
+the capture-free path can still be used. Unsupported composition, High
+Contrast, disabled transparency, a missing shader or a failed source
+keep the optical path solid. Look for `[gpui] launcher material=Glass
 presented`, not the legacy worker's log.
 
 A present proves the renderer ran, **not** that a particular driver returned

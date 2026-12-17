@@ -439,40 +439,45 @@ mod gpui_settings_tests {
     }
 
     #[test]
-    fn acrylic_selection_previews_then_persists_without_changing_shell_ownership() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("nex-acrylic-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let mut cfg = Config::default();
-        cfg.config_path = dir.join("config.toml");
-        cfg.panel_background = PanelBackground::Black;
-        cfg.bar_enabled = false;
-        cfg.dock_enabled = Some(true);
+    fn material_selection_previews_then_persists_without_changing_shell_ownership() {
+        for (material, name) in [
+            (PanelBackground::Acrylic, "acrylic"),
+            (PanelBackground::Glass, "glass"),
+        ] {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("nex-{name}-{}-{stamp}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let mut cfg = Config::default();
+            cfg.config_path = dir.join("config.toml");
+            cfg.panel_background = PanelBackground::Black;
+            cfg.bar_enabled = false;
+            cfg.dock_enabled = Some(true);
 
-        let mut draft = Draft::from_config(&cfg, true, "leased");
-        let choice = Choice::Material(PanelBackground::Acrylic);
-        draft.select(choice);
-        assert_eq!(draft.edit.panel_background, PanelBackground::Acrylic);
-        assert_eq!(draft.saved.panel_background, PanelBackground::Black);
-        draft.revert();
-        assert!(draft.begin_save().is_none());
-        assert!(!cfg.config_path.exists());
+            let mut draft = Draft::from_config(&cfg, true, "leased");
+            let choice = Choice::Material(material);
+            draft.select(choice);
+            assert_eq!(draft.edit.panel_background, material);
+            assert_eq!(draft.saved.panel_background, PanelBackground::Black);
+            draft.revert();
+            assert!(draft.begin_save().is_none());
+            assert!(!cfg.config_path.exists());
 
-        draft.select(choice);
-        let payload = draft.begin_save().unwrap();
-        assert_eq!(parse(&payload)["cfg"], serde_json::json!({"panelBackground":"acrylic"}));
-        let updated = apply_desktop(&cfg, &payload, true).unwrap();
-        crate::settings_snapshot::save(&updated).unwrap();
-        draft.receive(Feedback::Saved(Ok(())));
-        let saved: Config = toml::from_str(&std::fs::read_to_string(&cfg.config_path).unwrap()).unwrap();
-        std::fs::remove_file(&cfg.config_path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-        assert_eq!(saved.panel_background, PanelBackground::Acrylic);
-        assert_eq!(saved.dock_enabled, Some(true));
-        assert!(!saved.bar_enabled);
-        assert_eq!(draft.saved.panel_background, saved.panel_background);
-        assert!(!crate::overlay::refraction::launcher::requested(saved.panel_background, true));
+            draft.select(choice);
+            let payload = draft.begin_save().unwrap();
+            assert_eq!(parse(&payload)["cfg"], serde_json::json!({"panelBackground":name}));
+            let updated = apply_desktop(&cfg, &payload, true).unwrap();
+            crate::settings_snapshot::save(&updated).unwrap();
+            draft.receive(Feedback::Saved(Ok(())));
+            let saved: Config = toml::from_str(&std::fs::read_to_string(&cfg.config_path).unwrap()).unwrap();
+            std::fs::remove_file(&cfg.config_path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+            assert_eq!(saved.panel_background, material);
+            assert_eq!(saved.dock_enabled, Some(true));
+            assert!(!saved.bar_enabled);
+            assert_eq!(draft.saved.panel_background, saved.panel_background);
+            assert!(!crate::overlay::refraction::launcher::requested(saved.panel_background, false));
+        }
     }
 
     #[test]

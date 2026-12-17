@@ -20,6 +20,7 @@ pub(super) fn invalidate() {
 pub(super) enum Material {
     Solid,
     Acrylic { dark: bool, settings: usize },
+    ClearGlass { settings: usize },
 }
 
 impl Material {
@@ -36,10 +37,10 @@ impl Material {
 
     pub(super) fn style(self, light: bool) -> (crate::config::PanelBackground, crate::overlay::gpui_theme::ThemeMode) {
         use crate::{config::PanelBackground, overlay::gpui_theme::ThemeMode};
-        let background = if matches!(self, Self::Acrylic { .. }) {
-            PanelBackground::Acrylic
-        } else {
-            PanelBackground::Black
+        let background = match self {
+            Self::Acrylic { .. } => PanelBackground::Acrylic,
+            Self::ClearGlass { .. } => PanelBackground::Glass,
+            Self::Solid => PanelBackground::Black,
         };
         (background, if light { ThemeMode::Light } else { ThemeMode::Dark })
     }

@@ -63,14 +63,14 @@ impl Layer {
         Ok(Self { target, c, pending: None, raw })
     }
 
-    pub(super) fn place(&mut self, layout: Geometry) -> Result<()> {
+    pub(super) fn place(&mut self, layout: Geometry, clear_glass: bool) -> Result<()> {
         let (w, h) = layout.size();
         let root = self.c.CreateContainerVisual()?;
         let size = Vector2 { X: w as f32, Y: h as f32 };
         root.SetSize(size)?;
         let children = root.Children()?;
         let input = self.c.CreateHostBackdropBrush()?;
-        let (factory, brush) = frost::create(&self.c, &input, layout.dpi())?;
+        let (factory, brush) = frost::create(&self.c, &input, layout.dpi(), clear_glass)?;
         for sheet in layout.sheets() {
             // Keep the host sampling origin fixed. Offset the clip geometry,
             // not the brush or its visual. Host backdrops reject transforms.
@@ -87,6 +87,9 @@ impl Layer {
             vis.SetClip(&clip)?;
             vis.SetBrush(&brush)?;
             children.InsertAtTop(&vis)?;
+            if clear_glass {
+                super::specular::insert(&self.c, &children, size, sheet, radius, layout.dpi())?;
+            }
         }
         self.target.SetRoot(&root)?;
         self.pending = Some((Instant::now(), factory, self.c.RequestCommitAsync()?));
@@ -142,7 +145,8 @@ mod gpui_overlay_compositor_tests {
                         };
                         let full = Sheet { x: 0, y: 0, w: 760, h, radius_dip: 16 };
                         let geometry = Geometry::new(760, h, 96, full, None).unwrap();
-                        lower.place(geometry).unwrap();
+                        lower.place(geometry, false).unwrap();
+                        lower.place(geometry, true).unwrap();
                         assert!(!unsafe { wm::IsWindowVisible(hwnd) }.as_bool());
                     }
                     drop(lower);

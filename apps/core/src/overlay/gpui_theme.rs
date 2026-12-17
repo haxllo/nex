@@ -136,6 +136,8 @@ pub(crate) struct Theme {
     pub bg_opaque: Rgba,
     pub bg_raised: Rgba,
     pub panel_surface: Rgba,
+    /// Only small foreground controls can use this. Never a sheet background.
+    pub label_plate: Option<Rgba>,
 
     // Text
     pub text: Rgba,
@@ -217,6 +219,16 @@ impl Theme {
         theme
     }
 
+    /// The material itself and its sole edge live on the lower tree.
+    /// Only foreground ink and interactive affordances live here.
+    pub(crate) fn clear_glass(self) -> Self {
+        let mut t = self.with_glass_ink(1.);
+        t.panel_surface.a = 0.;
+        t.border.a = 0.;
+        t.label_plate = Some(contrast_plate(t.mode == ThemeMode::Light));
+        t
+    }
+
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
     pub(crate) fn glass_thin(&self) -> Rgba {
         let mut color = self.bg_opaque;
@@ -252,6 +264,13 @@ impl Theme {
         self.text_faint = mix(self.text_faint, target, amount * 0.85);
         self
     }
+}
+
+/// The compositor cannot report local luminance without reading the desktop.
+/// A small, neutral backing immediately under the ink preserves contrast on
+/// mixed wallpaper. This is never a full surface tint or a backdrop filter.
+pub(crate) fn contrast_plate(light: bool) -> Rgba {
+    if light { hex(0xff_ff_ff_d6) } else { hex(0x00_00_00_c8) }
 }
 
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
@@ -444,6 +463,34 @@ mod tests {
     }
 
     #[test]
+    fn gpui_clear_glass_labels_keep_contrast_at_both_extremes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let base = Theme::for_mode(mode);
+            assert!(base.label_plate.is_none());
+            let live = base.clear_glass();
+            for wallpaper in [hex(0x00_00_00_ff), hex(0xff_ff_ff_ff), hex(0x79_8e_38_ff)] {
+                let plate = over_opaque(live.label_plate.unwrap(), wallpaper);
+                let menu = if mode == ThemeMode::Light { hex(0x51_54_5d_ff) } else { hex(0xbd_c0_c8_ff) };
+                for ink in [live.text, live.text_dim, live.text_faint, menu] {
+                    assert_contrast(mode, "glass label", ink, plate, 4.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clear_glass_has_no_full_sheet_or_second_border() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let base = Theme::for_mode(mode);
+            let glass = base.clear_glass();
+            assert_eq!(glass.panel_surface.a, 0.);
+            assert_eq!(glass.border.a, 0.);
+            assert_eq!(base.panel_surface.a, 1.);
+            assert_eq!(glass.text.a, 1.);
+        }
+    }
+
+    #[test]
     fn glass_ink_zero_keeps_base_and_one_reaches_target() {
         let base = Theme::for_mode(ThemeMode::Dark);
         assert_eq!(base.with_glass_ink(0.0).text, base.text);
@@ -467,6 +514,7 @@ impl Theme {
                 bg_opaque: hex(0x12_12_12_ff),
                 bg_raised: hex(0x1b_1b_1b_ff),
                 panel_surface: hex(0x12_12_12_ff),
+                label_plate: None,
                 text: hex(0xc8_c8_c8_ff),
                 text_dim: hex(0xb0_b0_b0_ff),
                 text_faint: hex(0x88_88_88_ff),
@@ -510,6 +558,7 @@ impl Theme {
                 bg_opaque: hex(0xfa_fa_fa_ff),
                 bg_raised: hex(0xff_ff_ff_ff),
                 panel_surface: hex(0xfa_fa_fa_ff),
+                label_plate: None,
                 text: hex(0x37_37_37_ff),
                 text_dim: hex(0x52_52_52_ff),
                 text_faint: hex(0x73_73_73_ff),

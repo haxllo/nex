@@ -195,6 +195,15 @@ impl Strip {
         let tx = self.events.clone();
         let live = self.alive.clone();
         let ink = rgb(self.model.ink);
+        let (hover, press) = if self.surface.clear_glass_live() {
+            if self.model.light_surface {
+                (rgb(0xebecf4), rgb(0xdbdeee))
+            } else {
+                (rgb(0x303139), rgb(0x41434d))
+            }
+        } else {
+            (alpha(ink, HOVER), alpha(ink, PRESSED))
+        };
         // Mouse positions jitter across a wide menu title. Measure the actual
         // button edge instead, including on keyboard clicks. Normalizing it to
         // the viewport keeps popup placement independent of the monitor scale.
@@ -211,9 +220,12 @@ impl Strip {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(self.model.open == Some(hit), |s| s.bg(alpha(ink, PRESSED)))
-            .hover(move |s| s.bg(alpha(ink, HOVER)))
-            .active(move |s| s.bg(alpha(ink, PRESSED)))
+            .when(self.surface.clear_glass_live(), |s| s.bg(
+                crate::overlay::gpui_theme::contrast_plate(self.model.light_surface)
+            ))
+            .when(self.model.open == Some(hit), |s| s.bg(press))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press))
             .on_click(move |_, _, _| {
                 if live.load(Ordering::Acquire) {
                     let _ = tx.send(Reply::Hit(
@@ -264,7 +276,7 @@ impl Client for Strip {
 
 impl Render for Strip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.draw_acrylic(window, cx);
+        self.draw_material(window, cx);
         // Like the native dock, acknowledge only on a subsequent platform
         // frame. Startup may be cloaked, so explicitly queue that next turn.
         if self.first.get() == FirstFrame::Waiting

@@ -385,7 +385,8 @@ impl Default for QuickLaunchConfig {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelBackground {
-    /// Live refraction over the captured desktop.
+    /// Capture-free Clear Glass; the optional, consented launcher lens
+    /// swaps in live refraction instead of the ordinary composition effect.
     Glass,
     /// Windows Desktop Acrylic across GPUI windows. Unlike the optional
     /// optical Glass preview it never requests monitor capture.

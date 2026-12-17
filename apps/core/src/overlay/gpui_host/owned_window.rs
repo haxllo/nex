@@ -43,6 +43,13 @@ thread_local! {
 
 pub(super) fn custom_edge() -> bool { chrome::custom() }
 
+/// The optical preview is never selected merely by changing the theme.
+/// A single environment opt-in plus the existing ownership and policy checks
+/// determine whether to reserve the lower target for true refraction.
+pub(super) fn optics_selected() -> bool {
+    chrome::custom() && launcher::requested(PanelBackground::Glass, EXCLUDED.get())
+}
+
 pub(super) fn set_capture_excluded(excluded: bool) {
     EXCLUDED.set(excluded);
 }
@@ -266,6 +273,8 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         if reveal || s.background != Some(background) {
             let surface = if material {
                 "solid-until-presented"
+            } else if background == PanelBackground::Glass && chrome::custom() {
+                "clear-glass-requested-no-refraction"
             } else if background == PanelBackground::Acrylic {
                 "clipped-acrylic-requested"
             } else {

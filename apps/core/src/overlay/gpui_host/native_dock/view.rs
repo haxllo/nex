@@ -380,7 +380,8 @@ impl Dock {
                     div().size(px(4.)).flex_none().rounded_full()
                         .when(self.is_active(target), |dot| dot.bg(t.accent)),
                 )
-                .child(div().min_w_0().flex_1().truncate().child(w.title.clone()));
+                .child(div().min_w_0().truncate().when_some(t.label_plate, |s, c| s.rounded(px(5.)).bg(c))
+                    .child(w.title.clone()));
             let close = div()
                 .id(SharedString::from(format!(
                     "close:{}:{}",
@@ -392,6 +393,7 @@ impl Dock {
                 .items_center()
                 .justify_center()
                 .text_color(t.text_dim)
+                .when_some(t.label_plate, |s, c| s.bg(c))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover_strong).text_color(t.text))
@@ -431,6 +433,7 @@ impl Dock {
             .child(
                 div()
                     .h(px(model::HEADER))
+                    .when_some(t.label_plate, |s, c| s.rounded(px(6.)).bg(c))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -498,7 +501,13 @@ fn solid_surface(theme: Theme) -> gpui::Rgba {
 impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let base = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
-        let (t, fill) = appearance(base, self.draw_acrylic(window, cx));
+        let live = self.draw_material(window, cx);
+        let (t, fill) = if self.surface.clear_glass_live() {
+            let glass = base.clear_glass();
+            (glass, glass.panel_surface)
+        } else {
+            appearance(base, live)
+        };
         let epoch = self.frame.epoch;
         // This callback is registered DURING draw. The next display tick can
         // acknowledge this scene only after the current draw/present turn.

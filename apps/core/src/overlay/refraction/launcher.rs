@@ -268,7 +268,7 @@ fn session(
                         continue;
                     }
                     crate::logging::info(&format!(
-                        "[gpui] launcher material={:?} presented {}x{}px dpi={} lower-tree cursor=off",
+                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off",
                         current.background, size.0, size.1, current.dpi
                     ));
                 }
@@ -321,15 +321,27 @@ fn render(
 }
 
 fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
-    // Dark ink lets the material lift dark pixels instead of darkening the
-    // entire scene for white ink. The neutral wash keeps a readable floor
-    // on black while allowing the real backdrop to color and move the sheet.
-    let mut look = match background {
-        PanelBackground::Glass => glass_ps::Look::clear([0.94, 0.94, 0.94, 0.56]),
-        _ => return None,
-    };
-    look.shadow[0] = 0.0; // same-HWND client, no outside shadow margin
-    Some(look)
+    if background != PanelBackground::Glass { return None; }
+    // Keep the legacy Snell lens and mip frost; don't grade, magnify or
+    // apply the old palette wash to the center. Only the edge moves light.
+    Some(glass_ps::Look {
+        depth: 1.65,
+        bezel: 0.19,
+        max_bezel: 20.,
+        zoom: 1.,
+        dispersion: 0.,
+        blur: 5.6,
+        saturate: 1.,
+        lum: 1.,
+        contrast: 1.,
+        rim: 0.48,
+        rim_width: 0.72,
+        shade: 0.105,
+        light: -118.,
+        rim_frost: 0.38,
+        tint: [0.; 4],
+        shadow: [0.; 3], // the swapchain is exactly the client rectangle
+    })
 }
 
 #[cfg(test)]
@@ -337,21 +349,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpui_neutral_materials_brighten_midtones_and_keep_dark_ink_legible() {
-        assert!(launcher_look(PanelBackground::Black).is_none());
-        assert!(launcher_look(PanelBackground::White).is_none());
-        let lens = launcher_look(PanelBackground::Glass).unwrap();
-        assert!(!requested(PanelBackground::Acrylic, true));
-        assert!(launcher_look(PanelBackground::Acrylic).is_none());
-        assert!(lens.depth > 0. && lens.zoom > 1. && lens.dispersion > 0.);
-        {
-            let [wash, _, _, alpha] = lens.tint;
-            let output = |sample| wash * alpha + sample * (1. - alpha);
-            assert!(output(0.5) > 0.73);
-            assert!(output(1.) - output(0.) > 0.35);
-            // The darkest possible body sample still reads with black ink.
-            let lum = ((output(0.) + 0.055) / 1.055_f32).powf(2.4);
-            assert!((lum + 0.05) / 0.05 >= 4.5);
+    fn gpui_clear_lens_changes_edges_without_recoloring_the_center() {
+        use PanelBackground::*;
+        assert!(!requested(Acrylic, true));
+        assert!(!requested(Glass, false));
+        for panel in [Black, White, Acrylic] {
+            assert!(launcher_look(panel).is_none());
+        }
+        let lens = launcher_look(Glass).unwrap();
+        assert_eq!(lens.tint, [0.; 4]);
+        assert_eq!((lens.lum, lens.saturate, lens.contrast), (1., 1., 1.));
+        assert_eq!((lens.zoom, lens.dispersion), (1., 0.));
+        assert!(lens.depth > 0. && lens.rim > 0. && lens.shade > 0.);
+        assert!(lens.blur > 0. && lens.blur < glass_ps::ACRYLIC_BLUR);
+        assert!(lens.rim_frost > 0. && lens.rim_frost < 1.);
+        for height in [60_f32, 186., 417., 557.] {
+            let edge = (height * lens.bezel).min(lens.max_bezel);
+            assert!(edge > 8. && edge <= 20. && 2. * edge < height);
         }
     }
 }

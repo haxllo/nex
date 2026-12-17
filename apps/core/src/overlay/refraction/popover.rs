@@ -96,6 +96,23 @@ impl Optic {
     }
 }
 
+// The AppBar reserves space *outside* a maximized application's visible
+// frame. Use the already-qualified app bounds, not the monitor origin; Crop
+// shrinks its symmetric support if the popup is close to the work-area edge.
+fn source_crop(sheet: Rect, source: Rect, dpi: u32) -> Option<Crop> {
+    let (w, h) = sheet.size()?;
+    Crop::measure(
+        (source.l, source.t, source.r, source.b),
+        (
+            sheet.l,
+            sheet.t,
+            i32::try_from(w).ok()?,
+            i32::try_from(h).ok()?,
+        ),
+        (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn session(
     owner: isize,
@@ -114,12 +131,7 @@ fn session(
     let ext = External::measure(prev, owner, &[sheet]).ok_or("no unobstructed source")?;
     let (w, h) = sheet.size().ok_or("empty sheet")?;
     let b = ext.bounds;
-    let crop = Crop::measure(
-        (b.l, b.t, b.r, b.b),
-        (sheet.l, sheet.t, w as i32, h as i32),
-        (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32,
-    )
-    .ok_or("partial source")?;
+    let crop = source_crop(sheet, b, dpi).ok_or("partial source")?;
     let (cw, ch) = crop.size();
     let sample = Rect {
         l: b.l + crop.left as i32,
@@ -244,6 +256,44 @@ mod tests {
         state.store(FALLBACK, Ordering::Release);
         assert!(optic.fallback());
         assert!(!optic.live());
+    }
+
+    #[test]
+    fn gpui_popover_crops_to_the_maximized_work_area_not_the_reserved_strip() {
+        for dpi in [96, 120, 144] {
+            let px = |dip| (dip * dpi as i32 + 48) / 96;
+            let strip_top = -71;
+            let work_top = strip_top + px(30);
+            let source = Rect {
+                l: -1920,
+                t: work_top,
+                r: 0,
+                b: 760,
+            };
+            let sheet = Rect {
+                l: -900,
+                t: work_top + px(4),
+                r: -900 + px(308),
+                b: work_top + px(258),
+            };
+            let crop = source_crop(sheet, source, dpi).unwrap();
+            assert_eq!(crop.pad, px(4) as u32);
+            assert_eq!(crop.top, 0);
+            assert_eq!(crop.top + crop.pad, (sheet.t - work_top) as u32);
+            assert_eq!(crop.left + crop.pad, (sheet.l - source.l) as u32);
+            assert_eq!(crop.panel, sheet.size().unwrap());
+            assert!(
+                source_crop(
+                    Rect {
+                        t: work_top - 1,
+                        ..sheet
+                    },
+                    source,
+                    dpi
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

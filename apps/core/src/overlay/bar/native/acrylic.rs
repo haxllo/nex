@@ -112,7 +112,12 @@ impl Face {
 
 #[cfg(windows)]
 pub(in crate::overlay) fn acrylic_allowed(hwnd: isize) -> bool {
-    desktop::Window(hwnd).allowed()
+    acrylic_refusal(hwnd).is_none()
+}
+
+#[cfg(windows)]
+pub(in crate::overlay) fn acrylic_refusal(hwnd: isize) -> Option<&'static str> {
+    desktop::Window(hwnd).refusal()
 }
 
 /// Other rectangular GPUI clients can use the same checked DWM path without

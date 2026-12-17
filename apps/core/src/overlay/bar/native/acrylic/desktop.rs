@@ -45,28 +45,40 @@ impl Window {
                 & WS_EX_NOREDIRECTIONBITMAP
                 != 0
     }
-}
 
-impl Backdrop for Window {
-    fn allowed(&self) -> bool {
-        let mut enabled = 0;
+    // Windows 8 and later always compose. DwmIsCompositionEnabled's BOOL
+    // can still be FALSE when the executable has no supportedOS manifest
+    // entry (including the stock GPUI manifest). It is not a material gate.
+    // Check that this exact composition HWND actually answers a DWM query.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        if !self.has_alpha() {
+            return Some("no premultiplied composition HWND");
+        }
+        if self.read(DWMWA_CLOAKED).is_none() {
+            return Some("compositor did not recognize the HWND");
+        }
         let mut hc = HIGHCONTRASTW {
             cbSize: size_of::<HIGHCONTRASTW>() as _,
             ..Default::default()
         };
-        self.has_alpha()
-            && unsafe {
-                DwmIsCompositionEnabled(&mut enabled) >= 0
-                    && enabled != 0
-                    && SystemParametersInfoW(
-                        SPI_GETHIGHCONTRAST,
-                        hc.cbSize,
-                        (&raw mut hc).cast(),
-                        0,
-                    ) != 0
-                    && hc.dwFlags & HCF_HIGHCONTRASTON == 0
-            }
-            && crate::overlay::platform::transparency_enabled()
+        if unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0) }
+            == 0
+        {
+            return Some("high-contrast policy unreadable");
+        }
+        if hc.dwFlags & HCF_HIGHCONTRASTON != 0 {
+            return Some("high contrast enabled");
+        }
+        if !crate::overlay::platform::transparency_enabled() {
+            return Some("Windows transparency disabled");
+        }
+        None
+    }
+}
+
+impl Backdrop for Window {
+    fn allowed(&self) -> bool {
+        self.refusal().is_none()
     }
 
     fn install(&self, dark: bool) -> bool {
@@ -99,6 +111,42 @@ impl Backdrop for Window {
 mod gpui_acrylic_window_tests {
     use super::*;
     use windows::{Win32::UI::WindowsAndMessaging as wm, core::w};
+
+    #[test]
+    fn gpui_modern_composition_hwnd_is_tested_without_the_legacy_manifest_hint() {
+        let h = unsafe {
+            wm::CreateWindowExW(
+                wm::WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                None,
+                wm::WS_POPUP,
+                0,
+                0,
+                32,
+                16,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let window = Window(h.0 as _);
+        assert!(window.has_alpha());
+        // The API must respond even for a hidden staging HWND. Honor actual
+        // Transparency and HC preferences on the Windows runner, not a global
+        // legacy compatibility manifest's DWORD.
+        assert!(window.read(DWMWA_CLOAKED).is_some());
+        assert!(matches!(
+            window.refusal(),
+            None | Some(
+                "high-contrast policy unreadable"
+                    | "high contrast enabled"
+                    | "Windows transparency disabled"
+            )
+        ));
+        unsafe { wm::DestroyWindow(h).unwrap() };
+    }
 
     #[test]
     fn missing_or_non_composited_hwnd_never_enables_transparency() {

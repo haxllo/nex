@@ -308,7 +308,15 @@ impl Render for Strip {
         // policy on every clock / audio paint or while a past lower tree retires.
         let wallpaper = if let super::acrylic::Material::Glass { settings } = self.model.material {
             if !self.glass_policy.is_some_and(|(hwnd, revision, _)| (hwnd, revision) == (self.hwnd, settings)) {
-                self.glass_policy = Some((self.hwnd, settings, super::acrylic_allowed(self.hwnd)));
+                let reason = super::acrylic_refusal(self.hwnd);
+                let allowed = reason.is_none();
+                self.glass_policy = Some((self.hwnd, settings, allowed));
+                if self.hwnd != 0 {
+                    crate::logging::info(&format!(
+                        "[gpui] AppBar Glass strip: {}",
+                        reason.unwrap_or("wallpaper tint eligible (no capture)"),
+                    ));
+                }
             }
             self.glass_policy.is_some_and(|(_, _, allowed)| allowed)
         } else { false };

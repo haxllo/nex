@@ -24,7 +24,10 @@ Nex palette.
 No whole-window frame expansion on borderless surfaces. No additional HWND,
 screen capture, permission prompt, AppBar requirement, or preview flag for
 Acrylic. Unsupported composition, High Contrast and disabled transparency
-retain a solid face. A log saying `clipped compositor Acrylic committed`
+retain a solid face. Windows 10/11 always compose: qualification uses the
+actual composition HWND and a successful DWM attribute read, not the
+legacy `DwmIsCompositionEnabled` Boolean. Without a compatibility manifest
+that Boolean can say FALSE even when DWM is on. A log saying `clipped compositor Acrylic committed`
 means the clip and effect submitted, **not** visual verification. Move a
 contrast pattern behind the initial compact launcher, then repeat at expanded
 height and over another app with the Dock and AppBar unfocused. No second
@@ -666,7 +669,9 @@ readback, synthetic wallpaper substitute or screen-sharing change.
 
 This preview conservatively refuses shell/Explorer, Nex, layered or ambiguous
 windows. A partially covered background, unknown bounds, loss of foreground or
-policy, or changed source geometry retires optics. On wallpaper/unsupported
+policy, or changed source geometry retires optics. A maximized app's exact
+visible work-area bounds can still qualify: the shader's padding contracts to
+fit rather than reaching upward into the reserved strip. On wallpaper/unsupported
 sources the dropdown uses clipped capture-free Acrylic; with transparency off
 it uses solid. These are **not refraction**. The worker checks after placement
 and the popup remains covered until the lower-tree frame is committed. The

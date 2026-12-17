@@ -265,9 +265,9 @@ impl Surface {
         };
 
         if start {
-            if !super::bar::native::acrylic_allowed(now.hwnd) {
+            if let Some(reason) = super::bar::native::acrylic_refusal(now.hwnd) {
                 self.layer.take();
-                crate::logging::info(&format!("[gpui] {role}: Acrylic disabled by composition or Windows policy"));
+                crate::logging::info(&format!("[gpui] {role}: Acrylic unavailable: {reason}"));
                 return true;
             }
             let place = (|| -> windows::core::Result<()> {

@@ -1,4 +1,4 @@
-//! Render the approved ClassicUnfolded profile per sheet, then copy
+//! Render a size-specific profile per sheet, then copy
 //! both premultiplied faces into one transparent composited frame.
 //! Text ink is independent: e.g. a dark strip and bright popup can share
 //! the same underlying app without either lending the other its ink.
@@ -19,6 +19,23 @@ use windows::Win32::Graphics::{
     Direct3D11::*,
     Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
 };
+
+// The strip is a thin control, not a miniature launcher. Keep the center
+// registered to the backdrop as width changes; use the bounded Classic ray
+// path only near its contour. The roomier picker still uses ClassicUnfolded.
+fn strip_look() -> Look {
+    Look {
+        bezel: 0.32,
+        max_bezel: 18.0,
+        zoom: 1.0,
+        blur: 1.5,
+        dispersion: 0.0,
+        saturate: 1.12,
+        rim: 0.28,
+        rim_width: 0.48,
+        ..classic_unfolded_look()
+    }
+}
 
 struct Lens {
     shader: GlassPs,
@@ -118,7 +135,7 @@ pub(super) struct Composite {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     geometry: Geometry,
-    look: Look,
+    looks: [Look; 2],
     lenses: [Option<Lens>; 2],
 }
 
@@ -138,14 +155,16 @@ impl Composite {
             device: device.clone(),
             context: context.clone(),
             geometry,
-            look: classic_unfolded_look(),
+            looks: [strip_look(), classic_unfolded_look()],
             lenses,
         })
     }
 
     pub(super) fn draw(&self, source: &ID3D11Texture2D) -> Result<(), String> {
-        for lens in self.lenses.iter().flatten() {
-            lens.draw(source, self.geometry.dpi, &self.look)?;
+        for (lens, look) in self.lenses.iter().zip(&self.looks) {
+            if let Some(lens) = lens {
+                lens.draw(source, self.geometry.dpi, look)?;
+            }
         }
         Ok(())
     }

@@ -34,7 +34,7 @@ select Glass, then maximize a normal app window filled with generated bright
 and dark lines. The Dock flag does **not** turn on Launcher or AppBar capture.
 Don't enable any capture switch on a normal/private workspace.
 
-- [ ] At 100%, 125% and 150%, the Dock moves neither sideways nor vertically when its hover or right-click chooser opens. A single test line bends at each rim, not as a doubled stripe; the center is still clear and uncolored. The log for actual refraction is `Dock ClassicUnfolded presented … source=external-window cursor=off`.
+- [ ] At 100%, 125% and 150%, the Dock moves neither sideways nor vertically when its hover or right-click chooser opens. A single test line bends at each rim, not as a doubled stripe; the center is still clear and uncolored. The log for actual refraction is `Dock live Glass presented … source=external-window cursor=off`.
 - [ ] Open the chooser while the strip crosses a dark patch and the chooser sits on a bright one, then change the patches. Expect readable ink per face, with no wallpaper or square background in the rounded corners, side bands, or gap. Move the mouse under or along the outside edge: no captured cursor should show up inside either face.
 - [ ] Click through the gap/side margins into an empty editor. Outside clicks dismiss the picker, its buttons stay stationary on hover, and opening the chooser doesn't move the strip or activate a different app.
 - [ ] Switch from the maximized test app to another with different sizing, to wallpaper, or cover part of the sampling area with another app. If a single verified foreground window cannot cover both padded crops, expect clipped Acrylic (native frost and normal Acrylic shadow), or a solid Dock when Windows disallows transparency. Never a screenshot of the old app. A fallback is not evidence of live refraction.
@@ -52,3 +52,10 @@ ClassicUnfolded strip/picker composition at 100%, 125% and 150%: independent
 ink votes, antialiased rounded corners, clear gap, and clean removal of the
 picker. It does not establish live DWM geometry, consent/cursor behavior
 on a user session, display recovery, or physical pointer acceptance.
+
+The 56-DIP strip uses a narrower, less saturated lens than the picker and
+does not magnify the center as app groups change the width. Both retain the
+same rounded outline and anti-aliasing. The synthetic WARP artifact includes
+five width frames at each scale: the inherited launcher profile on top,
+the Dock strip profile below. These are generated patterns, not live desktop
+captures.

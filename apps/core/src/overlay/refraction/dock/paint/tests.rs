@@ -204,3 +204,58 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
         .is_none()
     );
 }
+
+#[test]
+fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
+    let (dev, ctx) = warp();
+    for dpi in [96u32, 120, 144] {
+        let px = |dip: u32| (dip * dpi + 48) / 96;
+        let source_bounds = Rect { l: 0, t: 0, r: px(500) as i32, b: px(180) as i32 };
+        let source = sample_fixture(&dev, (px(500), px(180)), px(98));
+        let frame_count = 5;
+        let cell = (px(280), px(56));
+        let mut comparison = image::RgbaImage::new(cell.0 * frame_count, cell.1 * 2);
+        for (frame, width) in [160, 180, 200, 220, 240].into_iter().enumerate() {
+            let size = (px(width), cell.1);
+            let origin = ((source_bounds.r - size.0 as i32) / 2, px(100) as i32);
+            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1 };
+            let geo = Geometry::measure(size, dpi, [Some(strip), None], origin, source_bounds).unwrap();
+            let mut lens = Composite::new(&dev, &ctx, geo).unwrap();
+            let out = surface(&dev, size).unwrap();
+            let target = rtv(&dev, &out).unwrap();
+            let render = |composite: &Composite| {
+                composite.draw(&source).unwrap();
+                composite.compose(&out, &target);
+                readback(&dev, &ctx, &out, size)
+            };
+            let tuned = render(&lens);
+            lens.looks[0].depth = 0.0;
+            let flat = render(&lens);
+            lens.looks[0] = classic_unfolded_look();
+            let classic = render(&lens);
+            let idx = |x: u32, y: u32| (y * size.0 + x) as usize;
+            let center = idx(size.0 / 2, size.1 / 2);
+            assert_eq!(tuned[center], flat[center], "center moved at {dpi} DPI, frame {frame}");
+            assert_eq!(tuned[center][3], 255);
+            assert_eq!(tuned[0], [0; 4]);
+            assert!(tuned.iter().zip(&classic).all(|(a, b)| a[3] == b[3]));
+            assert!((px(20)..size.0 - px(20)).any(|x| {
+                (px(3)..px(13)).any(|y| tuned[idx(x, y)] != flat[idx(x, y)])
+            }), "no measurable bend at {dpi} DPI, frame {frame}");
+            let left = frame as u32 * cell.0 + (cell.0 - size.0) / 2;
+            for (row, data) in [classic, tuned].into_iter().enumerate() {
+                for y in 0..size.1 {
+                    for x in 0..size.0 {
+                        let [b, g, r, a] = data[idx(x, y)];
+                        comparison.put_pixel(left + x, row as u32 * cell.1 + y, image::Rgba([r, g, b, a]));
+                    }
+                }
+            }
+        }
+        if let Some(dir) = std::env::var_os("NEX_TEST_DOCK_GLASS_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            comparison.save(dir.join(format!("dock-width-frames-old-top-new-bottom-{dpi}.png"))).unwrap();
+        }
+    }
+}

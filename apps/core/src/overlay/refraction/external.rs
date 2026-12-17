@@ -105,22 +105,30 @@ fn external_app(pid: u32) -> bool {
                     .all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(&b))
         })
 }
-fn normal_window(hwnd: isize) -> bool {
+fn normal_window(hwnd: isize) -> std::result::Result<(), &'static str> {
     let raw = hwnd as _;
     unsafe {
-        GetAncestor(raw, GA_ROOTOWNER) == raw
-            && IsWindowVisible(raw) != 0
-            && IsIconic(raw) == 0
-            && GetShellWindow() != raw
-            && GetDesktopWindow() != raw
-            && (GetWindowLongW(raw, GWL_EXSTYLE) as u32
-                & (WS_EX_TRANSPARENT
-                    | WS_EX_LAYERED
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOREDIRECTIONBITMAP))
-                == 0
-            && (GetWindowLongW(raw, GWL_STYLE) as u32 & WS_CAPTION) == WS_CAPTION
-            && attr::<u32>(hwnd, DWMWA_CLOAKED) == Some(0)
+        if GetAncestor(raw, GA_ROOTOWNER) != raw {
+            return Err("source window is not a root-owned app window");
+        }
+        if IsWindowVisible(raw) == 0 || IsIconic(raw) != 0 {
+            return Err("source window is hidden or minimized");
+        }
+        if GetShellWindow() == raw || GetDesktopWindow() == raw {
+            return Err("source window belongs to the desktop shell");
+        }
+        let ex = GetWindowLongW(raw, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP) != 0 {
+            return Err("source window is layered, transparent, a tool window, or has no redirection surface");
+        }
+        if (GetWindowLongW(raw, GWL_STYLE) as u32 & WS_CAPTION) != WS_CAPTION {
+            return Err("source window lacks the standard caption style");
+        }
+        match attr::<u32>(hwnd, DWMWA_CLOAKED) {
+            Some(0) => Ok(()),
+            Some(_) => Err("source window is cloaked by Windows"),
+            None => Err("Windows could not verify whether the source is cloaked"),
+        }
     }
 }
 // If any visible foreign window sits between the lens and the source (or we
@@ -186,9 +194,7 @@ impl External {
         if own == 0 || self.hwnd == own || same_source(self.hwnd) != Some(self.id) {
             return Err("source window changed or is not external");
         }
-        if !normal_window(self.hwnd) {
-            return Err("source window does not qualify as a visible normal app");
-        }
+        normal_window(self.hwnd)?;
         if bounds(self.hwnd) != Some(self.bounds) || self.bounds.size().is_none() {
             return Err("source window bounds changed or are empty");
         }

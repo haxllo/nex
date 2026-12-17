@@ -519,7 +519,7 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
                     timeout = never();
                     native_dock::wake_if_open();
                     crate::logging::info(&format!(
-                        "[gpui] Dock ClassicUnfolded presented {w}x{h}px dpi={} picker={} source=external-window cursor=off",
+                        "[gpui] Dock live Glass presented {w}x{h}px dpi={} picker={} source=external-window cursor=off",
                         plan.geometry.dpi, plan.geometry.planes[1].is_some(),
                     ));
                 }

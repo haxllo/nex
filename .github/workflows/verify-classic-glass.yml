@@ -6,6 +6,7 @@ on:
       - 'apps/core/src/overlay/glass_ps.hlsl'
       - 'apps/core/src/overlay/glass_ps.rs'
       - 'apps/core/src/overlay/refraction/launcher/optics_test/classic.rs'
+      - 'apps/core/src/overlay/refraction/popover.rs'
       - 'apps/core/src/overlay/refraction/launcher/optics_test/webview-3.5.2-glass.hlsl'
       - '.github/workflows/verify-classic-glass.yml'
 

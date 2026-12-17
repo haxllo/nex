@@ -3,7 +3,7 @@ use super::{Event, Frame, Proxy, model, send};
 use crate::config::PanelBackground;
 use crate::overlay::{
     gpui_acrylic::{Client, Layout, Surface},
-    refraction::dock::{self, Face, Glass},
+    refraction::dock::{self, Declined, Face, Glass},
 };
 use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
 use gpui::{
@@ -30,6 +30,7 @@ pub(super) struct Dock {
     surface: Surface,
     glass: Glass,
     acrylic_background: PanelBackground,
+    material_status: Option<(&'static str, &'static str)>,
     menu: Option<String>,
     menu_explicit: bool,
     picker_id: u64,
@@ -46,6 +47,7 @@ impl Dock {
             surface: Surface::default(),
             glass: Glass::default(),
             acrylic_background: PanelBackground::Black,
+            material_status: None,
             menu: None,
             menu_explicit: false,
             picker_id: 0,
@@ -518,12 +520,13 @@ fn optical_appearance(fallback: (Theme, gpui::Rgba), face: &Face) -> (Theme, gpu
     }
 }
 
-fn acrylic_background(
-    panel: PanelBackground, preview: bool, wants_lens: bool, worker_holds_slot: bool,
-) -> PanelBackground {
-    match (panel, preview, wants_lens, worker_holds_slot) {
-        (PanelBackground::Acrylic, _, _, true) => PanelBackground::Black,
-        (PanelBackground::Glass, true, false, false) => PanelBackground::Acrylic,
+fn acrylic_background(panel: PanelBackground, wants_lens: bool, worker_holds_slot: bool) -> PanelBackground {
+    // Glass can fall back to capture-free native frost without any optical
+    // permission. Do not race an optical owner still releasing the same
+    // lower tree, and never force Acrylic on an explicitly solid material.
+    match (panel, wants_lens, worker_holds_slot) {
+        (PanelBackground::Acrylic, _, true) => PanelBackground::Black,
+        (PanelBackground::Glass, false, false) => PanelBackground::Acrylic,
         _ => panel,
     }
 }
@@ -534,34 +537,53 @@ impl Render for Dock {
         let epoch = self.frame.epoch;
         let raw = super::HWND_NATIVE.load(Ordering::Acquire);
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
-        let preview = background == PanelBackground::Glass && dock::explicitly_enabled();
-        let plan = if preview {
+        let plan = if background == PanelBackground::Glass && dock::explicitly_enabled() {
             super::hwnd::optical_plan(window, raw, epoch, self.menu.is_some())
         } else {
-            None
+            Err(Declined::CONSENT_OFF)
         };
-        self.glass.select(plan);
+        self.glass.select(plan.ok());
         self.acrylic_background = acrylic_background(
-            background, preview, self.glass.wants_lens(), self.glass.busy(),
+            background, self.glass.wants_lens(), self.glass.busy(),
         );
-        let fallback = appearance(base, self.draw_acrylic(window, cx));
+        let acrylic_live = self.draw_acrylic(window, cx);
+        let fallback = appearance(base, acrylic_live);
         if !self.surface.has_layer() && !self.surface.live()
             && let Some(optical) = self.glass.startable()
         {
             let weak = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |dock, _| {
-                    if !dock.surface.has_layer() && !dock.surface.live()
-                        && super::hwnd::optical_plan(window, raw, epoch, dock.menu.is_some()) == Some(optical)
-                    {
-                        // The exact solid cover has now been submitted.
-                        dock.glass.start(optical);
+                let _ = weak.update(cx, |dock, cx| {
+                    if dock.surface.has_layer() || dock.surface.live() {
+                        return;
                     }
+                    let ready = super::hwnd::optical_plan(window, raw, epoch, dock.menu.is_some()) == Ok(optical);
+                    let changed = if ready { dock.glass.start(optical) } else { dock.glass.decline(optical) };
+                    if changed { cx.notify(); }
                 });
             });
             window.request_animation_frame();
         }
         let [mut strip_face, mut picker_face] = self.glass.faces();
+        let status = if background == PanelBackground::Glass && super::granted(epoch) {
+            let actual = if strip_face.live.is_some() { "classic-unfolded" }
+                else if acrylic_live { "clipped-acrylic" } else { "solid" };
+            let reason = match plan {
+                Err(Declined(why)) => why,
+                Ok(_) if strip_face.live.is_some() => "external-window frame committed",
+                Ok(_) if self.glass.wants_lens() => "waiting for verified optical frame",
+                Ok(_) => "optical worker or presentation unavailable",
+            };
+            Some((actual, reason))
+        } else {
+            None
+        };
+        if self.material_status != status {
+            self.material_status = status;
+            if let Some((actual, reason)) = status {
+                crate::logging::info(&format!("[gpui] Dock material=glass face={actual}; {reason}"));
+            }
+        }
         let (t, fill) = optical_appearance(fallback, &strip_face);
         let (picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
         // This callback follows submission of each opaque cover, not
@@ -718,14 +740,14 @@ mod gpui_dock_surface_tests {
     #[test]
     fn optical_preview_fallback_never_competes_for_the_lower_tree() {
         use PanelBackground::{Acrylic, Black, Glass, White};
-        // Shipping behavior: opt-in is Dock-specific and Glass-only.
-        for panel in [Acrylic, Black, Glass, White] {
-            assert_eq!(acrylic_background(panel, false, false, false), panel);
+        for panel in [Acrylic, Black, White] {
+            assert_eq!(acrylic_background(panel, false, false), panel);
         }
-        assert_eq!(acrylic_background(Glass, true, false, false), Acrylic);
-        assert_eq!(acrylic_background(Glass, true, false, true), Glass);
-        assert_eq!(acrylic_background(Glass, true, true, false), Glass);
-        assert_eq!(acrylic_background(Acrylic, false, false, true), Black);
+        let without_optics = super::Glass::default();
+        assert_eq!(acrylic_background(Glass, without_optics.wants_lens(), without_optics.busy()), Acrylic);
+        assert_eq!(acrylic_background(Glass, false, true), Glass);
+        assert_eq!(acrylic_background(Glass, true, false), Glass);
+        assert_eq!(acrylic_background(Acrylic, false, true), Black);
     }
 
     #[test]
@@ -734,7 +756,18 @@ mod gpui_dock_surface_tests {
             let mut theme = Theme::for_mode(mode);
             let expected = theme.bg_raised;
             theme.bg_raised.a = 0.;
-            assert_eq!(appearance(theme, false).1, expected);
+            let (solid, opaque) = appearance(theme, false);
+            assert_eq!(opaque, expected);
+            assert_eq!(opaque.a, 1.);
+            let luminance = |c: gpui::Rgba| {
+                let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+                0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+            };
+            let background = luminance(opaque);
+            for text in [solid.text, solid.text_dim] {
+                let foreground = luminance(text);
+                assert!((background.max(foreground) + 0.05) / (background.min(foreground) + 0.05) >= 4.5);
+            }
             let (live, fill) = appearance(theme, true);
             assert_eq!(fill, live.panel_surface);
             assert_eq!(fill.a, 0.);

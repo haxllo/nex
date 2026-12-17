@@ -168,9 +168,15 @@ pub(super) fn configure(raw: isize) -> bool {
     }
 }
 fn measured_sheets(window: &gpui::Window, raw: isize) -> Option<MaterialSheets> {
-    use crate::overlay::gpui_acrylic::{Layout, Sheet};
+    use crate::overlay::gpui_acrylic::Layout;
     let (w, h, dpi) = Layout::measured(window, raw)?;
     let area = HIT.get().filter(|a| (a.width, a.height) == (w, h))?;
+    Some(material_sheets(area, dpi))
+}
+
+fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
+    use crate::overlay::gpui_acrylic::Sheet;
+    let (w, h) = (area.width, area.height);
     let strip = Sheet {
         x: super::model::strip_offset_px(w, area.strip_width),
         y: h - area.strip_height,
@@ -182,7 +188,7 @@ fn measured_sheets(window: &gpui::Window, raw: isize) -> Option<MaterialSheets> 
         x: 0, y: 0, w, h: area.picker_bottom(),
         radius_dip: super::model::RADIUS as u16,
     });
-    Some(MaterialSheets { w, h, dpi, strip, picker })
+    MaterialSheets { w, h, dpi, strip, picker }
 }
 
 struct MaterialSheets {
@@ -193,6 +199,16 @@ struct MaterialSheets {
     picker: Option<crate::overlay::gpui_acrylic::Sheet>,
 }
 
+impl MaterialSheets {
+    fn optical(&self) -> [Option<crate::overlay::refraction::dock::Sheet>; 2] {
+        use crate::overlay::refraction::dock::Sheet as Lens;
+        let lens = |a: crate::overlay::gpui_acrylic::Sheet| Lens {
+            x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32,
+        };
+        [Some(lens(self.strip)), self.picker.map(lens)]
+    }
+}
+
 pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
     use crate::overlay::gpui_acrylic::Layout;
     let Some(s) = measured_sheets(window, raw) else { return Layout::Waiting };
@@ -201,12 +217,11 @@ pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overla
 
 pub(super) fn optical_plan(
     window: &gpui::Window, raw: isize, epoch: u32, has_picker: bool,
-) -> Option<crate::overlay::refraction::dock::Plan> {
-    use crate::overlay::{gpui_acrylic::Sheet, refraction::dock::{Plan, Sheet as Lens}};
-    let s = measured_sheets(window, raw)?;
-    if s.picker.is_some() != has_picker { return None; }
-    let lens = |a: Sheet| Lens { x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32 };
-    Plan::measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, [Some(lens(s.strip)), s.picker.map(lens)])
+) -> Result<crate::overlay::refraction::dock::Plan, crate::overlay::refraction::dock::Declined> {
+    use crate::overlay::refraction::dock::{Declined, Plan};
+    let s = measured_sheets(window, raw).ok_or(Declined::PLACEMENT)?;
+    if s.picker.is_some() != has_picker { return Err(Declined::PLACEMENT); }
+    Plan::measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, s.optical())
 }
 
 fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {
@@ -272,6 +287,58 @@ fn gpui_dock_material_leaves_gap_and_exterior_clear() {
     }
 }
 
+fn work_area_placement(
+    r: RECT, dpi: u32, groups: usize, rows: usize,
+) -> Option<(i32, i32, super::model::HitArea)> {
+    let scale = dpi as f32 / 96.;
+    let work_w = r.right - r.left;
+    let work_h = r.bottom - r.top;
+    if dpi == 0 || work_w < 1 || work_h < 1 { return None; }
+    let (w, h) = super::model::size(groups, rows, work_w as f32 / scale, work_h as f32 / scale);
+    let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    let (strip_w, strip_h) =
+        super::model::size(groups, 0, work_w as f32 / scale, work_h as f32 / scale);
+    let area = super::model::HitArea {
+        width: w,
+        height: h,
+        strip_width: (strip_w * scale).round() as i32,
+        strip_height: (strip_h * scale).round() as i32,
+        radius: (super::model::RADIUS * scale).round() as i32,
+        picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
+    };
+    let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
+    let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);
+    Some((x, y, area))
+}
+
+#[test]
+fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edge() {
+    use crate::overlay::refraction::dock::placement_test_crops;
+    for dpi in [96u32, 120, 144] {
+        let px = |logical: f32| (logical * dpi as f32 / 96.).round() as i32;
+        for taskbar in [0, px(48.)] {
+            // Same-monitor maximized window. Include an AppBar reservation,
+            // negative virtual desktop origin and a small visible frame inset.
+            let work = RECT { left: -1920, top: px(30.), right: 0, bottom: 1080 - taskbar };
+            let source = (work.left + 2, work.top + 2, work.right - 2, work.bottom - 2);
+            for rows in [0, 1, 20] {
+                let (x, y, area) = work_area_placement(work, dpi, 5, rows).unwrap();
+                let layout = material_sheets(area, dpi);
+                let size = (area.width as u32, area.height as u32);
+                let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
+                assert_eq!(crops[1].is_some(), rows != 0);
+                for (l, t, r, b) in crops.into_iter().flatten() {
+                    assert!(l >= source.0 && t >= source.1 && r <= source.2 && b <= source.3);
+                }
+                // A restored/short app or a different work area must not
+                // lend pixels to the Dock below its actual visible frame.
+                let short = (source.0, source.1, source.2, work.bottom - px(16.));
+                assert!(placement_test_crops(size, dpi, layout.optical(), (x, y), short).is_none());
+            }
+        }
+    }
+}
+
 pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
@@ -289,27 +356,10 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
         {
             return false;
         }
-        let r = mi.rcWork;
-        let scale = dpi as f32 / 96.;
-        let work_w = r.right - r.left;
-        let work_h = r.bottom - r.top;
-        if work_w < 1 || work_h < 1 {
+        let Some((x, y, area)) = work_area_placement(mi.rcWork, dpi, groups, rows) else {
             return false;
-        }
-        let (w, h) = super::model::size(groups, rows, work_w as f32 / scale, work_h as f32 / scale);
-        let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
-        let (strip_w, strip_h) =
-            super::model::size(groups, 0, work_w as f32 / scale, work_h as f32 / scale);
-        let area = super::model::HitArea {
-            width: w,
-            height: h,
-            strip_width: (strip_w * scale).round() as i32,
-            strip_height: (strip_h * scale).round() as i32,
-            radius: (super::model::RADIUS * scale).round() as i32,
-            picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
         };
-        let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
-        let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);
+        let (w, h) = (area.width, area.height);
         let mut curr = RECT::default();
         let mut client = RECT::default();
         // GPUI accepts the suggested WM_DPICHANGED rect synchronously. When

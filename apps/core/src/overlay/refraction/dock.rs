@@ -148,6 +148,32 @@ impl Geometry {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn placement_test_crops(
+    size: (u32, u32),
+    dpi: u32,
+    sheets: [Option<Sheet>; 2],
+    origin: (i32, i32),
+    (l, t, r, b): (i32, i32, i32, i32),
+) -> Option<[Option<(i32, i32, i32, i32)>; 2]> {
+    let source = Rect { l, t, r, b };
+    let geometry = Geometry::measure(size, dpi, sheets, origin, source)?;
+    Some(
+        geometry
+            .source_areas(source)?
+            .map(|r| r.map(|r| (r.l, r.t, r.r, r.b))),
+    )
+}
+
+/// Public status categories contain no title, path or window identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Declined(pub(crate) &'static str);
+
+impl Declined {
+    pub(crate) const CONSENT_OFF: Self = Self("window capture not requested");
+    pub(crate) const PLACEMENT: Self = Self("waiting for matching Dock placement");
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Plan {
     hwnd: isize,
@@ -166,20 +192,31 @@ impl Plan {
         size: (u32, u32),
         dpi: u32,
         sheets: [Option<Sheet>; 2],
-    ) -> Option<Self> {
-        if !policy_allows(hwnd, epoch) {
-            return None;
-        }
-        let origin = physical_client(hwnd, size, dpi)?;
+    ) -> Result<Self, Declined> {
+        capture_policy(hwnd, epoch)?;
+        let origin = physical_client(hwnd, size, dpi).ok_or(Declined::PLACEMENT)?;
         let foreground = unsafe { GetForegroundWindow() } as isize;
-        let strip = sheets[0]?.at(origin)?;
-        let picker = sheets[1].map(|p| p.at(origin)).unwrap_or(Some(strip))?;
-        let external = External::measure(foreground, hwnd, &[strip, picker])?;
-        let geometry = Geometry::measure(size, dpi, sheets, origin, external.bounds)?;
-        let [strip_area, picker_area] = geometry.source_areas(external.bounds)?;
-        let strip_area = strip_area?;
+        let strip = sheets[0]
+            .and_then(|s| s.at(origin))
+            .ok_or(Declined::PLACEMENT)?;
+        let picker = match sheets[1] {
+            Some(s) => s.at(origin).ok_or(Declined::PLACEMENT)?,
+            None => strip,
+        };
+        let external = External::measure(foreground, hwnd, &[strip, picker]).ok_or(Declined(
+            "foreground app is unsupported, obstructed, or does not cover both faces",
+        ))?;
+        let geometry = Geometry::measure(size, dpi, sheets, origin, external.bounds)
+            .ok_or(Declined::PLACEMENT)?;
+        let [strip_area, picker_area] = geometry
+            .source_areas(external.bounds)
+            .ok_or(Declined::PLACEMENT)?;
+        let strip_area = strip_area.ok_or(Declined::PLACEMENT)?;
         let areas = [strip_area, picker_area.unwrap_or(strip_area)];
-        external.is_current(hwnd, &areas).then_some(Self {
+        if !external.is_current(hwnd, &areas) {
+            return Err(Declined("foreground no longer covers the padded sample"));
+        }
+        Ok(Self {
             hwnd,
             epoch,
             foreground,
@@ -191,7 +228,7 @@ impl Plan {
     }
 
     fn valid(self) -> bool {
-        policy_allows(self.hwnd, self.epoch)
+        capture_policy(self.hwnd, self.epoch).is_ok()
             && physical_client(self.hwnd, self.geometry.size, self.geometry.dpi)
                 == Some(self.origin)
             && unsafe { GetForegroundWindow() } as isize == self.foreground
@@ -210,13 +247,23 @@ fn physical_client(hwnd: isize, size: (u32, u32), dpi: u32) -> Option<(i32, i32)
         .then_some((origin.x, origin.y))
 }
 
-fn policy_allows(hwnd: isize, epoch: u32) -> bool {
-    explicitly_enabled()
-        && native_dock::glass_owner(hwnd, epoch)
-        && launcher::capture_excluded(hwnd)
-        && super::enabled()
-        && crate::overlay::platform::transparency_enabled()
-        && crate::overlay::bar::native::acrylic_allowed(hwnd)
+fn capture_policy(hwnd: isize, epoch: u32) -> Result<(), Declined> {
+    if !explicitly_enabled() {
+        return Err(Declined::CONSENT_OFF);
+    }
+    if !native_dock::glass_owner(hwnd, epoch) {
+        return Err(Declined::PLACEMENT);
+    }
+    if !launcher::capture_excluded(hwnd) {
+        return Err(Declined("Dock capture exclusion not confirmed"));
+    }
+    if !super::enabled() {
+        return Err(Declined("refraction disabled"));
+    }
+    if let Some(reason) = crate::overlay::bar::native::acrylic_refusal(hwnd) {
+        return Err(Declined(reason));
+    }
+    Ok(())
 }
 
 struct Show {
@@ -310,14 +357,26 @@ impl Glass {
         }
     }
 
-    pub(crate) fn start(&mut self, plan: Plan) {
-        if self.startable() != Some(plan) || !plan.valid() {
-            return;
+    /// Reject only the current start, never a successor or a live lens.
+    /// The owner repaints so a lost next-frame qualification cannot leave
+    /// the Dock solid waiting for an unrelated foreground/model event.
+    pub(crate) fn decline(&mut self, plan: Plan) -> bool {
+        if self.startable() != Some(plan) {
+            return false;
+        }
+        self.unavailable = true;
+        true
+    }
+
+    pub(crate) fn start(&mut self, plan: Plan) -> bool {
+        if self.startable() != Some(plan) {
+            return false;
+        }
+        if !plan.valid() {
+            return self.decline(plan);
         }
         let Some(stamp) = launcher::now_qpc() else {
-            self.unavailable = true;
-            native_dock::wake_if_open();
-            return;
+            return self.decline(plan);
         };
         if self.sender.is_none() {
             // At most a canceled show and a hide command can be pending.
@@ -327,9 +386,7 @@ impl Glass {
                 .spawn(move || worker(rx))
                 .is_err()
             {
-                self.unavailable = true;
-                native_dock::wake_if_open();
-                return;
+                return self.decline(plan);
             }
             self.sender = Some(sender);
         }
@@ -346,8 +403,9 @@ impl Glass {
         if result.is_ok() {
             self.current = Some(show);
         } else {
-            self.unavailable = true; // dropping unsent Work wakes the owner
+            self.unavailable = true;
         }
+        true
     }
 
     pub(crate) fn faces(&self) -> [Face; 2] {

@@ -25,7 +25,9 @@ $env:NEX_GPUI_DOCK_MATERIALS = 'allow-foreground-window-capture'
 .\bin\NexUIProcess.exe
 ```
 
-Turn on Windows transparency and use regular contrast. Windows must support
+Turn on Windows transparency and use regular contrast. Choosing Glass without
+the Dock flag yields clipped native Acrylic when the compositor accepts it, or
+the normal readable solid face; it does not start capture. Windows must support
 window capture with secondary windows disabled and verified; otherwise the preview
 uses the normal native fallback. In Nex enable Dock and
 select Glass, then maximize a normal app window filled with generated bright
@@ -37,7 +39,13 @@ Don't enable any capture switch on a normal/private workspace.
 - [ ] Click through the gap/side margins into an empty editor. Outside clicks dismiss the picker, its buttons stay stationary on hover, and opening the chooser doesn't move the strip or activate a different app.
 - [ ] Switch from the maximized test app to another with different sizing, to wallpaper, or cover part of the sampling area with another app. If a single verified foreground window cannot cover both padded crops, expect clipped Acrylic (native frost and normal Acrylic shadow), or a solid Dock when Windows disallows transparency. Never a screenshot of the old app. A fallback is not evidence of live refraction.
 - [ ] Switch Glass → Acrylic → Black → Glass, auto-hide/reveal the Dock, cross monitors at different DPI, and leave a fullscreen test app. No blank/stale Dock and no taskbar behavior change. If separately testing replacement on a disposable session, Ctrl+Alt+Shift+F11 still restores Explorer.
-- [ ] Quit, remove `NEX_GPUI_DOCK_MATERIALS`, and relaunch: ordinary styling is unchanged and no Dock capture starts. The Launcher-only monitor flag cannot authorize the Dock. Quit and delete the preview when done.
+- [ ] Quit, remove `NEX_GPUI_DOCK_MATERIALS`, and relaunch: the native Acrylic/solid fallback remains available and no Dock capture starts. The Launcher-only monitor flag cannot authorize the Dock. Quit and delete the preview when done.
+
+For missing material, look for `Dock material=glass face=` in the Nex log.
+`clipped-acrylic` means the native frost committed, not refraction; `solid`
+reports either a pending cover, no qualified app or the applicable policy.
+The Windows policy log and optical-worker error can additionally explain a
+refusal. The capture log contains no title, source path or display pixels.
 
 The GPU CI uses only generated test patterns. It checks the production
 ClassicUnfolded strip/picker composition at 100%, 125% and 150%: independent

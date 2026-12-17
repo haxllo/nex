@@ -26,11 +26,17 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Render real Dock compositor with synthetic pixels only
+      - name: Verify Dock placement and fallback; render only synthetic pixels
         shell: pwsh
         env:
           NEX_TEST_DOCK_GLASS_DIR: ${{ github.workspace }}/artifacts/dock-glass
-        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_dock_classic_warp -- --nocapture
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_dock_ -- --nocapture
+      - name: Check Windows composition policy and clipped lower tree on hidden HWNDs
+        shell: pwsh
+        run: |
+          cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_modern_composition_hwnd_is_tested_without_the_legacy_manifest_hint -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p nex --lib --no-default-features --features gpui-panel hidden_overlay_can_rebind_its_clip_without_a_second_hwnd_or_frame -- --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: nex-dock-classic-glass-${{ github.event.pull_request.head.sha }}

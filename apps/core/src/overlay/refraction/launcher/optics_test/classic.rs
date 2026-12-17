@@ -448,3 +448,98 @@ fn classic_webview_unfolded_shoulder_preserves_a_single_line_and_corner() {
         std::fs::write(dir.join("classic-unfolded-measurements.txt"), report).unwrap();
     }
 }
+
+fn located_source_line(f: Frame, map: &Image, stripe: f32) -> Vec<f32> {
+    let y = f.panel.1 / 2;
+    let range = 1..=(f.b() * f.scale).floor() as u32;
+    let mut hits = Vec::new();
+    let mut previous: Option<(f32, f32)> = None;
+    for x in range {
+        let screen = (x as f32 + 0.5) / f.scale;
+        let source = screen + decode(map.at(x, y))[0];
+        if let Some((left, old)) = previous
+            && (old >= stripe) != (source >= stripe)
+        {
+            hits.push(left + (screen - left) * ((stripe - old) / (source - old)));
+        }
+        previous = Some((screen, source));
+    }
+    hits
+}
+
+#[test]
+fn classic_webview_unfolded_expansion_keeps_a_fixed_line_single() {
+    let rig = Rig::new();
+    let look = profile_look(PanelBackground::Glass, LauncherOptics::ClassicUnfolded).unwrap();
+    let old = profile_look(PanelBackground::Glass, LauncherOptics::ClassicCorner).unwrap();
+    let dir = std::env::var_os("NEX_TEST_CLASSIC_GLASS_DIR")
+        .or_else(|| std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR")).map(std::path::PathBuf::from);
+    if let Some(dir) = &dir { std::fs::create_dir_all(dir).unwrap(); }
+    // Placement holds the left and top of the client fixed on the same
+    // work area. Use one screen-space source line throughout the sweep,
+    // not the normalized test line that moves with each shoulder size.
+    const STRIPE: f32 = 36.5;
+    const HEIGHTS: [u32; 17] = [64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 124, 186, 272, 418];
+    const STILLS: [u32; 7] = [64, 88, 104, 108, 186, 272, 418];
+    let mut visual = image::RgbaImage::new(144 * 3, 96 * STILLS.len() as u32);
+    let mut report = String::from("One fixed source line on expanded geometry, not a claim about live resizing.\n");
+    for dpi in [96, 120, 144] {
+        let scale = dpi as f32 / 96.;
+        let mut last: Option<(u32, f32)> = None;
+        let mut cap: Option<f32> = None;
+        for height in HEIGHTS {
+            let f = Frame {
+                panel: ((784. * scale).round() as u32, (height as f32 * scale).round() as u32),
+                ..Frame::new(dpi, height)
+            };
+            let scene = f.art(|x, y| {
+                let grid = (1. - (x.rem_euclid(21.) - 10.5).abs()).max(0.)
+                    .max((1. - (y.rem_euclid(21.) - 10.5).abs()).max(0.));
+                let mark = (1. - (x - STRIPE).abs() / 2.3).max(0.);
+                let wave = ((0.076 * x + 0.066 * y).sin() + 1.) * 13.;
+                let mix = |g: f32| (39. + 22. * grid + wave + g * mark).round().clamp(0., 255.) as u8;
+                [mix(54.), mix(141.), mix(20.), 255]
+            });
+            let map = rig.fixture(f, &scene, &look, true, 0);
+            let (signed, folds) = signed_minimum(f, &map);
+            assert!(signed > 0.10 && folds == 0, "{dpi} DPI {height} DIP shoulder={:.3}: {signed}", f.b());
+            let marks = located_source_line(f, &map, STRIPE);
+            assert_eq!(marks.len(), 1, "{dpi} DPI {height} DIP source marker {marks:?}");
+            let x = marks[0];
+            if let Some((last_height, before)) = last {
+                // B grows smoothly until it reaches 44 at ~104.5 DIP. Limit
+                // additional apparent motion between modeled resize events.
+                assert!(x <= before + 0.10 && before - x <= 0.5 * (height - last_height) as f32 + 0.15,
+                        "{dpi} DPI fixed-line step {last_height}->{height}: {before:.3}->{x:.3}");
+            }
+            if f.b() >= 44. {
+                let settled = *cap.get_or_insert(x);
+                assert!((x - settled).abs() < 0.08, "expanded shoulder still pumps after it is capped");
+            }
+            last = Some((height, x));
+
+            let row = format!("{}% {height} DIP: B={:.3}, Jmin={signed:.3}, copies={}, screen x={x:.3} DIP\n",
+                              dpi * 100 / 96, f.b(), marks.len());
+            eprint!("{row}");
+            report.push_str(&row);
+            if dpi == 144 && dir.is_some()
+                && let Some(i) = STILLS.iter().position(|h| *h == height)
+            {
+                let original = rig.draw(f, &scene, &old);
+                let current = rig.draw(f, &scene, &look);
+                for y in 0..96 {
+                    for x in 0..144 {
+                        let back = scene.at(x + f.pad, y + f.pad);
+                        visual.put_pixel(x, i as u32 * 96 + y, composite([0; 4], back));
+                        visual.put_pixel(x + 144, i as u32 * 96 + y, composite(original.at(x, y), back));
+                        visual.put_pixel(x + 288, i as u32 * 96 + y, composite(current.at(x, y), back));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dir) = &dir {
+        std::fs::write(dir.join("classic-unfolded-expansion-measurements.txt"), report).unwrap();
+        visual.save(dir.join("classic-unfolded-expansion-150pct.png")).unwrap();
+    }
+}

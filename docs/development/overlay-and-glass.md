@@ -188,7 +188,16 @@ Classic Corner, and Classic Unfolded in that order. Dark scenes occupy
 rows 1–3, bright scenes rows 4–6. The report checks signed two-dimensional
 source steps, a single marker line's repeated crossings, corner coverage,
 and center invariance across both Launcher sizes and 100/125/150%. These
-generated images do not verify actual Windows backdrop capture. Test live
+generated images do not verify actual Windows backdrop capture. The separate
+`classic-unfolded-expansion-measurements.txt` follows one fixed screen-space
+line from compact to expanded in 17 steps at each DPI, including the
+44-DIP shoulder cap around 104.5 DIP. The 150% left-edge contact sheet
+(`classic-unfolded-expansion-150pct.png`) compares source, Classic Corner,
+and Classic Unfolded in columns, with heights 64/88/104/108/186/272/418 DIP
+down the rows. This checks the sample field during modeled growth, not the
+timing of HWND resize, capture, or reveal.
+
+Test live
 only under the existing disposable-desktop conditions above: the profile
 selector is `NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-unfolded` and a valid
 presentation reports `profile=ClassicUnfolded`. The separate existing

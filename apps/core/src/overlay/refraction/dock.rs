@@ -203,9 +203,7 @@ impl Plan {
             Some(s) => s.at(origin).ok_or(Declined::PLACEMENT)?,
             None => strip,
         };
-        let external = External::measure(foreground, hwnd, &[strip, picker]).ok_or(Declined(
-            "foreground app is unsupported, obstructed, or does not cover both faces",
-        ))?;
+        let external = External::measure(foreground, hwnd, &[strip, picker]).map_err(Declined)?;
         let geometry = Geometry::measure(size, dpi, sheets, origin, external.bounds)
             .ok_or(Declined::PLACEMENT)?;
         let [strip_area, picker_area] = geometry
@@ -213,9 +211,7 @@ impl Plan {
             .ok_or(Declined::PLACEMENT)?;
         let strip_area = strip_area.ok_or(Declined::PLACEMENT)?;
         let areas = [strip_area, picker_area.unwrap_or(strip_area)];
-        if !external.is_current(hwnd, &areas) {
-            return Err(Declined("foreground no longer covers the padded sample"));
-        }
+        external.check_current(hwnd, &areas).map_err(Declined)?;
         Ok(Self {
             hwnd,
             epoch,

@@ -707,18 +707,26 @@ impl Render for Menu {
         if self.presented && !self.done && !self.optical_attempted
             && let Material::Glass { settings } = self.material {
             self.optical_attempted = true;
-            if let Some(previous) = self.previous.filter(|p| p.valid())
-                && crate::overlay::refraction::popover::enabled() && super::acrylic_allowed(hwnd) {
-                let life = self.lifetime.clone();
-                let band = self.band;
-                self.optic = crate::overlay::refraction::popover::Optic::start(
-                    hwnd, previous.hwnd, (band.x, band.y, band.w, band.h), band.dpi, self.light,
-                    move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
-                        && previous.valid() && super::acrylic::revision() == settings
-                        && unsafe {GetForegroundWindow() as isize} == hwnd
-                        && win::placed(hwnd, band) && win::revealed(hwnd),
-                    self.optical_wake.clone(),
-                );
+            if crate::overlay::refraction::popover::enabled() {
+                if !super::acrylic_allowed(hwnd) {
+                    crate::logging::info("[gpui] AppBar dropdown optical fallback: Windows material policy denied");
+                } else if let Some(previous) = self.previous.filter(|p| p.valid()) {
+                    let life = self.lifetime.clone();
+                    let band = self.band;
+                    self.optic = crate::overlay::refraction::popover::Optic::start(
+                        hwnd, previous.hwnd, (band.x, band.y, band.w, band.h), band.dpi, self.light,
+                        move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
+                            && previous.valid() && super::acrylic::revision() == settings
+                            && unsafe {GetForegroundWindow() as isize} == hwnd
+                            && win::placed(hwnd, band) && win::revealed(hwnd),
+                        self.optical_wake.clone(),
+                    );
+                    if self.optic.is_none() {
+                        crate::logging::info("[gpui] AppBar dropdown optical fallback: could not start popup optics");
+                    }
+                } else {
+                    crate::logging::info("[gpui] AppBar dropdown optical fallback: no valid prior foreground window");
+                }
             }
         }
         self.draw_acrylic(w, cx);

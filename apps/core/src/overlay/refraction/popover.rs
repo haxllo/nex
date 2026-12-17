@@ -69,10 +69,16 @@ impl Optic {
                 if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
                     // Drop the DComp tree, all source frames and WGC before asking
                     // for Desktop Acrylic on the same lower tree.
-                    let _ = session(
+                    if let Err(reason) = session(
                         owner, prev, sheet, dpi, light, &current, &stop, &flag, &wake,
-                    );
+                    ) {
+                        crate::logging::info(&format!(
+                            "[gpui] AppBar dropdown optical fallback: {reason}"
+                        ));
+                    }
                     unsafe { RoUninitialize() };
+                } else {
+                    crate::logging::info("[gpui] AppBar dropdown optical fallback: WinRT initialization failed");
                 }
                 flag.store(FALLBACK, Ordering::Release);
                 let _ = wake.try_send(());
@@ -128,7 +134,7 @@ fn session(
     if !current() || !(96..=768).contains(&dpi) {
         return Err("ineligible placement".into());
     }
-    let ext = External::measure(prev, owner, &[sheet]).ok_or("no unobstructed source")?;
+    let ext = External::measure(prev, owner, &[sheet])?;
     let (w, h) = sheet.size().ok_or("empty sheet")?;
     let b = ext.bounds;
     let crop = source_crop(sheet, b, dpi).ok_or("partial source")?;
@@ -140,9 +146,10 @@ fn session(
         b: b.t + (crop.top + ch) as i32,
     };
     let eligible = || current() && ext.is_current(owner, &[sample]);
-    if !eligible() {
-        return Err("covered sample".into());
+    if !current() {
+        return Err("popup ownership changed before capture".into());
     }
+    ext.check_current(owner, &[sample])?;
     let gpu = Gpu::acquire(HWND(owner as _))?;
     let shader = glass_ps::GlassPs::new(&gpu.device, &gpu.context)?;
     let surface_ink = shader.surface_ink(Some(if light {
@@ -171,7 +178,7 @@ fn session(
             crossbeam_channel::select_biased! {
                 recv(stop) -> _ => break,
                 recv(source.closed) -> _ => break,
-                recv(deadline) -> _ => break,
+                recv(deadline) -> _ => return Err("no fresh captured frame within two seconds".into()),
                 recv(pulse) -> _ => { if !eligible() {break;} },
                 recv(source.frames) -> msg => {
                     if msg.is_err() || !eligible() {break;}

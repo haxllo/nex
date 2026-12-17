@@ -125,23 +125,23 @@ fn normal_window(hwnd: isize) -> bool {
 }
 // If any visible foreign window sits between the lens and the source (or we
 // cannot certify the z-order), the single-window image is not the background.
-fn uncovered(src: isize, own: isize, sheets: &[Rect]) -> bool {
+fn uncovered(src: isize, own: isize, sheets: &[Rect]) -> std::result::Result<(), &'static str> {
     let mut window = unsafe { GetTopWindow(std::ptr::null_mut()) };
     for _ in 0..1024 {
         let id = window as isize;
         if id == src {
-            return true;
+            return Ok(());
         }
         if id == 0 {
             break;
         }
         if id != own && !crate::overlay::gpui_acrylic::is_ambient_shadow(own, id) && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 } {
             match attr::<u32>(id, DWMWA_CLOAKED) {
-                None => return false,
+                None => return Err("could not verify window stacking"),
                 Some(0) => {
-                    let Some(rect) = bounds(id) else { return false };
+                    let rect = bounds(id).ok_or("could not verify overlapping window bounds")?;
                     if sheets.iter().any(|s| rect.intersects(*s)) {
-                        return false;
+                        return Err("another visible window overlaps the sample");
                     }
                 }
                 _ => {}
@@ -149,7 +149,7 @@ fn uncovered(src: isize, own: isize, sheets: &[Rect]) -> bool {
         }
         window = unsafe { GetWindow(window, GW_HWNDNEXT) };
     }
-    false
+    Err("source not found in the visible window stack")
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct External {
@@ -158,33 +158,69 @@ pub(super) struct External {
     pub bounds: Rect,
 }
 impl External {
-    pub(super) fn measure(hwnd: isize, own: isize, sheets: &[Rect]) -> Option<Self> {
-        let id = same_source(hwnd)?;
+    pub(super) fn measure(
+        hwnd: isize,
+        own: isize,
+        sheets: &[Rect],
+    ) -> std::result::Result<Self, &'static str> {
+        let id = same_source(hwnd).ok_or("no external source window")?;
         if !external_app(id.1) {
-            return None;
+            return Err("source process is excluded or cannot be verified");
         }
         let s = Self {
             hwnd,
             id,
-            bounds: bounds(hwnd)?,
+            bounds: bounds(hwnd).ok_or("could not verify source window bounds")?,
         };
-        s.is_current(own, sheets).then_some(s)
+        s.check_current(own, sheets)?;
+        Ok(s)
     }
     pub(super) fn size(self) -> (u32, u32) {
         self.bounds.size().expect("measured nonempty window")
     }
+    pub(super) fn check_current(
+        self,
+        own: isize,
+        sheets: &[Rect],
+    ) -> std::result::Result<(), &'static str> {
+        if own == 0 || self.hwnd == own || same_source(self.hwnd) != Some(self.id) {
+            return Err("source window changed or is not external");
+        }
+        if !normal_window(self.hwnd) {
+            return Err("source window does not qualify as a visible normal app");
+        }
+        if bounds(self.hwnd) != Some(self.bounds) || self.bounds.size().is_none() {
+            return Err("source window bounds changed or are empty");
+        }
+        check_coverage(self.bounds, sheets)?;
+        uncovered(self.hwnd, own, sheets)
+    }
     pub(super) fn is_current(self, own: isize, sheets: &[Rect]) -> bool {
-        own != 0
-            && self.hwnd != own
-            && same_source(self.hwnd) == Some(self.id)
-            && normal_window(self.hwnd)
-            && bounds(self.hwnd) == Some(self.bounds)
-            && self.bounds.size().is_some()
-            && !sheets.is_empty()
-            && sheets.iter().all(|&s| self.bounds.contains(s))
-            && uncovered(self.hwnd, own, sheets)
+        self.check_current(own, sheets).is_ok()
     }
 }
+fn check_coverage(source: Rect, sheets: &[Rect]) -> std::result::Result<(), &'static str> {
+    if sheets.is_empty() {
+        return Err("no glass sample was requested");
+    }
+    if !sheets.iter().all(|&r| source.contains(r)) {
+        return Err("source window does not cover the glass sample");
+    }
+    Ok(())
+}
+
+#[test]
+fn glass_source_coverage_declines_a_sample_past_the_work_area() {
+    let source = Rect { l: -1920, t: 30, r: 0, b: 1040 };
+    let strip = Rect { l: -1300, t: 970, r: -600, b: 1039 };
+    let padded = Rect { b: 1041, ..strip };
+    let popup = Rect { l: -400, t: 30, r: -60, b: 265 };
+    assert_eq!(check_coverage(source, &[strip, popup]), Ok(()));
+    assert_eq!(check_coverage(source, &[strip, padded]),
+        Err("source window does not cover the glass sample"));
+    assert!(check_coverage(source, &[]).is_err());
+}
+
 pub(super) struct Capture(source::Capture);
 impl std::ops::Deref for Capture {
     type Target = source::Capture;

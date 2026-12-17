@@ -208,9 +208,9 @@ impl Theme {
         }
     }
 
-    /// Neutral narrow edge. A black shadow cannot separate black on black,
-    /// so this one stroke does that work without grading the whole backdrop.
-    pub(crate) fn acrylic_edge() -> Rgba { hex(0x7d_7d_7d_eb) }
+    /// A faint neutral hairline, not a frame. The shadow provides most of
+    /// the separation on light surfaces; leave just enough edge for black.
+    pub(crate) fn acrylic_edge() -> Rgba { hex(0x7d_7d_7d_72) }
 
     /// Let the verified composition layer do the separation. No fixed
     /// black, white or accent wash over Windows' own backdrop; only the
@@ -429,10 +429,14 @@ mod tests {
     }
 
     #[test]
-    fn acrylic_single_edge_separates_the_sheet_on_flat_black_and_white() {
+    fn acrylic_hairline_stays_subtle_on_flat_black_and_white() {
         for backdrop in [hex(0x00_00_00_ff), hex(0xff_ff_ff_ff)] {
             let line = over_opaque(Theme::acrylic_edge(), backdrop);
-            assert_contrast(ThemeMode::Dark, "Acrylic neutral edge", line, backdrop, 3.);
+            let backdrop_l = relative_luminance(backdrop);
+            let line_l = relative_luminance(line);
+            let ratio = (line_l.max(backdrop_l) + 0.05) / (line_l.min(backdrop_l) + 0.05);
+            // This tests a decorative edge, not text or a focus indicator.
+            assert!((1.65..2.).contains(&ratio), "edge contrast {ratio:.2}");
         }
     }
 

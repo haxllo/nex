@@ -83,8 +83,8 @@ fn wallpaper(f: Frame, light: f32, lamp: f32) -> Image {
         let dy = y - (0.4 + 0.016 * (x * 10.).sin());
         let flare = (-(dx * dx / 0.032 + dy * dy / 0.009)).exp();
         let far = (-((x - 0.82).powi(2) + 3. * (y - 0.65).powi(2)) / 0.095).exp();
-        let tone = |night: f32, day, flareGain, waveGain| {
-            ((night * (1. - light) + day * light + flareGain * flare + waveGain * dune + fine)
+        let tone = |night: f32, day: f32, flare_gain: f32, wave_gain: f32| {
+            ((night * (1. - light) + day * light + flare_gain * flare + wave_gain * dune + fine)
                 .clamp(0., 1.) * 255.).round() as u8
         };
         [tone(0.31 + 0.10 * far, 0.72 + 0.07 * sweep, 0.13, 0.137),

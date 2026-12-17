@@ -376,3 +376,109 @@ fn gpui_optical_ink_keeps_a_bare_foreground_readable_when_the_scene_changes() {
         assert!(read_body(&mixed, ink.tone().unwrap()) > 20, "busy scene went flat");
     }
 }
+
+// Four phase samples isolate blur, not a shifted stripe's particular phase,
+// scene grading, or the static directional light added after sampling.
+fn phase_amplitude(values: [u8; 4]) -> f32 {
+    let v = values.map(f32::from);
+    ((v[0] - v[2]).hypot(v[1] - v[3])) * 0.5
+}
+
+fn wave(size: (u32, u32), period: f32, phase: usize) -> Image {
+    Image {
+        size,
+        pixels: (0..size.0 * size.1).map(|i| {
+            let turn = (i % size.0) as f32 / period + phase as f32 * 0.25;
+            let v = (119. + 71. * (turn * std::f32::consts::TAU).sin()).round() as u8;
+            [v, v, v, 255]
+        }).collect(),
+    }
+}
+
+// The left side away from its corners has a horizontal normal. Recover its
+// first-order screen→source scale using the same Snell profile and the
+// dx-fine pixel pair, to compare equivalent output frequencies rather than
+// claiming a warped, naturally more crowded stripe is inherently "sharper".
+fn left_edge_scale(x: u32, scale: f32, height_dip: u32, lens: glass_ps::Look) -> f32 {
+    let band = (height_dip as f32 * lens.bezel).min(lens.max_bezel);
+    let squircle = |t: f32| (t * (4. - t * (6. - t * (4. - t)))).max(0.).powf(0.25);
+    let shift = |i: u32| {
+        let t = (((i as f32 + 0.5) / scale) / band).clamp(0.001, 1.);
+        let f = (squircle((t + 0.001).min(1.)) - squircle(t)) / 0.001;
+        let a = (f * lens.depth).atan();
+        band * lens.depth * (a - (a.sin() / 1.5).asin()).tan()
+    };
+    let pair = x & !1;
+    (1. / lens.zoom + (shift(pair + 1) - shift(pair)) * scale).abs().clamp(0.72, 5.)
+}
+
+#[test]
+fn gpui_optical_glass_balances_rim_and_center_softness_at_launcher_sizes() {
+    let (device, context) = warp();
+    let shader = glass_ps::GlassPs::new(&device, &context).unwrap();
+    let modern = launcher_look(PanelBackground::Glass).unwrap();
+    let original = glass_ps::Look { rim_frost: 0.12, balance_frost: false, ..modern };
+    let mut records = String::from("WARP backdrop-only stripe modulation, 0–255. Lower means softer.\n");
+    for dpi in [96, 120, 144] {
+        for height in [64, 418] {
+            let scale = dpi as f32 / 96.;
+            let (w, h) = ((784. * scale) as u32, (height as f32 * scale) as u32);
+            let pad = (BLUR_PAD as f32 * scale).ceil() as u32;
+            let size = (w + 2 * pad, h + 2 * pad);
+            let draw = |scene: &Image, lens: &glass_ps::Look| {
+                render(&device, &context, &shader, scene, (w, h), 0, pad, scale, lens, None)
+            };
+            let xy_rim = (w / 2, (3. * scale) as u32);
+            let xy_center = (w / 2, h / 2);
+            let xy_side = ((8. * scale) as u32, h / 2);
+            let signal = 10. * scale;
+            let axis = left_edge_scale(xy_side.0, scale, height, modern);
+            let mut old_rim = [0; 4];
+            let mut old_center = [0; 4];
+            let mut new_rim = [0; 4];
+            let mut new_center = [0; 4];
+            let mut new_normal = [0; 4];
+            for phase in 0..4 {
+                let tangent = wave(size, signal / modern.zoom, phase);
+                let before = draw(&tangent, &original);
+                let after = draw(&tangent, &modern);
+                old_rim[phase] = before.at(xy_rim.0, xy_rim.1)[0];
+                old_center[phase] = before.at(xy_center.0, xy_center.1)[0];
+                new_rim[phase] = after.at(xy_rim.0, xy_rim.1)[0];
+                new_center[phase] = after.at(xy_center.0, xy_center.1)[0];
+                let normal = draw(&wave(size, signal * axis, phase), &modern);
+                new_normal[phase] = normal.at(xy_side.0, xy_side.1)[0];
+            }
+            let (old_rim, old_center, rim, center, normal) = (
+                phase_amplitude(old_rim), phase_amplitude(old_center),
+                phase_amplitude(new_rim), phase_amplitude(new_center), phase_amplitude(new_normal)
+            );
+            let summary = format!(
+                "{}% {height} DIP: historic edge/center {old_rim:.1}/{old_center:.1}, balanced tangential/center/normal {rim:.1}/{center:.1}/{normal:.1}; local source footprint {axis:.2}x\n",
+                dpi * 100 / 96,
+            );
+            eprint!("{summary}");
+            records.push_str(&summary);
+            assert!(old_rim > old_center + 7., "historical sharp rim not reproduced");
+            assert!((center - old_center).abs() <= 7., "center became a different material");
+            assert!((rim - center).abs() <= 9., "edge remains perceptually sharper or blurrier");
+            assert!((normal - center).abs() <= 16., "bent-side normal lost the intended softness");
+
+            // Background filtering must not smear the separate rim light.
+            let flat = Image { pixels: vec![[108, 108, 108, 255]; (size.0 * size.1) as usize], size };
+            let old_light = draw(&flat, &original);
+            let new_light = draw(&flat, &modern);
+            for at in [(w / 2, 0), (0, h / 2), (w - 1, h / 2), (w / 2, h - 1), (0, 0)] {
+                let before = old_light.at(at.0, at.1);
+                let after = new_light.at(at.0, at.1);
+                assert_eq!(before[3], after[3]);
+                assert!(before.into_iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 1));
+            }
+        }
+    }
+    if let Some(dir) = std::env::var_os("NEX_TEST_SYNTHETIC_GLASS_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rim-softness.txt"), records).unwrap();
+    }
+}

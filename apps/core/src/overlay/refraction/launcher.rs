@@ -416,8 +416,11 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
     }
     // The WebView launcher before #706 called this exact constructor in
     // Engine::present_shader. Keep its Snell bend, shoulder, center detail,
-    // subtle dispersion and light. Remove only the historical adaptive wash.
+    // subtle dispersion and light. The historical tint is off; the sharper
+    // shoulder now shares the body’s 2-DIP softness.
     let mut look = glass_ps::Look::clear([0.; 4]);
+    look.rim_frost = 1.;
+    look.balance_frost = true;
     look.shadow[0] = 0.; // same-HWND client has no outside shadow bounds
     Some(look)
 }
@@ -440,7 +443,8 @@ mod tests {
         assert_eq!((lens.blur, lens.zoom, lens.dispersion), (2., 1.03, 0.05));
         assert_eq!((lens.saturate, lens.lum, lens.contrast), (1.32, 1., 1.));
         assert_eq!((lens.rim, lens.rim_width, lens.shade), (0.25, 0.35, 0.03));
-        assert_eq!((lens.rim_frost, lens.light), (0.12, -135.));
+        assert_eq!((lens.rim_frost, lens.light), (1., -135.));
+        assert!(lens.balance_frost);
         assert_eq!(lens.shadow[0], 0.);
         assert_eq!(CORNER_RADIUS, 16.);
     }

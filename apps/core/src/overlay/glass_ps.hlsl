@@ -37,7 +37,9 @@ cbuffer CB : register(b0)
     float4 uSub;    // xy: shift of the glass centre from the window centre, device px (sub pixel placement; also where a SHAPE sits inside a larger window)
                     // zw: extra shift of the outline only (test placement)
     float4 uOpt;    // x: 1 = the corners are not cut out here (the whole rectangle is covered; a window's corners are cut by the system)
-                    // y: share of the frost left at the very edge (it grows to the whole frost across the rim): less frost, more visible bending
+                    // y: share of the frost left at the edge in the historical filter.
+                    // z: foreground contrast mode (0 none, 1 white ink, 2 black ink).
+                    // w: 1 = balance softness in output pixels, across the bent shoulder.
     float4 uLensA;  // x: number of lenses (0: the lens loop does not run)  y: frost sigma CSS px  z: zoom  w: thickness (share of the rim width)
     float4 uLensB;  // x: rim width max CSS px  y: rim width as a share of the lens's short side  z: brightness  w: highlight line gain
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
@@ -102,6 +104,52 @@ float3 TapSmooth(float2 q, float2 gx, float2 gy, float major, float lodFrost)
             sh = lerp(TapCubic(q), sh, smoothstep(1.05, 1.5, major));
     }
     return lerp(sh, fr, w);
+}
+
+// Device-space blur must follow the local warp. A constant source mip
+// looks artificially sharp where the rim minifies the scene and too fuzzy
+// where it magnifies. J maps output offsets to source offsets; its principal
+// axes describe the source-space footprint of the same soft output kernel.
+struct SoftFootprint
+{
+    float lod;
+    float2 spread;
+};
+
+SoftFootprint BalancedFootprint(float2 gx, float2 gy, float sigma)
+{
+    float xx = dot(float2(gx.x, gy.x), float2(gx.x, gy.x));
+    float yy = dot(float2(gx.y, gy.y), float2(gx.y, gy.y));
+    float xy = gx.x * gx.y + gy.x * gy.y;
+    float diff = xx - yy;
+    float gap = sqrt(max(0.0, diff * diff + 4.0 * xy * xy));
+    float larger = 0.5 * (xx + yy + gap);
+    float smaller = 0.5 * (xx + yy - gap);
+    // A folded contour can have a near-zero or unusually large derivative.
+    // Bound the footprint there: no sharp alias or far-reaching ghost taps.
+    float minor = clamp(sqrt(max(0.0, smaller)), 0.72, 3.0);
+    float major = clamp(sqrt(max(0.0, larger)), minor, 5.0);
+    float2 axis = abs(xy) > 0.00001
+        ? normalize(float2(xy, larger - xx))
+        : ((xx >= yy) ? float2(1.0, 0.0) : float2(0.0, 1.0));
+
+    SoftFootprint f;
+    f.lod = min(log2(max(1.0, 1.2 * sigma * minor)), MAX_LOD);
+    float rest = sigma * sqrt(max(0.0, major * major - minor * minor));
+    f.spread = axis * (min(rest, 4.0 * sigma) * 1.7320508);
+    return f;
+}
+
+float3 TapBalanced(float2 q, SoftFootprint f)
+{
+    float3 middle = tA.SampleLevel(sLin, q / uWin.zw, f.lod).rgb;
+    if (dot(f.spread, f.spread) < 0.12)
+        return middle;
+    float3 minus = tA.SampleLevel(sLin, (q - f.spread) / uWin.zw, f.lod).rgb;
+    float3 plus = tA.SampleLevel(sLin, (q + f.spread) / uWin.zw, f.lod).rgb;
+    // Three-node Gaussian quadrature: preserve the target footprint
+    // variance without running the full Snell solve for every filter tap.
+    return (4.0 * middle + minus + plus) / 6.0;
 }
 
 float4 VSMain(uint id : SV_VertexID) : SV_Position
@@ -447,6 +495,20 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             c.r = tA.SampleLevel(sLin, (rp + v * (k.r * s)) / uWin.zw, lod).r;
             c.g = tA.SampleLevel(sLin, (rp + v * (k.g * s)) / uWin.zw, lod).g;
             c.b = tA.SampleLevel(sLin, (rp + v * (k.b * s)) / uWin.zw, lod).b;
+        }
+        else if (uOpt.w > 0.5 && uB.y > 0.0)
+        {
+            SoftFootprint f = BalancedFootprint(gx, gy, uB.y * s);
+            if (sep_px < 0.0001)
+            {
+                c = TapBalanced(rp + v * s, f);
+            }
+            else
+            {
+                c.r = TapBalanced(rp + v * (k.r * s), f).r;
+                c.g = TapBalanced(rp + v * (k.g * s), f).g;
+                c.b = TapBalanced(rp + v * (k.b * s), f).b;
+            }
         }
         else
         {

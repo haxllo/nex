@@ -67,9 +67,24 @@ HWND. It draws the pre-WebView-retirement Snell lens with the original
 circular 16-DIP silhouette, 2-DIP center frost, thickness 2.4, 42.1%
 shoulder capped at 44 DIP, 1.03 center zoom, capped subpixel dispersion,
 1.32 saturation, -135° light and the original specular/shade falloffs.
-At higher DPI the surrounding source pad scales with the lens; it still
+Our soft blur target is **2.0 DIP** in the compact and expanded launcher:
+2.0, 2.5, or 3.0 physical pixels at 100%, 125%, and 150%. The old mode
+used only 12% of the blur *level* at the outer rim (not 12% of the radius);
+the native mode uses the same softness target all the way to the rim.
+A bounded directional footprint derived from the local warp Jacobian
+compensates for changing magnification. It does not blur the outline,
+edge light, or foreground. The 0.35-DIP specular line retains its one
+physical-pixel minimum. At higher DPI the surrounding source pad scales
+with the lens; it still
 never crosses outputs. The foreground stays transparent except its ink
-and controls, and never paints a second outline over the shader.
+and controls, and never paints a second outline over the shader. Apple's [Liquid Glass
+walkthrough](https://developer.apple.com/videos/play/wwdc2025/219/?time=363)
+describes the adaptive balance of lensing, edge highlights and softer
+scattering, and its [Control Center image](https://support.apple.com/guide/mac-help/quickly-change-settings-with-control-center-mchlc9d0e1f2/27/mac/27)
+shows grouped controls on one reading plane. Apple's [material
+guidelines](https://developer.apple.com/design/human-interface-guidelines/materials)
+distinguish Regular and Clear but do not publish the system blur or
+lens constants. The settings above therefore describe Nex, not macOS.
 
 The old WebView painted no container tint: its lower shader applied a
 3–12% scene-adaptive wash, and the page selected its own light/dark ink
@@ -129,7 +144,12 @@ tiles for reference; the image rows isolate the lens, not a screenshot
 of the foreground or window manager. Additional WARP checks classify
 flat dark and light scenes, then keep that ink fixed while bright, dark,
 busy and split scenes pass underneath. They check center detail, rim
-stability and contrast of body, secondary and faint text. The historical row includes the old external shadow.
+stability and contrast of body, secondary and faint text. The
+`rim-softness.txt` test evidence compares phase-resolved sinusoidal
+modulation at the rim and center, factoring out a simple side's measured
+magnification. Compact and expanded are each checked at 100/125/150%;
+a flat-backdrop fixture isolates the unchanged directional light and
+edge mask. The historical row includes the old external shadow.
 
 To reproduce offscreen on Windows, run
 `cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses`.

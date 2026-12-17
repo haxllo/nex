@@ -84,6 +84,9 @@ pub struct Look {
     pub light: f32,
     /// Share of the frost left on the outermost ring, so the bend stays visible.
     pub rim_frost: f32,
+    /// Keep the optical filter about the same width in output space even on
+    /// the curved shoulder. Only enabled for the native launcher's lens.
+    pub balance_frost: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -108,6 +111,7 @@ impl Look {
             shade: 0.03,
             light: -135.0,
             rim_frost: 0.12,
+            balance_frost: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -161,6 +165,7 @@ impl Look {
             shade: 0.0,
             light: -135.0,
             rim_frost: 1.0,
+            balance_frost: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -200,6 +205,7 @@ impl Look {
             shade: 0.0,
             light: -135.0,
             rim_frost: 0.0,
+            balance_frost: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -639,7 +645,7 @@ impl GlassPs {
             ],
             // x: 0 = cut the corners here (the window itself does not round),
             // y: the share of the frost left at the edge
-            opt: [0.0, look.rim_frost, 0.0, 0.0],
+            opt: [0.0, look.rim_frost, 0.0, if look.balance_frost { 1.0 } else { 0.0 }],
             ..Cb::default()
         }
     }

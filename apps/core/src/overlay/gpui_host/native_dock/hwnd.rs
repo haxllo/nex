@@ -167,10 +167,10 @@ pub(super) fn configure(raw: isize) -> bool {
             && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0
     }
 }
-pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
+fn measured_sheets(window: &gpui::Window, raw: isize) -> Option<MaterialSheets> {
     use crate::overlay::gpui_acrylic::{Layout, Sheet};
-    let Some((w, h, dpi)) = Layout::measured(window, raw) else { return Layout::Waiting };
-    let Some(area) = HIT.get().filter(|a| (a.width, a.height) == (w, h)) else { return Layout::Waiting };
+    let (w, h, dpi) = Layout::measured(window, raw)?;
+    let area = HIT.get().filter(|a| (a.width, a.height) == (w, h))?;
     let strip = Sheet {
         x: super::model::strip_offset_px(w, area.strip_width),
         y: h - area.strip_height,
@@ -182,7 +182,31 @@ pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overla
         x: 0, y: 0, w, h: area.picker_bottom(),
         radius_dip: super::model::RADIUS as u16,
     });
-    Layout::sheets(w, h, dpi, strip, picker)
+    Some(MaterialSheets { w, h, dpi, strip, picker })
+}
+
+struct MaterialSheets {
+    w: i32,
+    h: i32,
+    dpi: u32,
+    strip: crate::overlay::gpui_acrylic::Sheet,
+    picker: Option<crate::overlay::gpui_acrylic::Sheet>,
+}
+
+pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
+    use crate::overlay::gpui_acrylic::Layout;
+    let Some(s) = measured_sheets(window, raw) else { return Layout::Waiting };
+    Layout::sheets(s.w, s.h, s.dpi, s.strip, s.picker)
+}
+
+pub(super) fn optical_plan(
+    window: &gpui::Window, raw: isize, epoch: u32, has_picker: bool,
+) -> Option<crate::overlay::refraction::dock::Plan> {
+    use crate::overlay::{gpui_acrylic::Sheet, refraction::dock::{Plan, Sheet as Lens}};
+    let s = measured_sheets(window, raw)?;
+    if s.picker.is_some() != has_picker { return None; }
+    let lens = |a: Sheet| Lens { x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32 };
+    Plan::measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, [Some(lens(s.strip)), s.picker.map(lens)])
 }
 
 fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {

@@ -5,9 +5,9 @@
 //! The UI sends measured geometry and polls one acknowledgement on its existing
 //! mirror tick. It never waits for a frame. An old size, even A -> B -> A, and
 //! a previous show each own different readiness flags. Opaque until proven.
-mod gate;
-mod geometry;
-mod palette;
+pub(super) mod gate;
+pub(super) mod geometry;
+pub(super) mod palette;
 pub(super) mod source;
 #[cfg(test)]
 mod optics_test;
@@ -118,6 +118,7 @@ pub(crate) fn live() -> bool { ink().is_some() }
 pub(crate) struct PaletteCover(Ticket, CoverToken);
 
 impl PaletteCover {
+    pub(super) fn new(ticket: Ticket, token: CoverToken) -> Self { Self(ticket, token) }
     pub(crate) fn painted(self) { self.0.cover_painted(self.1); }
 }
 
@@ -174,7 +175,7 @@ pub(crate) fn stop() {
 
 // WGC timestamps use the compositor's QPC clock in 100 ns units. A frame
 // queued before this exact placement must never open the foreground gate.
-fn now_qpc() -> Option<i64> {
+pub(super) fn now_qpc() -> Option<i64> {
     use windows_sys::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
@@ -314,7 +315,7 @@ fn owner_visible(hwnd: isize) -> bool {
         && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
 }
 
-fn capture_excluded(hwnd: isize) -> bool {
+pub(super) fn capture_excluded(hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };
@@ -553,6 +554,11 @@ fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTarge
     }
     .map_err(|e| format!("target: {e}"))?;
     target.ok_or_else(|| "empty target".into())
+}
+
+pub(super) fn classic_unfolded_look() -> glass_ps::Look {
+    profile_look(PanelBackground::Glass, LauncherOptics::ClassicUnfolded)
+        .expect("Glass always has an optical preset")
 }
 
 fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {

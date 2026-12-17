@@ -48,6 +48,12 @@ mod embedded {
     pub const PS_CROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_crop.dxbc"));
     pub const PS_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_down.dxbc"));
     pub const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.dxbc"));
+    #[cfg(test)]
+    pub const PS_WEBVIEW_REFERENCE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/ps_webview_reference.dxbc"));
+    #[cfg(test)]
+    pub const PS_CLASSIC_MAP: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/ps_classic_corner_map.dxbc"));
     pub const PS_INK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_ink.dxbc"));
 }
 
@@ -87,6 +93,8 @@ pub struct Look {
     /// Keep the optical filter about the same width in output space even on
     /// the curved shoulder. Only enabled for the native launcher's lens.
     pub balance_frost: bool,
+    /// Compact smoothing of the historical rounded-box direction only.
+    pub classic_corner: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -112,6 +120,7 @@ impl Look {
             light: -135.0,
             rim_frost: 0.12,
             balance_frost: false,
+            classic_corner: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -166,6 +175,7 @@ impl Look {
             light: -135.0,
             rim_frost: 1.0,
             balance_frost: false,
+            classic_corner: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -206,6 +216,7 @@ impl Look {
             light: -135.0,
             rim_frost: 0.0,
             balance_frost: false,
+            classic_corner: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -235,6 +246,7 @@ struct Cb {
     lens_c: [f32; 4],
     lens_t: [f32; 4],
     lens: [[f32; 4]; 3 * MAX_LENSES],
+    classic: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -517,6 +529,47 @@ impl GlassPs {
         target: &ID3D11RenderTargetView,
         ink: Option<&SurfaceInk>,
     ) -> Result<(), String> {
+        self.draw_pass(source, source_box, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, ink, &self.ps_glass)
+    }
+
+    #[cfg(test)]
+    pub(super) fn classic_fixture_shader(&self, map: bool) -> Result<ID3D11PixelShader, String> {
+        if map {
+            unsafe { shader_ps(&self.dev, embedded::PS_CLASSIC_MAP, "PSClassicCornerMap") }
+        } else {
+            unsafe { shader_ps(&self.dev, embedded::PS_WEBVIEW_REFERENCE, "v3.5.2 PSGlass") }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_classic_fixture(
+        &self, source: &ID3D11Texture2D, source_size: (u32, u32), buffer: (u32, u32),
+        panel: (u32, u32), margin: u32, pad: u32, radius_css: f32, scale: f32, look: &Look,
+        target: &ID3D11RenderTargetView, shader: &ID3D11PixelShader,
+    ) -> Result<(), String> {
+        self.draw_pass(source, None, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, None, shader)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass(
+        &self,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
+        profile_shader: &ID3D11PixelShader,
+    ) -> Result<(), String> {
         let (rw, rh) = source_size;
         if rw == 0 || rh == 0 {
             return Err("[nex][glass] empty backdrop".into());
@@ -596,7 +649,7 @@ impl GlassPs {
                 cb.opt[2] = tone as u8 as f32;
             }
             self.pass(
-                &self.ps_glass,
+                profile_shader,
                 target,
                 buffer.0,
                 buffer.1,
@@ -646,6 +699,7 @@ impl GlassPs {
             // x: 0 = cut the corners here (the window itself does not round),
             // y: the share of the frost left at the edge
             opt: [0.0, look.rim_frost, 0.0, if look.balance_frost { 1.0 } else { 0.0 }],
+            classic: [if look.classic_corner { 1.0 } else { 0.0 }, 0., 0., 0.],
             ..Cb::default()
         }
     }

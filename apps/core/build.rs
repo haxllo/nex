@@ -125,16 +125,22 @@ fn compile_glass_shaders() {
     let Ok(out) = std::env::var("OUT_DIR") else { return };
     let out = PathBuf::from(out);
     let src = std::fs::read("src/overlay/glass_ps.hlsl").unwrap_or_default();
+    let reference_path = "src/overlay/refraction/launcher/optics_test/webview-3.5.2-glass.hlsl";
+    println!("cargo:rerun-if-changed={reference_path}");
+    let reference = std::fs::read(reference_path).unwrap_or_default();
     // Keep in step with the passes in `overlay::glass_ps`.
     let shaders = [
         ("ps_glass.dxbc", "PSGlass", "ps_5_0"),
+        ("ps_webview_reference.dxbc", "PSGlass", "ps_5_0"),
+        ("ps_classic_corner_map.dxbc", "PSClassicCornerMap", "ps_5_0"),
         ("ps_ink.dxbc", "PSSurfaceInk", "ps_5_0"),
         ("ps_crop.dxbc", "PSCrop", "ps_5_0"),
         ("ps_down.dxbc", "PSDown", "ps_5_0"),
         ("vs_main.dxbc", "VSMain", "vs_5_0"),
     ];
     for (file, entry, target) in shaders {
-        let bytes = match compile(&src, entry, target, 1 << 15) {
+        let source = if file == "ps_webview_reference.dxbc" { &reference } else { &src };
+        let bytes = match compile(source, entry, target, 1 << 15) {
             Ok(bytes) => bytes,
             Err(why) => {
                 for line in format!("glass shader {entry} was not compiled at build time: {why}").lines() {

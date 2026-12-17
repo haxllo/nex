@@ -131,6 +131,35 @@ and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
 the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
 visual pass.
 
+### Historical WebView corner/softness proof
+
+The archive is exact `glass_ps.hlsl` from both latest shipped WebView
+[v3.5.2](https://github.com/haxllo/nex/blob/b70a733103f2b59615cc775d5079d28535a95a9a/apps/core/src/overlay/glass_ps.hlsl)
+and [the final pre-removal parent](https://github.com/haxllo/nex/blob/71e90c9062d28af30617e6bbd4335be7d5e2ef70/apps/core/src/overlay/glass_ps.hlsl)
+of #706 (the same Git blob `bc4d9abd9cf4f5606d27101e72e9522a27272057`).
+Their window Launcher calls `Look::clear`; the final WebView AppBar had
+its own shorter shoulder and is not a Launcher reference.
+
+This is a synthetic comparison, not an enabled native material. The old
+source transfer was signed and can reverse normally at the rim; do not
+replace that effect with a monotone, flatter bend. The candidate leaves
+the signed straight-edge source map, body zoom and body mip unchanged.
+Only the wider optical rounded-box normal’s local C² tangent join
+changes, inside the same measured 16-DIP outline. The original static
+directional light and outline ramp stay; there is no dynamic lighting.
+Band filtering uses that map’s footprint, tapering to the unchanged
+2-DIP historic body filter. It matches softness within the Launcher;
+it does not change blur on separate Dock, AppBar, or Settings surfaces.
+
+Rows top to bottom: authored source, archived compiled WebView shader
+with a settled 3–12% fixture wash and 44-physical-pixel shadow margin,
+same archive without wash/shadow, current #738 softness candidate,
+localized corner/softness candidate. The archive preserves the full
+historical material pass, not a recreated CSS screenshot. Legacy ink
+and text are not painted in the proofs; existing GPUI semantic ink
+and no-label-background policy are unchanged. A future native prototype
+does not restore the adaptive decorative wash or padded outer shadow.
+
 ### Synthetic A/B evidence
 
 The Windows CI artifact `nex-glass-optics-ab-<revision>` contains generated

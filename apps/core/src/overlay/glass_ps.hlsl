@@ -45,6 +45,7 @@ cbuffer CB : register(b0)
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
+    float4 uClassic; // x = refined historical rounded-box join (Launcher preview)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -198,6 +199,47 @@ float ShapeDist(float2 p, float2 h, float r, out float2 n)
     }
     n = (q.x > q.y) ? float2(sg.x, 0.0) : float2(0.0, sg.y);
     return max(q.x, q.y) - r;
+}
+
+// Compact C2 positive part: exact max(x, 0) outside the join. Applied
+// only to the curve direction; it does not touch silhouette or distance.
+float ClassicPositive(float x, float k)
+{
+    float t = saturate((x + k) / (2.0 * k));
+    return (x >= k) ? x : k * t * t * t * (2.0 - t);
+}
+
+float2 ClassicWindowNormal(float2 p, float2 h, float r, float B)
+{
+    float rO = min(max(r, B), min(h.x, h.y));
+    if (uClassic.x <= 0.5)
+    {
+        float2 n;
+        ShapeDist(p, h, rO, n);
+        return n;
+    }
+    // The old larger optical radius already angles rays into the corner.
+    // But normalizing its positive quadrant abruptly starts/stops the
+    // tangent derivative; near the inside diagonal the nearest side
+    // also switches. Round these two changes without replacing the lens.
+    float2 q = abs(p) - (h - rO);
+    float k = min(clamp(0.27 * B, 4.0, 12.0), 0.40 * min(h.x, h.y));
+    k = max(k, 0.01);
+    float m = q.y + ClassicPositive(q.x - q.y, k);
+    q += ClassicPositive(k - m, k);
+    float2 n = float2(ClassicPositive(q.x, k), ClassicPositive(q.y, k));
+    float2 sg = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 refined = n * sg / max(length(n), 0.0001);
+    // Finish the local join before the short side's midpoint. Otherwise
+    // a compact pane can pick up a tiny vertical component on a straight
+    // side where its rounder optical radius almost reaches the midline.
+    float2 hi = min(float2(rO + k, rO + k), h - 1.0);
+    float2 lo = hi - min(float2(0.80 * k, 0.80 * k), 0.3 * hi);
+    float2 local = 1.0 - smoothstep(lo, hi, h - abs(p));
+    float2 original;
+    ShapeDist(p, h, rO, original);
+    float weight = local.x * local.y;
+    return weight <= 0.0 ? original : normalize(lerp(original, refined, weight));
 }
 
 // STEP 2. Height profile of the rim: a squircle, vertical at the edge (t = 0), flat on top (t = 1). 1 - (1-t)^4 written without the cancellation.
@@ -399,9 +441,8 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     // rounder outline showed inside the window and the wedge between the two read the backdrop from one far place.)
     // The rim light's DIRECTION (which side is lit) also comes from the smooth normal: with the outline's own, a light from one corner
     // showed a faint 45 degree line in the corners it does not face.
-    float rO = min(max(r, B), min(h.x, h.y));
-    float2 n, nTrue;
-    ShapeDist(p, h, rO, n);
+    float2 n = ClassicWindowNormal(p, h, r, B);
+    float2 nTrue;
     float D = -ShapeDist(p, h, r, nTrue);           // depth into the glass, CSS px
     float2 nE;                                      // outline: coverage, rim light and shadow use the outline's own centre (uSub.zw, zero in normal use); its normal is not used
     float2 pE = (pw - uSub.zw) / s;
@@ -496,9 +537,18 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             c.g = tA.SampleLevel(sLin, (rp + v * (k.g * s)) / uWin.zw, lod).g;
             c.b = tA.SampleLevel(sLin, (rp + v * (k.b * s)) / uWin.zw, lod).b;
         }
-        else if (uOpt.w > 0.5 && uB.y > 0.0)
+        else if (uOpt.w > 0.5 && uB.y > 0.0 && (uClassic.x <= 0.5 || t < 1.0))
         {
             SoftFootprint f = BalancedFootprint(gx, gy, uB.y * s);
+            if (uClassic.x > 0.5)
+            {
+                // Match the optical footprint under the bent shoulder.
+                // Fade to the exact WebView body filter and zoom, not
+                // to a second independently softened center.
+                float body = smoothstep(0.66, 1.0, t);
+                f.lod = lerp(f.lod, lod, body);
+                f.spread *= 1.0 - body;
+            }
             if (sep_px < 0.0001)
             {
                 c = TapBalanced(rp + v * s, f);
@@ -564,4 +614,22 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     }
     if (uExt.x > 0.5 && (any(isnan(o)) || any(isinf(o)))) return float4(1, 0, 1, 1);
     return o;
+}
+
+// Test-only entry. Signed pixel-space motion is the real shader math;
+// no background image, ink classification or capture is involved.
+float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
+{
+    float s = uShape.w;
+    float2 p = (pos.xy - uWin.xy * 0.5 - uSub.xy) / s;
+    float2 h = uShape.xy;
+    float r = min(uShape.z, min(h.x, h.y));
+    float B = max(4.0, min(uA.z, min(2.0 * h.x, 2.0 * h.y) * uA.y));
+    float2 ignore;
+    float D = -ShapeDist(p, h, r, ignore);
+    float2 n = ClassicWindowNormal(p, h, r, B);
+    float2 v = -n * RimShift(saturate(D / B), B, B * uA.x);
+    if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
+    uint2 outBits = (uint2)round(saturate(0.5 + v / 384.0) * 65535);
+    return float4(outBits.x >> 8, outBits.x & 255, outBits.y >> 8, outBits.y & 255) / 255.0;
 }

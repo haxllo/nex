@@ -1,6 +1,8 @@
 //! Historical WebView versus native GPUI optics, on synthetic pixels only.
 //! The production HLSL runs on D3D11 WARP. This test has no HWND, monitor,
 //! capture source, desktop data, or Windows capture opt-in.
+mod classic;
+
 use super::{BLUR_PAD, CORNER_RADIUS, PanelBackground, glass_ps, launcher_look};
 use windows::Win32::{
     Foundation::HMODULE,
@@ -137,6 +139,20 @@ fn render(
     ink: Option<&glass_ps::SurfaceInk>,
 ) -> Image {
     let size = (panel.0 + 2 * margin, panel.1 + 2 * margin);
+    render_from(device, context, shader, input, size, |source, target| {
+        shader.draw_with_surface_ink(source, None, input.size, size, panel, margin, pad, CORNER_RADIUS,
+            scale, look, target, ink).unwrap();
+    })
+}
+
+fn render_from(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    shader: &glass_ps::GlassPs,
+    input: &Image,
+    size: (u32, u32),
+    draw: impl FnOnce(&ID3D11Texture2D, &ID3D11RenderTargetView),
+) -> Image {
     let base = D3D11_TEXTURE2D_DESC {
         Width: size.0, Height: size.1, MipLevels: 1, ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -155,8 +171,7 @@ fn render(
     }, None);
     let mut target = None;
     unsafe { device.CreateRenderTargetView(&output, None, Some(&mut target)) }.unwrap();
-    shader.draw_with_surface_ink(&source, None, input.size, size, panel, margin, pad, CORNER_RADIUS,
-        scale, look, &target.unwrap(), ink).unwrap();
+    draw(&source, &target.unwrap());
     shader.unbind();
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     let mut pixels = Vec::with_capacity((size.0 * size.1) as usize);

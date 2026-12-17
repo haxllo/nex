@@ -1,0 +1,287 @@
+//! Archived production WebView glass vs the unmodified #738 look vs a
+//! localized candidate. We never initialize a window or WGC here.
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Frame {
+    dpi: u32,
+    scale: f32,
+    panel: (u32, u32),
+    pad: u32,
+}
+
+impl Frame {
+    fn new(dpi: u32, height: u32) -> Self {
+        let scale = dpi as f32 / 96.;
+        Self {
+            dpi, scale,
+            panel: ((784. * scale) as u32, (height as f32 * scale) as u32),
+            pad: (BLUR_PAD as f32 * scale).ceil() as u32,
+        }
+    }
+
+    fn art(self, mut paint: impl FnMut(f32, f32) -> Pixel) -> Image {
+        let w = self.panel.0 + 2 * self.pad;
+        let h = self.panel.1 + 2 * self.pad;
+        Image {
+            size: (w, h),
+            pixels: (0..w * h).map(|i| {
+                paint(((i % w) as f32 + 0.5 - self.pad as f32) / self.scale,
+                      ((i / w) as f32 + 0.5 - self.pad as f32) / self.scale)
+            }).collect(),
+        }
+    }
+
+    fn at_dip(self, x: f32, y: f32) -> (u32, u32) {
+        ((x * self.scale).round() as u32, (y * self.scale).round() as u32)
+    }
+
+    fn b(self) -> f32 { (self.panel.1 as f32 / self.scale * 0.421).min(44.) }
+}
+
+struct Rig {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    glass: glass_ps::GlassPs,
+    archived: ID3D11PixelShader,
+    map: ID3D11PixelShader,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let (dev, ctx) = warp();
+        let glass = glass_ps::GlassPs::new(&dev, &ctx).unwrap();
+        let archived = glass.classic_fixture_shader(false).unwrap();
+        let map = glass.classic_fixture_shader(true).unwrap();
+        Self { dev, ctx, glass, archived, map }
+    }
+
+    fn draw(&self, frame: Frame, input: &Image, look: &glass_ps::Look) -> Image {
+        render(&self.dev, &self.ctx, &self.glass, input, frame.panel, 0, frame.pad, frame.scale, look, None)
+    }
+
+    fn ink(&self, frame: Frame, input: &Image, look: &glass_ps::Look, ink: &glass_ps::SurfaceInk) -> Image {
+        render(&self.dev, &self.ctx, &self.glass, input, frame.panel, 0, frame.pad, frame.scale, look, Some(ink))
+    }
+
+    fn fixture(&self, f: Frame, input: &Image, look: &glass_ps::Look, map: bool, margin: u32) -> Image {
+        let size = (f.panel.0 + 2 * margin, f.panel.1 + 2 * margin);
+        render_from(&self.dev, &self.ctx, &self.glass, input, size, |src, target| {
+            self.glass.draw_classic_fixture(src, input.size, size, f.panel, margin, f.pad, CORNER_RADIUS,
+                f.scale, look, target, if map { &self.map } else { &self.archived }).unwrap();
+        })
+    }
+}
+
+fn decode([yh, xl, xh, yl]: Pixel) -> [f32; 2] {
+    let get = |hi, lo| (((hi as u16 * 256 + lo as u16) as f32 / 65535.) - 0.5) * 384.;
+    [get(xh, xl), get(yh, yl)]
+}
+
+fn sample(map: &Image, f: Frame, x: f32, y: f32) -> [f32; 2] {
+    let (x, y) = f.at_dip(x, y);
+    decode(map.at(x, y))
+}
+
+fn amplitude(y: [u8; 4]) -> f32 {
+    let y = y.map(f32::from);
+    ((y[0] - y[2]).hypot(y[1] - y[3])) * 0.5
+}
+
+// Along a line of constant depth from the top, the old rim's qx component
+// turns on abruptly at the radius of the *optical* rounded box. Measuring
+// second differences of the x displacement away from the true contour
+// isolates that optical join; it does not penalize the wanted steep
+// historical refraction in the normal direction.
+fn join_curvature(f: Frame, map: &Image, y_dip: f32) -> f32 {
+    let (mid, y) = f.at_dip(f.b().max(CORNER_RADIUS), y_dip);
+    let d = (3.0 * f.scale).ceil() as u32;
+    ((mid - d)..=(mid + d)).map(|x| {
+        let xm = decode(map.at(x - 1, y))[0];
+        let xc = decode(map.at(x, y))[0];
+        let xp = decode(map.at(x + 1, y))[0];
+        (xm - 2. * xc + xp).abs() * f.scale * f.scale
+    }).fold(0., f32::max)
+}
+
+fn map_stays_on_same_rails(f: Frame, baseline: &Image, candidate: &Image) {
+    let (w, h) = f.panel;
+    let x_inner = (80. * f.scale).ceil() as u32;
+    for y in 0..h {
+        for x in [x_inner, w / 2, w - 1 - x_inner] {
+            assert_eq!(baseline.at(x, y), candidate.at(x, y), "straight rim or center source changed");
+        }
+    }
+    for x in 0..w {
+        assert_eq!(baseline.at(x, h / 2), candidate.at(x, h / 2), "side midpoint was changed");
+    }
+    // Symmetry and directions around the curve. Do not require a globally
+    // positive Jacobian: WebView's steep signed normal reversal is the
+    // requested shape, including on the straight edges.
+    for i in 7..20 {
+        let [x, y] = sample(candidate, f, i as f32, i as f32);
+        assert!(x > 0. && y > 0.);
+        let gap = (x - y).abs();
+        // 1.03× center zoom moves toward a rectangular center, so x and y
+        // differ even when the *rim contribution* points right down a diagonal.
+        let center_zoom_gap = ((w - h) as f32 / (2. * f.scale)) * (1. - 1. / 1.03);
+        assert!((gap - center_zoom_gap).abs() < 0.1);
+    }
+}
+
+fn normalize_source_scale(map: &Image, x: u32, y: u32, axis: [f32; 2], scale: f32) -> f32 {
+    let x0 = x & !1;
+    let y0 = y & !1;
+    let [xpx, xpy] = decode(map.at(x0 + 1, y));
+    let [xmx, xmy] = decode(map.at(x0, y));
+    let [ypx, ypy] = decode(map.at(x, y0 + 1));
+    let [ymx, ymy] = decode(map.at(x, y0));
+    let dx = [1. + (xpx - xmx) * scale, (xpy - xmy) * scale];
+    let dy = [(ypx - ymx) * scale, 1. + (ypy - ymy) * scale];
+    let nx = dx[0] * axis[0] + dx[1] * axis[1];
+    let ny = dy[0] * axis[0] + dy[1] * axis[1];
+    nx.hypot(ny).clamp(0.72, 5.)
+}
+
+fn match_softness(rig: &Rig, f: Frame, map: &Image, original: &glass_ps::Look, candidate: &glass_ps::Look) -> [f32; 4] {
+    let (w, h) = f.panel;
+    let (x_normal, y_normal) = f.at_dip(8., h as f32 / (2. * f.scale));
+    let (x_corner, y_corner) = f.at_dip(10., 10.);
+    let (x_tangent, y_tangent) = f.at_dip(w as f32 / (2. * f.scale), 3.);
+    // The recorded WebView normal reversal also has a tangential near-zero
+    // Jacobian at some corner points. This diagonal uses the regular,
+    // non-singular radial direction; do not hide singularities with a
+    // test that pretends a collapsed axis transmits a reference wave.
+    let corner_normal = [std::f32::consts::FRAC_1_SQRT_2; 2];
+    let x_axis = [1., 0.];
+    let corner = normalize_source_scale(map, x_corner, y_corner, corner_normal, f.scale);
+    let normal = normalize_source_scale(map, x_normal, y_normal, x_axis, f.scale);
+    let band = 10.;
+    let mut levels = [[0; 4]; 5];
+    for phase in 0..4 {
+        let mk = |axis: [f32; 2], rate| f.art(|x, y| {
+            let t = (axis[0] * x + axis[1] * y) / (band * rate) + phase as f32 * 0.25;
+            let v = (119. + 71. * (t * std::f32::consts::TAU).sin()).round() as u8;
+            [v, v, v, 255]
+        });
+        let xscene = mk(x_axis, 1. / original.zoom);
+        let archive = rig.fixture(f, &xscene, original, false, 0);
+        let refined = rig.draw(f, &xscene, candidate);
+        levels[0][phase] = archive.at(x_tangent, y_tangent)[0];
+        levels[1][phase] = refined.at(w / 2, h / 2)[0];
+        assert_eq!(archive.at(w / 2, h / 2), refined.at(w / 2, h / 2), "center filter changed");
+        levels[2][phase] = refined.at(x_tangent, y_tangent)[0];
+        levels[3][phase] = rig.draw(f, &mk(x_axis, normal), candidate).at(x_normal, y_normal)[0];
+        levels[4][phase] = rig.draw(f, &mk(corner_normal, corner), candidate).at(x_corner, y_corner)[0];
+    }
+    let [old, body, tangent, normal, corner] = levels.map(amplitude);
+    assert!(old - body > 7., "archived sharp rim fixture lost its original behavior");
+    assert!((tangent - body).abs() <= 9.0, "straight rim and body did not converge");
+    assert!((normal - body).abs() <= 16.0, "normal rim filter differs materially: {normal:.1}/{body:.1}");
+    assert!((corner - body).abs() <= 18.0, "corner rim filter differs materially: {corner:.1}/{body:.1}");
+    [body, tangent, normal, corner]
+}
+
+fn scenery(f: Frame, grid: bool) -> Image {
+    f.art(|x, y| {
+        let x_rel = x / 784.;
+        let y_rel = (y - 80.) / 320.;
+        let wave = 0.22 * (x_rel * 6.1 - y_rel * 4.).sin()
+            + 0.13 * (x_rel * 13.0 + y_rel * 5.0).cos();
+        let blur = |x: f32, y: f32| (-(x * x + 2. * y * y) / 0.11).exp();
+        let highlight = blur(x_rel - 0.68, y_rel - 0.1);
+        let trough = blur(x_rel - 0.13, y_rel + 0.17);
+        let g = |a: f32| (1.0 - (a.rem_euclid(22.) - 11.).abs() / 1.85).clamp(0., 1.);
+        let lines = if grid { 0.18 * g(x).max(g(y)) } else { (x * 0.33 + y * 0.28).sin() * 0.043 };
+        let v = |base: f32, lamp: f32, fell: f32| {
+            ((base + wave + lamp * highlight - fell * trough + lines).clamp(0., 1.) * 255.).round() as u8
+        };
+        [v(0.57, 0.15, 0.21), v(0.35, 0.27, 0.19), v(0.27, 0.52, 0.21), 255]
+    })
+}
+
+fn publish(rig: &Rig, f: Frame, folder: &std::path::Path, classic: &glass_ps::Look, gen738: &glass_ps::Look, legacy: glass_ps::Look) {
+    let shade_pad = super::super::super::SHADOW_MARGIN;
+    let shield = BLUR_PAD;
+    for grid in [false, true] {
+        let scene = scenery(f, grid);
+        let old_crop = scenery(Frame { pad: shield, ..f }, grid);
+        // Legacy used a monitor-adaptive wash. A settled 16×16 sample of
+        // this authored still picks a reference wash, not a new live tint.
+        let samples = (0..16).flat_map(|j| (0..16).map(move |i| (i, j))).map(|(i, j)| {
+            old_crop.at(shield + (2 * i + 1) * f.panel.0 / 32, shield + (2 * j + 1) * f.panel.1 / 32)
+        }).collect();
+        let (tint, _, _) = webview_still(Image { pixels: samples, size: (16, 16) });
+        let actual = rig.fixture(Frame { pad: shield, ..f }, &old_crop,
+            &glass_ps::Look::clear(tint), false, shade_pad);
+        let no_wash = rig.fixture(f, &scene, &legacy, false, 0);
+        let g738 = rig.draw(f, &scene, gen738);
+        let final_lens = rig.draw(f, &scene, classic);
+
+        let (w, h) = actual.size;
+        let final_sheet = image::RgbaImage::from_fn(w, 5 * h, |x, line| {
+            let y = line % h;
+            let inside = x >= shade_pad && x < w - shade_pad && y >= shade_pad && y < h - shade_pad;
+            let stage = match line / h {
+                1 => actual.at(x, y),
+                2 if inside => no_wash.at(x - shade_pad, y - shade_pad),
+                3 if inside => g738.at(x - shade_pad, y - shade_pad),
+                4 if inside => final_lens.at(x - shade_pad, y - shade_pad),
+                _ => [0; 4],
+            };
+            composite(stage, scene.at(x + f.pad - shade_pad, y + f.pad - shade_pad))
+        });
+        final_sheet.save(folder.join(format!("{}-{}dip.png",
+            if grid { "signed-grid" } else { "wallpaper" }, (f.panel.1 as f32 / f.scale).round() as u32))).unwrap();
+    }
+}
+
+#[test]
+fn classic_webview_corner_warp_proof() {
+    let rig = Rig::new();
+    let legacy = glass_ps::Look { shadow: [0.; 3], ..glass_ps::Look::clear([0.; 4]) };
+    let gpui = launcher_look(PanelBackground::Glass).unwrap();
+    let candidate = glass_ps::Look { classic_corner: true, ..gpui };
+    let out = std::env::var_os("NEX_TEST_CLASSIC_GLASS_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &out { std::fs::create_dir_all(dir).unwrap(); }
+    let mut report = String::from(
+        "Windows WARP and synthetic backgrounds only. Rows: source, historical WebView, \
+        archived WebView untinted, #738, candidate.\n\
+        The release/reference shader was identical in v3.5.2 and in the last WebView parent. \
+        Straight-edge signed source offsets and center sample are unchanged; old normal reversal \
+        is not claimed to be removed. Join curvature measures the tangent handoff only.\n");
+    for dpi in [96, 120, 144] {
+        for height in [64, 418] {
+            let f = Frame::new(dpi, height);
+            let flat = f.art(|_, _| [90, 90, 90, 255]);
+            let map0 = rig.fixture(f, &flat, &legacy, true, 0);
+            let map1 = rig.fixture(f, &flat, &candidate, true, 0);
+            map_stays_on_same_rails(f, &map0, &map1);
+            let before = join_curvature(f, &map0, 8.);
+            let after = join_curvature(f, &map1, 8.);
+            assert!(before >= 0.10 && after < 0.72 * before, "corner normal still has a sharp curvature seam: {before:.2} → {after:.2}");
+            let amp = match_softness(&rig, f, &map1, &legacy, &candidate);
+
+            // Exact historical static stroke away from the corner. Also
+            // verify that skipping the historical wash doesn't introduce
+            // a second label surface or change the material silhouette.
+            let archived = rig.fixture(f, &flat, &legacy, false, 0);
+            let draft = rig.draw(f, &flat, &candidate);
+            let (w, h) = f.panel;
+            for y in [0, 1, 2, h / 2, h - 1] {
+                assert_eq!(archived.at(w / 2, y), draft.at(w / 2, y), "static light changed on a straight edge");
+            }
+            assert_eq!(draft.at(0, 0), [0; 4]);
+            let ink = rig.glass.surface_ink(None).unwrap();
+            let live = rig.ink(f, &flat, &candidate, &ink);
+            assert_eq!(live.at(0, 0), [0; 4]);
+            assert!(ink.tone().is_some());
+            let row = format!("{}% {height} DIP: max x-join curvature {before:.3}→{after:.3}; 10-DIP tone modulation [body, tangential rim, normal rim, corner normal] = {amp:.1?}/255.\n", f.dpi * 100 / 96);
+            eprint!("{row}");
+            report.push_str(&row);
+            if let Some(dir) = &out
+                && dpi == 144 { publish(&rig, f, dir, &candidate, &gpui, legacy); }
+        }
+    }
+    if let Some(dir) = &out { std::fs::write(dir.join("classic-optical-measurements.txt"), report).unwrap(); }
+}

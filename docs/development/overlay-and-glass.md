@@ -621,6 +621,24 @@ A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
 
+## Native GPUI Dock optical preview
+
+The native Dock and its grouped-window picker can reuse the ClassicUnfolded
+profile without changing the Launcher or the taskbar lease. Each face has its
+own circular-corner optical geometry and adaptive foreground ink, but both
+are composited into the same transparent lower tree. The strip's placement
+and the input-free gap are unchanged; there is no extra capture or input
+window.
+
+`NEX_GPUI_DOCK_MATERIALS=allow-foreground-window-capture` is a separate explicit
+preview permission for eligible foreign foreground windows on disposable
+test desktops. The Launcher-only monitor flag cannot authorize it. The Dock
+never substitutes a wallpaper or monitor capture; it falls back to clipped
+native Acrylic (or solid when transparency is unavailable) whenever one
+verified window cannot provide both padded crops. The Windows capture
+indicator remains enabled and cursor/secondary windows stay disabled.
+See [the Dock preview checklist](gpui-dock-glass.md).
+
 ## Glass on the bar: one capture, two presenters
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.

@@ -182,6 +182,13 @@ no longer select a renderer. A GPUI build does not create a WebView Dock.
 Settings remain the normal opt-in; the non-owning comparison preview stays
 non-owning.
 
+**Clocked Dock transitions.** Opening or closing a running app animates the
+strip width and slides the app slots over an ease-out transition; the closed
+icon fades out. The window keeps the larger pre-transition strip until the
+transition settles, and the clipped Acrylic sheet follows the drawn strip.
+The transition is skipped while optical (display capture) Glass is enabled,
+when Windows animations are off, or while the window picker is open.
+
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.
 The GPUI strip and window picker share one [Acrylic](overlay-and-glass.md#desktop-acrylic-in-gpui)

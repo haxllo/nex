@@ -17,8 +17,37 @@ the setting off or hiding the Dock stops the session.
 
 The display source survives foreground changes on the same strip. Hovering
 a grouped icon for 140 ms opens the picker. Moving off or pressing the icon
-cancels the pending hover. Explicit right-click remains immediate. A real
-picker resize still requires a newly verified optical frame.
+cancels the pending hover. Explicit right-click remains immediate.
+
+A geometry change while the surface is live does not stop the capture or the
+composition target. The Dock publishes the new plan and pokes the worker, the
+same worker builds new crops and resizes its swapchain, and the acknowledged
+strip receipt stays live throughout, so a resize or a picker no longer falls
+back to solid while the lens re-clips. The worker keeps a GPU copy of the last
+accepted desktop frame, because Windows emits no new captured frame while the
+desktop is static and the hovering Dock is excluded from capture: a picker
+opening or closing on a still desktop is re-clipped and presented from that
+retained image right away instead of waiting for an unrelated screen change.
+While the replacement is composed the finished frame stays registered to the
+same screen pixels (a temporary DirectComposition visual offset equal to the
+window's move), so a window that grew upward for a picker never shows the old
+frame in the wrong place. A picker plane that just appeared gets its own
+receipt; until that frame commits, that sheet paints a light translucent
+scrim (`glass_pending`, 25% of the opaque fill) instead of the opaque wall or
+the darker `glass_regular` tint, because the verified Clear glass has no tint
+of its own and a dark scrim is what read as the Dock flashing black. Changing
+display, DPI, consent, capture exclusion or window identity still retires the
+whole show.
+
+While optical Glass is enabled the strip still snaps to a new width instead of
+animating, because the swappable geometry is verified per frame. With Solid
+or with the capture-free Acrylic fallback (Glass without the display-capture
+setting), opening or closing an app animates the strip width and its app slots
+over an ease-out transition, and a closed app's icon fades out where it was.
+The window holds the larger pre-transition strip until the transition settles,
+and the clipped Acrylic sheet follows the drawn strip on every frame instead
+of dropping to the opaque fallback. The transition honours the Windows
+"Show animations in Windows" setting and is skipped when it is off.
 
 ## Verification
 
@@ -31,6 +60,17 @@ picker resize still requires a newly verified optical frame.
 - Verify the Dock, picker gap, taskbar restoration shortcut, and Aero
   transparency behavior still work. Comparison mode retains Explorer and
   is for testing, not required to use Glass.
+- Open and close an app with Acrylic selected: the strip resizes smoothly and
+the closed icon fades out; the background must stay frosted throughout, with
+no opaque frame.
+- Hover a grouped app and right-click a single app: the picker opens and
+closes without the Dock flashing black or the solid fill; the strip keeps its
+live lens and stays in the same screen position across an app opening or
+closing and across a picker opening or closing, including on a still desktop
+where no new display frame arrives.
+- With the setting on, open and close an app and watch the log: it should not
+report `face=solid` for those updates, only for a fresh reveal or a settings
+or display change.
 - A packaged Windows smoke test must report
   `Dock live Glass presented … source=display-backdrop cursor=off`.
   A shader-only fixture or Acrylic is not evidence of live refraction.

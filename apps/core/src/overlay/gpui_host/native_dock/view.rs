@@ -5,7 +5,7 @@ use crate::overlay::{
     gpui_acrylic::{Client, Layout, Surface},
     refraction::dock::{self, Declined, Face, Glass},
 };
-use crate::dock_snapshot::{DockAction, DockGroup, DockTarget};
+use crate::dock_snapshot::{DockAction, DockGroup, DockSnapshot, DockTarget};
 use gpui::{
     AnyElement, Context, Div, MouseButton, SharedString, Stateful, Task, Window, div, img,
     prelude::*, px,
@@ -39,7 +39,25 @@ pub(super) struct Dock {
     hover_open: Option<(String, Task<()>)>,
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
+    motion: Option<Motion>,
 }
+
+/// Running-app strip transition. The window is held at the larger
+/// pre-transition envelope while the strip and its app slots settle.
+struct Motion {
+    width: model::WidthMotion,
+    /// Previous track offset (DIP) per group path.
+    from_x: HashMap<String, f32>,
+    leaving: Vec<Leaving>,
+    envelope: f32,
+}
+
+struct Leaving {
+    group: DockGroup,
+    icon: Option<CachedIcon>,
+    x: f32,
+}
+
 impl Dock {
     pub(super) fn new(proxy: Proxy) -> Self {
         Self {
@@ -58,12 +76,21 @@ impl Dock {
             hover_open: None,
             press: Default::default(),
             announced: None,
+            motion: None,
         }
     }
-    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize) {
+    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, Option<f32>) {
+        let old_epoch = self.frame.epoch;
+        let old_style = self.frame.style_revision;
+        let had_picker = self.menu.is_some();
+        let old_snapshot = self.frame.snapshot.clone();
+        let old_paths: Vec<String> = old_snapshot.as_ref().map_or_else(Vec::new, |s| {
+            s.groups.iter().map(|g| g.path.clone()).collect()
+        });
         if self.frame.style_revision != f.style_revision {
             self.glass.stop();
             self.announced = None;
+            self.finish_motion(cx);
         }
         let new_epoch = self.frame.epoch != f.epoch;
         let new_foreground = self.frame.foreground_revision != f.foreground_revision;
@@ -73,7 +100,10 @@ impl Dock {
         );
         // A click in another app changes focus, not the display source.
         // The measured plan below owns geometry and eligibility changes.
-        if new_epoch { self.glass.stop(); }
+        if new_epoch {
+            self.glass.stop();
+            self.finish_motion(cx);
+        }
         if new_epoch || new_foreground || clicked_outside {
             self.clear_picker();
             self.press = Default::default();
@@ -93,6 +123,7 @@ impl Dock {
             (None, None) => true,
             _ => false,
         };
+        let mut leftovers: Vec<(String, CachedIcon)> = Vec::new();
         if !same_images {
             self.announced = None;
             let mut old = std::mem::take(&mut self.icons);
@@ -106,31 +137,119 @@ impl Dock {
                     self.icons.insert(group.path.clone(), icon);
                 }
             }
-            for (_, icon) in old {
-                icon.release(cx);
-            }
+            leftovers = old.into_iter().collect();
         }
         let count = groups.len();
         let rows = groups
             .iter()
             .find(|g| Some(&g.path) == self.menu.as_ref())
             .map_or(0, |g| g.windows.len());
+        let new_paths: Vec<String> = groups.iter().map(|g| g.path.clone()).collect();
+        let changed = old_paths != new_paths;
+        // The optical path re-verifies a whole sheet for any geometry change,
+        // so it keeps its instant resize. Solid and clipped-Acrylic surfaces
+        // follow the animated strip on every frame.
+        let optical = f.background == Some(PanelBackground::Glass)
+            && crate::overlay::refraction::dock::explicitly_enabled();
+        let can_animate = changed
+            && crate::overlay::platform::animations_enabled()
+            && !optical
+            && !had_picker
+            && rows == 0
+            && super::granted(f.epoch)
+            && old_epoch == f.epoch
+            && old_style == f.style_revision
+            && !old_paths.is_empty();
+        if can_animate {
+            self.finish_motion(cx);
+            self.start_motion(&old_paths, &new_paths, old_snapshot.as_deref(), leftovers, cx);
+        } else {
+            for (_, icon) in leftovers {
+                icon.release(cx);
+            }
+            if changed || rows > 0 || !super::granted(f.epoch) {
+                self.finish_motion(cx);
+            }
+        }
+        if rows > 0 {
+            self.finish_motion(cx);
+        }
+        let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
         cx.notify();
-        (count, rows)
+        (count, rows, hold)
     }
+
+    fn start_motion(
+        &mut self,
+        old_paths: &[String],
+        new_paths: &[String],
+        old_snapshot: Option<&DockSnapshot>,
+        leftovers: Vec<(String, CachedIcon)>,
+        cx: &mut Context<Self>,
+    ) {
+        let from_strip = model::strip_width(old_paths.len());
+        let to_strip = model::strip_width(new_paths.len());
+        let from_x: HashMap<String, f32> = old_paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (path.clone(), model::slot_offset(index)))
+            .collect();
+        let mut icons: HashMap<String, CachedIcon> = leftovers.into_iter().collect();
+        let leaving: Vec<Leaving> = old_snapshot.map_or_else(Vec::new, |snapshot| {
+            old_paths
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| !new_paths.contains(path))
+                .filter_map(|(index, path)| {
+                    let group = snapshot.groups.iter().find(|g| &g.path == path)?.clone();
+                    Some(Leaving {
+                        group,
+                        icon: icons.remove(path),
+                        x: model::slot_offset(index),
+                    })
+                })
+                .collect()
+        });
+        for (_, icon) in icons {
+            icon.release(cx);
+        }
+        self.motion = Some(Motion {
+            width: model::WidthMotion {
+                from: from_strip,
+                to: to_strip,
+                started: std::time::Instant::now(),
+            },
+            from_x,
+            leaving,
+            envelope: from_strip.max(to_strip),
+        });
+    }
+
+    /// Settle any transition immediately, releasing the artwork it kept.
+    fn finish_motion(&mut self, cx: &mut Context<Self>) {
+        if let Some(motion) = self.motion.take() {
+            for leaving in motion.leaving {
+                if let Some(icon) = leaving.icon {
+                    icon.release(cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn stop_lens(&mut self) { self.glass.stop(); }
 
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
         self.glass.stop();
         self.clear_picker();
+        self.finish_motion(cx);
+        super::hwnd::set_drawn_strip(None);
         for (_, icon) in self.icons.drain() {
             icon.release(cx)
         }
     }
     fn clear_picker(&mut self) {
         self.hover_open = None;
-        if self.menu.is_some() { self.glass.stop(); }
         super::forget_picker(std::mem::take(&mut self.picker_id));
         self.menu = None;
         self.menu_explicit = false;
@@ -144,7 +263,6 @@ impl Dock {
         if path.is_none() {
             self.clear_picker();
         } else {
-            if self.menu.is_none() { self.glass.stop(); }
             self.menu = path;
             self.picker_id = super::new_picker();
             if !self.menu_explicit && self.pointer_watch.is_none() {
@@ -267,7 +385,9 @@ impl Dock {
             );
         self.button(library, MouseButton::Left, Control::Library, cx)
     }
-    fn slot(&self, g: &DockGroup, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn slot(
+        &self, g: &DockGroup, t: Theme, cx: &mut Context<Self>, dx: f32, alpha: f32,
+    ) -> AnyElement {
         let Some(first) = g
             .windows
             .iter()
@@ -340,6 +460,14 @@ impl Dock {
                     cx.stop_propagation();
                 }),
             );
+        // A transition shifts the slot from its previous track offset to the
+        // settled one without moving the flex layout around it.
+        if dx != 0. {
+            slot = slot.left(px(dx));
+        }
+        if alpha < 1. {
+            slot = slot.opacity(alpha.clamp(0., 1.));
+        }
         slot = self.button(slot, MouseButton::Left, Control::Group(target), cx);
         slot = self.button(slot, MouseButton::Middle, Control::Group(target), cx);
         if let Some(icon) = self.icons.get(&g.path) {
@@ -398,6 +526,36 @@ impl Dock {
             slot = slot.tooltip(tooltip(t, first.title.clone()));
         }
         slot.into_any_element()
+    }
+    /// A group that just closed keeps its artwork for the length of the
+    /// transition so it can fade out where it was instead of vanishing.
+    fn leaving_slot(&self, leaving: &Leaving, eased: f32) -> AnyElement {
+        let mut node = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(leaving.x))
+            .size(px(model::BUTTON))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity((1. - eased).clamp(0., 1.));
+        if let Some(icon) = &leaving.icon {
+            node = node.child(img(icon.image.clone()).size(px(model::ART)));
+        } else {
+            node = node.child(
+                div().text_size(px(13.)).child(
+                    leaving
+                        .group
+                        .app
+                        .chars()
+                        .next()
+                        .unwrap_or('?')
+                        .to_uppercase()
+                        .to_string(),
+                ),
+            );
+        }
+        node.into_any_element()
     }
     fn chooser(&self, g: &DockGroup, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = div()
@@ -530,11 +688,19 @@ impl Client for Dock {
 
 // Native Acrylic has one owner/commit. Optical Glass has separate ink
 // for each sheet but shares one transparent lower tree and keeps the gap clear.
-fn appearance(base: Theme, live: bool) -> (Theme, gpui::Rgba) {
+fn appearance(base: Theme, live: bool, optical_pending: bool) -> (Theme, gpui::Rgba) {
     if live {
         let mut theme = base.desktop_acrylic();
         theme.border = Theme::acrylic_edge();
         (theme, theme.panel_surface)
+    } else if optical_pending {
+        // Optical Glass is selected but its sheet has no verified frame yet
+        // (first reveal, picker appearing, a geometry the worker is re-clipping).
+        // Clear glass has no tint of its own, so bridge the frame or two with a
+        // light scrim instead of an opaque wall or a dark fill: those are what
+        // read as the Dock flashing black while it waits.
+        let theme = base.with_glass_ink(1.);
+        (theme, theme.glass_pending())
     } else {
         (base, solid_surface(base))
     }
@@ -569,8 +735,31 @@ impl Render for Dock {
         let base = Theme::for_mode(self.frame.mode.unwrap_or(ThemeMode::Dark));
         let epoch = self.frame.epoch;
         let raw = super::HWND_NATIVE.load(Ordering::Acquire);
+        let now = std::time::Instant::now();
+        let sampled = self.motion.as_ref().map(|m| m.width.sample(now));
+        if let Some((_, _, true)) = sampled {
+            self.finish_motion(cx);
+            super::wake_if_open();
+        }
+        let animated = sampled.filter(|(_, _, done)| !*done).map(|(w, e, _)| (w, e));
+        if animated.is_some() {
+            window.request_animation_frame();
+        }
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let width = (f32::from(viewport.width) * scale).round() as i32;
+        let height = (f32::from(viewport.height) * scale).round() as i32;
+        let snapshot = self.frame.snapshot.clone();
+        let groups = snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.groups.as_slice());
+        let strip_dip = animated.map_or_else(|| model::strip_width(groups.len()), |(w, _)| w);
+        let strip_px = ((strip_dip * scale).round() as i32).min(width);
+        // The clipped Acrylic sheet and optical plan follow the drawn strip.
+        super::hwnd::set_drawn_strip(Some(strip_px));
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
-        let plan = if background == PanelBackground::Glass && dock::explicitly_enabled() {
+        let optical = background == PanelBackground::Glass && dock::explicitly_enabled();
+        let plan = if optical {
             super::hwnd::optical_plan(window, raw, epoch, self.menu.is_some())
         } else {
             Err(Declined::CONSENT_OFF)
@@ -580,7 +769,7 @@ impl Render for Dock {
             background, self.glass.wants_lens(), self.glass.busy(),
         );
         let acrylic_live = self.draw_acrylic(window, cx);
-        let fallback = appearance(base, acrylic_live);
+        let fallback = appearance(base, acrylic_live, optical);
         if !self.surface.has_layer() && !self.surface.live()
             && let Some(optical) = self.glass.startable()
         {
@@ -619,7 +808,6 @@ impl Render for Dock {
         }
         let (mut t, fill) = optical_appearance(fallback, &strip_face);
         let (mut picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
-        let now = std::time::Instant::now();
         let strip = self.ink_transitions[0].sample(&mut t, strip_face.live.is_some(), now);
         let picker = self.ink_transitions[1].sample(&mut picker_theme, picker_face.live.is_some(), now);
         if strip || picker {
@@ -627,10 +815,6 @@ impl Render for Dock {
         }
         // This callback is registered DURING draw. The next display tick can
         // acknowledge this scene only after the current draw/present turn.
-        let viewport = window.viewport_size();
-        let scale = window.scale_factor();
-        let width = (f32::from(viewport.width) * scale).round() as i32;
-        let height = (f32::from(viewport.height) * scale).round() as i32;
         let key = (epoch, width, height);
         if !super::granted(epoch)
             && self.announced != Some(key)
@@ -663,11 +847,6 @@ impl Render for Dock {
             });
             window.request_animation_frame();
         }
-        let groups = self
-            .frame
-            .snapshot
-            .as_ref()
-            .map_or(&[][..], |s| s.groups.as_slice());
         let mut root = div()
             .id("native-dock")
             .size_full()
@@ -695,8 +874,29 @@ impl Render for Dock {
                     .child(self.chooser(g, picker_theme, cx)),
             );
         }
+        let eased = animated.map(|(_, e)| e);
+        let slip = |path: &str, index: usize| -> (f32, f32) {
+            match (&self.motion, eased) {
+                (Some(motion), Some(eased)) => {
+                    let to = model::slot_offset(index);
+                    let from = motion.from_x.get(path).copied();
+                    let dx = from.map_or(0., |from| model::slot_slide(from, to, eased));
+                    let alpha = if from.is_some() { 1. } else { eased };
+                    (dx, alpha)
+                }
+                _ => (0., 1.),
+            }
+        };
+        let leaving = self.motion.as_ref().map_or_else(Vec::new, |motion| {
+            motion
+                .leaving
+                .iter()
+                .map(|leaving| self.leaving_slot(leaving, eased.unwrap_or(1.)))
+                .collect::<Vec<_>>()
+        });
         let items = div()
             .id("native-dock-icons")
+            .relative()
             .flex_1()
             .min_w_0()
             .overflow_x_scroll()
@@ -706,12 +906,16 @@ impl Render for Dock {
             .children(
                 groups
                     .iter()
-                    .map(|g| self.slot(g, t, cx))
+                    .enumerate()
+                    .map(|(index, g)| {
+                        let (dx, alpha) = slip(&g.path, index);
+                        self.slot(g, t, cx, dx, alpha)
+                    })
                     .collect::<Vec<_>>(),
-            );
+            )
+            .children(leaving);
         // Mirror the physical HWND region; flex centering can land on
         // a different half pixel when the chooser widens the viewport.
-        let strip_px = ((model::strip_width(groups.len()) * scale).round() as i32).min(width);
         let strip_left = model::strip_offset_px(width, strip_px);
         let strip = div()
             .id("native-dock-strip")
@@ -789,9 +993,12 @@ mod gpui_dock_surface_tests {
             let mut theme = Theme::for_mode(mode);
             let expected = theme.bg_raised;
             theme.bg_raised.a = 0.;
-            let (solid, opaque) = appearance(theme, false);
+            let (solid, opaque) = appearance(theme, false, false);
             assert_eq!(opaque, expected);
             assert_eq!(opaque.a, 1.);
+            let (glass, tint) = appearance(theme, false, true);
+            assert_eq!(tint, glass.glass_pending());
+            assert!(tint.a > 0. && tint.a <= 0.25);
             let luminance = |c: gpui::Rgba| {
                 let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
                 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
@@ -801,7 +1008,7 @@ mod gpui_dock_surface_tests {
                 let foreground = luminance(text);
                 assert!((background.max(foreground) + 0.05) / (background.min(foreground) + 0.05) >= 4.5);
             }
-            let (live, fill) = appearance(theme, true);
+            let (live, fill) = appearance(theme, true, true);
             assert_eq!(fill, live.panel_surface);
             assert_eq!(fill.a, 0.);
         }

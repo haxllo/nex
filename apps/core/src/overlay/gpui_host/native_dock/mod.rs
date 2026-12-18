@@ -541,14 +541,14 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
             if crate::overlay::refraction::launcher::capture_excluded(raw) != exclude {
                 crate::overlay::refraction::set_capture_exclusion(raw, exclude);
             }
-            let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
+            let Ok((groups, rows, hold)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             };
             if !owns(epoch) {
                 continue;
             }
-            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows) {
+            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, hold) {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             }

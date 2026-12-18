@@ -25,6 +25,49 @@ pub(super) fn strip_width(groups: usize) -> f32 {
     2. * (PAD + 1.) + LIBRARY + 1. + 2. * SEPARATOR_GAP + track
 }
 
+/// Width a strip can actually occupy in the work area, in DIP.
+pub(super) fn clamped_width(width: f32, work_w: f32) -> f32 {
+    width.min(MAX_WIDTH).min((work_w - 12.).max(1.))
+}
+
+/// Running-app strip width transition, in seconds.
+pub(super) const MOTION: f32 = 0.18;
+
+pub(super) fn motion_ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    1. - (1. - t).powi(3)
+}
+
+/// Slot offset (DIP) from the start of the running-app track.
+pub(super) fn slot_offset(index: usize) -> f32 {
+    index as f32 * (BUTTON + GAP)
+}
+
+/// Visual offset from a slot's settled position while it slides from the
+/// previous track offset.
+pub(super) fn slot_slide(from: f32, to: f32, eased: f32) -> f32 {
+    (from - to) * (1. - eased)
+}
+
+/// A width transition the view samples on each frame. Pure so the timing
+/// and layout math stay testable without a window.
+#[derive(Clone, Copy)]
+pub(super) struct WidthMotion {
+    pub(super) from: f32,
+    pub(super) to: f32,
+    pub(super) started: std::time::Instant,
+}
+
+impl WidthMotion {
+    /// (width in DIP, eased progress, finished)
+    pub(super) fn sample(self, now: std::time::Instant) -> (f32, f32, bool) {
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f32();
+        let t = (elapsed / MOTION).clamp(0., 1.);
+        let eased = motion_ease(t);
+        (self.from + (self.to - self.from) * eased, eased, t >= 1.)
+    }
+}
+
 /// Use the same physical-pixel offset for paint and hit testing. The strip
 /// is centered first; widening the containing HWND must not center it again.
 pub(super) fn strip_offset_px(window_width: i32, strip_width: i32) -> i32 {
@@ -59,7 +102,7 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
             .min(work_h / 2.)
     };
     (
-        width.min(MAX_WIDTH).min((work_w - 12.).max(1.)),
+        clamped_width(width, work_w),
         (STRIP + popup).min((work_h - 6.).max(1.)),
     )
 }
@@ -129,6 +172,36 @@ mod tests {
         assert!(is_foreground(Some(current), current));
         assert!(!is_foreground(Some(WindowOwner(11, 21, 30)), current));
         assert!(!is_foreground(Some(WindowOwner(11, 20, 31)), current));
+    }
+
+    #[test]
+    fn width_transition_settles_on_the_target_and_slides_slots_to_rest() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let motion = WidthMotion { from: 209., to: 117., started: start };
+        assert_eq!(motion.sample(start), (209., 0., false));
+        let (mid, eased, done) = motion.sample(start + Duration::from_millis(90));
+        assert!(mid < 209. && mid > 117. && eased > 0. && eased < 1. && !done);
+        assert_eq!(
+            motion.sample(start + Duration::from_millis(400)),
+            (117., 1., true)
+        );
+        // A slot keeps its previous offset at the start and settles at rest.
+        let step = BUTTON + GAP;
+        assert_eq!(slot_slide(2. * step, step, 0.), step);
+        assert_eq!(slot_slide(2. * step, step, 1.), 0.);
+        assert_eq!(slot_slide(step, step, 0.5), 0.);
+        assert_eq!(motion_ease(0.), 0.);
+        assert_eq!(motion_ease(1.), 1.);
+        assert!(motion_ease(0.5) > 0.5);
+    }
+
+    #[test]
+    fn held_strip_never_exceeds_the_drawable_work_area() {
+        assert_eq!(clamped_width(209., 1280.), 209.);
+        assert_eq!(clamped_width(2_000., 1280.), MAX_WIDTH);
+        assert_eq!(clamped_width(209., 200.), 188.);
+        assert_eq!(clamped_width(209., 8.), 1.);
     }
 
     #[test]

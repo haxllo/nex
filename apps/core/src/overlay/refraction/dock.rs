@@ -18,10 +18,14 @@ use crate::overlay::gpui_host::native_dock;
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
+};
+use windows::Win32::Graphics::{
+    Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D},
+    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows_sys::Win32::{
@@ -218,6 +222,12 @@ impl Plan {
             && Display::measure(self.hwnd) == Some(self.display)
             && own_windows_excluded(&self.areas, None)
     }
+
+    /// Same window, presentation and display. Origin, size and sheet crops may
+    /// move; the live capture and composition target survive that in place.
+    fn same_surface(self, other: Self) -> bool {
+        self.hwnd == other.hwnd && self.epoch == other.epoch && self.display == other.display
+    }
 }
 
 fn physical_client(hwnd: isize, size: (u32, u32), dpi: u32) -> Option<(i32, i32)> {
@@ -251,16 +261,65 @@ fn capture_policy(hwnd: isize, epoch: u32) -> Result<(), Declined> {
 }
 
 struct Show {
-    plan: Plan,
-    tickets: [Option<Ticket>; 2],
+    /// Latest plan the owner measured. The worker re-reads it on every frame,
+    /// pulse and wake so a resize or picker change reuses the running capture
+    /// instead of tearing the optical surface down and falling back to solid.
+    plan: Mutex<Plan>,
+    strip: Ticket,
+    picker: Mutex<Option<Ticket>>,
+    /// Poked when the owner publishes a new plan, so a re-clip is composed
+    /// from the retained desktop image instead of waiting for Windows to
+    /// emit another captured frame (a static desktop emits none).
+    wake: Sender<()>,
     pending_teardown: Arc<AtomicBool>,
 }
 
 impl Show {
+    fn plan(&self) -> Plan {
+        *self.plan.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn tickets(&self) -> [Option<Ticket>; 2] {
+        [
+            Some(self.strip.clone()),
+            self.picker.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        ]
+    }
+    fn fail(&self) {
+        self.strip.fail();
+        if let Some(ticket) = self.picker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            ticket.fail();
+        }
+    }
+    fn failed(&self) -> bool {
+        self.strip.failed()
+            || self
+                .picker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(Ticket::failed)
+    }
     fn retire(&self) {
-        for ticket in self.tickets.iter().flatten() {
+        self.strip.retire();
+        if let Some(ticket) = self.picker.lock().unwrap_or_else(|p| p.into_inner()).take() {
             ticket.retire();
         }
+    }
+    /// Publish a new geometry for the same surface. A picker that appears gets
+    /// its own receipt; an already-live strip receipt stays live throughout.
+    fn update(&self, next: Plan) {
+        *self.plan.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        let mut picker = self.picker.lock().unwrap_or_else(|p| p.into_inner());
+        if next.geometry.planes[1].is_none() {
+            *picker = None;
+        } else if picker.is_none()
+            && let Some(stamp) = launcher::now_qpc()
+        {
+            *picker = Some(Ticket::new(stamp));
+        }
+        drop(picker);
+        // A full channel already holds a wake, which reads this latest plan.
+        let _ = self.wake.try_send(());
     }
 }
 
@@ -281,6 +340,7 @@ pub(crate) struct Glass {
     current: Option<Arc<Show>>,
     retiring: Option<Arc<AtomicBool>>,
     sender: Option<Sender<Option<Work>>>,
+    wake: Option<Sender<()>>,
     unavailable: bool,
 }
 
@@ -294,8 +354,22 @@ impl Glass {
         if self.plan == next {
             return;
         }
-        self.stop();
+        let same_surface = matches!((self.plan, next), (Some(a), Some(b)) if a.same_surface(b));
+        if !same_surface {
+            self.stop();
+            self.plan = next;
+            return;
+        }
         self.plan = next;
+        if let (Some(show), Some(plan)) = (&self.current, next) {
+            // Geometry-only change while the optical surface is live: the
+            // worker re-clips its composite on the next captured frame. The
+            // strip receipt stays live, so there is no fallback frame.
+            show.update(plan);
+        } else {
+            // Still starting or waiting to retry on this geometry.
+            self.unavailable = false;
+        }
     }
 
     pub(crate) fn stop(&mut self) {
@@ -315,10 +389,7 @@ impl Glass {
     pub(crate) fn wants_lens(&self) -> bool {
         self.plan.is_some()
             && !self.unavailable
-            && !self
-                .current
-                .as_ref()
-                .is_some_and(|r| r.tickets.iter().flatten().any(Ticket::failed))
+            && !self.current.as_ref().is_some_and(|r| r.failed())
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -363,18 +434,22 @@ impl Glass {
         if self.sender.is_none() {
             // At most a canceled show and a hide command can be pending.
             let (sender, rx) = bounded(2);
+            let (wake, wake_rx) = bounded(1);
             if std::thread::Builder::new()
                 .name("gpui-dock-material".into())
-                .spawn(move || worker(rx))
+                .spawn(move || worker(rx, wake_rx))
                 .is_err()
             {
                 return self.decline(plan);
             }
             self.sender = Some(sender);
+            self.wake = Some(wake);
         }
         let show = Arc::new(Show {
-            plan,
-            tickets: plan.geometry.planes.map(|p| p.map(|_| Ticket::new(stamp))),
+            plan: Mutex::new(plan),
+            strip: Ticket::new(stamp),
+            picker: Mutex::new(plan.geometry.planes[1].map(|_| Ticket::new(stamp))),
+            wake: self.wake.clone().expect("wake sender exists with the worker"),
             pending_teardown: Arc::new(AtomicBool::new(true)),
         });
         let result = self
@@ -391,12 +466,12 @@ impl Glass {
     }
 
     pub(crate) fn faces(&self) -> [Face; 2] {
-        std::array::from_fn(|i| {
-            let Some(ticket) = self.current.as_ref().and_then(|r| r.tickets[i].as_ref()) else {
-                return Face::default();
-            };
-            Face { live: ticket.ink() }
-        })
+        let Some(show) = self.current.as_ref() else { return [Face::default(), Face::default()] };
+        let picker = show.picker.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        [
+            Face { live: show.strip.ink() },
+            Face { live: picker.as_ref().and_then(Ticket::ink) },
+        ]
     }
 }
 
@@ -406,22 +481,20 @@ impl Drop for Glass {
     }
 }
 
-fn worker(commands: Receiver<Option<Work>>) {
+fn worker(commands: Receiver<Option<Work>>, wake: Receiver<()>) {
     let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
     for work in commands.iter().flatten() {
-        if !work.0.tickets[0].as_ref().is_some_and(Ticket::current) {
+        if !work.0.strip.current() {
             continue;
         }
         let result = if initialized {
-            run(&commands, &work.0)
+            run(&commands, &wake, &work.0)
         } else {
             Err("cannot initialize WinRT".into())
         };
         if let Err(error) = result {
-            for ticket in work.0.tickets.iter().flatten() {
-                ticket.fail();
-            }
-            if work.0.tickets[0].as_ref().is_some_and(Ticket::failed) {
+            work.0.fail();
+            if work.0.strip.failed() {
                 crate::logging::warn(&format!(
                     "[gpui] Dock optical surface unavailable: {error}; retaining fallback"
                 ));
@@ -433,26 +506,159 @@ fn worker(commands: Receiver<Option<Work>>) {
     }
 }
 
-fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
-    let plan = show.plan;
-    let eligible = || show.tickets[0].as_ref().is_some_and(Ticket::current) && plan.valid();
+/// A GPU copy of the last accepted desktop frame. Windows emits no new
+/// capture frame while the desktop is static (the hovering Dock is excluded
+/// from capture), so a geometry the owner publishes between frames is
+/// re-clipped from this image instead of waiting for unrelated screen change.
+fn desktop_texture(device: &ID3D11Device, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        ..Default::default()
+    };
+    let mut out = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut out)) }
+        .map_err(|e| format!("Dock retained desktop texture: {e}"))?;
+    out.ok_or_else(|| "missing Dock retained desktop texture".into())
+}
+
+/// Read the geometry the owner published. `None` when it matches what is
+/// already presented or has not settled yet; an error when the surface
+/// identity changed or a placement stayed invalid long enough to fail open.
+fn geometry_change(
+    show: &Show, applied: Plan, stale: &mut Option<Instant>,
+) -> Result<Option<Plan>, String> {
+    let desired = show.plan();
+    if desired == applied {
+        return Ok(None);
+    }
+    if !desired.same_surface(applied) {
+        return Err("Dock surface changed during presentation".into());
+    }
+    if !desired.valid() {
+        let since = *stale.get_or_insert_with(Instant::now);
+        if since.elapsed() > Duration::from_millis(600) {
+            return Err("Dock placement stayed stale".into());
+        }
+        return Ok(None);
+    }
+    *stale = None;
+    Ok(Some(desired))
+}
+
+/// Same capture, same composition target: only the crops and maybe the
+/// swapchain size change, so the new frame replaces the old one without an
+/// empty optical surface in between. While the replacement is composed the
+/// finished frame stays registered to the screen (visual offset), so a
+/// window resize never shows the old picture in the wrong place. Returns
+/// whether an offset is held for `render` to clear.
+fn retarget(
+    gpu: &Gpu,
+    presenter: &Presenter,
+    paint: &mut paint::Composite,
+    applied: &mut Plan,
+    size: &mut (u32, u32),
+    desired: Plan,
+) -> Result<bool, String> {
+    let (nw, nh) = desired.geometry.size;
+    let (dx, dy) = (
+        (applied.origin.0 - desired.origin.0) as f32,
+        (applied.origin.1 - desired.origin.1) as f32,
+    );
+    let held = dx != 0. || dy != 0.;
+    if held {
+        // First, before anything slow: the finished frame stays on the same
+        // screen pixels while the replacement is composed.
+        presenter.offset(dx, dy)?;
+    }
+    let next = paint::Composite::new(&gpu.device, &gpu.context, desired.geometry)?;
+    if (nw, nh) != *size {
+        presenter.resize(nw, nh)?;
+    }
+    *paint = next;
+    *size = (nw, nh);
+    *applied = desired;
+    Ok(held)
+}
+
+/// Present the composed frame and acknowledge any receipt that was waiting
+/// for it. Returns whether a receipt was acknowledged.
+fn render(
+    presenter: &Presenter,
+    show: &Show,
+    paint: &paint::Composite,
+    applied: &Plan,
+    size: (u32, u32),
+    held: bool,
+) -> Result<bool, String> {
+    if !show.strip.current() {
+        return Err("source changed during draw".into());
+    }
+    if held {
+        presenter.offset(0., 0.)?;
+    }
+    paint.present(presenter)?;
+    let tickets = show.tickets();
+    if !tickets.iter().flatten().any(Ticket::pending) {
+        return Ok(false);
+    }
+    unsafe { presenter.dcomp.WaitForCommitCompletion() }
+        .map_err(|e| format!("first optical frame commit: {e}"))?;
+    if !show.strip.current() {
+        return Err("source changed after commit".into());
+    }
+    paint.acknowledge(&tickets)?;
+    native_dock::wake_if_open();
+    let (w, h) = size;
+    crate::logging::info(&format!(
+        "[gpui] Dock live Glass presented {w}x{h}px dpi={} picker={} source=display-backdrop cursor=off",
+        applied.geometry.dpi, applied.geometry.planes[1].is_some(),
+    ));
+    Ok(true)
+}
+
+fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> Result<(), String> {
+    let mut applied = show.plan();
+    let eligible = || show.strip.current() && show.plan().valid();
     if !eligible() {
         return Err("owner or source changed before preparation".into());
     }
-    let gpu = Gpu::acquire(HWND(plan.hwnd as _))?;
-    let mut paint = paint::Composite::new(&gpu.device, &gpu.context, plan.geometry)?;
-    let (w, h) = plan.geometry.size;
+    let gpu = Gpu::acquire(HWND(applied.hwnd as _))?;
+    let mut paint = paint::Composite::new(&gpu.device, &gpu.context, applied.geometry)?;
+    let mut size = applied.geometry.size;
+    let display = applied.display.rect.size().ok_or("Dock display is empty")?;
+    let retained = desktop_texture(&gpu.device, display)?;
     if !eligible() {
         return Err("owner or source changed before binding".into());
     }
-    let presenter = Presenter::bind(&gpu.device, HWND(plan.hwnd as _), w, h, false)?;
-    let source = Capture::for_display(&gpu, plan.display.monitor,
-        plan.display.rect.size().ok_or("Dock display is empty")?, eligible,
-    ).map_err(|e| format!("display capture could not start: {e}"))?;
+    let presenter = Presenter::bind(&gpu.device, HWND(applied.hwnd as _), size.0, size.1, false)?;
+    let source = Capture::for_display(&gpu, applied.display.monitor, display, eligible)
+        .map_err(|e| format!("display capture could not start: {e}"))?;
     let mut timeout = after(WAIT);
     let pulse = tick(Duration::from_millis(40));
-    let ticket = show.tickets[0].as_ref().ok_or("missing strip receipt")?;
     let mut accepted = 0;
+    // A geometry the owner measured before its window settled can be stale by
+    // the time its frame arrives. Skip those instead of tearing the optical
+    // surface down; a placement that stays stale still fails open.
+    let mut stale: Option<Instant> = None;
+    // Compose a published geometry from the retained desktop image, so a
+    // picker opening or closing on a static desktop is re-clipped at once
+    // instead of waiting for Windows to emit an unrelated frame.
+    let reclip = |paint: &mut paint::Composite,
+                  applied: &mut Plan,
+                  size: &mut (u32, u32),
+                  stale: &mut Option<Instant>|
+     -> Result<bool, String> {
+        let Some(desired) = geometry_change(show, *applied, stale)? else { return Ok(false) };
+        let held = retarget(&gpu, &presenter, paint, applied, size, desired)?;
+        paint.draw(&retained)?;
+        render(&presenter, show, paint, applied, *size, held)
+    };
     loop {
         crossbeam_channel::select_biased! {
             // Only a Stop can be sent while this lower tree owns its slot.
@@ -461,39 +667,107 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
             recv(timeout) -> _ => return Err("no fresh display frame".into()),
             recv(source.closed) -> _ => return Err("display capture closed".into()),
             recv(pulse) -> _ => {
-                if !eligible() { return Err("owner, display, consent or capture exclusion changed".into()) }
-                paint.vote(&show.tickets)?;
+                if !show.strip.current() { return Err("owner, display, consent or capture exclusion changed".into()) }
+                paint.vote(&show.tickets())?;
+                if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
+                    timeout = never();
+                }
+            }
+            recv(wake) -> _ => {
+                if !show.strip.current() { return Err("owner, display, consent or capture exclusion changed".into()) }
+                if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
+                    timeout = never();
+                }
             }
             recv(source.frames) -> ready => {
                 ready.map_err(|_| "capture frame channel closed")?;
-                if !eligible() { return Err("owner, display, consent or capture exclusion changed".into()); }
+                if !show.strip.current() { return Err("owner, display, consent or capture exclusion changed".into()); }
                 let Some(frame) = source.acquire().map_err(|e| e.to_string())? else { continue };
                 let stamp = frame.SystemRelativeTime().map_err(|e| e.to_string())?.Duration;
-                if stamp <= accepted || !ticket.accepts(stamp) {
+                if stamp <= accepted || !show.strip.accepts(stamp) {
                     frame.Close().map_err(|e| e.to_string())?;
                     continue;
                 }
                 let texture = source.texture(&frame).map_err(|e| e.to_string())?;
+                unsafe {
+                    gpu.context.CopySubresourceRegion(&retained, 0, 0, 0, 0, &texture, 0, None)
+                };
+                let staged = match geometry_change(show, applied, &mut stale) {
+                    Ok(Some(desired)) => {
+                        retarget(&gpu, &presenter, &mut paint, &mut applied, &mut size, desired)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(error),
+                };
+                let held = match staged {
+                    Ok(held) => held,
+                    Err(error) => {
+                        let _ = frame.Close();
+                        return Err(error);
+                    }
+                };
                 paint.draw(&texture)?;
                 drop(texture);
                 frame.Close().map_err(|e| e.to_string())?;
-                if !eligible() { return Err("source changed during draw".into()) }
-                paint.present(&presenter)?;
-                if ticket.pending() {
-                    unsafe { presenter.dcomp.WaitForCommitCompletion() }
-                        .map_err(|e| format!("first optical frame commit: {e}"))?;
-                    if !eligible() { return Err("source changed after commit".into()); }
-                    paint.acknowledge(&show.tickets)?;
+                if render(&presenter, show, &paint, &applied, size, held)? {
                     timeout = never();
-                    native_dock::wake_if_open();
-                    crate::logging::info(&format!(
-                        "[gpui] Dock live Glass presented {w}x{h}px dpi={} picker={} source=display-backdrop cursor=off",
-                        plan.geometry.dpi, plan.geometry.planes[1].is_some(),
-                    ));
                 }
                 paint.note_frame(stamp, Instant::now());
                 accepted = stamp;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    fn plan(epoch: u32, with_picker: bool) -> Plan {
+        let source = Rect { l: 0, t: 0, r: 1920, b: 1080 };
+        let strip = Sheet { x: 20, y: 128, w: 200, h: 56 };
+        let picker = with_picker.then_some(Sheet { x: 0, y: 0, w: 320, h: 120 });
+        let origin = (200, 400);
+        let geometry = Geometry::measure((320, 184), 96, [Some(strip), picker], origin, source)
+            .expect("valid Dock geometry");
+        Plan {
+            hwnd: 11,
+            epoch,
+            origin,
+            geometry,
+            display: Display { monitor: 7, rect: source },
+            areas: [source, source],
+        }
+    }
+
+    #[test]
+    fn geometry_changes_reuse_the_surface_but_a_new_window_or_epoch_does_not() {
+        let strip = plan(2, false);
+        let with_picker = plan(2, true);
+        assert!(strip.same_surface(with_picker));
+        assert_ne!(strip, with_picker);
+        assert!(!strip.same_surface(plan(3, false)));
+        assert!(!strip.same_surface(Plan { hwnd: 12, ..strip }));
+    }
+
+    #[test]
+    fn an_appearing_picker_takes_its_own_receipt_without_retiring_the_strip() {
+        let strip_only = plan(2, false);
+        let show = Show {
+            plan: Mutex::new(strip_only),
+            strip: Ticket::new(0),
+            picker: Mutex::new(None),
+            wake: bounded(1).0,
+            pending_teardown: Arc::new(AtomicBool::new(false)),
+        };
+        show.update(plan(2, true));
+        let picker = show.picker.lock().unwrap().clone().expect("picker receipt");
+        assert!(show.strip.pending());
+        assert!(picker.pending());
+        assert!(show.strip.current());
+        show.update(strip_only);
+        assert!(show.picker.lock().unwrap().is_none());
+        show.strip.fail();
+        assert!(show.failed());
     }
 }

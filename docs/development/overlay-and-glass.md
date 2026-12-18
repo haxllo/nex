@@ -644,14 +644,12 @@ are composited into the same transparent lower tree. The strip's placement
 and the input-free gap are unchanged; there is no extra capture or input
 window.
 
-`NEX_GPUI_DOCK_MATERIALS=allow-foreground-window-capture` is a separate explicit
-preview permission for eligible foreign foreground windows on disposable
-test desktops. The Launcher-only monitor flag cannot authorize it. The Dock
-never substitutes a wallpaper or monitor capture; it falls back to clipped
-native Acrylic (or solid when transparency is unavailable) whenever one
-verified window cannot provide both padded crops. The Windows capture
-indicator remains enabled and cursor/secondary windows stay disabled.
-See [the Dock preview checklist](gpui-dock-glass.md).
+Dock no longer relies on a foreground-window environment flag. **Allow display
+capture for Dock Glass**, off by default, permits local sampling of the Dock's
+display only while Glass is selected and the Dock is visible. Windows keeps
+its capture indicator; Nex excludes cursor pixels, checks its own capture
+exclusion, and falls back to clipped Acrylic (or solid) when required.
+See [the Dock verification checklist](gpui-dock-glass.md).
 
 ## Native AppBar: wallpaper strip, optional optical popovers
 

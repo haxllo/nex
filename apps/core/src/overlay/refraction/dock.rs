@@ -1,15 +1,17 @@
 //! Opt-in Dock optics. One nonactivating HWND; two independent rounded
-//! sheets in one transparent lower DirectComposition frame. The source
-//! is one verified external window, never a monitor or a Nex window.
+//! sheets in one transparent lower DirectComposition frame. Display capture
+//! is separately authorized in Settings. All frames stay on the local GPU;
+//! only checked, padded sheet crops reach the lens shader.
 mod paint;
 use super::{
     BLUR_PAD, Gpu, HWND, Presenter,
-    external::{Capture, External, Rect},
+    external::{Rect, own_windows_excluded},
     glass_ps::InkTone,
     launcher::{
         self, PaletteCover,
         gate::{InkFrame, Ticket},
         geometry::Crop,
+        source::Capture,
     },
 };
 use crate::overlay::gpui_host::native_dock;
@@ -21,32 +23,58 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::{
+    Graphics::Capture::{GraphicsCaptureItem, GraphicsCaptureSession},
+    Win32::{
+        Graphics::Gdi::HMONITOR,
+        System::WinRT::{
+            Graphics::Capture::IGraphicsCaptureItemInterop,
+            RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+        },
+    },
+    core::factory,
+};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::ClientToScreen,
+    Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL, MonitorFromWindow},
     UI::{
         HiDpi::GetDpiForWindow,
-        WindowsAndMessaging::{GetClientRect, GetForegroundWindow},
+        WindowsAndMessaging::GetClientRect,
     },
 };
 
-const ALLOW: &str = "allow-foreground-window-capture";
+static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
 const WAIT: Duration = Duration::from_secs(2);
 
+pub(crate) fn set_display_consent(allowed: bool) {
+    if DISPLAY_CONSENT.swap(allowed, Ordering::AcqRel) != allowed {
+        native_dock::wake_if_open();
+    }
+}
+
 pub(crate) fn explicitly_enabled() -> bool {
-    accepts_opt_in(std::env::var("NEX_GPUI_DOCK_MATERIALS").ok().as_deref())
+    DISPLAY_CONSENT.load(Ordering::Acquire)
 }
 
-fn accepts_opt_in(value: Option<&str>) -> bool {
-    value == Some(ALLOW)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Display {
+    monitor: isize,
+    rect: Rect,
 }
 
-#[test]
-fn dock_glass_requires_its_own_narrow_capture_consent() {
-    assert!(accepts_opt_in(Some(ALLOW)));
-    for value in [None, Some("1"), Some("allow-monitor-capture"), Some("true")] {
-        assert!(!accepts_opt_in(value));
+impl Display {
+    fn measure(hwnd: isize) -> Option<Self> {
+        let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() { return None; }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
+        let RECT { left: l, top: t, right: r, bottom: b } = info.rcMonitor;
+        let rect = Rect { l, t, r, b };
+        rect.size()?;
+        Some(Self { monitor: monitor as isize, rect })
     }
 }
 
@@ -170,7 +198,7 @@ pub(crate) fn placement_test_crops(
 pub(crate) struct Declined(pub(crate) &'static str);
 
 impl Declined {
-    pub(crate) const CONSENT_OFF: Self = Self("window capture not requested");
+    pub(crate) const CONSENT_OFF: Self = Self("display capture not allowed in Settings");
     pub(crate) const PLACEMENT: Self = Self("waiting for matching Dock placement");
 }
 
@@ -178,10 +206,9 @@ impl Declined {
 pub(crate) struct Plan {
     hwnd: isize,
     epoch: u32,
-    foreground: isize,
     origin: (i32, i32),
     geometry: Geometry,
-    external: External,
+    display: Display,
     areas: [Rect; 2],
 }
 
@@ -195,30 +222,23 @@ impl Plan {
     ) -> Result<Self, Declined> {
         capture_policy(hwnd, epoch)?;
         let origin = physical_client(hwnd, size, dpi).ok_or(Declined::PLACEMENT)?;
-        let foreground = unsafe { GetForegroundWindow() } as isize;
-        let strip = sheets[0]
-            .and_then(|s| s.at(origin))
-            .ok_or(Declined::PLACEMENT)?;
-        let picker = match sheets[1] {
-            Some(s) => s.at(origin).ok_or(Declined::PLACEMENT)?,
-            None => strip,
-        };
-        let external = External::measure(foreground, hwnd, &[strip, picker]).map_err(Declined)?;
-        let geometry = Geometry::measure(size, dpi, sheets, origin, external.bounds)
+        let display = Display::measure(hwnd).ok_or(Declined("Dock display unavailable"))?;
+        let geometry = Geometry::measure(size, dpi, sheets, origin, display.rect)
             .ok_or(Declined::PLACEMENT)?;
         let [strip_area, picker_area] = geometry
-            .source_areas(external.bounds)
+            .source_areas(display.rect)
             .ok_or(Declined::PLACEMENT)?;
         let strip_area = strip_area.ok_or(Declined::PLACEMENT)?;
         let areas = [strip_area, picker_area.unwrap_or(strip_area)];
-        external.check_current(hwnd, &areas).map_err(Declined)?;
+        if !own_windows_excluded(&areas, Some(hwnd)) {
+            return Err(Declined("a Nex window overlaps the Dock sample"));
+        }
         Ok(Self {
             hwnd,
             epoch,
-            foreground,
             origin,
             geometry,
-            external,
+            display,
             areas,
         })
     }
@@ -227,8 +247,8 @@ impl Plan {
         capture_policy(self.hwnd, self.epoch).is_ok()
             && physical_client(self.hwnd, self.geometry.size, self.geometry.dpi)
                 == Some(self.origin)
-            && unsafe { GetForegroundWindow() } as isize == self.foreground
-            && self.external.is_current(self.hwnd, &self.areas)
+            && Display::measure(self.hwnd) == Some(self.display)
+            && own_windows_excluded(&self.areas, None)
     }
 }
 
@@ -471,8 +491,17 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
         return Err("owner or source changed before binding".into());
     }
     let presenter = Presenter::bind(&gpu.device, HWND(plan.hwnd as _), w, h, false)?;
-    let source = Capture::new(&gpu, plan.external, eligible)
-        .map_err(|e| format!("external source rejected: {e}"))?;
+    if !GraphicsCaptureSession::IsSupported().map_err(|e| e.to_string())? {
+        return Err("Windows display capture unsupported".into());
+    }
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .map_err(|e| e.to_string())?;
+    let item: GraphicsCaptureItem = unsafe {
+        interop.CreateForMonitor(HMONITOR(plan.display.monitor as _))
+    }.map_err(|e| format!("Dock display source rejected: {e}"))?;
+    let source = Capture::for_item(
+        &gpu, item, plan.display.rect.size().ok_or("Dock display is empty")?, false, eligible,
+    ).map_err(|e| format!("display capture could not start: {e}"))?;
     let mut timeout = after(WAIT);
     let pulse = tick(Duration::from_millis(40));
     let ticket = show.tickets[0].as_ref().ok_or("missing strip receipt")?;
@@ -482,10 +511,10 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
             // Only a Stop can be sent while this lower tree owns its slot.
             // Do not consume a new Work here.
             recv(commands) -> _ => return Ok(()),
-            recv(timeout) -> _ => return Err("no fresh external-window frame".into()),
-            recv(source.closed) -> _ => return Err("external window closed".into()),
+            recv(timeout) -> _ => return Err("no fresh display frame".into()),
+            recv(source.closed) -> _ => return Err("display capture closed".into()),
             recv(pulse) -> _ => {
-                if !eligible() { return Err("owner or foreground source changed".into()) }
+                if !eligible() { return Err("owner, display, consent or capture exclusion changed".into()) }
                 if paint.vote(&show.tickets)? {
                     if !eligible() { return Err("source changed before ink handoff".into()) }
                     paint.present(&presenter)?;
@@ -498,7 +527,7 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
             }
             recv(source.frames) -> ready => {
                 ready.map_err(|_| "capture frame channel closed")?;
-                if !eligible() { return Err("owner or foreground source changed".into()); }
+                if !eligible() { return Err("owner, display, consent or capture exclusion changed".into()); }
                 let Some(frame) = source.acquire().map_err(|e| e.to_string())? else { continue };
                 let stamp = frame.SystemRelativeTime().map_err(|e| e.to_string())?.Duration;
                 if stamp <= accepted || !ticket.accepts(stamp) {
@@ -519,7 +548,7 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
                     timeout = never();
                     native_dock::wake_if_open();
                     crate::logging::info(&format!(
-                        "[gpui] Dock live Glass presented {w}x{h}px dpi={} picker={} source=external-window cursor=off",
+                        "[gpui] Dock live Glass presented {w}x{h}px dpi={} picker={} source=display-backdrop cursor=off",
                         plan.geometry.dpi, plan.geometry.planes[1].is_some(),
                     ));
                 }

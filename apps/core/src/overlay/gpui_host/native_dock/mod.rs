@@ -531,15 +531,16 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
                     send(&proxy, Event::Failed(epoch));
                     continue;
                 }
-                if crate::overlay::refraction::dock::explicitly_enabled() {
-                    // Refuse optics if WDA_EXCLUDEFROMCAPTURE did not read back.
-                    // Real-time rendering, input and recovery do not depend on it.
-                    crate::overlay::refraction::set_capture_exclusion(raw, true);
-                }
                 HWND_NATIVE.store(raw, Ordering::Release);
                 window = Some(handle);
             }
             let Some(handle) = window else { continue };
+            let raw = HWND_NATIVE.load(Ordering::Acquire);
+            let exclude = frame.background == Some(PanelBackground::Glass)
+                && crate::overlay::refraction::dock::explicitly_enabled();
+            if crate::overlay::refraction::launcher::capture_excluded(raw) != exclude {
+                crate::overlay::refraction::set_capture_exclusion(raw, exclude);
+            }
             let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;

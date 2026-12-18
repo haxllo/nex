@@ -11,6 +11,7 @@ pub(super) struct Values {
     pub bar_enabled: bool,
     pub dock_enabled: bool,
     pub dock_auto_hide: bool,
+    dock_glass_display_capture: bool,
     launch_at_startup: bool,
     pub panel_background: PanelBackground,
     view_mode: ViewMode,
@@ -33,6 +34,7 @@ impl Values {
             bar_enabled: cfg.bar_enabled,
             dock_enabled,
             dock_auto_hide: cfg.dock_auto_hide,
+            dock_glass_display_capture: cfg.dock_glass_display_capture,
             launch_at_startup: cfg.launch_at_startup,
             panel_background: cfg.panel_background,
             view_mode: cfg.view_mode,
@@ -60,7 +62,7 @@ pub(super) enum Page {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Field {
-    Bar, Dock, AutoHide, Startup, Material, Layout, Grid, Fill, Pins,
+    Bar, Dock, AutoHide, DockGlass, Startup, Material, Layout, Grid, Fill, Pins,
     Mode, Files, Folders, Results, Dsl, Provider,
 }
 
@@ -135,7 +137,7 @@ impl Page {
     pub fn fields(self) -> &'static [Field] {
         use Field::*;
         match self {
-            Self::Desktop => &[Bar, Dock, AutoHide, Startup],
+            Self::Desktop => &[Bar, Dock, AutoHide, DockGlass, Startup],
             Self::Launcher => &[Material, Layout, Grid, Fill, Pins],
             Self::Search => &[Mode, Files, Folders, Results, Dsl, Provider],
             Self::Folders => &[],
@@ -149,6 +151,7 @@ impl Field {
             Self::Bar => "AppBar",
             Self::Dock => "Dock",
             Self::AutoHide => "Auto-hide Dock",
+            Self::DockGlass => "Allow display capture for Dock Glass",
             Self::Startup => "Launch Nex at sign-in",
             Self::Material => "Appearance across Nex",
             Self::Layout => "Launcher on open",
@@ -173,6 +176,7 @@ impl Field {
             Self::Bar => v.bar_enabled,
             Self::Dock => v.dock_enabled,
             Self::AutoHide => v.dock_auto_hide,
+            Self::DockGlass => v.dock_glass_display_capture,
             Self::Startup => v.launch_at_startup,
             Self::Grid => v.grid_view,
             Self::Fill => v.quick_launch_auto_fill,
@@ -302,6 +306,7 @@ impl Draft {
             Field::Bar => v.bar_enabled = !v.bar_enabled,
             Field::Dock => v.dock_enabled = !v.dock_enabled,
             Field::AutoHide => v.dock_auto_hide = !v.dock_auto_hide,
+            Field::DockGlass => v.dock_glass_display_capture = !v.dock_glass_display_capture,
             Field::Startup => v.launch_at_startup = !v.launch_at_startup,
             Field::Grid => v.grid_view = !v.grid_view,
             Field::Fill => v.quick_launch_auto_fill = !v.quick_launch_auto_fill,

@@ -652,6 +652,8 @@ pub struct Config {
     /// or while working in a maximised window, leaving it always visible costs
     /// the bottom of every app; auto-hide keeps the reveal one mouse move away.
     pub dock_auto_hide: bool,
+    /// Explicit permission to sample the Dock display for local refraction.
+    pub dock_glass_display_capture: bool,
     pub panel_background: PanelBackground,
     /// Compact (bar-only when idle) or expanded (idle app feed).
     pub view_mode: ViewMode,
@@ -741,6 +743,7 @@ impl Default for Config {
             taskbar_gate_enabled: false,
             bar_enabled: false,
             dock_auto_hide: false,
+            dock_glass_display_capture: false,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
             idle_cache_trim_ms: 900,
@@ -1320,6 +1323,10 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     );
     text.push_str("dock_auto_hide = ");
     text.push_str(if cfg.dock_auto_hide { "true" } else { "false" });
+    text.push('\n');
+    text.push_str("# Opt in to local display capture for Dock Liquid Glass.\n");
+    text.push_str("dock_glass_display_capture = ");
+    text.push_str(if cfg.dock_glass_display_capture { "true" } else { "false" });
     text.push('\n');
     text.push_str("# Panel background: glass (live refraction) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
     text.push_str("panel_background = ");

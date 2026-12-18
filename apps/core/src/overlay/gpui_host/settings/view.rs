@@ -58,7 +58,7 @@ fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<B
     let mut section = None;
     for &field in page.fields() {
         let label = match field {
-            Bar | Dock | AutoHide => "Desktop",
+            Bar | Dock | AutoHide | DockGlass => "Desktop",
             Startup => "Startup & shortcut",
             Material | Layout | Grid => "Launcher",
             Fill | Pins => "Quick Launch",
@@ -85,6 +85,7 @@ fn field_hint(field: Field) -> Option<&'static str> {
     match field {
         Field::Bar => Some("Keep menus and system controls at the top of the screen."),
         Field::AutoHide => Some("Move the pointer to the screen edge to reveal it."),
+        Field::DockGlass => Some("When the Glass Dock is visible, Nex samples its display for local refraction. No frames are saved or sent. Off uses Acrylic."),
         Field::Fill => Some("Fill empty slots after pinned apps."),
         Field::Dsl => Some("Use operators and prefixes to narrow a query."),
         _ => None,
@@ -593,7 +594,7 @@ impl Settings {
                 .child(choices)
                 .when(self.draft.edit.panel_background == crate::config::PanelBackground::Glass, |r| {
                     r.child(div().text_size(px(13.)).text_color(t.text_dim)
-                        .child("Uses Acrylic without capture. Live refraction requires a separate preview opt-in."))
+                        .child("The Dock uses Acrylic until display capture is allowed under Desktop. Launcher live refraction is still a preview."))
                 })
                 .into_any_element();
         }
@@ -788,7 +789,7 @@ mod gpui_settings_view_tests {
             }
         }
         let desktop = dashboard_rows(Page::Desktop, []);
-        assert_eq!(desktop.iter().position(|row| row.owns(Action::Record)), Some(6));
+        assert_eq!(desktop.iter().position(|row| row.owns(Action::Record)), Some(7));
         let folders = dashboard_rows(Page::Folders, [8, 3]);
         assert_eq!(folders.iter().position(|row| row.owns(Action::Paste)), Some(1));
         assert_eq!(folders.iter().position(|row| row.owns(Action::Remove(3))), Some(3));

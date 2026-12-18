@@ -340,7 +340,7 @@ fn owner_visible(hwnd: isize) -> bool {
         && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
 }
 
-pub(super) fn capture_excluded(hwnd: isize) -> bool {
+pub(in crate::overlay) fn capture_excluded(hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };

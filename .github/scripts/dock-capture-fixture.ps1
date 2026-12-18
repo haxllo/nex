@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$ReadyFile, [switch]$Maximized)
+param([Parameter(Mandatory)][string]$ReadyFile, [switch]$Maximized, [switch]$LeaveDockClear)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -9,6 +9,12 @@ $form.Width = 640
 $form.Height = 360
 $form.TopMost = !$Maximized
 if ($Maximized) { $form.WindowState = 'Maximized' }
+if ($LeaveDockClear) {
+    $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $form.StartPosition = 'Manual'
+    $form.Location = [System.Drawing.Point]::new($work.Left + 20, $work.Top + 20)
+    $form.Height = [Math]::Min(360, [int]($work.Height / 2))
+}
 $form.Add_Paint({
     param($sender, $e)
     $e.Graphics.Clear([System.Drawing.Color]::DodgerBlue)

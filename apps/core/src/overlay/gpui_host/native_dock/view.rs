@@ -570,7 +570,7 @@ impl Render for Dock {
                 else if acrylic_live { "clipped-acrylic" } else { "solid" };
             let reason = match plan {
                 Err(Declined(why)) => why,
-                Ok(_) if strip_face.live.is_some() => "external-window frame committed",
+                Ok(_) if strip_face.live.is_some() => "display backdrop frame committed",
                 Ok(_) if self.glass.wants_lens() => "waiting for verified optical frame",
                 Ok(_) => "optical worker or presentation unavailable",
             };

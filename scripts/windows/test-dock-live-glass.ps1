@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [switch]$BelowWindow)
 
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') {
@@ -18,10 +18,12 @@ New-Item -ItemType Directory -Path $profile -Force | Out-Null
 version = 29
 dock_enabled = true
 dock_auto_hide = false
+dock_glass_display_capture = true
 panel_background = "glass"
 '@ | Set-Content -LiteralPath (Join-Path $profile 'config.toml') -Encoding utf8
 try {
-    $fixture = Start-Process powershell.exe -ArgumentList ('-NoProfile -STA -File "{0}" -ReadyFile "{1}" -Maximized' -f $fixtureScript, $ready) -PassThru
+    $placement = if ($BelowWindow) { '-LeaveDockClear' } else { '-Maximized' }
+    $fixture = Start-Process powershell.exe -ArgumentList ('-NoProfile -STA -File "{0}" -ReadyFile "{1}" {2}' -f $fixtureScript, $ready, $placement) -PassThru
     for ($i = 0; $i -lt 40 -and !(Test-Path -LiteralPath $ready); $i++) {
         if ($fixture.HasExited) { throw 'Generated source exited before showing' }
         Start-Sleep -Milliseconds 250
@@ -35,10 +37,10 @@ try {
     $info.WorkingDirectory = Split-Path -Parent $exe
     $info.Environment['APPDATA'] = $root
     $info.Environment['NEX_SKIP_STARTUP_SYNC'] = '1'
-    # Comparison keeps Explorer visible. Only the Dock, not Launcher or
-    # AppBar, receives opt-in. The generated fixture is the foreground app.
+    # Comparison keeps Explorer visible on this disposable runner. Only the
+    # persisted Dock preference above authorizes display capture.
     $info.Environment['NEX_APPBAR_DOCK_PREVIEW'] = '1'
-    $info.Environment['NEX_GPUI_DOCK_MATERIALS'] = 'allow-foreground-window-capture'
+    [void]$info.Environment.Remove('NEX_GPUI_DOCK_MATERIALS')
     [void]$info.Environment.Remove('NEX_GPUI_LAUNCHER_MATERIALS')
     [void]$info.Environment.Remove('NEX_GPUI_APPBAR_POPOVER_GLASS')
     $nex = [System.Diagnostics.Process]::Start($info)
@@ -56,10 +58,10 @@ try {
         }
         if (Test-Path -LiteralPath $log) {
             $line = Get-Content -LiteralPath $log -Tail 120 |
-                Where-Object { $_ -match 'Dock live Glass presented .*source=external-window cursor=off' } |
+                Where-Object { $_ -match 'Dock live Glass presented .*source=display-backdrop cursor=off' } |
                 Select-Object -Last 1
             if ($line) {
-                Write-Host "NEX_DOCK_PACKAGED_LIVE_PRESENTED: $line"
+                Write-Host "NEX_DOCK_PACKAGED_LIVE_PRESENTED scene=$placement $line"
                 return
             }
         }

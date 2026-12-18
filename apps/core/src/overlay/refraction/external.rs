@@ -159,6 +159,39 @@ fn uncovered(src: isize, own: isize, sheets: &[Rect]) -> std::result::Result<(),
     }
     Err("source not found in the visible window stack")
 }
+// The monitor path never samples a Nex-owned window in the padded areas
+// unless Windows confirms capture exclusion. Fail closed on unclear geometry.
+// Windows independently honors exclusions and protected content of other apps.
+pub(super) fn own_windows_excluded(sheets: &[Rect], retiring_shadow_owner: Option<isize>) -> bool {
+    let current = unsafe { GetCurrentProcessId() };
+    let mut window = unsafe { GetTopWindow(std::ptr::null_mut()) };
+    for _ in 0..1024 {
+        if window.is_null() { return true; }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid == current && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 } {
+            let id = window as isize;
+            match attr::<u32>(id, DWMWA_CLOAKED) {
+                Some(0) => {
+                    let Some(rect) = bounds(id) else { return false };
+                    if sheets.iter().any(|s| rect.intersects(*s))
+                        && !retiring_shadow_owner.is_some_and(|owner| {
+                            crate::overlay::gpui_acrylic::is_ambient_shadow(owner, id)
+                        })
+                        && !crate::overlay::refraction::launcher::capture_excluded(id)
+                    {
+                        return false;
+                    }
+                }
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        window = unsafe { GetWindow(window, GW_HWNDNEXT) };
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct External {
     hwnd: isize,

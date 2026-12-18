@@ -95,12 +95,17 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
+    /// `source` is the captured pixel space the crop coordinates address;
+    /// `within` bounds the lens padding in the same space, so a dropdown can
+    /// keep its blur halo off the AppBar strip while its crop still addresses
+    /// the full monitor texture.
     fn measure(
         size: (u32, u32),
         dpi: u32,
         sheets: [Option<Sheet>; 2],
         origin: (i32, i32),
         source: Rect,
+        within: Rect,
     ) -> Option<Self> {
         let first = sheets[0]?;
         if dpi == 0
@@ -111,14 +116,33 @@ impl Geometry {
         {
             return None;
         }
-        let pad = u32::try_from((u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96)).ok()?;
+        let within = Rect {
+            l: within.l.max(source.l),
+            t: within.t.max(source.t),
+            r: within.r.min(source.r),
+            b: within.b.min(source.b),
+        };
+        if within.l >= within.r || within.t >= within.b {
+            return None;
+        }
+        let wanted = u32::try_from((u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96)).ok()?;
         let mut planes = [None, None];
         for (i, sheet) in sheets.into_iter().enumerate() {
             let Some(s) = sheet else { continue };
             let Rect { l: x, t: y, .. } = s.at(origin)?;
+            let w = i32::try_from(s.w).ok()?;
+            let h = i32::try_from(s.h).ok()?;
+            // Refuse a sheet that leaves the capturable area: padding is clamped
+            // inside `within`, never sampled from outside it.
+            let pad = u32::try_from(x - within.l)
+                .ok()?
+                .min(u32::try_from(y - within.t).ok()?)
+                .min(u32::try_from(within.r - x - w).ok()?)
+                .min(u32::try_from(within.b - y - h).ok()?)
+                .min(wanted);
             let crop = Crop::measure(
                 (source.l, source.t, source.r, source.b),
-                (x, y, s.w as i32, s.h as i32),
+                (x, y, w, h),
                 pad,
             )?;
             planes[i] = Some(Plane { sheet: s, crop });
@@ -156,7 +180,7 @@ pub(crate) fn placement_test_crops(
     (l, t, r, b): (i32, i32, i32, i32),
 ) -> Option<[Option<(i32, i32, i32, i32)>; 2]> {
     let source = Rect { l, t, r, b };
-    let geometry = Geometry::measure(size, dpi, sheets, origin, source)?;
+    let geometry = Geometry::measure(size, dpi, sheets, origin, source, source)?;
     Some(
         geometry
             .source_areas(source)?
@@ -237,7 +261,24 @@ impl Plan {
         backdrop: Backdrop,
     ) -> Option<Self> {
         let source = backdrop.rect();
-        let geometry = Geometry::measure(size, dpi, sheets, origin, source)?;
+        Self::measure_within(hwnd, epoch, size, dpi, sheets, origin, backdrop, source)
+    }
+
+    /// Measure a plan whose lens padding must stay inside `within` (a sub-rect
+    /// of the backdrop's pixel space in the same coordinates), e.g. the work
+    /// area below the AppBar strip for a dropdown's display capture.
+    pub(super) fn measure_within(
+        hwnd: isize,
+        epoch: u32,
+        size: (u32, u32),
+        dpi: u32,
+        sheets: [Option<Sheet>; 2],
+        origin: (i32, i32),
+        backdrop: Backdrop,
+        within: Rect,
+    ) -> Option<Self> {
+        let source = backdrop.rect();
+        let geometry = Geometry::measure(size, dpi, sheets, origin, source, within)?;
         let areas = geometry.source_areas(source)?;
         Some(Self {
             hwnd,
@@ -600,6 +641,16 @@ fn desktop_texture(device: &ID3D11Device, size: (u32, u32)) -> Result<ID3D11Text
 /// Read the geometry the owner published. `None` when it matches what is
 /// already presented or has not settled yet; an error when the surface
 /// identity changed or a placement stayed invalid long enough to fail open.
+/// Whether the surface may still show and its backdrop still matches: the
+/// window is the one selected, consent is on, capture exclusion holds and no
+/// uncapturable own window overlaps the sampled area.
+fn surface_current(show: &Show) -> bool {
+    let plan = show.plan();
+    show.first.current()
+        && show.policy.allows(&plan)
+        && plan.backdrop.valid(plan.hwnd, &plan.areas())
+}
+
 fn geometry_change(
     show: &Show, applied: Plan, stale: &mut Option<Instant>,
 ) -> Result<Option<Plan>, String> {
@@ -748,21 +799,21 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
             recv(timeout) -> _ => return Err("no fresh backdrop frame".into()),
             recv(source.closed) -> _ => return Err("backdrop capture closed".into()),
             recv(pulse) -> _ => {
-                if !show.first.current() { return Err("owner, display, consent or capture exclusion changed".into()) }
+                if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
                 paint.vote(&show.tickets(), wake_ui)?;
                 if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
                     timeout = never();
                 }
             }
             recv(wake) -> _ => {
-                if !show.first.current() { return Err("owner, display, consent or capture exclusion changed".into()) }
+                if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
                 if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
                     timeout = never();
                 }
             }
             recv(source.frames) -> ready => {
                 ready.map_err(|_| "capture frame channel closed")?;
-                if !show.first.current() { return Err("owner, display, consent or capture exclusion changed".into()); }
+                if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()); }
                 let Some(frame) = source.acquire().map_err(|e| e.to_string())? else { continue };
                 let stamp = frame.SystemRelativeTime().map_err(|e| e.to_string())?.Duration;
                 if stamp <= accepted || !show.first.accepts(stamp) {

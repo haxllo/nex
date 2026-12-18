@@ -121,42 +121,45 @@ palette cannot ensure contrast over every detail on mixed backgrounds.
 The classic unfolded profile keeps its opaque handoff because its shader
 changes brightness with the foreground.
 
-On first show the Launcher can reserve the lower surface before the custom
-frame is installed. It still checks the final contour before starting capture.
-Liquid resize waits 34 ms for a new display frame, then refreshes the
-capture session once on a still desktop, keeping the device, shader and
-presenter. A new crop must commit before its cover can lift.
+The Launcher uses the shared live Glass engine (`refraction/live.rs`), the
+same one the Dock uses. It is one full-window sheet sized to the physical
+client rect with the Launcher's 16-DIP corner radius, padded and clamped inside
+the monitor it is on. Compact search, results and the app library are geometry
+changes on that same live surface: the worker re-clips in place from its
+retained backdrop frame, the finished frame holds its screen pixels with a
+temporary visual offset through the resize, and the acknowledgement stays live
+(see [the Dock note](gpui-dock-glass.md)). The old 34 ms resize deadline, the
+one-time capture refresh and the opaque ink cover are gone. While the first
+verified frame for a placement is pending, the sheet paints the light
+`glass_pending` scrim (25% of the opaque fill), never an opaque block.
 
-With `classic-unfolded`, each compact or expanded placement votes on its own first accepted crop,
-holding the previous polarity only inside the new crop’s hysteresis.
-The previous geometry cannot acknowledge the new frame. If WGC does not
-emit a fresh frame within the existing 240 ms after placement changes, the worker can
-refresh once using the same already-authorized monitor and crop checks.
-It does not reuse a stale image, retain an uncropped display mirror or
-sample beyond the new bounds. A safety cover can still be visible while
-fresh WGC input or a composition commit is delayed. WARP uses the exact
-crop and tone paths but cannot prove a flash-free live Windows animation.
-The historical
-30-DIP outer contact shadow depended on a separate, padded window; it is
-preserved only in the test baseline, not approximated inside the client.
+With `classic-unfolded`, each compact or expanded placement votes on its own
+first accepted crop, holding the previous polarity only inside the new crop's
+hysteresis; the previous geometry cannot acknowledge the new frame. A
+placement that stays invalid for 600 ms fails open instead of holding a stale
+image. WARP uses the exact crop and tone paths but cannot prove a flash-free
+live Windows animation. The historical 30-DIP outer contact shadow depended on
+a separate, padded window; it is preserved only in the test baseline, not
+approximated inside the client.
 
 This covers the Launcher and its views only, including the compact bar,
 results, All Apps, Clipboard, Media, Power and What's New. Selecting Glass
 with no optical consent uses clipped Windows Acrylic, not refraction and
 not a wallpaper substitution. It uses the existing rounded Launcher bezel,
-with a solid readable cover until Windows commits the current clip. When
-the OS refuses transparency or enables high contrast, the cover remains
-solid. A failed optical worker can also use Acrylic, but only after its
-queued/active lower-tree reservation is released. The two layers never
-share the lower target. Only a fresh GPUI draw that has released Acrylic
-may permit the optical worker, even if a geometry message arrives first.
+with a readable cover until Windows commits the current clip. When the OS
+refuses transparency or enables high contrast, the cover remains solid. A
+failed optical worker can also use Acrylic, but only after its queued/active
+lower-tree reservation is released. The two layers never share the lower
+target. Only a fresh GPUI draw that has released Acrylic may start the optical
+worker, even if a geometry message arrives first.
 
 No new window, work-area change, focus target or capture permission.
 Launcher consent applies to none of the other windows; AppBar and Dock
 have separate policies and Settings is unchanged. Black, White and Acrylic
 keep their existing behavior. `surface=solid-until-presented` only reports
-an optical request. The Launcher logs `face=clipped-acrylic` for a committed
-native frost face and `face=optical-glass` when the live lens is revealed.
+an optical request. The Launcher logs `[gpui] Launcher material=glass face=…`
+(`solid`, `frost` or `lens`) and the engine logs
+`Launcher live Glass presented … source=display-backdrop cursor=off`.
 
 The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
 and checks the setting before starting. The worker also re-checks its
@@ -649,6 +652,18 @@ A slow WebView can measure on request without revealing unconfirmed
 launcher pixels. Closing the GPUI launcher stops its own focus commands even
 if a second GPUI window still exists.
 
+## Shared live Glass engine
+
+The Dock, the Launcher and AppBar dropdowns all run on `refraction/live.rs`.
+One surface is one non-activating HWND whose lower DirectComposition tree
+carries one or two sheets (the Dock strip and its picker; the Launcher; a
+dropdown) over a display or external-window backdrop. Each sheet has its own
+geometry and DIP corner radius (16 for the Launcher, the Dock strip and the
+picker; 12 for a dropdown), and each surface supplies its own consent,
+ownership, capture-exclusion and refusal policy plus its log names. Geometry
+changes on the same window, epoch and backdrop re-clip in place; a new window,
+display, epoch or policy retires the show.
+
 ## Native GPUI Dock optical preview
 
 The native Dock and its grouped-window picker use the Liquid
@@ -693,23 +708,29 @@ cursor and secondary-window capture are both off. The same Windows permission co
 frames, paths or window names are logged or written to disk. There's no image
 readback, synthetic wallpaper substitute or screen-sharing change.
 
+A live dropdown is one full-window sheet on the shared live Glass engine at
+the popup's own 12-DIP corner radius, with an independent adaptive palette
+based on the captured region. The lens plan is published when the optics
+qualify; the worker starts from GPUI's next frame once any clipped Acrylic
+target has been released. Until the first verified frame commits, the sheet
+paints the light `glass_pending` scrim instead of an opaque cover.
+
 The window-only path conservatively refuses shell/Explorer, Nex, layered or ambiguous
 windows. A partially covered background, unknown bounds, loss of foreground or
 policy, or changed source geometry retires optics. A maximized app's exact
 visible work-area bounds can still qualify: the shader's padding contracts to
 fit rather than reaching upward into the reserved strip. On wallpaper/unsupported
 sources the dropdown uses clipped capture-free Acrylic; with transparency off
-it uses solid. These are **not refraction**. The worker checks after placement
-and the popup remains covered until the lower-tree frame is committed. The
-Liquid profile uses the popup's 12-DIP corners and an independent
-adaptive palette based on the captured region.
+it uses solid. These are **not refraction**.
 
 For wallpaper and mixed backgrounds, **Allow display capture for AppBar Glass**
 authorizes the entire dropdown monitor and takes priority over window capture.
 It defaults off, including when upgrading from window-only permission.
 Nex verifies the popup's capture exclusion, placement, monitor and overlapping
-Nex windows. Only the exact popup crop enters the shared lens, with zero
-padding to keep the reserved strip out. A failed source never escalates to
+Nex windows. The lens crop is padded like the Dock's, but the padding is
+clamped inside the monitor's work area, so the reserved AppBar strip never
+enters the crop and cannot veto the lens; a band that reaches into the strip
+is refused rather than sampled or vetoed. A failed source never escalates to
 another scope. Closing the menu releases capture. Disable both switches and
 remove any process override to revoke all dropdown access.
 The popup allows up to 120 ms for activation and uncloaking before deciding

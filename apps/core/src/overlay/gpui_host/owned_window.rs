@@ -305,7 +305,10 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 dpi,
                 background,
             );
-        } else {
+        } else if background != PanelBackground::Glass || !launcher::failed() {
+            // A failed Glass lens stays latched on its Acrylic fallback until
+            // hide, a material change or a display change retires it, so an
+            // unavailable capture is not retried on every placement.
             launcher::stop();
         }
         s.background = Some(background);

@@ -759,17 +759,35 @@ impl Render for Menu {
             }
         }
         self.draw_acrylic(w, cx);
+        // Start the lower optical lens only after any clipped Acrylic layer has
+        // released the same DirectComposition target. The plan itself was
+        // published when the optics qualified in this render.
+        if !self.backdrop.has_layer()
+            && !self.backdrop.live()
+            && let Some(plan) = self.optic.as_ref().and_then(|o| o.startable())
+        {
+            let weak = cx.weak_entity();
+            w.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |v, cx| {
+                    if v.backdrop.has_layer() || v.backdrop.live() {
+                        return;
+                    }
+                    if let Some(o) = &v.optic
+                        && o.start(plan)
+                    {
+                        cx.notify();
+                    }
+                });
+            });
+            w.request_animation_frame();
+        }
         let ink = self.optic.as_ref().and_then(|o| o.ink());
+        let pending = ink.is_none() && self.optic.as_ref().is_some_and(|o| o.pending());
         let mut theme = Theme::for_mode(ink.map_or(ThemeMode::Dark, |tone| tone.mode())).optical_glass();
         if self.ink_transition.sample(&mut theme, ink.is_some(), std::time::Instant::now()) {
             w.request_animation_frame();
         }
         self.optical_theme = ink.map(|_| theme);
-        if self.optic.as_ref().is_some_and(|o| o.covering()) {
-            let weak=cx.weak_entity();
-            w.on_next_frame(move |_,cx| { let _=weak.update(cx,|v,_| { if let Some(o)=&v.optic {o.covered();} }); });
-            w.request_animation_frame();
-        }
         if !self.drawing
             && !self.done
             && win::owned(hwnd, self.lifetime.token)
@@ -956,7 +974,16 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
-            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| s.bg(rgb(self.surface)))
+            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| {
+                if pending {
+                    // Waiting for the first verified lens frame: the same light
+                    // scrim the Launcher and Dock paint, never an opaque block.
+                    let mode = if self.light { ThemeMode::Light } else { ThemeMode::Dark };
+                    s.bg(Theme::for_mode(mode).with_glass_ink(1.).glass_pending())
+                } else {
+                    s.bg(rgb(self.surface))
+                }
+            })
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))

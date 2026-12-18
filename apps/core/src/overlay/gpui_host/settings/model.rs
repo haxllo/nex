@@ -506,7 +506,8 @@ mod gpui_settings_tests {
                 assert!(!draft.dirty());
             }
         }
-        assert_eq!(tested.len(), 15);
+        assert!(tested.contains("dockGlassDisplayCapture"));
+        assert_eq!(tested.len(), 16);
     }
 
     #[test]

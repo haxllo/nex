@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$ReadyFile)
+param([Parameter(Mandatory)][string]$ReadyFile, [switch]$Maximized)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -7,7 +7,8 @@ $form.Text = 'Nex synthetic capture fixture'
 $form.StartPosition = 'CenterScreen'
 $form.Width = 640
 $form.Height = 360
-$form.TopMost = $true
+$form.TopMost = !$Maximized
+if ($Maximized) { $form.WindowState = 'Maximized' }
 $form.Add_Paint({
     param($sender, $e)
     $e.Graphics.Clear([System.Drawing.Color]::DodgerBlue)

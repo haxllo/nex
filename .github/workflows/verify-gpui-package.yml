@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/verify-gpui-package.yml'
+      - '.github/scripts/dock-capture-fixture.ps1'
+      - 'scripts/windows/test-dock-live-glass.ps1'
       # Verify the exact portable package when Launcher ownership or the host changes.
       - 'apps/core/src/overlay/gpui_host.rs'
       - 'apps/core/src/overlay/host.rs'
@@ -88,6 +90,15 @@ jobs:
             throw "The archive does not contain the GPUI release build."
           }
           ./scripts/windows/test-gpui-entry-point.ps1 -Executable $exe
+      - name: Verify the packaged Dock presents live Glass over the generated window
+        id: live-dock
+        continue-on-error: true
+        run: ./scripts/windows/test-dock-live-glass.ps1 -Executable (Join-Path $env:RUNNER_TEMP 'nex-gpui-unpacked/bin/NexUIProcess.exe')
+      - name: Record the live Dock verdict
+        env:
+          LIVE_DOCK_OUTCOME: ${{ steps.live-dock.outcome }}
+        run: |
+          "Packaged Dock live Glass: $env:LIVE_DOCK_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
       - name: Install Inno Setup 7.1.1
         shell: pwsh
         run: |

@@ -69,7 +69,10 @@ impl Capture {
         if !eligible() { return Err(E_FAIL.into()); }
         let size = item.Size()?;
         if (size.Width as u32, size.Height as u32) != display {
-            return Err(E_FAIL.into());
+            return Err(Error::new(E_FAIL, format!(
+                "capture item is {}x{}, but verified source bounds are {}x{}",
+                size.Width, size.Height, display.0, display.1
+            )));
         }
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let device: IDirect3DDevice =
@@ -88,8 +91,14 @@ impl Capture {
         if only_this_window {
             // An unsupported property is a hard refusal, not implicit consent to
             // include owned popups. This surface never falls back to a monitor item.
-            session.SetIncludeSecondaryWindows(false)?;
-            if session.IncludeSecondaryWindows()? { return Err(E_FAIL.into()); }
+            session.SetIncludeSecondaryWindows(false).map_err(|e| {
+                Error::new(e.code(), "Windows could not disable secondary-window capture")
+            })?;
+            if session.IncludeSecondaryWindows().map_err(|e| {
+                Error::new(e.code(), "Windows could not verify secondary-window exclusion")
+            })? {
+                return Err(Error::new(E_FAIL, "secondary-window exclusion not accepted"));
+            }
         }
         // The callbacks only wake the worker. Never queue textures or render
         // on a pool thread; out-of-order callbacks cannot revive an old show.

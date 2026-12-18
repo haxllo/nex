@@ -8,6 +8,7 @@ on:
       - 'apps/core/src/overlay/refraction/external.rs'
       - 'apps/core/src/overlay/gpui_host/native_dock/**'
       - '.github/workflows/verify-dock-glass.yml'
+      - '.github/scripts/dock-capture-fixture.ps1'
 
 permissions:
   contents: read
@@ -42,3 +43,34 @@ jobs:
           name: nex-dock-classic-glass-${{ github.event.pull_request.head.sha }}
           path: artifacts/dock-glass/
           if-no-files-found: error
+
+      # Keep this separate from the synthetic checks: hosted Windows agents
+      # may not provide an interactive DWM desktop or a supported WGC device.
+      - name: Probe actual Windows Graphics Capture with a generated window
+        id: live-capture-probe
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ready = Join-Path $env:RUNNER_TEMP 'nex-dock-capture-fixture.txt'
+          Remove-Item $ready -ErrorAction SilentlyContinue
+          $script = Join-Path $env:GITHUB_WORKSPACE '.github/scripts/dock-capture-fixture.ps1'
+          $fixture = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -File `"$script`" -ReadyFile `"$ready`"" -PassThru
+          try {
+            for ($i = 0; $i -lt 40 -and !(Test-Path $ready); $i++) {
+              if ($fixture.HasExited) { throw 'Generated fixture exited before opening a window' }
+              Start-Sleep -Milliseconds 250
+            }
+            if (!(Test-Path $ready)) { throw 'Hosted runner did not open the generated fixture' }
+            $env:NEX_TEST_DOCK_CAPTURE_FIXTURE = $ready
+            cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_dock_live_capture_smoke -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (!$fixture.HasExited) { Stop-Process -Id $fixture.Id -ErrorAction SilentlyContinue }
+            Remove-Item $ready -ErrorAction SilentlyContinue
+          }
+      - name: Record live probe outcome separately
+        shell: pwsh
+        env:
+          PROBE_OUTCOME: ${{ steps.live-capture-probe.outcome }}
+        run: |
+          "Live WGC source probe (not Dock presentation): $env:PROBE_OUTCOME" >> $env:GITHUB_STEP_SUMMARY

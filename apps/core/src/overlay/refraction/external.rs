@@ -250,6 +250,53 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Runs only on an explicitly provisioned Windows test desktop. The
+    // fixture process owns a generated color pattern; no monitor is captured.
+    #[test]
+    #[ignore = "requires the generated Windows capture fixture"]
+    fn gpui_dock_live_capture_smoke() {
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+        struct WinRt;
+        impl Drop for WinRt {
+            fn drop(&mut self) {
+                unsafe { RoUninitialize() };
+            }
+        }
+
+        let ready = std::env::var("NEX_TEST_DOCK_CAPTURE_FIXTURE").expect("fixture handoff");
+        let raw = std::fs::read_to_string(ready).expect("fixture handoff file");
+        let mut fields = raw.split_whitespace();
+        let pid: u32 = fields.next().unwrap().parse().unwrap();
+        let hwnd: isize = fields.next().unwrap().parse().unwrap();
+        let mut title = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd as _, title.as_mut_ptr(), title.len() as i32) };
+        assert!(len > 0, "fixture window has no title");
+        assert_eq!(String::from_utf16_lossy(&title[..len as usize]), "Nex synthetic capture fixture");
+        assert_eq!(same_source(hwnd).map(|(_, p)| p), Some(pid));
+
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.expect("Windows capture apartment");
+        let _apartment = WinRt;
+        let own = unsafe { GetDesktopWindow() } as isize;
+        let b = bounds(hwnd).expect("visible fixture bounds");
+        let sample = Rect { l: b.l + 24, t: b.b - 100, r: b.l + 320, b: b.b - 24 };
+        let source = External::measure(hwnd, own, &[sample]).expect("fixture source eligibility");
+        let gpu = Gpu::acquire(HWND(hwnd as _)).expect("live Windows D3D device");
+        let capture = Capture::new(&gpu, source, || source.is_current(own, &[sample]))
+            .expect("start scoped Windows Graphics Capture for fixture");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            capture.frames.recv_deadline(deadline).expect("fixture did not produce a live frame");
+            if let Some(frame) = capture.acquire().expect("read Windows capture frame") {
+                let _texture = capture.texture(&frame).expect("live frame matches fixture bounds");
+                source.check_current(own, &[sample]).expect("source remains eligible with capture running");
+                frame.Close().expect("release live fixture frame");
+                println!("NEX_DOCK_WGC_FIXTURE_FRAME size={:?}", source.size());
+                break;
+            }
+        }
+    }
+
     #[test]
     fn adjacent_windows_and_partial_coverage_are_not_part_of_the_lens() {
         let a = Rect {

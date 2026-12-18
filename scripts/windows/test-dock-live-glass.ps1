@@ -30,6 +30,8 @@ try {
 
     $info = [System.Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
+    # Normal launches detach a second UI process and exit with 0.
+    $info.ArgumentList.Add('--foreground')
     $info.WorkingDirectory = Split-Path -Parent $exe
     $info.Environment['APPDATA'] = $root
     $info.Environment['NEX_SKIP_STARTUP_SYNC'] = '1'

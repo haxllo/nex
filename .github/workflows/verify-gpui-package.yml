@@ -99,6 +99,17 @@ jobs:
           LIVE_DOCK_OUTCOME: ${{ steps.live-dock.outcome }}
         run: |
           "Packaged Dock live Glass: $env:LIVE_DOCK_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload the independently verified portable ZIP
+        if: ${{ steps.live-dock.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nex-live-dock-portable-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            artifacts/windows/gpui-verification/*.zip
+            artifacts/windows/gpui-verification/*-manifest.json
+          if-no-files-found: error
+          retention-days: 5
+
       - name: Install Inno Setup 7.1.1
         shell: pwsh
         run: |
@@ -108,9 +119,9 @@ jobs:
           Start-Process -FilePath $out -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
           $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "Inno Setup 7.1.1 did not install; ISCC.exe is missing at $iscc" }
-          $banner = (& $iscc 2>&1 | Select-Object -First 1)
-          if ($banner -notmatch '7') { throw "Expected the Inno Setup 7 compiler, got: $banner" }
-          Write-Host $banner
+          $version = (Get-Item -LiteralPath $iscc).VersionInfo
+          if ($version.FileMajorPart -ne 7) { throw "Expected the Inno Setup 7 compiler, got: $($version.FileVersion)" }
+          Write-Host "Inno Setup compiler $($version.FileVersion)"
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Compile and verify the preview installer

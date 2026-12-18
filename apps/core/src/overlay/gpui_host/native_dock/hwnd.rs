@@ -6,7 +6,17 @@ use super::super::{
 };
 use std::sync::{Mutex, atomic::Ordering};
 static CLICK_AREA: Mutex<Option<super::model::HitArea>> = Mutex::new(None);
-thread_local! { static HIT:std::cell::Cell<Option<super::model::HitArea>>=const {std::cell::Cell::new(None)};}
+thread_local! {
+    static HIT: std::cell::Cell<Option<super::model::HitArea>> = const { std::cell::Cell::new(None) };
+    static DRAWN_STRIP: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The strip the view actually draws, in physical pixels. A width transition
+/// moves it between the settled widths; the clipped material and optical
+/// sheets follow the drawn strip instead of jumping ahead of it.
+pub(super) fn set_drawn_strip(width_px: Option<i32>) {
+    DRAWN_STRIP.with(|cell| cell.set(width_px));
+}
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::{
@@ -177,10 +187,13 @@ fn measured_sheets(window: &gpui::Window, raw: isize) -> Option<MaterialSheets> 
 fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
     use crate::overlay::gpui_acrylic::Sheet;
     let (w, h) = (area.width, area.height);
+    let strip_w = DRAWN_STRIP
+        .with(|cell| cell.get())
+        .map_or(area.strip_width, |drawn| drawn.clamp(0, area.width));
     let strip = Sheet {
-        x: super::model::strip_offset_px(w, area.strip_width),
+        x: super::model::strip_offset_px(w, strip_w),
         y: h - area.strip_height,
-        w: area.strip_width,
+        w: strip_w,
         h: area.strip_height,
         radius_dip: super::model::RADIUS as u16,
     };
@@ -288,16 +301,26 @@ fn gpui_dock_material_leaves_gap_and_exterior_clear() {
 }
 
 fn work_area_placement(
-    r: RECT, dpi: u32, groups: usize, rows: usize,
+    r: RECT, dpi: u32, groups: usize, rows: usize, hold: Option<f32>,
 ) -> Option<(i32, i32, super::model::HitArea)> {
     let scale = dpi as f32 / 96.;
     let work_w = r.right - r.left;
     let work_h = r.bottom - r.top;
     if dpi == 0 || work_w < 1 || work_h < 1 { return None; }
-    let (w, h) = super::model::size(groups, rows, work_w as f32 / scale, work_h as f32 / scale);
+    let work_dip = (work_w as f32 / scale, work_h as f32 / scale);
+    let (mut w, h) = super::model::size(groups, rows, work_dip.0, work_dip.1);
+    let (mut strip_w, strip_h) = super::model::size(groups, 0, work_dip.0, work_dip.1);
+    if let Some(hold) = hold {
+        // Keep the larger pre-transition strip so an animated collapse is
+        // never clipped by the window edge. The view settles it with a
+        // final place once the transition ends.
+        let held = super::model::clamped_width(hold, work_dip.0);
+        if held > strip_w {
+            strip_w = held;
+            w = w.max(strip_w);
+        }
+    }
     let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
-    let (strip_w, strip_h) =
-        super::model::size(groups, 0, work_w as f32 / scale, work_h as f32 / scale);
     let area = super::model::HitArea {
         width: w,
         height: h,
@@ -322,7 +345,7 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
             let work = RECT { left: -1920, top: px(30.), right: 0, bottom: 1080 - taskbar };
             let source = (work.left + 2, work.top + 2, work.right - 2, work.bottom - 2);
             for rows in [0, 1, 20] {
-                let (x, y, area) = work_area_placement(work, dpi, 5, rows).unwrap();
+                let (x, y, area) = work_area_placement(work, dpi, 5, rows, None).unwrap();
                 let layout = material_sheets(area, dpi);
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
@@ -339,7 +362,9 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
     }
 }
 
-pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bool {
+pub(super) fn place(
+    raw: isize, anchor: isize, groups: usize, rows: usize, hold: Option<f32>,
+) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
     }
@@ -356,7 +381,7 @@ pub(super) fn place(raw: isize, anchor: isize, groups: usize, rows: usize) -> bo
         {
             return false;
         }
-        let Some((x, y, area)) = work_area_placement(mi.rcWork, dpi, groups, rows) else {
+        let Some((x, y, area)) = work_area_placement(mi.rcWork, dpi, groups, rows, hold) else {
             return false;
         };
         let (w, h) = (area.width, area.height);
@@ -488,7 +513,7 @@ mod desktop_tests {
         let _guard = TestWindow(hwnd);
         let raw = hwnd as isize;
         assert!(configure(raw));
-        assert!(place(raw, raw, 3, 0));
+        assert!(place(raw, raw, 3, 0, None));
         assert!(revealable(raw)); // correct real client bounds and nonactivating style
         assert_ne!(crate::overlay::probe::cloaked(hwnd), 0);
         unsafe {

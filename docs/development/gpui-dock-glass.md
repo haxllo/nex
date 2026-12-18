@@ -20,6 +20,16 @@ a grouped icon for 140 ms opens the picker. Moving off or pressing the icon
 cancels the pending hover. Explicit right-click remains immediate. A real
 picker resize still requires a newly verified optical frame.
 
+While optical Glass is enabled the strip still snaps to a new width, because
+a width change needs a new verified optical frame. With Solid or with the
+capture-free Acrylic fallback (Glass without the display-capture setting),
+opening or closing an app animates the strip width and its app slots over an
+ease-out transition, and a closed app's icon fades out where it was. The
+window holds the larger pre-transition strip until the transition settles,
+and the clipped Acrylic sheet follows the drawn strip on every frame instead
+of dropping to the opaque fallback. The transition honours the Windows
+"Show animations in Windows" setting and is skipped when it is off.
+
 ## Verification
 
 - Confirm real bend initially over a maximized generated pattern, then with a
@@ -31,6 +41,11 @@ picker resize still requires a newly verified optical frame.
 - Verify the Dock, picker gap, taskbar restoration shortcut, and Aero
   transparency behavior still work. Comparison mode retains Explorer and
   is for testing, not required to use Glass.
+- Open and close an app with Acrylic selected: the strip resizes smoothly and
+the closed icon fades out; the background must stay frosted throughout, with
+no opaque frame.
+- Hover a grouped app and right-click a single app: the picker opens and
+closes without the Dock flashing the solid fill.
 - A packaged Windows smoke test must report
   `Dock live Glass presented … source=display-backdrop cursor=off`.
   A shader-only fixture or Acrylic is not evidence of live refraction.

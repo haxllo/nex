@@ -202,6 +202,15 @@ pub(super) struct Surface {
     shadow: Option<shadow::Shadow>,
 }
 
+/// The request only moved within the same window, polarity and policy.
+/// Such a change may hold its clip until the next commit instead of asking
+/// for a fresh solid cover.
+fn geometry_only(previous: Option<Request>, next: Request) -> bool {
+    previous.is_some_and(|p| {
+        p.hwnd == next.hwnd && p.dark == next.dark && p.policy == next.policy && p.layout != next.layout
+    })
+}
+
 impl Surface {
     /// This HWND is still hidden and has no previous transparent content.
     pub(super) fn open(request: Request, apply: impl FnOnce(Request) -> bool) -> Self {
@@ -234,12 +243,23 @@ impl Surface {
         if self.target == Some(request) {
             return None;
         }
-        let initial_solid = self.target.is_none() && self.ticket == 0 && request.dark.is_none();
+        let previous = self.target;
+        let initial_solid = previous.is_none() && self.ticket == 0 && request.dark.is_none();
         self.target = Some(request);
         if initial_solid {
             return None;
         }
-        self.live = false;
+        // A live clipped overlay keeps its transparent paint across a pure
+        // geometry change: the previous clip stays visible until the next
+        // commit replaces it, so a Dock resize or picker never flashes the
+        // opaque fallback. The new ticket still retires the old receipt.
+        let keep_live = self.live
+            && self.layer.is_some()
+            && request.dark.is_some()
+            && geometry_only(previous, request);
+        if !keep_live {
+            self.live = false;
+        }
         self.pending = false;
         self.ticket = self.ticket.wrapping_add(1);
         Some(self.ticket)
@@ -248,7 +268,9 @@ impl Surface {
     fn present(&mut self, ticket: u64, now: Request, start: bool, role: &str) -> bool {
         if self.ticket != ticket || self.target != Some(now) {
             if self.ticket == ticket {
-                self.target = None;
+                // Keep the retired request as the previous one so the next
+                // begin still sees a geometry-only change and may hold its
+                // clip instead of dropping to the opaque cover.
                 self.pending = false;
                 return true;
             }
@@ -257,10 +279,15 @@ impl Surface {
         if start { self.shadow.take(); }
         if now.dark.is_none() || now.layout == Layout::Waiting {
             self.pending = false;
-            if self.layer.take().is_none() && now.hwnd != 0 && now.layout == Layout::NativeFrame {
-                // Clearing a prior framed Settings request is harmless on the
-                // normal Settings HWND. Overlays never extend the DWM frame.
-                set_desktop_acrylic(now.hwnd, None);
+            // A transient settle keeps the installed clip; only giving up the
+            // material drops it (and a native frame effect with it).
+            if now.dark.is_none() {
+                self.live = false;
+                if self.layer.take().is_none() && now.hwnd != 0 && now.layout == Layout::NativeFrame {
+                    // Clearing a prior framed Settings request is harmless on the
+                    // normal Settings HWND. Overlays never extend the DWM frame.
+                    set_desktop_acrylic(now.hwnd, None);
+                }
             }
             return true;
         }
@@ -272,6 +299,8 @@ impl Surface {
         if start {
             if let Some(reason) = super::bar::native::acrylic_refusal(now.hwnd) {
                 self.layer.take();
+                self.live = false;
+                self.target = None;
                 crate::logging::info(&format!("[gpui] {role}: Acrylic unavailable: {reason}"));
                 return true;
             }
@@ -283,6 +312,8 @@ impl Surface {
             })();
             if let Err(e) = place {
                 self.layer.take();
+                self.live = false;
+                self.target = None;
                 crate::logging::warn(&format!("[gpui] {role}: Acrylic geometry {geometry:?} rejected: {e}"));
                 return true;
             }
@@ -299,6 +330,8 @@ impl Surface {
             Err(e) => {
                 self.pending = false;
                 self.layer.take();
+                self.live = false;
+                self.target = None;
                 crate::logging::warn(&format!("[gpui] {role}: Acrylic effect/commit not available: {e}"));
             }
         }
@@ -375,6 +408,22 @@ mod gpui_desktop_surface_tests {
         let fourth = state.begin(compact).unwrap();
         assert!(!state.live());
         assert!(state.finish(fourth, compact, |_| true));
+    }
+
+    #[test]
+    fn geometry_only_keeps_the_clip_for_a_resize_but_not_another_window_or_policy() {
+        let full = |w, h, dpi| Layout::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip: 16 }, None);
+        let strip = Request { layout: full(209, 56, 96), ..Request::new(Some(7), Acrylic, Dark) };
+        let wider = Request { layout: full(255, 56, 96), ..strip };
+        let waiting = Request { layout: Layout::Waiting, ..strip };
+        assert!(geometry_only(Some(strip), wider));
+        assert!(geometry_only(Some(strip), waiting));
+        assert!(!geometry_only(Some(strip), Request { hwnd: 8, ..strip }));
+        assert!(!geometry_only(Some(strip), Request { policy: 3, ..strip }));
+        assert!(!geometry_only(Some(strip), Request { dark: Some(false), ..strip }));
+        assert!(!geometry_only(Some(strip), Request { dark: None, ..strip }));
+        assert!(!geometry_only(None, wider));
+        assert!(!geometry_only(Some(strip), strip));
     }
 
     #[test]

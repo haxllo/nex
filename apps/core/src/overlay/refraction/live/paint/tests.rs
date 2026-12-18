@@ -1,7 +1,7 @@
 //! Test the GPU composition actually used by the Dock, without any
 //! HWND, capture permission, or real desktop source.
 use super::*;
-use crate::overlay::refraction::{dock::Sheet, external::Rect, glass_ps::InkTone};
+use crate::overlay::refraction::{external::Rect, glass_ps::InkTone, live::Sheet};
 use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::*};
 
 fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
@@ -93,12 +93,14 @@ fn gpui_dock_classic_warp_composes_two_rounded_faces_with_clear_gap_and_independ
             y: px(138),
             w: px(210),
             h: px(56),
+            radius_dip: 16,
         };
         let picker = Sheet {
             x: 0,
             y: 0,
             w: size.0,
             h: px(130),
+            radius_dip: 16,
         };
         let src = Rect {
             l: -1200,
@@ -177,12 +179,14 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
         y: 0,
         w: 300,
         h: 116,
+        radius_dip: 16,
     };
     let strip = Sheet {
         x: 40,
         y: 124,
         w: 220,
         h: 56,
+        radius_dip: 16,
     };
     let d = Rect {
         l: -300,
@@ -242,7 +246,7 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
         for (frame, width) in [160, 180, 200, 220, 240].into_iter().enumerate() {
             let size = (px(width), cell.1);
             let origin = ((source_bounds.r - size.0 as i32) / 2, px(100) as i32);
-            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1 };
+            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16 };
             let source = refracted_boundary_fixture(&dev, source_size, dpi as f32 / 96.0, frame);
             let geo = Geometry::measure(size, dpi, [Some(strip), None], origin, source_bounds).unwrap();
             let mut lens = Composite::new(&dev, &ctx, geo).unwrap();

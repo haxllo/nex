@@ -217,6 +217,7 @@ impl MaterialSheets {
         use crate::overlay::refraction::dock::Sheet as Lens;
         let lens = |a: crate::overlay::gpui_acrylic::Sheet| Lens {
             x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32,
+            radius_dip: a.radius_dip,
         };
         [Some(lens(self.strip)), self.picker.map(lens)]
     }

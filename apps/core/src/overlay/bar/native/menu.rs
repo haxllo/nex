@@ -773,7 +773,7 @@ impl Render for Menu {
                         return;
                     }
                     if let Some(o) = &v.optic
-                        && o.start(plan)
+                        && o.launch(plan)
                     {
                         cx.notify();
                     }

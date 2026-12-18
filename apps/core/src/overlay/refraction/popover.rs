@@ -100,7 +100,7 @@ impl Optic {
         scope: Scope,
         physical: (i32, i32, i32, i32),
         dpi: u32,
-        current: impl Fn() -> bool + Send + 'static,
+        current: impl Fn() -> bool + Send + Sync + 'static,
         wake: async_channel::Sender<()>,
     ) -> Option<Self> {
         if !scope.allowed() || !current() {
@@ -163,7 +163,7 @@ impl Optic {
     }
 
     /// Returns whether the state changed so the caller repaints the fallback.
-    pub(in crate::overlay) fn start(&self, plan: Plan) -> bool {
+    pub(in crate::overlay) fn launch(&self, plan: Plan) -> bool {
         self.glass.borrow_mut().start(plan)
     }
 }
@@ -203,7 +203,7 @@ fn plan(
                 r: x.checked_add(i32::try_from(w).ok()?)?,
                 b: y.checked_add(i32::try_from(h).ok()?)?,
             };
-            let external = External::measure(previous, owner, &[band])?;
+            let external = External::measure(previous, owner, &[band]).ok()?;
             let bounds = external.bounds;
             (Backdrop::Window(external), bounds)
         }
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn dropdown_sheet_uses_its_own_radius_and_keeps_padding_off_the_strip() {
-        let sheet = |w, h, x, y| {
+        let sheet = |w: u32, h: u32, x: u32, y: u32| {
             Some(Sheet {
                 x,
                 y,
@@ -257,7 +257,7 @@ mod tests {
                 r: monitor.r,
                 b: monitor.b,
             };
-            let band = (px(308), px(258));
+            let band = (px(308) as u32, px(258) as u32);
             let placed = Plan::measure_within(
                 7,
                 0,

@@ -1,7 +1,7 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
 //! Respect OS border policy, accept only matching source-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
-use super::{Gpu, Ticket, View, may_capture};
+use super::Gpu;
 use crossbeam_channel::{Receiver, bounded};
 use windows::{
     Foundation::TypedEventHandler,
@@ -53,6 +53,20 @@ impl Display {
         rect.size()?;
         Some(Self { monitor: monitor as isize, rect })
     }
+
+    /// Work area of the same monitor in its physical pixels: the monitor
+    /// rectangle less the taskbar and any reserved AppBar strip.
+    pub(in crate::overlay::refraction) fn work(self) -> Option<Rect> {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(self.monitor as _, &mut info) } == 0 { return None; }
+        let RECT { left: l, top: t, right: r, bottom: b } = info.rcWork;
+        let rect = Rect { l, t, r, b };
+        rect.size()?;
+        Some(rect)
+    }
 }
 
 pub(in crate::overlay::refraction) struct Capture {
@@ -76,13 +90,6 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub(super) fn new(gpu: &Gpu, view: View, ticket: &Ticket) -> Result<Self> {
-        if !may_capture(view.hwnd, ticket) {
-            return Err(Error::new(E_FAIL, "launcher not current, visible and capture-excluded"));
-        }
-        Self::for_display(gpu, view.monitor, view.crop.display, || may_capture(view.hwnd, ticket))
-    }
-
     pub(in crate::overlay::refraction) fn for_display(
         gpu: &Gpu, monitor: isize, size: (u32, u32), eligible: impl Fn() -> bool,
     ) -> Result<Self> {

@@ -10,10 +10,7 @@ use super::{
         palette::Watch,
     },
 };
-use crate::overlay::refraction::{
-    CORNER_RADIUS,
-    glass_ps::{GlassPs, Look, SurfaceInk},
-};
+use crate::overlay::refraction::glass_ps::{GlassPs, Look, SurfaceInk};
 use std::time::Instant;
 use windows::Win32::Graphics::{
     Direct3D11::*,
@@ -68,7 +65,7 @@ impl Lens {
             crop.panel,
             0,
             crop.pad,
-            CORNER_RADIUS,
+            self.plane.sheet.radius_dip as f32,
             dpi as f32 / 96.,
             look,
             &self.target,
@@ -78,9 +75,14 @@ impl Lens {
         result
     }
 
-    fn vote(&mut self, receipt: &Ticket, now: Instant) -> Result<(), String> {
+    fn vote(
+        &mut self,
+        receipt: &Ticket,
+        now: Instant,
+        wake: &(dyn Fn() + Send + Sync),
+    ) -> Result<(), String> {
         if self.watch.update_liquid(&self.shader, &self.ink, receipt, now)? {
-            super::native_dock::wake_if_open();
+            wake();
         }
         Ok(())
     }
@@ -138,7 +140,7 @@ impl Composite {
     pub(super) fn present(&self, destination: &Presenter) -> Result<(), String> {
         {
             let output: ID3D11Texture2D = unsafe { destination.swapchain.GetBuffer(0) }
-                .map_err(|e| format!("Dock material output: {e}"))?;
+                .map_err(|e| format!("glass material output: {e}"))?;
             self.compose(&output, &rtv(&self.device, &output)?);
         }
         destination.present()
@@ -147,7 +149,7 @@ impl Composite {
     pub(super) fn acknowledge(&self, tickets: &[Option<Ticket>; 2]) -> Result<(), String> {
         for (lens, ticket) in self.lenses.iter().zip(tickets) {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
-                let tone = lens.ink.tone().ok_or("missing Dock ink")?;
+                let tone = lens.ink.tone().ok_or("missing glass ink")?;
                 ticket.acknowledge(tone);
             }
         }
@@ -160,11 +162,15 @@ impl Composite {
         }
     }
 
-    pub(super) fn vote(&mut self, tickets: &[Option<Ticket>; 2]) -> Result<(), String> {
+    pub(super) fn vote(
+        &mut self,
+        tickets: &[Option<Ticket>; 2],
+        wake: &(dyn Fn() + Send + Sync),
+    ) -> Result<(), String> {
         let now = Instant::now();
         for (lens, ticket) in self.lenses.iter_mut().zip(tickets) {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
-                lens.vote(ticket, now)?;
+                lens.vote(ticket, now, wake)?;
             }
         }
         Ok(())
@@ -194,15 +200,15 @@ fn surface(device: &ID3D11Device, size: (u32, u32)) -> Result<ID3D11Texture2D, S
     };
     let mut out = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut out)) }
-        .map_err(|e| format!("Dock material texture: {e}"))?;
-    out.ok_or_else(|| "missing Dock material texture".into())
+        .map_err(|e| format!("glass material texture: {e}"))?;
+    out.ok_or_else(|| "missing glass material texture".into())
 }
 
 fn rtv(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView, String> {
     let mut target = None;
     unsafe { device.CreateRenderTargetView(texture, None, Some(&mut target)) }
-        .map_err(|e| format!("Dock material view: {e}"))?;
-    target.ok_or_else(|| "missing Dock material view".into())
+        .map_err(|e| format!("glass material view: {e}"))?;
+    target.ok_or_else(|| "missing glass material view".into())
 }
 
 #[cfg(test)]

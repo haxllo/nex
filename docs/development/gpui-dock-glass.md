@@ -75,5 +75,10 @@ or display change.
   `Dock live Glass presented … source=display-backdrop cursor=off`.
   A shader-only fixture or Acrylic is not evidence of live refraction.
 
-This choice only controls the Dock and its picker. Launcher and AppBar live
-Glass previews are separate. No release or default capture enablement.
+This choice only controls the Dock and its picker. The Launcher and AppBar
+dropdowns run on the same live engine (`refraction/live.rs`) with their own
+switch, sheet size and corner radius: the Launcher is one full-window 16-DIP
+sheet, and a dropdown is one 12-DIP sheet whose display-capture padding is
+clamped inside the work area so the AppBar strip is never sampled. See
+[overlay-and-glass.md](overlay-and-glass.md). No release or default capture
+enablement.

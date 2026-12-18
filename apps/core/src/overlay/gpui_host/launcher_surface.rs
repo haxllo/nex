@@ -1,8 +1,14 @@
 //! Material presentation for the shared Launcher HWND. A selection is not
 //! proof that Acrylic or optics owns a committed layer for this exact frame.
+//! Mirrors the Dock's faces: a live lens owns the whole sheet, capture-free
+//! Acrylic owns a frosted clip, a waiting optical sheet paints the light
+//! pending scrim, and anything else is solid.
 use crate::{
     config::PanelBackground,
-    overlay::gpui_theme::{Theme, ThemeMode},
+    overlay::{
+        gpui_theme::{Theme, ThemeMode},
+        glass_ps::InkTone,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,6 +16,16 @@ pub(super) enum Face {
     Solid,
     Frost,
     Lens,
+}
+
+impl Face {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Frost => "clipped-acrylic",
+            Self::Lens => "optical-glass",
+        }
+    }
 }
 
 pub(super) fn acrylic_background(
@@ -27,20 +43,39 @@ pub(super) fn acrylic_background(
     }
 }
 
-pub(super) fn presentation(
-    base: ThemeMode,
-    optics_live: Option<ThemeMode>,
-    optics_cover: Option<ThemeMode>,
-    acrylic_committed: bool,
-) -> (Theme, Face) {
-    if let Some(mode) = optics_live {
-        (Theme::for_mode(mode).optical_glass(), Face::Lens)
-    } else if let Some(mode) = optics_cover {
-        (Theme::for_mode(mode), Face::Solid)
-    } else if acrylic_committed {
-        (Theme::for_mode(base).desktop_acrylic(), Face::Frost)
+/// The launcher's base material for this frame. A live Acrylic clip is
+/// transparent over the compositor layer; an optical sheet that is selected
+/// but not verified yet paints the light pending scrim (the verified Clear
+/// glass has no tint of its own); anything else keeps the theme's solid fill.
+pub(super) fn appearance(base: Theme, acrylic_live: bool, optical_pending: bool) -> Theme {
+    if acrylic_live {
+        let mut theme = base.desktop_acrylic();
+        theme.border = Theme::acrylic_edge();
+        theme
+    } else if optical_pending {
+        let mut theme = base.with_glass_ink(1.);
+        theme.panel_surface = theme.glass_pending();
+        theme
     } else {
-        (Theme::for_mode(base), Face::Solid)
+        base
+    }
+}
+
+/// A verified optical frame owns the whole sheet and its ink.
+pub(super) fn optical_appearance(base: Theme, live: Option<InkTone>) -> Theme {
+    match live {
+        Some(ink) => Theme::for_mode(ink.mode()).optical_glass(),
+        None => base,
+    }
+}
+
+pub(super) fn face(acrylic_live: bool, optical_live: bool) -> Face {
+    if optical_live {
+        Face::Lens
+    } else if acrylic_live {
+        Face::Frost
+    } else {
+        Face::Solid
     }
 }
 
@@ -100,39 +135,47 @@ mod tests {
                     None,
                 ));
                 let receipt = s.begin(request).expect("a new physical clip");
-                assert_eq!(
-                    presentation(ThemeMode::Dark, None, None, s.live()).1,
-                    Face::Solid
-                );
+                let solid = appearance(Theme::for_mode(ThemeMode::Dark), s.live(), false);
+                assert_eq!(solid.panel_surface.a, 1.);
+                assert_eq!(face(s.live(), false), Face::Solid);
                 if let Some(old) = previous {
                     assert!(!s.finish(old, request, |_| panic!("stale geometry cannot reveal")));
                 }
                 assert!(s.finish(receipt, request, |_| true));
-                let (theme, face) = presentation(ThemeMode::Dark, None, None, s.live());
-                assert_eq!(face, Face::Frost);
-                assert_eq!(theme.panel_surface.a, 0.);
+                let frosted = appearance(Theme::for_mode(ThemeMode::Dark), s.live(), false);
+                assert_eq!(face(s.live(), false), Face::Frost);
+                assert_eq!(frosted.panel_surface.a, 0.);
                 previous = Some(receipt);
             }
         }
     }
 
     #[test]
-    fn gpui_launcher_material_keeps_denied_policy_and_optical_handoff_opaque() {
-        let request = Request::new(Some(7), PanelBackground::Acrylic, ThemeMode::Light);
-        let mut s = Surface::default();
-        let receipt = s.begin(request).unwrap();
-        assert!(s.finish(receipt, request, |_| false));
-        let (theme, face) = presentation(ThemeMode::Light, None, None, s.live());
-        assert_eq!(face, Face::Solid);
-        assert_eq!(theme.panel_surface.a, 1.);
+    fn gpui_launcher_material_keeps_denied_policy_and_optical_handoff_light() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let base = Theme::for_mode(mode);
+            let solid = appearance(base, false, false);
+            assert_eq!(face(false, false), Face::Solid);
+            assert_eq!(solid.panel_surface.a, 1.);
 
-        let (cover, face) = presentation(ThemeMode::Light, None, Some(ThemeMode::Dark), true);
-        assert_eq!(face, Face::Solid);
-        assert_eq!(cover.mode, ThemeMode::Dark);
-        assert_eq!(cover.panel_surface.a, 1.);
-        let (optical, face) = presentation(ThemeMode::Light, Some(ThemeMode::Dark), None, false);
-        assert_eq!(face, Face::Lens);
-        assert_eq!(optical.panel_surface.a, 0.);
-        assert_eq!(optical.border.a, 0.);
+            let pending = appearance(base, false, true);
+            assert_eq!(face(false, false), Face::Solid);
+            assert_eq!(pending.panel_surface, base.with_glass_ink(1.).glass_pending());
+            assert!(pending.panel_surface.a > 0. && pending.panel_surface.a <= 0.25);
+
+            let frosted = appearance(base, true, false);
+            assert_eq!(face(true, false), Face::Frost);
+            assert_eq!(frosted.panel_surface.a, 0.);
+            assert_eq!(frosted.border, Theme::acrylic_edge());
+
+            for ink in [InkTone::White, InkTone::Black] {
+                let optical = optical_appearance(appearance(base, true, false), Some(ink));
+                assert_eq!(face(true, true), Face::Lens);
+                assert_eq!(optical.panel_surface.a, 0.);
+                assert_eq!(optical.border.a, 0.);
+                assert_eq!(optical.mode, ink.mode());
+            }
+            assert_eq!(optical_appearance(base, None).panel_surface, base.panel_surface);
+        }
     }
 }

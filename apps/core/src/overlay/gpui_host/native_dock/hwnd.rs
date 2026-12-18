@@ -217,6 +217,7 @@ impl MaterialSheets {
         use crate::overlay::refraction::dock::Sheet as Lens;
         let lens = |a: crate::overlay::gpui_acrylic::Sheet| Lens {
             x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32,
+            radius_dip: a.radius_dip,
         };
         [Some(lens(self.strip)), self.picker.map(lens)]
     }
@@ -234,7 +235,7 @@ pub(super) fn optical_plan(
     use crate::overlay::refraction::dock::{Declined, Plan};
     let s = measured_sheets(window, raw).ok_or(Declined::PLACEMENT)?;
     if s.picker.is_some() != has_picker { return Err(Declined::PLACEMENT); }
-    Plan::measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, s.optical())
+    Plan::dock_measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, s.optical())
 }
 
 fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {

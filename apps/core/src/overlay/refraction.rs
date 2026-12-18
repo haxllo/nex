@@ -24,6 +24,7 @@
 pub(crate) mod launcher;
 #[cfg(feature = "gpui-panel")]
 pub(crate) mod dock;
+pub(crate) mod live;
 #[cfg(feature = "gpui-panel")]
 mod external;
 #[cfg(feature = "gpui-panel")]

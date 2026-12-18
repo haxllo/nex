@@ -270,6 +270,22 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
             assert!((px(20)..size.0 - px(20)).any(|x| {
                 (px(3)..px(13)).any(|y| tuned[idx(x, y)] != flat[idx(x, y)])
             }), "no measurable bend at {dpi} DPI, frame {frame}");
+            // At x=222 DIP in frame 2 the orange petal covers the top
+            // shoulder and the bottom sees blue sky. The thin internal
+            // reflection must exchange those colors without inverting the
+            // transmitted image just inside it. Readback is BGRA.
+            if frame == 2 {
+                let x = px(222) - origin.0 as u32;
+                let red_minus_blue = |y| {
+                    let [b, _, r, _] = tuned[idx(x, y)];
+                    i32::from(r) - i32::from(b)
+                };
+                let last = size.1 - 1;
+                assert!(red_minus_blue(0) < -20, "top reflection at {dpi} DPI");
+                assert!(red_minus_blue(px(3)) > 20, "top petal at {dpi} DPI");
+                assert!(red_minus_blue(last) > 20, "bottom reflection at {dpi} DPI");
+                assert!(red_minus_blue(last - px(3)) < -20, "bottom sky at {dpi} DPI");
+            }
             let left = frame as u32 * cell.0 + (cell.0 - size.0) / 2;
             for (row, data) in [classic, tuned].into_iter().enumerate() {
                 for y in 0..size.1 {

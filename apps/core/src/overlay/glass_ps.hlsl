@@ -506,7 +506,18 @@ float3 ReadableBody(float3 rgb, float ink)
     {
         float d = 0.36 - before;
         float lifted = 0.36 - (0.25 * d + 0.75 * d / (1.0 + d / 0.09634)); // minimum 0.213
-        return EncodedRgb(lerp(lin, 1.0, (lifted - before) / (1.0 - before)));
+        // Spend available channel headroom on exposure first. Mixing
+        // white directly into blue or orange makes the center look milky.
+        // Limit gain near black, then fill only the remaining luminance
+        // deficit with neutral light to keep the same contrast floor.
+        if (uClassic.w > 0.5)
+        {
+            float peak = max(lin.r, max(lin.g, lin.b));
+            float gain = min(1.8, min(lifted / max(before, 1e-5), 1.0 / max(peak, 1e-5)));
+            lin *= gain;
+            before *= gain;
+        }
+        return EncodedRgb(lerp(lin, 1.0, saturate((lifted - before) / (1.0 - before))));
     }
     if (ink < 1.5 && before > 0.07)
     {
@@ -668,6 +679,12 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         // STEP 5: tint
         c = lerp(c, uTint.rgb, uTint.a);
 
+        // Grade the transmitted field uniformly under the bevel. Applying
+        // the contrast lift only in the middle draws an inset ring even on
+        // a uniform sky. Keep the separate reflection and light ungraded.
+        if (uClassic.w > 0.5 && uOpt.z > 0.5)
+            c = ReadableBody(c + 0.19 * c * (1.0 - c), uOpt.z);
+
         // STEP 6: rim light and the inner dark line
         float ang = radians(uD.x);
         float2 L = float2(cos(ang), sin(ang));
@@ -683,30 +700,48 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float alpha = min(1.0, (ln + soft) * aa * uC.y);
         float dz = (Dd - 1.6 * rw) / (0.9 * rw);
         float shade = exp(-dz * dz) * uC.w * aa * (1.0 - lit);
-        [branch] if (uClassic.w > 0.5 && uExt.y != 2.0 && uA.x > 0.0)
+        [branch] if (uClassic.w > 0.5 && uExt.y != 2.0 && uA.x > 0.0 && t < 1.0)
         {
-            // A narrow, source-colored edge contrasts with the inward
-            // image roll. Use only the existing validated crop and clamp
-            // the mirror tap to actual captured texel centers.
-            float2 edgeAt = clamp(rp + n * (DE + 1.25) * s, 0.5, uWin.zw - 0.5);
-            float3 edge = tA.SampleLevel(sLin, edgeAt / uWin.zw, 0.0).rgb;
-            // Schlick reflectance on the same normal as the refracted ray.
-            // Keep the spatially varying reflection separate from the
-            // directional highlight. Both disappear on the flat interior.
+            // The bevel transmits a continuous image. A second, much
+            // narrower path returns color from across the local curvature.
+            // Model the lip as a circular fillet: its normal turns toward
+            // grazing incidence faster than the broad shoulder normal.
+            float lip = saturate(max(DE, 0.0) / max(0.17 * B, 1.25 / s));
+            float cosLip = sqrt(lip * (2.0 - lip));
             float slope = LiquidSlope(t);
             float cosI = rsqrt(1.0 + slope * slope);
             float r0 = (IOR - 1.0) / (IOR + 1.0);
-            float fresnel = lerp(r0*r0, 1.0, pow(1.0 - cosI, 5.0));
-            float arc = exp(-max(DE, 0.0) * 1.65) * aa;
-            float reflection = fresnel * (1.0 - smoothstep(0.0, 1.0, t));
-            c = lerp(c, edge, reflection + arc * (0.26 + 0.28 * max(lit, back)));
-            float3 normal = float3(n * slope, 1.0) * cosI;
-            float spec = saturate(dot(normal, float3(L * 0.8, 0.6)));
-            alpha = saturate(alpha + pow(spec, 32.0) * arc * 0.42);
+            float fresnel = lerp(r0*r0, 1.0, pow(saturate(1.0 - cosI*cosLip), 5.0));
+
+            // Approximate internal reflection along a chord of the bevel.
+            // Compress the returning image into the lip, reversing its
+            // radial direction. Bound travel by local thickness, so wide
+            // panels never mirror an entire distant window at the edge.
+            float travel = lerp(1.82 * B, rim, smoothstep(0.0, 1.0, lip));
+            float2 edgeAt = clamp(rp - n * travel * s, 0.5, uWin.zw - 0.5);
+            // Suppress fine text in the compressed return without
+            // blurring the directly transmitted scene.
+            float spread = 1.1 + 2.0 * (4.0 * lip * (1.0 - lip));
+            float3 edge = tA.SampleLevel(sLin, edgeAt / uWin.zw, SigmaToLod(spread * s)).rgb;
+            float arc = 1.0 - smoothstep(0.28, 0.96, lip);
+            float reflection = lerp(fresnel, 0.86, arc) * (1.0 - smoothstep(0.0, 1.0, t));
+            c = lerp(c, edge, reflection * aa);
+
+            // Opposed key and bounce glints leave darker side facets.
+            // Light inherits the local color instead of whitening the rim.
+            float facingKey = dot(n, normalize(L * float2(0.46, 1.0)));
+            float key = saturate(facingKey);
+            float bounce = saturate(-facingKey);
+            float glint = key*key + 0.88*bounce*bounce;
+            float lineWeight = exp(-Dd*Dd / (rw*rw)) * aa;
+            float3 lightColor = lerp(float3(1, 1, 1), c, 0.34);
+            c = lerp(c, lightColor, glint * (0.76 * lineWeight + 0.18 * arc));
+            shade = 0.19 * (1.0 - glint) * lineWeight;
+            alpha = soft * aa * uC.y;
         }
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
-        [branch] if (uOpt.z > 0.5)
+        [branch] if (uOpt.z > 0.5 && uClassic.w <= 0.5)
         {
             // Keep the outer directional glint and the rounded lens ramp.
             // No extra panel, per-label mask, or wider frost kernel.

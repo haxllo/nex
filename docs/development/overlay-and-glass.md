@@ -73,9 +73,18 @@ subpixel dispersion. The convex shoulder spans 44% of the short side up to
 24 DIP. For normalized inward distance t, the slope is
 `1.5 (1 − t)² (1 + 0.6t)`. Snell refraction with index 1.5 and effective
 plane depth 1.08 times the shoulder width gives up to 10.8 DIP of bend.
-The same slope drives Schlick reflectance and the directional highlight.
-The thin reflected edge samples the existing crop. The flat body receives
-no displacement or extra reflection.
+A rounded lip modulates Schlick reflectance. A second ray approximates
+internal reflection by sampling 1.82 shoulder widths inward at the edge
+and converging on the transmitted ray over the outer 17% of the shoulder. This compresses a reversed band of nearby
+color into the edge. The tap stays inside the existing crop. Two opposing
+glints follow the contour while the main image keeps its continuous ray
+map. The flat body receives no displacement or extra reflection.
+
+Liquid lifts midtones and applies the ink contrast adjustment before adding
+the reflection. For dark ink, exposure increases until a channel would
+clip or gain reaches 1.8. Only the remaining lightness deficit needs a
+neutral lift. This preserves saturated fields without a gray interior or
+an inset contrast ring on a uniform backdrop.
 A bounded directional footprint derived from the local warp Jacobian
 compensates for changing magnification. It does not blur the outline,
 edge light, or foreground. The 0.58-DIP specular line retains its one
@@ -802,4 +811,6 @@ already validated source crop; this does not extend capture or alter the
 16-DIP outline. Launcher, picker and AppBar share this profile.
 The synthetic Dock tests check the signed GPU ray map for a visible minimum
 displacement and no folding at three scales, plus a moving color boundary
-and diagonal line rendered with the old and new presets.
+and diagonal line rendered with the old and new presets. At the orange
+and blue boundary in frame 2, the readback checks opposite color polarity
+on the first pixel and 3 DIP inward along both horizontal edges.

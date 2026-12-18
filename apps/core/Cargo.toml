@@ -99,6 +99,6 @@ gpui-panel = [
     "dep:windows-future", "windows/UI_Composition_Desktop", "windows/System",
     "windows/Graphics_Effects", "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
-    "windows-sys/Win32_System_Performance", "windows/Graphics_Capture", "windows/Graphics_DirectX_Direct3D11",
+    "windows-sys/Win32_System_Performance", "windows/Graphics_Capture", "windows/Security_Authorization_AppCapabilityAccess", "windows/Graphics_DirectX_Direct3D11",
     "windows/Win32_System_WinRT_Direct3D11", "windows/Win32_System_WinRT_Graphics_Capture",
 ]

@@ -2,7 +2,7 @@
 //! samples reach this state machine. A still backdrop can settle after one
 //! accepted vote; while frames are changing require two consistent votes.
 use std::time::{Duration, Instant};
-use super::{glass_ps::InkTone, gate::CoverToken};
+use super::{glass_ps::{GlassPs, InkTone, SurfaceInk}, gate::{CoverToken, Ticket}};
 
 pub(in crate::overlay::refraction) const PULSE: Duration = Duration::from_millis(40);
 pub(in crate::overlay::refraction) const PROBE_TIMEOUT: Duration = Duration::from_millis(240);
@@ -38,6 +38,28 @@ pub(in crate::overlay::refraction) struct Watch {
 }
 
 impl Watch {
+    // All liquid sheets use the same vote timing. A palette change only
+    // invalidates the GPUI foreground, even when the source goes still.
+    pub(in crate::overlay::refraction) fn update_liquid(
+        &mut self, shader: &GlassPs, ink: &SurfaceInk, ticket: &Ticket, now: Instant,
+    ) -> Result<bool, String> {
+        let Some(held) = ink.tone() else { return Ok(false) };
+        if let Some(probe) = self.pending {
+            if now.duration_since(probe.queued) >= PROBE_TIMEOUT {
+                self.pending.take();
+            } else if let Some(result) = shader.poll_ink_probe(ink)? {
+                self.hint(result, held, now);
+            }
+        }
+        if let Some(next) = self.ready(now) && ticket.switch_ink(held, next) {
+            ink.set_tone(next);
+            self.switched(now);
+            return Ok(true);
+        }
+        if self.start_probe(now) { shader.queue_ink_probe(ink)?; }
+        Ok(false)
+    }
+
     pub(in crate::overlay::refraction) fn fresh_frame(&self, stamp: i64) -> bool {
         self.latest.is_none_or(|(seen, _)| stamp > seen)
     }

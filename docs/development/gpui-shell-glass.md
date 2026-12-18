@@ -14,8 +14,12 @@ Use `NEX_SKIP_STARTUP_SYNC=1` in each test launch.
 
 AppBar's window-only preview accepts one qualifying app behind the dropdown.
 Dock uses the composed display, independent of the focused app, with a separate
-Settings consent. Neither captures cursor pixels or suppresses the Windows
-capture indicator. Verify each consent independently.
+Settings consent. Neither captures cursor pixels. Each authorized session
+requests a borderless presentation through Windows. Verify the indicator
+remains if Windows denies permission and disappears when allowed. Test
+each surface independently with no other capture app running.
+Move a light window across a dark backdrop and check that text eases
+between colors without flashing an opaque panel or tinting the center.
 
 ## Windows pass/fail
 - [ ] Start **without capture flags**, with all three capture settings off. In Settings choose Glass, save, enable

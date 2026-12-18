@@ -444,6 +444,7 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
     // The unmodified #741 profile keeps its exact one-shot vote.
     [branch] if (uClassic.z <= 0.5) return BaselineSceneInk();
     float2 size = 2.0 * uShape.xy * uShape.w;
+    float lightVotes = 0.0;
     float blackCost = 0.0, whiteCost = 0.0, dark = 0.0, bright = 0.0;
     [loop] for (int y = 0; y < 8; ++y)
     {
@@ -451,7 +452,9 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
         {
             float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
             float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            if (uClassic.w > 0.5) rgb += 0.12 * rgb * (1.0 - rgb);
             float lit = dot(LinearRgb(rgb), LUMA_W);
+            lightVotes += smoothstep(0.10, 0.26, lit);
             float perceptual = sqrt(lit);
             blackCost += max(0.0, sqrt(0.213) - perceptual);
             // A bright accent can be locally compressed. Do not let it
@@ -460,6 +463,13 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
             dark += 1.0 - smoothstep(0.12, 0.23, lit);
             bright += smoothstep(0.20, 0.38, lit);
         }
+    }
+    // Near equal black/white contrast, keep a dead band around the
+    // midpoint. Vote on the same modest midtone lift used by the lens.
+    if (uClassic.w > 0.5)
+    {
+        float threshold = uOpt.z > 1.5 ? 0.42 : (uOpt.z > 0.5 ? 0.58 : 0.5);
+        return lightVotes >= 64.0 * threshold ? 1.0 : 0.0;
     }
     dark /= 64.0;
     bright /= 64.0;
@@ -506,17 +516,6 @@ float3 ReadableBody(float3 rgb, float ink)
     {
         float d = 0.36 - before;
         float lifted = 0.36 - (0.25 * d + 0.75 * d / (1.0 + d / 0.09634)); // minimum 0.213
-        // Spend available channel headroom on exposure first. Mixing
-        // white directly into blue or orange makes the center look milky.
-        // Limit gain near black, then fill only the remaining luminance
-        // deficit with neutral light to keep the same contrast floor.
-        if (uClassic.w > 0.5)
-        {
-            float peak = max(lin.r, max(lin.g, lin.b));
-            float gain = min(1.8, min(lifted / max(before, 1e-5), 1.0 / max(peak, 1e-5)));
-            lin *= gain;
-            before *= gain;
-        }
         return EncodedRgb(lerp(lin, 1.0, saturate((lifted - before) / (1.0 - before))));
     }
     if (ink < 1.5 && before > 0.07)
@@ -526,6 +525,27 @@ float3 ReadableBody(float3 rgb, float ink)
         return EncodedRgb(lin * (softened / before));
     }
     return rgb;
+}
+
+// Independent principal sections bend both axes through corners without
+// folding a radial map when travel exceeds the contour radius. The lighting
+// keeps its own narrower bevel and rounded normal.
+float2 LensOffset(float2 p, float2 h, float2 n, float rim)
+{
+    if (uClassic.w <= 0.5) return -n * rim;
+    if (uExt.y == 2.0) return 0.0;
+    float width = min(36.0, 0.96 * min(h.x, h.y));
+    float2 t = saturate((h - abs(p)) / width);
+    // Snell at the lip sets the ray travel. Ease the transmitted
+    // ray through zero to an opposing shoulder, then back to flat.
+    // Limit the falling slope to ~0.76 so adjacent rays stay ordered.
+    float slope = LiquidSlope(0.0);
+    float transmitted = slope * rsqrt(IOR*IOR + (IOR*IOR - 1.0)*slope*slope);
+    float pull = 1.36 * (slope - transmitted) / (1.0 + slope * transmitted);
+    float2 tail = clamp(t - 0.76, 0.0, 0.12);
+    float2 ramp = (min(t, 0.88) - tail * tail / 0.24) / 0.82;
+    float2 shift = (pull - (pull + 0.055) * ramp) * (1.0 - smoothstep(0.88, 1.0, t));
+    return -sign(p) * width * saturate(uA.x / 2.4) * shift;
 }
 
 float4 PSGlass(float4 pos : SV_Position) : SV_Target
@@ -561,7 +581,8 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
 
     // The read position without dispersion and its footprint (how far it moves per output pixel). Taken here, outside every branch,
     // for all pixels: screen derivatives are not allowed inside varying flow control. Outside the shape t = 0, so v stays continuous.
-    float2 v0 = -n * ((uExt.y == 2.0) ? 0.0 : WindowRimShift(saturate(D / B), B, uA.x));
+    float rim = (uExt.y == 2.0) ? 0.0 : WindowRimShift(saturate(D / B), B, uA.x);
+    float2 v0 = LensOffset(p, h, n, rim);
     if (uA.w != 1.0) v0 += -p * (1.0 - 1.0 / uA.w);
     float2 q0 = pos.xy + uExt.z + v0 * s;
     // ddx_fine / ddy_fine (the pixel's own row pair / column pair), not ddx / ddy: those are allowed to take one value for the whole 2 x 2
@@ -594,9 +615,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float t = saturate(D / B);
 
         // STEP 2 + 3: rim shift (inward) and zoom term; dispersion scales the WHOLE vector per channel
-        float rim = (uExt.y == 2.0) ? 0.0 : WindowRimShift(t, B, uA.x);
-        float2 v = -n * rim;
-        if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
+        float2 v = v0;
         if (uExt.y == 1.0) return float4(v.x, v.y, rim, B);
 
         float2 rp = pos.xy + uExt.z;                // this pixel in region px
@@ -617,8 +636,9 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         // bands. Sub-pixel separation then reads as colour rather than as a
         // fringe, so the rim keeps none of it and the body keeps a trace.
         float dispfade = smoothstep(0.0, 0.45, t);
-        float sep_px = min(uB.x * abs(rim) * s * dispfade, 0.35);
-        float disp = (abs(rim) > 1e-4) ? sep_px / (abs(rim) * s) : 0.0;
+        float travelDip = uClassic.w > 0.5 ? length(v) : abs(rim);
+        float sep_px = min(uB.x * travelDip * s * dispfade, 0.35);
+        float disp = (travelDip > 1e-4) ? sep_px / (travelDip * s) : 0.0;
         float3 k = float3(1.0 + disp, 1.0, 1.0 - disp);
         float3 c;
         if (uExt.w > 0.5 && lod < 0.001)
@@ -679,11 +699,10 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         // STEP 5: tint
         c = lerp(c, uTint.rgb, uTint.a);
 
-        // Grade the transmitted field uniformly under the bevel. Applying
-        // the contrast lift only in the middle draws an inset ring even on
-        // a uniform sky. Keep the separate reflection and light ungraded.
+        // Liquid ink adapts independently. Switching foreground must
+        // never darken a bright region or lift a dark center to gray.
         if (uClassic.w > 0.5 && uOpt.z > 0.5)
-            c = ReadableBody(c + 0.19 * c * (1.0 - c), uOpt.z);
+            c += 0.12 * c * (1.0 - c);
 
         // STEP 6: rim light and the inner dark line
         float ang = radians(uD.x);
@@ -778,7 +797,7 @@ float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
     float2 ignore;
     float D = -ShapeDist(p, h, r, ignore);
     float2 n = ClassicWindowNormal(p, h, r, B);
-    float2 v = -n * WindowRimShift(saturate(D / B), B, uA.x);
+    float2 v = LensOffset(p, h, n, WindowRimShift(saturate(D / B), B, uA.x));
     if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
     uint2 outBits = (uint2)round(saturate(0.5 + v / 384.0) * 65535);
     return float4(outBits.x >> 8, outBits.x & 255, outBits.y >> 8, outBits.y & 255) / 255.0;

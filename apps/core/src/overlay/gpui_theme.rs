@@ -11,7 +11,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Pixels, Rgba, px};
 
@@ -268,6 +268,47 @@ impl Theme {
     }
 }
 
+/// One transition per optical sheet. Drop the previous palette immediately
+/// on fallback, so the next placement starts with its own accepted vote.
+#[derive(Default)]
+pub(crate) struct InkTransition {
+    last: Option<Theme>,
+    from: Option<(Theme, Instant)>,
+}
+
+impl InkTransition {
+    pub(crate) fn sample(&mut self, target: &mut Theme, live: bool, now: Instant) -> bool {
+        if !live {
+            *self = Self::default();
+            return false;
+        }
+        if let Some(last) = self.last && last.mode != target.mode {
+            self.from = Some((last, now));
+        }
+        if let Some((start, since)) = self.from {
+            let progress = now.duration_since(since).div_duration_f32(target.motion.base);
+            if progress >= 1. {
+                self.from = None;
+            } else {
+                let t = progress * progress * (3. - 2. * progress);
+                macro_rules! blend {
+                    ($($field:ident),+) => {$(
+                        target.$field = mix(start.$field, target.$field, t);
+                    )+};
+                }
+                blend!(text, text_dim, text_faint, text_select, accent, accent_fg,
+                    border_strong, divider, hover, hover_strong, pressed, sel, sel_border,
+                    focus, danger, danger_border, danger_wash, icon_bg, kbd_bg, track,
+                    scrollbar_thumb, bg, bg_opaque, bg_raised);
+            }
+        }
+        self.last = Some(*target);
+        self.from.is_some()
+    }
+
+    pub(crate) fn active(&self) -> bool { self.from.is_some() }
+}
+
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = t.clamp(0.0, 1.0);
     Rgba {
@@ -328,6 +369,27 @@ mod tests {
             ),
             ThemeMode::Dark
         );
+    }
+
+    #[test]
+    fn optical_transition_keeps_the_sheet_clear_and_resets_on_fallback() {
+        let mut fade = InkTransition::default();
+        let now = Instant::now();
+        let dark = Theme::for_mode(ThemeMode::Dark).optical_glass();
+        let light = Theme::for_mode(ThemeMode::Light).optical_glass();
+        let mut frame = dark;
+        assert!(!fade.sample(&mut frame, true, now));
+        for step in 0..=2 {
+            frame = light;
+            let active = fade.sample(&mut frame, true, now + light.motion.base * step / 2);
+            assert_eq!(active, step < 2);
+            assert_eq!(frame.panel_surface.a, 0.);
+            assert_eq!(frame.text, mix(dark.text, light.text, step as f32 / 2.));
+        }
+        assert!(!fade.sample(&mut frame, false, now));
+        frame = dark;
+        assert!(!fade.sample(&mut frame, true, now));
+        assert_eq!(frame.text, dark.text);
     }
 
     #[test]

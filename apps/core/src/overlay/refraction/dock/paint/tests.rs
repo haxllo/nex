@@ -254,6 +254,12 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
                 readback(&dev, &ctx, &out, size)
             };
             let tuned = render(&lens);
+            // The foreground and the captured field change independently.
+            let ink = &lens.lenses[0].as_ref().unwrap().ink;
+            let prior = ink.tone().unwrap();
+            ink.set_tone(if prior == InkTone::Black { InkTone::White } else { InkTone::Black });
+            assert!(render(&lens) == tuned, "palette change tinted the glass");
+            ink.set_tone(prior);
             lens.looks[0].depth = 0.0;
             let flat = render(&lens);
             lens.looks[0] = Look {
@@ -335,7 +341,10 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
             let at = |x, y| decode(map[(y * size.0 + x) as usize]);
             let (_, roll) = at(size.0 / 2, 0);
             let (cx, cy) = at(size.0 / 2, size.1 / 2);
-            assert!((10.0..11.1).contains(&roll), "bend {roll}, width {width}, dpi {dpi}");
+            let shoulder = (height as f32 * 0.48).min(36.);
+            let (_, push) = at(size.0 / 2, (0.88 * shoulder * scale) as u32);
+            assert!((0.55..0.58).contains(&(roll / shoulder)), "bend {roll}, width {width}, dpi {dpi}");
+            assert!(push < -0.045 * shoulder, "missing counter-bend {push}");
             assert!(cx.abs() < 0.01 && cy.abs() < 0.01, "center shifted");
             let visible = |x: u32, y: u32| {
                 let h = (size.0 as f32 / (2.0 * scale), size.1 as f32 / (2.0 * scale));

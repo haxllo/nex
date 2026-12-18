@@ -821,6 +821,7 @@ struct PanelSpike {
     background: crate::config::PanelBackground,
     base_mode: ThemeMode,
     material_face: launcher_surface::Face,
+    ink_transition: super::gpui_theme::InkTransition,
     surface: Surface,
     policy_revision: usize,
     comparison_theme: Option<ThemeMode>,
@@ -931,6 +932,7 @@ impl PanelSpike {
             background: crate::config::PanelBackground::Black,
             base_mode: theme.mode,
             material_face: launcher_surface::Face::Solid,
+            ink_transition: Default::default(),
             surface: Surface::default(),
             policy_revision: super::gpui_acrylic::revision(),
             notes: Default::default(),
@@ -1233,12 +1235,13 @@ impl PanelSpike {
         self.base_mode = mode;
         let optics_selected = self.background == crate::config::PanelBackground::Glass
             && owned_window::optics_selected();
-        let (next, face) = launcher_surface::presentation(
+        let (mut next, face) = launcher_surface::presentation(
             mode,
             palette.live.filter(|_| optics_selected).map(|ink| ink.mode()),
             palette.covered.filter(|_| optics_selected).map(|ink| ink.mode()),
             self.style().0 == crate::config::PanelBackground::Acrylic && self.surface.live(),
         );
+        self.ink_transition.sample(&mut next, face == launcher_surface::Face::Lens, std::time::Instant::now());
         if self.material_face != face || self.theme.mode != next.mode
             || self.theme.text != next.text || self.theme.panel_surface != next.panel_surface
         {
@@ -2682,6 +2685,9 @@ impl Render for PanelSpike {
             window.request_animation_frame();
         }
         self.apply_foreground(self.base_mode, foreground, cx);
+        if self.ink_transition.active() {
+            window.request_animation_frame();
+        }
         let theme = self.theme;
         self.prune_result_menu();
         if let Some((surface, height)) = self.secondary_surface() {

@@ -6,8 +6,8 @@ use super::{
     Geometry, Plane, Presenter,
     launcher::{
         liquid_look,
-        gate::{CoverToken, Ticket},
-        palette::{self, Watch},
+        gate::Ticket,
+        palette::Watch,
     },
 };
 use crate::overlay::refraction::{
@@ -27,7 +27,6 @@ struct Lens {
     plane: Plane,
     ink: SurfaceInk,
     watch: Watch,
-    ready: Option<CoverToken>,
 }
 
 impl Lens {
@@ -47,7 +46,6 @@ impl Lens {
             plane,
             ink,
             watch: Watch::default(),
-            ready: None,
         })
     }
 
@@ -81,34 +79,8 @@ impl Lens {
     }
 
     fn vote(&mut self, receipt: &Ticket, now: Instant) -> Result<(), String> {
-        let Some(held) = self.ink.tone() else {
-            return Ok(());
-        };
-        if let Some((cover, since)) = self.watch.handoff {
-            if receipt.protected_by(cover) {
-                self.ready = Some(cover);
-            } else if now.duration_since(since) >= palette::COVER_TIMEOUT
-                && receipt.cancel_unpainted(cover, held)
-            {
-                self.watch.switched(now);
-                super::native_dock::wake_if_open();
-            }
-            return Ok(());
-        }
-        if let Some(probe) = self.watch.pending {
-            if now.duration_since(probe.queued) >= palette::PROBE_TIMEOUT {
-                self.watch.pending.take();
-            } else if let Some(result) = self.shader.poll_ink_probe(&self.ink)? {
-                self.watch.hint(result, held, now);
-            }
-        }
-        if let Some(next) = self.watch.ready(now)
-            && let Some(cover) = receipt.arm_cover(next)
-        {
-            self.watch.handoff = Some((cover, now));
+        if self.watch.update_liquid(&self.shader, &self.ink, receipt, now)? {
             super::native_dock::wake_if_open();
-        } else if self.watch.start_probe(now) {
-            self.shader.queue_ink_probe(&self.ink)?;
         }
         Ok(())
     }
@@ -188,50 +160,14 @@ impl Composite {
         }
     }
 
-    pub(super) fn vote(&mut self, tickets: &[Option<Ticket>; 2]) -> Result<bool, String> {
+    pub(super) fn vote(&mut self, tickets: &[Option<Ticket>; 2]) -> Result<(), String> {
         let now = Instant::now();
         for (lens, ticket) in self.lenses.iter_mut().zip(tickets) {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
                 lens.vote(ticket, now)?;
             }
         }
-        let switching = self
-            .lenses
-            .iter()
-            .flatten()
-            .any(|lens| lens.ready.is_some());
-        if switching {
-            // Mirrors the launcher: the owner has submitted solid cover
-            // with new ink before a shader can change readable transfer.
-            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-                return Err("could not flush Dock ink cover".into());
-            }
-            let mut drew = false;
-            for (lens, ticket) in self.lenses.iter_mut().zip(tickets) {
-                if let (Some(lens), Some(ticket)) = (lens, ticket)
-                    && let Some(cover) = lens.ready.take()
-                    && ticket.protected_by(cover)
-                {
-                    lens.shader.redraw_retained(&lens.target, cover.tone())?;
-                    lens.ready = Some(cover);
-                    drew = true;
-                }
-            }
-            return Ok(drew);
-        }
-        Ok(false)
-    }
-
-    pub(super) fn finish_vote(&mut self, tickets: &[Option<Ticket>; 2]) {
-        for (lens, ticket) in self.lenses.iter_mut().zip(tickets) {
-            if let (Some(lens), Some(ticket)) = (lens, ticket)
-                && let Some(cover) = lens.ready.take()
-                && ticket.reveal_covered(cover)
-            {
-                lens.ink.set_tone(cover.tone());
-                lens.watch.switched(Instant::now());
-            }
-        }
+        Ok(())
     }
 }
 

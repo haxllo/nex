@@ -621,7 +621,7 @@ impl Settings {
                 .child(choices)
                 .when(self.draft.edit.panel_background == crate::config::PanelBackground::Glass, |r| {
                     r.child(div().text_size(px(13.)).text_color(t.text_dim)
-                        .child("Enable capture below for each surface. Frames stay local and are never saved. Without a source, Nex uses Acrylic or a solid background."))
+                        .child("Enable capture per surface. Frames stay local and are never saved. Windows may ask to hide the capture border."))
                 })
                 .into_any_element();
         }

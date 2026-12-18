@@ -29,6 +29,7 @@ pub(super) struct Dock {
     frame: Frame,
     surface: Surface,
     glass: Glass,
+    ink_transitions: [crate::overlay::gpui_theme::InkTransition; 2],
     acrylic_background: PanelBackground,
     material_status: Option<(&'static str, &'static str)>,
     menu: Option<String>,
@@ -46,6 +47,7 @@ impl Dock {
             frame: Frame::default(),
             surface: Surface::default(),
             glass: Glass::default(),
+            ink_transitions: Default::default(),
             acrylic_background: PanelBackground::Black,
             material_status: None,
             menu: None,
@@ -513,8 +515,6 @@ fn optical_appearance(fallback: (Theme, gpui::Rgba), face: &Face) -> (Theme, gpu
     if let Some(ink) = face.live {
         let theme = Theme::for_mode(ink.mode()).optical_glass();
         (theme, theme.panel_surface)
-    } else if let Some(ink) = face.covered {
-        appearance(Theme::for_mode(ink.mode()), false)
     } else {
         fallback
     }
@@ -564,7 +564,7 @@ impl Render for Dock {
             });
             window.request_animation_frame();
         }
-        let [mut strip_face, mut picker_face] = self.glass.faces();
+        let [strip_face, picker_face] = self.glass.faces();
         let status = if background == PanelBackground::Glass && super::granted(epoch) {
             let actual = if strip_face.live.is_some() { "classic-unfolded" }
                 else if acrylic_live { "clipped-acrylic" } else { "solid" };
@@ -584,12 +584,12 @@ impl Render for Dock {
                 crate::logging::info(&format!("[gpui] Dock material=glass face={actual}; {reason}"));
             }
         }
-        let (t, fill) = optical_appearance(fallback, &strip_face);
-        let (picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
-        // This callback follows submission of each opaque cover, not
-        // a future scene or another sheet's palette.
-        for receipt in [strip_face.receipt.take(), picker_face.receipt.take()].into_iter().flatten() {
-            window.on_next_frame(move |_, _| receipt.painted());
+        let (mut t, fill) = optical_appearance(fallback, &strip_face);
+        let (mut picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
+        let now = std::time::Instant::now();
+        let strip = self.ink_transitions[0].sample(&mut t, strip_face.live.is_some(), now);
+        let picker = self.ink_transitions[1].sample(&mut picker_theme, picker_face.live.is_some(), now);
+        if strip || picker {
             window.request_animation_frame();
         }
         // This callback is registered DURING draw. The next display tick can

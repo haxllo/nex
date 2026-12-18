@@ -162,7 +162,6 @@ pub(crate) fn live() -> bool { ink().is_some() }
 pub(crate) struct PaletteCover(Ticket, CoverToken);
 
 impl PaletteCover {
-    pub(super) fn new(ticket: Ticket, token: CoverToken) -> Self { Self(ticket, token) }
     pub(crate) fn painted(self) { self.0.cover_painted(self.1); }
 }
 
@@ -446,7 +445,11 @@ fn session(
                 if !capture_excluded(view.hwnd) {
                     return Err("launcher lost capture exclusion".into());
                 }
-                refresh_ink(&gpu, &presenter, &shader, &surface_ink, &work.request.ticket, &mut palette, view.hwnd)?;
+                if view.optics == LauncherOptics::Liquid {
+                    palette.update_liquid(&shader, &surface_ink, &work.request.ticket, Instant::now())?;
+                } else {
+                    refresh_ink(&gpu, &presenter, &shader, &surface_ink, &work.request.ticket, &mut palette, view.hwnd)?;
+                }
             }
             recv(source.frames) -> event => {
                 if !display_allowed() { return Err("display permission withdrawn".into()); }

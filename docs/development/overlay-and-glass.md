@@ -59,7 +59,7 @@ display capture. The legacy process override
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` also grants permission
 independently of the switch. Use a disposable
 Windows desktop without private content. This grants the preview access to
-**the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
+**the whole monitor** containing the launcher while it is visible in Glass. Nex requests borderless capture through Windows. A denied or unsupported request leaves the Windows indicator in place. No frames are saved,
 read back to the CPU or transmitted by this path. The worker reads only
 transient binary ink decisions from the GPU, once at start and at bounded cadence on fresh frames. Remove the opt-in and
 restart to disable it. A GPUI build never starts the legacy DXGI worker,
@@ -69,22 +69,23 @@ GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.co
 The shader owns the lower tree of the **same** capture-excluded launcher
 HWND. The default Liquid lens keeps the 16-DIP contour and a registered
 center. All three surfaces use a 0.55-DIP blur target, 1.06 saturation and
-subpixel dispersion. The convex shoulder spans 44% of the short side up to
-24 DIP. For normalized inward distance t, the slope is
-`1.5 (1 − t)² (1 + 0.6t)`. Snell refraction with index 1.5 and effective
-plane depth 1.08 times the shoulder width gives up to 10.8 DIP of bend.
-A rounded lip modulates Schlick reflectance. A second ray approximates
+subpixel dispersion. The transmitted ray bends independently along each axis
+over 48% of the short side, capped at 36 DIP. The lip slope of 1.5,
+index of 1.5 and effective depth of 1.36 shoulder widths set peak travel
+to 56.7% of the shoulder. A bounded ramp reverses the offset to −5.5%
+at 88% of the shoulder, then eases back to zero with zero slope. Each
+axis stays ordered even when travel exceeds the corner radius.
+
+Lighting retains a separate bevel covering 44% of the short side up to
+24 DIP. A rounded lip modulates Schlick reflectance. A second ray approximates
 internal reflection by sampling 1.82 shoulder widths inward at the edge
 and converging on the transmitted ray over the outer 17% of the shoulder. This compresses a reversed band of nearby
 color into the edge. The tap stays inside the existing crop. Two opposing
 glints follow the contour while the main image keeps its continuous ray
 map. The flat body receives no displacement or extra reflection.
 
-Liquid lifts midtones and applies the ink contrast adjustment before adding
-the reflection. For dark ink, exposure increases until a channel would
-clip or gain reaches 1.8. Only the remaining lightness deficit needs a
-neutral lift. This preserves saturated fields without a gray interior or
-an inset contrast ring on a uniform backdrop.
+Liquid lifts midtones by 0.12 × channel × (1 − channel), independent of
+the selected ink. Changing ink cannot dim the center or lift a dark window.
 A bounded directional footprint derived from the local warp Jacobian
 compensates for changing magnification. It does not blur the outline,
 edge light, or foreground. The 0.58-DIP specular line retains its one
@@ -111,18 +112,14 @@ Liquid and `classic-unfolded` can vote on new accepted frames up
 to five times per second, with a non-blocking one-byte poll. The original
 `classic-corner` comparison and the `baseline` comparison retain their original
 fixed vote and transfer. A distinct crop owns the vote in the combined path.
-The vote holds the foreground in ambiguous mixtures and favors white ink
-on a dark-majority pane, so a bright island does not lift the whole scene.
-The worker rejects stale votes, waits for stability, and holds the current
-ink while motion is inconclusive. A still may settle from one fresh vote;
-moving scenes require two matching votes. Brief changes cannot continually
-flip the palette. A confirmed switch waits for the existing safe GPUI cover
-before revealing the newly presented matching ink and lens. The cover is
-transient and may be visible on a polarity change; it is not a glass tint.
-The gentler luminance-only guard retains texture while keeping bare primary,
-dim and faint labels readable on mixed scenery. No per-label shape, new
-whole-window tint, stronger rim, additional exposure or changed capture gate.
-Only existing interactive controls retain their intentional fills.
+Liquid votes on an 8×8 grid with a soft luminance threshold around 0.18.
+The middle 42–58% of the vote holds the existing ink. The worker rejects
+stale votes and waits for stability. A still may settle from one fresh vote.
+Moving scenes require two matching votes. Each committed sheet eases its
+foreground colors over 140 ms while the lower tree stays visible. A single
+palette cannot ensure contrast over every detail on mixed backgrounds.
+The classic unfolded profile keeps its opaque handoff because its shader
+changes brightness with the foreground.
 
 With `classic-unfolded`, each compact or expanded placement votes on its own first accepted crop,
 holding the previous polarity only inside the new crop’s hysteresis.
@@ -657,8 +654,8 @@ window.
 
 Dock no longer relies on a foreground-window environment flag. **Allow display
 capture for Dock Glass**, off by default, permits local sampling of the Dock's
-display only while Glass is selected and the Dock is visible. Windows keeps
-its capture indicator; Nex excludes cursor pixels, checks its own capture
+display only while Glass is selected and the Dock is visible. Windows controls
+the capture border. Nex excludes cursor pixels, checks its own capture
 exclusion, and falls back to clipped Acrylic (or solid) when required.
 See [the Dock verification checklist](gpui-dock-glass.md).
 
@@ -683,8 +680,7 @@ $env:NEX_GPUI_APPBAR_POPOVER_GLASS = 'allow-foreground-window-capture'
 Then start Nex. Nothing opts in implicitly: launcher monitor consent does not
 apply. Only the popup's measured and bounded region is copied to the GPU lens.
 The capture item is one external window, never a monitor. Windows must confirm
-cursor and secondary-window capture are both off; its normal capture indicator
-is retained. Windows can refuse this or omit unsupported API properties. No
+cursor and secondary-window capture are both off. The same Windows permission controls the border. Windows can refuse this or omit unsupported API properties. No
 frames, paths or window names are logged or written to disk. There's no image
 readback, synthetic wallpaper substitute or screen-sharing change.
 
@@ -696,8 +692,8 @@ fit rather than reaching upward into the reserved strip. On wallpaper/unsupporte
 sources the dropdown uses clipped capture-free Acrylic; with transparency off
 it uses solid. These are **not refraction**. The worker checks after placement
 and the popup remains covered until the lower-tree frame is committed. The
-Liquid profile uses the popup's 12-DIP corners and fixed theme-matched
-ink protection, not the Launcher's adaptive palette. Close the popup to release
+Liquid profile uses the popup's 12-DIP corners and an independent
+adaptive palette based on the captured window. Close the popup to release
 its source. Disable the switch and remove any process override to revoke access.
 
 ## Historical WebView Glass on the bar: one capture, two presenters
@@ -804,9 +800,9 @@ reason `ui_warm_release_ms` exists as a knob.
 - [../adr/](../adr/) for the stack and renderer decisions
 
 ### Shared Liquid lens verification
-The Dock strip uses a 24-DIP optical shoulder with an approximately
-10.8-DIP inward edge displacement, fading continuously to an unmagnified
-center. A thin, backdrop-colored reflected rim uses one tap inside the
+A 56-DIP Dock strip has a 26.88-DIP optical shoulder with approximately
+15.2 DIP of inward travel at the contour and a 1.48-DIP outward bend
+before the unmagnified center. A thin, backdrop-colored reflected rim uses one tap inside the
 already validated source crop; this does not extend capture or alter the
 16-DIP outline. Launcher, picker and AppBar share this profile.
 The synthetic Dock tests check the signed GPU ray map for a visible minimum

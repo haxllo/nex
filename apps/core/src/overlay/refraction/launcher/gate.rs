@@ -74,6 +74,14 @@ impl Ticket {
         self.change(PENDING, ink as u64)
     }
 
+    // Liquid transmission is independent of the foreground. Publish only
+    // the ink change, preserving the placement and retirement barrier.
+    pub(in crate::overlay::refraction) fn switch_ink(&self, held: InkTone, next: InkTone) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        state & MASK == held as u64 && held != next
+            && self.change(state, (state & !MASK) | next as u64)
+    }
+
     pub(in crate::overlay::refraction) fn arm_cover(&self, next: InkTone) -> Option<CoverToken> {
         let state = self.state.load(Ordering::Acquire);
         let (current, next_state) = match next {
@@ -141,6 +149,18 @@ mod tests {
         assert!(!b.accepts(203));
         assert!(b.accepts(204));
         assert!(!b.cover_painted(cover));
+    }
+
+    #[test]
+    fn liquid_switch_never_opens_a_pending_or_retired_sheet() {
+        let ticket = Ticket::new(0);
+        assert!(!ticket.switch_ink(Black, White));
+        assert!(ticket.acknowledge(Black));
+        assert!(ticket.switch_ink(Black, White));
+        assert_eq!(ticket.ink(), Some(White));
+        assert!(!ticket.switch_ink(Black, White));
+        ticket.retire();
+        assert!(!ticket.switch_ink(White, Black));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::{
     window as win,
 };
 use crate::config::PanelBackground;
-use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_theme::{LauncherType, ThemeMode}, tray};
+use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_theme::{InkTransition, LauncherType, Theme, ThemeMode}, tray};
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -383,7 +383,8 @@ struct Menu {
     motion: bool,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
-    optical_face: bool,
+    optical_theme: Option<Theme>,
+    ink_transition: InkTransition,
     optical_wake: async_channel::Sender<()>,
     backdrop: Surface,
     material: Material,
@@ -570,22 +571,20 @@ fn tab_direction(key: &str, mut modifiers: Modifiers) -> Option<bool> {
 
 impl Menu {
     fn body_ink(&self) -> Rgba {
-        if self.optical_face { rgb(if self.light { 0x07090d } else { 0xfffffe }) } else { rgb(self.ink) }
+        self.optical_theme.map_or_else(|| rgb(self.ink), |t| t.text)
     }
     fn secondary(&self) -> Rgba {
-        if self.optical_face {return rgb(if self.light {0x111318} else {0xf4f6ff});}
+        if let Some(t) = self.optical_theme { return t.text_dim; }
         rgb(if self.light { 0x51545d } else { 0xbdc0c8 })
     }
 
     fn accent(&self) -> Rgba {
-        if self.optical_face {return rgb(if self.light {0x100c32} else {0xf2f4ff});}
+        if let Some(t) = self.optical_theme { return t.text; }
         rgb(if self.light { 0x393fa5 } else { 0xb5b8ff })
     }
 
     fn hover_fill(&self) -> Rgba {
-        if self.optical_face {
-            return if self.light { rgba(0xffffff55) } else { rgba(0x00000044) };
-        }
+        if let Some(t) = self.optical_theme { return t.hover_strong; }
         rgb(if self.light { 0xebecf4 } else { 0x303139 })
     }
 
@@ -630,8 +629,8 @@ impl Menu {
         };
         let revision = self.revision;
         let hover = self.hover_fill();
-        let pressed = if self.optical_face {
-            if self.light { rgba(0xffffff88) } else { rgba(0x00000077) }
+        let pressed = if let Some(t) = self.optical_theme {
+            t.pressed
         } else { rgb(if self.light { 0xdbdeee } else { 0x41434d }) };
         button
             .cursor_pointer()
@@ -718,7 +717,7 @@ impl Render for Menu {
                     let life = self.lifetime.clone();
                     let band = self.band;
                     self.optic = crate::overlay::refraction::popover::Optic::start(
-                        hwnd, previous.hwnd, (band.x, band.y, band.w, band.h), band.dpi, self.light,
+                        hwnd, previous.hwnd, (band.x, band.y, band.w, band.h), band.dpi,
                         move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
                             && previous.valid() && super::acrylic::revision() == settings
                             && unsafe {GetForegroundWindow() as isize} == hwnd
@@ -734,7 +733,12 @@ impl Render for Menu {
             }
         }
         self.draw_acrylic(w, cx);
-        self.optical_face = self.optic.as_ref().is_some_and(|o| o.live());
+        let ink = self.optic.as_ref().and_then(|o| o.ink());
+        let mut theme = Theme::for_mode(ink.map_or(ThemeMode::Dark, |tone| tone.mode())).optical_glass();
+        if self.ink_transition.sample(&mut theme, ink.is_some(), std::time::Instant::now()) {
+            w.request_animation_frame();
+        }
+        self.optical_theme = ink.map(|_| theme);
         if self.optic.as_ref().is_some_and(|o| o.covering()) {
             let weak=cx.weak_entity();
             w.on_next_frame(move |_,cx| { let _=weak.update(cx,|v,_| { if let Some(o)=&v.optic {o.covered();} }); });
@@ -926,7 +930,7 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
-            .when(!self.optical_face && !self.backdrop.live(), |s| s.bg(rgb(self.surface)))
+            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))
@@ -973,7 +977,8 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     motion: crate::overlay::platform::animations_enabled(),
                     optic: None,
                     optical_attempted: false,
-                    optical_face: false,
+                    optical_theme: None,
+                    ink_transition: Default::default(),
                     optical_wake,
                     page: req.page,
                     calendar: req

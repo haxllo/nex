@@ -8,8 +8,8 @@ use super::{
     external::{Rect, own_windows_excluded},
     glass_ps::InkTone,
     launcher::{
-        self, PaletteCover,
-        gate::{InkFrame, Ticket},
+        self,
+        gate::Ticket,
         geometry::Crop,
         source::Capture,
     },
@@ -319,8 +319,6 @@ pub(crate) struct Glass {
 #[derive(Default)]
 pub(crate) struct Face {
     pub(crate) live: Option<InkTone>,
-    pub(crate) covered: Option<InkTone>,
-    pub(crate) receipt: Option<PaletteCover>,
 }
 
 impl Glass {
@@ -429,18 +427,7 @@ impl Glass {
             let Some(ticket) = self.current.as_ref().and_then(|r| r.tickets[i].as_ref()) else {
                 return Face::default();
             };
-            match ticket.frame() {
-                InkFrame::Solid => Face::default(),
-                InkFrame::Live(ink) => Face {
-                    live: Some(ink),
-                    ..Face::default()
-                },
-                InkFrame::Cover(ink, receipt) => Face {
-                    live: None,
-                    covered: Some(ink),
-                    receipt: receipt.map(|token| PaletteCover::new(ticket.clone(), token)),
-                },
-            }
+            Face { live: ticket.ink() }
         })
     }
 }
@@ -515,15 +502,7 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
             recv(source.closed) -> _ => return Err("display capture closed".into()),
             recv(pulse) -> _ => {
                 if !eligible() { return Err("owner, display, consent or capture exclusion changed".into()) }
-                if paint.vote(&show.tickets)? {
-                    if !eligible() { return Err("source changed before ink handoff".into()) }
-                    paint.present(&presenter)?;
-                    unsafe { presenter.dcomp.WaitForCommitCompletion() }
-                        .map_err(|e| format!("ink handoff commit: {e}"))?;
-                    if !eligible() { return Err("source changed during ink handoff".into()) }
-                    paint.finish_vote(&show.tickets);
-                    native_dock::wake_if_open();
-                }
+                paint.vote(&show.tickets)?;
             }
             recv(source.frames) -> ready => {
                 ready.map_err(|_| "capture frame channel closed")?;

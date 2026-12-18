@@ -98,7 +98,10 @@ For **Liquid Glass**, choose **Settings → Appearance**. Under **Live refractio
 enable each surface you want and select **Save**. The Launcher and Dock can
 each capture their entire display. AppBar menus can capture the entire
 previous app window if it covers the menu and passes the source checks.
-Windows shows its capture indicator. Nex processes the frames locally and
+Windows may ask to hide the capture border. If you decline or Windows
+requires the border, it can remain visible while Glass is active. Turn off
+display capture for both Launcher and Dock to stop monitor capture.
+Nex processes the frames locally and
 does not save or send them. These choices persist when switching materials.
 Without permission or a usable source,
 the Launcher (including All Apps), Dock and AppBar menus use native Acrylic

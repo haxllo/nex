@@ -5,7 +5,7 @@ use super::{
     BLUR_PAD, Gpu, HWND, Presenter,
     external::{Capture, External, Rect},
     glass_ps,
-    launcher::{liquid_look, geometry::Crop, material_target, now_qpc},
+    launcher::{gate::Ticket, palette::Watch, liquid_look, geometry::Crop, material_target, now_qpc},
 };
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
 use std::{
@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Graphics::Direct3D11::D3D11_BOX,
@@ -48,6 +48,7 @@ fn consent(value: Option<&str>) -> bool {
 
 pub(in crate::overlay) struct Optic {
     state: Arc<AtomicU8>,
+    ticket: Ticket,
     _stop: Sender<()>,
 }
 impl Optic {
@@ -56,7 +57,6 @@ impl Optic {
         prev: isize,
         physical: (i32, i32, i32, i32),
         dpi: u32,
-        light: bool,
         current: impl Fn() -> bool + Send + 'static,
         wake: async_channel::Sender<()>,
     ) -> Option<Self> {
@@ -73,6 +73,8 @@ impl Optic {
         let state = Arc::new(AtomicU8::new(STARTING));
         let (tx, stop) = bounded::<()>(0);
         let flag = state.clone();
+        let ticket = Ticket::new(0);
+        let worker_ticket = ticket.clone();
         std::thread::Builder::new()
             .name("nex-popover-glass".into())
             .spawn(move || {
@@ -80,7 +82,7 @@ impl Optic {
                     // Drop the DComp tree, all source frames and WGC before asking
                     // for Desktop Acrylic on the same lower tree.
                     if let Err(reason) = session(
-                        owner, prev, sheet, dpi, light, &current, &stop, &flag, &wake,
+                        owner, prev, sheet, dpi, &worker_ticket, &current, &stop, &flag, &wake,
                     ) {
                         crate::logging::info(&format!(
                             "[gpui] AppBar dropdown optical fallback: {reason}"
@@ -94,7 +96,10 @@ impl Optic {
                 let _ = wake.try_send(());
             })
             .ok()?;
-        Some(Self { state, _stop: tx })
+        Some(Self { state, ticket, _stop: tx })
+    }
+    pub(in crate::overlay) fn ink(&self) -> Option<glass_ps::InkTone> {
+        if self.live() { self.ticket.ink() } else { None }
     }
     pub(in crate::overlay) fn live(&self) -> bool {
         self.state.load(Ordering::Acquire) == LIVE
@@ -135,7 +140,7 @@ fn session(
     prev: isize,
     sheet: Rect,
     dpi: u32,
-    light: bool,
+    ticket: &Ticket,
     current: &impl Fn() -> bool,
     stop: &Receiver<()>,
     state: &AtomicU8,
@@ -162,11 +167,8 @@ fn session(
     ext.check_current(owner, &[sample])?;
     let gpu = Gpu::acquire(HWND(owner as _))?;
     let shader = glass_ps::GlassPs::new(&gpu.device, &gpu.context)?;
-    let surface_ink = shader.surface_ink(Some(if light {
-        glass_ps::InkTone::Black
-    } else {
-        glass_ps::InkTone::White
-    }))?;
+    let surface_ink = shader.surface_ink(None)?;
+    let mut watch = Watch::default();
     let look = liquid_look();
     let presenter = Presenter::bind(&gpu.device, HWND(owner as _), w, h, false)?;
     let mut last = now_qpc().ok_or("no compositor clock")?;
@@ -189,7 +191,12 @@ fn session(
                 recv(stop) -> _ => break,
                 recv(source.closed) -> _ => break,
                 recv(deadline) -> _ => return Err("no fresh captured frame within two seconds".into()),
-                recv(pulse) -> _ => { if !eligible() {break;} },
+                recv(pulse) -> _ => {
+                    if !eligible() { break; }
+                    if watch.active() && watch.update_liquid(&shader, &surface_ink, ticket, Instant::now())? {
+                        let _ = wake.try_send(());
+                    }
+                },
                 recv(source.frames) -> msg => {
                     if msg.is_err() || !eligible() {break;}
                     let Some(frame)=source.acquire().map_err(|e|e.to_string())? else {continue};
@@ -205,9 +212,11 @@ fn session(
                     frame.Close().map_err(|e|e.to_string())?;
                     if !enabled() || !current() {break;}
                     presenter.present()?;
+                    watch.note_frame(stamp, Instant::now());
                     if state.load(Ordering::Acquire)==STARTING {
                         unsafe {presenter.dcomp.WaitForCommitCompletion()}.map_err(|e|e.to_string())?;
                         if !eligible() {break;}
+                        if !ticket.acknowledge(surface_ink.tone().ok_or("missing popup ink")?) { break; }
                         state.store(LIVE,Ordering::Release);
                         let _=wake.try_send(());
                         deadline=never();
@@ -249,6 +258,7 @@ mod tests {
         let state = Arc::new(AtomicU8::new(STARTING));
         let optic = Optic {
             state: state.clone(),
+            ticket: Ticket::new(0),
             _stop: stop,
         };
         assert!(!optic.live());

@@ -1,5 +1,5 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
-//! Keep the OS capture indicator, accept only matching monitor-sized BGRA,
+//! Respect OS border policy, accept only matching source-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
 use super::{Gpu, Ticket, View, may_capture};
 use crossbeam_channel::{Receiver, bounded};
@@ -127,6 +127,10 @@ impl Capture {
         if !eligible() {
             return Err(Error::new(E_FAIL, "source no longer eligible before capture start"));
         }
+        request_borderless(&capture.session);
+        if !eligible() {
+            return Err(Error::new(E_FAIL, "source changed during border permission request"));
+        }
         capture.session.StartCapture()?;
         Ok(capture)
     }
@@ -163,4 +167,46 @@ impl Capture {
         }
         Ok(texture)
     }
+}
+
+// This is separate from permission to capture. Only ask for an already
+// authorized session. Never stall shutdown waiting for a prompt.
+fn request_borderless(session: &GraphicsCaptureSession) {
+    use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+    use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+    use windows_future::AsyncOperationCompletedHandler;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Apply an existing grant before StartCapture so reopening a menu
+    // does not flash a border. The OS still checks each session.
+    static GRANTED: AtomicBool = AtomicBool::new(false);
+
+    if session.IsBorderRequired() != Ok(true) {
+        return;
+    }
+    if GRANTED.load(Ordering::Acquire)
+        && session.SetIsBorderRequired(false).is_ok()
+        && session.IsBorderRequired() == Ok(false)
+    {
+        return;
+    }
+    let Ok(request) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+    else { return };
+    let session = session.clone();
+    let _ = request.SetCompleted(&AsyncOperationCompletedHandler::<AppCapabilityAccessStatus>::new(
+        move |operation, _| {
+            if let Some(operation) = operation.as_ref()
+                && operation.GetResults() == Ok(AppCapabilityAccessStatus::Allowed)
+            {
+                GRANTED.store(true, Ordering::Release);
+                // May already be closed. Windows has the final say even
+                // when the property setter reports success.
+                let _ = session.SetIsBorderRequired(false);
+                if session.IsBorderRequired() == Ok(true) {
+                    crate::logging::info("[gpui] Windows requires a capture border");
+                }
+            }
+            Ok(())
+        },
+    ));
 }

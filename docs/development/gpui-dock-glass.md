@@ -6,7 +6,7 @@ is off by default; it is separate from selecting the material and is not
 granted by any old Dock environment variable.
 
 While the Glass Dock is visible, Windows Graphics Capture samples the
-display on which the Dock is placed. Nex keeps the Windows capture indicator,
+display on which the Dock is placed. Nex asks Windows for borderless capture,
 disables cursor capture, processes padded Dock/picker crops on the local GPU,
 and does not record or send frames. The Dock excludes itself from capture,
 and the worker declines overlapping Nex windows unless Windows confirms
@@ -22,7 +22,7 @@ the setting off or hiding the Dock stops the session.
 - Compare a desktop pattern and overlapping windows, 100%, 125%, and 150%
   scaling, and moving across display geometries where Dock is supported.
 - Turn the setting off or switch materials; no new optical frame should
-  present, and the capture indicator must stop after the window is hidden.
+  present, and any visible capture indicator must stop after the window is hidden.
 - Verify the Dock, picker gap, taskbar restoration shortcut, and Aero
   transparency behavior still work. Comparison mode retains Explorer and
   is for testing, not required to use Glass.

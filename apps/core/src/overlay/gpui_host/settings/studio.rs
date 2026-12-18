@@ -5,12 +5,12 @@ use super::model::{Page, Values};
 use crate::config::PanelBackground;
 use crate::overlay::gpui_chrome::glyph;
 use crate::overlay::gpui_theme::{Theme, ThemeMode};
-use gpui::{AnyElement, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, div, prelude::*, px, rgb, rgba};
 
 pub(super) const MIN_SIZE: (f32, f32) = (580., 408.);
-pub(super) const DEFAULT_SIZE: (f32, f32) = (736., 560.);
-pub(super) const PREVIEW_WIDTH: f32 = 200.;
-pub(super) const BODY_GAP: f32 = 32.;
+pub(super) const DEFAULT_SIZE: (f32, f32) = (912., 608.);
+pub(super) const PREVIEW_WIDTH: f32 = 164.;
+pub(super) const RAIL: f32 = 196.;
 pub(super) const NAV_HEIGHT: f32 = 52.;
 pub(super) const FOOTER_HEIGHT: f32 = 56.;
 
@@ -25,14 +25,17 @@ pub(super) fn initial_size(width: f32, height: f32) -> (f32, f32) {
 pub(super) struct Layout {
     pub gutter: f32,
     pub preview: bool,
+    pub sidebar: bool,
 }
 
 impl Layout {
     pub fn new(page: Page, width: f32, height: f32) -> Self {
         // Keep long lines and the action column in reach when maximized.
-        let gutter = if width < 720. { 20. } else { ((width - 880.) / 2.).max(24.) };
-        let preview = page == Page::Desktop && width >= 720. && height >= 490.;
-        Self { gutter, preview }
+        let sidebar = width >= 784.;
+        let content = width - if sidebar { RAIL } else { 0. };
+        let gutter = ((content - 760.) / 2.).max(if sidebar { 24. } else { 20. });
+        let preview = sidebar && page == Page::Desktop && height >= 520.;
+        Self { gutter, preview, sidebar }
     }
 }
 
@@ -97,14 +100,6 @@ pub(super) fn appearance(mode: ThemeMode, acrylic: bool) -> (Theme, gpui::Rgba) 
     (t, rgba(0))
 }
 
-fn wallpaper() -> gpui::Background {
-    linear_gradient(
-        145.,
-        linear_color_stop(rgb(0xb2d8f5), 0.),
-        linear_color_stop(rgb(0x46568c), 1.),
-    )
-}
-
 pub(super) fn desktop_preview(v: Values, t: Theme) -> AnyElement {
     let bar = div().h(px(16.)).w_full().flex().items_center().gap(px(5.)).px(px(8.))
         .when(v.bar_enabled, |bar| bar.bg(t.bg_opaque)
@@ -129,8 +124,8 @@ pub(super) fn desktop_preview(v: Values, t: Theme) -> AnyElement {
             strip
         })
     });
-    div().flex().flex_col().flex_shrink_0().w(px(PREVIEW_WIDTH)).pt(px(69.)).gap(px(8.))
-        .child(div().h(px(142.)).rounded(px(12.)).overflow_hidden().bg(wallpaper())
+    div().flex().flex_col().flex_shrink_0().w(px(PREVIEW_WIDTH)).pb(px(16.)).gap(px(8.))
+        .child(div().h(px(106.)).rounded(px(12.)).overflow_hidden().bg(rgb(0x8096ab))
             .flex().flex_col().items_center().justify_between()
             .child(bar).child(launcher).child(dock))
         .child(div().text_size(px(12.)).text_color(t.text_dim).text_center().child("Layout preview"))
@@ -147,7 +142,7 @@ pub(super) fn swatch(material: PanelBackground) -> AnyElement {
         Glass => rgba(0xe9f1ff46),
     };
     let line = if material == Black { rgb(0x626872) } else { rgb(0x74849d) };
-    div().w_full().h(px(40.)).rounded(px(5.)).bg(wallpaper())
+    div().w_full().h(px(40.)).rounded(px(5.)).bg(rgb(0x8096ab))
         .flex().items_center().justify_center().px(px(12.))
         .child(div().h(px(20.)).w_full().flex().items_center().gap(px(5.)).px(px(6.))
             .rounded(px(5.)).bg(layer).border_1().border_color(rgba(0xffffff62))
@@ -165,15 +160,15 @@ mod gpui_settings_studio_tests {
     fn prefer_a_roomy_window_but_only_show_preview_with_room_for_every_control() {
         assert_eq!(initial_size(1280., 720.), DEFAULT_SIZE);
         assert_eq!(initial_size(628., 516.), MIN_SIZE);
-        assert_eq!(initial_size(800., 600.), (736., 492.));
+        assert_eq!(initial_size(800., 600.), (752., 492.));
         for (w, h, preview) in [
-            (736., 560., true), (720., 490., true), (719., 560., false),
+            (912., 608., true), (784., 520., true), (783., 560., false),
             (736., 489., false), (580., 408., false), (1920., 1080., true),
         ] {
             for page in Page::ALL {
                 let layout = Layout::new(page, w, h);
                 assert_eq!(layout.preview, preview && page == Page::Desktop);
-                let reserved = if layout.preview { PREVIEW_WIDTH + BODY_GAP } else { 0. };
+                let reserved = if layout.sidebar { RAIL } else { 0. };
                 let body = w - layout.gutter * 2. - reserved;
                 assert!(body >= 440. && body <= 880.);
                 if page == Page::Launcher { assert!(body >= 540.); }

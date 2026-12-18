@@ -1,7 +1,7 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
-//! Keep the OS capture indicator, accept only matching monitor-sized BGRA,
+//! Respect OS border policy, accept only matching source-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
-use super::{Gpu, View};
+use super::{Gpu, Ticket, View, may_capture};
 use crossbeam_channel::{Receiver, bounded};
 use windows::{
     Foundation::TypedEventHandler,
@@ -27,15 +27,43 @@ use windows::{
     core::{Error, Interface, Result, factory},
 };
 
-pub(super) struct Capture {
+use crate::overlay::refraction::external::Rect;
+use windows_sys::Win32::{
+    Foundation::RECT,
+    Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL, MonitorFromWindow},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::overlay::refraction) struct Display {
+    pub(in crate::overlay::refraction) monitor: isize,
+    pub(in crate::overlay::refraction) rect: Rect,
+}
+
+impl Display {
+    pub(in crate::overlay::refraction) fn measure(hwnd: isize) -> Option<Self> {
+        let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() { return None; }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
+        let RECT { left: l, top: t, right: r, bottom: b } = info.rcMonitor;
+        let rect = Rect { l, t, r, b };
+        rect.size()?;
+        Some(Self { monitor: monitor as isize, rect })
+    }
+}
+
+pub(in crate::overlay::refraction) struct Capture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     display: (u32, u32),
     closed_token: i64,
     frames_token: i64,
-    pub(super) closed: Receiver<()>,
-    pub(super) frames: Receiver<()>,
+    pub(in crate::overlay::refraction) closed: Receiver<()>,
+    pub(in crate::overlay::refraction) frames: Receiver<()>,
 }
 
 impl Drop for Capture {
@@ -48,17 +76,38 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub(super) fn new(gpu: &Gpu, view: View) -> Result<Self> {
+    pub(super) fn new(gpu: &Gpu, view: View, ticket: &Ticket) -> Result<Self> {
+        if !may_capture(view.hwnd, ticket) {
+            return Err(Error::new(E_FAIL, "launcher not current, visible and capture-excluded"));
+        }
+        Self::for_display(gpu, view.monitor, view.crop.display, || may_capture(view.hwnd, ticket))
+    }
+
+    pub(in crate::overlay::refraction) fn for_display(
+        gpu: &Gpu, monitor: isize, size: (u32, u32), eligible: impl Fn() -> bool,
+    ) -> Result<Self> {
+        if !eligible() { return Err(E_FAIL.into()); }
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(E_NOTIMPL.into());
         }
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForMonitor(HMONITOR(view.monitor as _))? };
-        let display = view.crop.display;
+            unsafe { interop.CreateForMonitor(HMONITOR(monitor as _))? };
+        Self::for_item(gpu, item, size, false, eligible)
+    }
+
+    // Share checked BGRA texture acquisition; callers own source selection and consent.
+    pub(in crate::overlay::refraction) fn for_item(
+        gpu: &Gpu, item: GraphicsCaptureItem, display: (u32, u32),
+        only_this_window: bool, eligible: impl Fn() -> bool,
+    ) -> Result<Self> {
+        if !eligible() { return Err(E_FAIL.into()); }
         let size = item.Size()?;
         if (size.Width as u32, size.Height as u32) != display {
-            return Err(E_FAIL.into());
+            return Err(Error::new(E_FAIL, format!(
+                "capture item is {}x{}, but verified source bounds are {}x{}",
+                size.Width, size.Height, display.0, display.1
+            )));
         }
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let device: IDirect3DDevice =
@@ -73,6 +122,18 @@ impl Capture {
         session.SetIsCursorCaptureEnabled(false)?;
         if session.IsCursorCaptureEnabled()? {
             return Err(Error::new(E_FAIL, "cursor exclusion not accepted"));
+        }
+        if only_this_window {
+            // An unsupported property is a hard refusal, not implicit consent to
+            // include owned popups. This surface never falls back to a monitor item.
+            session.SetIncludeSecondaryWindows(false).map_err(|e| {
+                Error::new(e.code(), "Windows could not disable secondary-window capture")
+            })?;
+            if session.IncludeSecondaryWindows().map_err(|e| {
+                Error::new(e.code(), "Windows could not verify secondary-window exclusion")
+            })? {
+                return Err(Error::new(E_FAIL, "secondary-window exclusion not accepted"));
+            }
         }
         // The callbacks only wake the worker. Never queue textures or render
         // on a pool thread; out-of-order callbacks cannot revive an old show.
@@ -96,11 +157,20 @@ impl Capture {
             closed,
             frames,
         };
+        // The owner may have hidden or lost exclusion while the GPU/frame
+        // pool was being allocated. Check again directly at the capture call.
+        if !eligible() {
+            return Err(Error::new(E_FAIL, "source no longer eligible before capture start"));
+        }
+        request_borderless(&capture.session);
+        if !eligible() {
+            return Err(Error::new(E_FAIL, "source changed during border permission request"));
+        }
         capture.session.StartCapture()?;
         Ok(capture)
     }
 
-    pub(super) fn acquire(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+    pub(in crate::overlay::refraction) fn acquire(&self) -> Result<Option<Direct3D11CaptureFrame>> {
         let mut latest = None;
         for _ in 0..2 {
             match self.pool.TryGetNextFrame() {
@@ -117,7 +187,7 @@ impl Capture {
         Ok(latest)
     }
 
-    pub(super) fn texture(&self, frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
+    pub(in crate::overlay::refraction) fn texture(&self, frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
         let content = frame.ContentSize()?;
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -132,4 +202,46 @@ impl Capture {
         }
         Ok(texture)
     }
+}
+
+// This is separate from permission to capture. Only ask for an already
+// authorized session. Never stall shutdown waiting for a prompt.
+fn request_borderless(session: &GraphicsCaptureSession) {
+    use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+    use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+    use windows_future::AsyncOperationCompletedHandler;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Apply an existing grant before StartCapture so reopening a menu
+    // does not flash a border. The OS still checks each session.
+    static GRANTED: AtomicBool = AtomicBool::new(false);
+
+    if session.IsBorderRequired() != Ok(true) {
+        return;
+    }
+    if GRANTED.load(Ordering::Acquire)
+        && session.SetIsBorderRequired(false).is_ok()
+        && session.IsBorderRequired() == Ok(false)
+    {
+        return;
+    }
+    let Ok(request) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+    else { return };
+    let session = session.clone();
+    let _ = request.SetCompleted(&AsyncOperationCompletedHandler::<AppCapabilityAccessStatus>::new(
+        move |operation, _| {
+            if let Some(operation) = operation.as_ref()
+                && operation.GetResults() == Ok(AppCapabilityAccessStatus::Allowed)
+            {
+                GRANTED.store(true, Ordering::Release);
+                // May already be closed. Windows has the final say even
+                // when the property setter reports success.
+                let _ = session.SetIsBorderRequired(false);
+                if session.IsBorderRequired() == Ok(true) {
+                    crate::logging::info("[gpui] Windows requires a capture border");
+                }
+            }
+            Ok(())
+        },
+    ));
 }

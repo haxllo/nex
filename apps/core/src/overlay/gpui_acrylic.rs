@@ -6,6 +6,8 @@ mod shadow;
 
 pub(super) fn cloak_shadow(raw: isize, on: bool) { shadow::cloak(raw, on); }
 
+pub(super) fn is_ambient_shadow(owner: isize, candidate: isize) -> bool { shadow::is_attached(owner, candidate) }
+
 use crate::config::PanelBackground;
 use crate::overlay::{bar::native::set_desktop_acrylic, gpui_theme::ThemeMode};
 use gpui::{Context, Window};
@@ -172,6 +174,11 @@ impl Request {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_layout(self, layout: Layout) -> Self {
+        Self { layout, ..self }
+    }
+
     pub(super) fn apply(self, role: &str) -> bool {
         let live = self.hwnd != 0 && set_desktop_acrylic(self.hwnd, self.dark);
         if self.dark.is_some() {
@@ -263,9 +270,9 @@ impl Surface {
         };
 
         if start {
-            if !super::bar::native::acrylic_allowed(now.hwnd) {
+            if let Some(reason) = super::bar::native::acrylic_refusal(now.hwnd) {
                 self.layer.take();
-                crate::logging::info(&format!("[gpui] {role}: Acrylic disabled by composition or Windows policy"));
+                crate::logging::info(&format!("[gpui] {role}: Acrylic unavailable: {reason}"));
                 return true;
             }
             let place = (|| -> windows::core::Result<()> {

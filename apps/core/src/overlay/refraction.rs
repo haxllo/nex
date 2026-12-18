@@ -22,6 +22,12 @@
 
 #[cfg(feature = "gpui-panel")]
 pub(crate) mod launcher;
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod dock;
+#[cfg(feature = "gpui-panel")]
+mod external;
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod popover;
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};

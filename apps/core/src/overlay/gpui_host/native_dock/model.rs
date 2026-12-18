@@ -64,6 +64,18 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
     )
 }
 
+/// A delayed hover belongs to one icon and one visible Dock generation.
+pub(super) fn hover_ready(
+    epoch: u32,
+    current: u32,
+    explicit: bool,
+    pending: Option<&str>,
+    path: &str,
+    windows: usize,
+) -> bool {
+    epoch == current && !explicit && pending == Some(path) && windows > 1
+}
+
 /// A delayed click can close the old picker, never its successor.
 pub(super) fn picker_should_dismiss(current: u64, dismissed: u64) -> bool {
     current != 0 && current <= dismissed
@@ -162,6 +174,18 @@ mod tests {
         assert_eq!(w, 256.);
         assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + PICKER_GAP + 2.);
     }
+    #[test]
+    fn delayed_hover_cannot_resize_a_replaced_or_clicked_dock() {
+        let ready = |epoch, explicit, pending, count|
+            hover_ready(7, epoch, explicit, pending, "editor", count);
+        assert!(ready(7, false, Some("editor"), 2));
+        assert!(!ready(7, false, None, 2));
+        assert!(!ready(7, false, Some("browser"), 2));
+        assert!(!ready(8, false, Some("editor"), 2));
+        assert!(!ready(7, true, Some("editor"), 2));
+        assert!(!ready(7, false, Some("editor"), 1));
+    }
+
     #[test]
     fn outside_down_does_not_dismiss_newer_picker_or_empty_state() {
         assert!(!picker_should_dismiss(0, 8));

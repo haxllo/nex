@@ -1217,6 +1217,14 @@ impl RuntimeWorker {
     }
 
     fn sync_desktop(&mut self) {
+        #[cfg(feature = "gpui-panel")]
+        {
+            use crate::overlay::refraction;
+            refraction::dock::set_display_consent(self.runtime_config.dock_glass_display_capture);
+            refraction::launcher::set_display_consent(self.runtime_config.launcher_glass_display_capture);
+            refraction::popover::set_window_consent(self.runtime_config.appbar_glass_window_capture);
+            refraction::popover::set_display_consent(self.runtime_config.appbar_glass_display_capture);
+        }
         let requested = self.dock_requested();
         let plan = self.shell_mode.plan(
             requested,

@@ -11,7 +11,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Pixels, Rgba, px};
 
@@ -221,6 +221,16 @@ impl Theme {
         theme
     }
 
+
+    /// The presented optical sheet owns the entire material and silhouette.
+    /// Labels and symbols share the chosen ink; ordinary text paints no fill.
+    pub(crate) fn optical_glass(self) -> Self {
+        let mut t = self.with_glass_ink(1.);
+        t.panel_surface.a = 0.;
+        t.border.a = 0.;
+        t
+    }
+
     /// Glass surface opacity: `--glass-thin` (44% of `--bg-opaque`).
     pub(crate) fn glass_thin(&self) -> Rgba {
         let mut color = self.bg_opaque;
@@ -256,6 +266,47 @@ impl Theme {
         self.text_faint = mix(self.text_faint, target, amount * 0.85);
         self
     }
+}
+
+/// One transition per optical sheet. Drop the previous palette immediately
+/// on fallback, so the next placement starts with its own accepted vote.
+#[derive(Default)]
+pub(crate) struct InkTransition {
+    last: Option<Theme>,
+    from: Option<(Theme, Instant)>,
+}
+
+impl InkTransition {
+    pub(crate) fn sample(&mut self, target: &mut Theme, live: bool, now: Instant) -> bool {
+        if !live {
+            *self = Self::default();
+            return false;
+        }
+        if let Some(last) = self.last && last.mode != target.mode {
+            self.from = Some((last, now));
+        }
+        if let Some((start, since)) = self.from {
+            let progress = now.duration_since(since).div_duration_f32(target.motion.base);
+            if progress >= 1. {
+                self.from = None;
+            } else {
+                let t = progress * progress * (3. - 2. * progress);
+                macro_rules! blend {
+                    ($($field:ident),+) => {$(
+                        target.$field = mix(start.$field, target.$field, t);
+                    )+};
+                }
+                blend!(text, text_dim, text_faint, text_select, accent, accent_fg,
+                    border_strong, divider, hover, hover_strong, pressed, sel, sel_border,
+                    focus, danger, danger_border, danger_wash, icon_bg, kbd_bg, track,
+                    scrollbar_thumb, bg, bg_opaque, bg_raised);
+            }
+        }
+        self.last = Some(*target);
+        self.from.is_some()
+    }
+
+    pub(crate) fn active(&self) -> bool { self.from.is_some() }
 }
 
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
@@ -318,6 +369,27 @@ mod tests {
             ),
             ThemeMode::Dark
         );
+    }
+
+    #[test]
+    fn optical_transition_keeps_the_sheet_clear_and_resets_on_fallback() {
+        let mut fade = InkTransition::default();
+        let now = Instant::now();
+        let dark = Theme::for_mode(ThemeMode::Dark).optical_glass();
+        let light = Theme::for_mode(ThemeMode::Light).optical_glass();
+        let mut frame = dark;
+        assert!(!fade.sample(&mut frame, true, now));
+        for step in 0..=2 {
+            frame = light;
+            let active = fade.sample(&mut frame, true, now + light.motion.base * step / 2);
+            assert_eq!(active, step < 2);
+            assert_eq!(frame.panel_surface.a, 0.);
+            assert_eq!(frame.text, mix(dark.text, light.text, step as f32 / 2.));
+        }
+        assert!(!fade.sample(&mut frame, false, now));
+        frame = dark;
+        assert!(!fade.sample(&mut frame, true, now));
+        assert_eq!(frame.text, dark.text);
     }
 
     #[test]
@@ -437,6 +509,21 @@ mod tests {
             let ratio = (line_l.max(backdrop_l) + 0.05) / (line_l.min(backdrop_l) + 0.05);
             // This tests a decorative edge, not text or a focus indicator.
             assert!((1.65..2.).contains(&ratio), "edge contrast {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn live_optics_uses_shared_ink_without_any_label_or_panel_background() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let base = Theme::for_mode(mode);
+            let optical = base.optical_glass();
+            assert_eq!(optical.panel_surface.a, 0.);
+            assert_eq!(optical.border.a, 0.);
+            assert_eq!(optical.mode, mode);
+            // Controls maintain a distinct hover/selection/focus signal.
+            assert_eq!(optical.hover, base.hover);
+            assert_eq!(optical.sel, base.sel);
+            assert_eq!(optical.focus, base.focus);
         }
     }
 

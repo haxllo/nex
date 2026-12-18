@@ -26,6 +26,8 @@ static STATUS_FONT: LazyLock<Font> = LazyLock::new(|| Font {
 
 struct Strip {
     surface: Surface,
+    glass_policy: Option<(isize, usize, bool)>,
+    wallpaper_active: bool,
     model: Model,
     band: win::Band,
     hwnd: isize,
@@ -75,6 +77,8 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         |_, cx| {
             cx.new(|_| Strip {
                 surface: Surface::default(),
+                glass_policy: None,
+                wallpaper_active: false,
                 band: p.band,
                 token: p.token,
                 hwnd: 0,
@@ -300,6 +304,32 @@ impl Render for Strip {
             window.request_animation_frame();
             win::finish_paint(self.hwnd);
         }
-        self.center_strip()
+        // Only the menu-bar tint can reveal the desktop. Do not consult Windows
+        // policy on every clock / audio paint or while a past lower tree retires.
+        let wallpaper = if let super::acrylic::Material::Glass { settings } = self.model.material {
+            if !self.glass_policy.is_some_and(|(hwnd, revision, _)| (hwnd, revision) == (self.hwnd, settings)) {
+                let reason = super::acrylic_refusal(self.hwnd);
+                let allowed = reason.is_none();
+                self.glass_policy = Some((self.hwnd, settings, allowed));
+                if self.hwnd != 0 {
+                    crate::logging::info(&format!(
+                        "[gpui] AppBar Glass strip: {}",
+                        reason.unwrap_or("wallpaper tint eligible (no capture)"),
+                    ));
+                }
+            }
+            self.glass_policy.is_some_and(|(_, _, allowed)| allowed)
+        } else { false };
+        let wallpaper = wallpaper && !self.surface.has_layer();
+        if wallpaper != self.wallpaper_active {
+            // A premultiplied top-tree swapchain alone is not proof that the
+            // top-level window beneath it is transparent. Activate only the
+            // transparent (not blurred) native window style for this strip.
+            window.set_background_appearance(if wallpaper {
+                WindowBackgroundAppearance::Transparent
+            } else { WindowBackgroundAppearance::Opaque });
+            self.wallpaper_active = wallpaper;
+        }
+        self.center_strip(wallpaper)
     }
 }

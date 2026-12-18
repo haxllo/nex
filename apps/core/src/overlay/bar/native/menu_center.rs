@@ -8,14 +8,8 @@ impl Menu {
     pub(super) fn center_header(&self, mut header: Div, page: Page, cx: &mut Context<Self>) -> Div {
         let narrow = self.band.w as i64 * 96 < self.band.dpi as i64 * 298;
         if page.overview() {
-            header = header.child(
-                div()
-                    .pl(px(rhythm::INSET))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child("Controls"),
-            );
+            // Peer routes share the full header rail. Keep both names
+            // available at ordinary widths and the icons at narrow widths.
             for (index, icon) in ["bar-wifi.svg", "bar-bluetooth.svg"]
                 .into_iter()
                 .enumerate()
@@ -24,10 +18,12 @@ impl Menu {
                     self.target(index, cx)
                         .h(px(rhythm::BUTTON))
                         .gap(px(rhythm::SMALL_GAP))
-                        .flex_none()
+                        .flex_1()
+                        .min_w_0()
+                        .justify_center()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(glyph(icon, 15., self.secondary()))
+                        .child(glyph(icon, 16., self.accent()))
                         .when(!narrow, |s| s.child(self.panel.rows[index].label.clone())),
                 );
             }
@@ -68,7 +64,7 @@ impl Menu {
         row: &Row,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ink = rgb(self.ink);
+        let ink = self.body_ink();
         let home = page == Page::Home;
         let section = self.section(row.separator);
         let (icon, chevron) = match row.choice {
@@ -100,15 +96,27 @@ impl Menu {
                         .child(meta.clone()),
                 )
             });
+        // Keep the numeric value available even when the meter is empty.
+        let percent = row.detail.strip_suffix('%').and_then(|v| v.parse::<u8>().ok());
         let item = self
             .target(i, cx)
             .h(px(h))
-            .child(glyph(icon, 16., ink).flex_none())
+            .when(home, |s| s.child(div().w(px(24.)).flex_none().flex().justify_center()
+                .child(glyph(icon, 19., self.accent()))))
+            .when(!home, |s| s.child(glyph(icon, 16., ink).flex_none()))
             .child(label)
+            .when_some(percent.filter(|_| home && self.band.w * 96 >= self.band.dpi as i32 * 298), |s, n| {
+                s.child(div().flex_none().w(px(38.)).h(px(3.)).rounded_full()
+                    .bg(if self.light { rgba(0x10182033) } else { rgba(0xffffff38) })
+                    .child(div().h_full().w(px(0.38 * f32::from(n.min(100))))
+                        .rounded_full().bg(self.accent())))
+            })
             .when(!row.detail.is_empty() && !row.checked, |s| {
                 s.child(
                     div()
-                        .flex_none()
+                        .flex_1()
+                        .min_w_0()
+                        .justify_center()
                         .text_size(px(12.))
                         .text_color(self.secondary())
                         .child(row.detail.clone()),

@@ -9,7 +9,7 @@ use super::{Feedback, OverlayEvent, Sender, SystemTheme};
 use crate::overlay::gpui_chrome::glyph;
 use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, Render, Window,
+    Animation, AnimationExt, AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent, Render, Window,
     PathPromptOptions, ScrollHandle, StatefulInteractiveElement, Task, div, prelude::*, px, rgb, rgba,
 };
 
@@ -59,8 +59,10 @@ fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<B
     for &field in page.fields() {
         let label = match field {
             Bar | Dock | AutoHide => "Desktop",
+            Material => "Appearance",
+            DockGlass | LauncherGlass | AppBarGlass | AppBarDisplay => "Live refraction",
             Startup => "Startup & shortcut",
-            Material | Layout | Grid => "Launcher",
+            Layout | Grid => "Launcher",
             Fill | Pins => "Quick Launch",
             Mode | Files | Folders | Results => "Search",
             Dsl | Provider => "Search behavior",
@@ -85,6 +87,14 @@ fn field_hint(field: Field) -> Option<&'static str> {
     match field {
         Field::Bar => Some("Keep menus and system controls at the top of the screen."),
         Field::AutoHide => Some("Move the pointer to the screen edge to reveal it."),
+        Field::LauncherGlass if crate::overlay::refraction::launcher::preview_override() =>
+            Some("Display capture is also enabled by NEX_GPUI_LAUNCHER_MATERIALS. Remove it and restart to use this switch alone."),
+        Field::AppBarGlass if crate::overlay::refraction::popover::preview_override() =>
+            Some("Window capture is also enabled by NEX_GPUI_APPBAR_POPOVER_GLASS. Remove it and restart to use this switch alone."),
+        Field::LauncherGlass => Some("Samples the whole display while the Launcher or All Apps is open."),
+        Field::DockGlass => Some("Samples the whole display while the Dock or its picker is visible."),
+        Field::AppBarGlass => Some("Samples the entire previous app window only while a dropdown is open."),
+        Field::AppBarDisplay => Some("Samples the whole display while a dropdown is open, including wallpaper. Overrides window capture."),
         Field::Fill => Some("Fill empty slots after pinned apps."),
         Field::Dsl => Some("Use operators and prefixes to narrow a query."),
         _ => None,
@@ -131,6 +141,7 @@ pub(super) struct Settings {
     focus: FocusHandle,
     scroll: ScrollHandle,
     page: Page,
+    motion: bool,
     selected: Option<Action>,
     confirm_close: bool,
     close_after_save: bool,
@@ -192,6 +203,7 @@ impl Settings {
             _policy_task: policy_task,
             scroll: ScrollHandle::new(),
             page: Page::Desktop,
+            motion: crate::overlay::platform::animations_enabled(),
             selected: None,
             confirm_close: false,
             close_after_save: false,
@@ -326,7 +338,7 @@ impl Settings {
         if self.confirm_close { return matches!(action, Action::Stay | Action::Discard | Action::Save); }
         match action {
             Action::Page(_) => true,
-            Action::Choose(choice) => self.page == Page::Launcher && self.draft.enabled(choice.field(), true),
+            Action::Choose(choice) => self.page.fields().contains(&choice.field()) && self.draft.enabled(choice.field(), true),
             Action::Step(field, forward) => self.draft.enabled(field, forward),
             Action::Record | Action::Browse | Action::Paste => !self.draft.saving,
             Action::Remove(id) => !self.draft.saving && self.draft.extra.folders.len() > 1
@@ -341,6 +353,7 @@ impl Settings {
         if !self.enabled(action) { return; }
         match action {
             Action::Page(page) => {
+                self.motion = self.selected.is_none() && crate::overlay::platform::animations_enabled();
                 self.page = page;
                 self.scroll = ScrollHandle::new();
             }
@@ -425,6 +438,13 @@ impl Settings {
         if key.modifiers.control {
             if event.is_held { return; }
             match key.key.as_str() {
+                "1" | "2" | "3" | "4" | "5" => {
+                    let page = Page::ALL[(key.key.as_bytes()[0] - b'1') as usize];
+                    if self.enabled(Action::Page(page)) {
+                        self.selected = Some(Action::Page(page));
+                        self.run(Action::Page(page), window, cx);
+                    }
+                }
                 "s" => self.run(Action::Save, window, cx),
                 "v" if self.page == Page::Folders => self.run(Action::Paste, window, cx),
                 _ => return,
@@ -540,6 +560,16 @@ impl Settings {
                         .flex().items_center().justify_center()
                         .when(selected, |dot| dot.child(div().size(px(7.)).rounded(px(4.)).bg(fg))))
                     .child(label.to_owned()));
+        } else if let Action::Page(page) = action {
+            let icon = match page {
+                Page::Desktop => "controls-home.svg",
+                Page::Appearance => "controls-sun.svg",
+                Page::Launcher => "show-apps.svg",
+                Page::Search => "search.svg",
+                Page::Folders => "command-folder.svg",
+            };
+            button = button.w_full().justify_start().gap(px(8.)).px(px(8.))
+                .child(glyph(icon, 15., fg)).child(label.to_owned());
         } else if toggle {
             let on = label == "On";
             let track = if !enabled { t.border_strong } else if on { t.focus } else { t.track };
@@ -553,7 +583,6 @@ impl Settings {
             button = button
                 .when(step, |b| b.w(px(32.)).text_size(px(17.)))
                 .when(!step, |b| b.px(px(13.)))
-                .when(tab, |b| b.min_w(px(91.)))
                 .when(matches!(action, Action::Choose(_)), |b| b.w(px(94.)))
                 .when(matches!(action, Action::Save | Action::Revert), |b| b.min_w(px(84.)))
                 .child(label.to_owned());
@@ -591,6 +620,10 @@ impl Settings {
             return row.flex_col().gap(px(3.)).pt(px(4.)).pb(px(9.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(field.title()))
                 .child(choices)
+                .when(self.draft.edit.panel_background == crate::config::PanelBackground::Glass, |r| {
+                    r.child(div().text_size(px(13.)).text_color(t.text_dim)
+                        .child("Enable capture per surface. Frames stay local and are never saved. Windows may ask to hide the capture border."))
+                })
                 .into_any_element();
         }
         let mut row = row.items_center().justify_between().min_h(px(52.)).py(px(6.)).gap(px(12.))
@@ -699,10 +732,21 @@ impl Render for Settings {
         let (t, fill) = studio::appearance(mode, self.draw_acrylic(window, cx));
         let viewport = window.viewport_size();
         let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
-        let mut navigation = div().flex().items_center().justify_center().gap(px(3.))
-            .flex_shrink_0().h(px(studio::NAV_HEIGHT)).border_b_1().border_color(t.divider);
+        let mut navigation = div().flex().flex_shrink_0().bg(t.bg_raised)
+            .border_color(t.divider)
+            .when(layout.sidebar, |n| n.w(px(studio::RAIL)).flex_col().border_r_1().px(px(12.))
+                .child(div().flex().items_center().gap(px(9.)).h(px(64.)).pl(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD).child(glyph("brand.svg", 18., t.text)).child("Settings")))
+            .when(!layout.sidebar, |n| n.items_center().justify_center().h(px(studio::NAV_HEIGHT)).border_b_1());
         for page in Page::ALL {
-            navigation = navigation.child(self.button(Action::Page(page), page.label(), t, cx));
+            let entry = self.button(Action::Page(page), page.label(), t, cx);
+            navigation = navigation.child(div().flex().flex_col()
+                .when(!layout.sidebar, |e| e.w(px(if page == Page::Appearance { 132. } else { 106. })))
+                .child(entry));
+        }
+        if layout.preview {
+            navigation = navigation.child(div().flex_1())
+                .child(div().pl(px(4.)).child(studio::desktop_preview(self.draft.edit, t)));
         }
 
         // Titles, groups and controls remain direct children of the scroll
@@ -714,7 +758,7 @@ impl Render for Settings {
             rows = rows.child(match row {
                 BodyRow::Section(label) => div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD)
                     .when(index == 0, |b| b.pt(px(19.)).pb(px(8.)).text_size(px(25.)).line_height(px(31.)))
-                    .when(index != 0, |b| b.pt(px(16.)).pb(px(3.)).text_size(px(16.)).line_height(px(21.)))
+                    .when(index != 0, |b| b.pt(px(24.)).pb(px(4.)).text_color(t.text_dim).text_size(px(13.)).line_height(px(18.)))
                     .child(label).into_any_element(),
                 BodyRow::Field(field) => self.row(field, t, cx),
                 BodyRow::Shortcut => self.shortcut(t, cx),
@@ -722,31 +766,38 @@ impl Render for Settings {
                 BodyRow::Folder(id) => self.folder(id, t, cx),
             });
         }
-        let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).gap(px(studio::BODY_GAP))
-            .child(rows)
-            .when(layout.preview, |body| body.child(studio::desktop_preview(self.draft.edit, t)));
+        let rows = if self.motion {
+            rows.with_animation(("settings-page", self.page as usize),
+                Animation::new(std::time::Duration::from_millis(135)),
+                |rows, t| rows.opacity(1. - 0.18 * (1. - t).powi(3))).into_any_element()
+        } else { rows.into_any_element() };
+        let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).child(rows);
 
+        let status = self.status();
+        let show_footer = !status.is_empty() || self.draft.dirty();
         let mut footer = div().flex().items_center().gap(px(2.)).flex_shrink_0()
-            .h(px(studio::FOOTER_HEIGHT)).px(px(layout.gutter)).bg(t.bg_raised)
+            .h(px(studio::FOOTER_HEIGHT)).px(px(layout.gutter))
             .border_t_1().border_color(t.divider)
             .child(div().id("settings-status").flex_1().min_w(px(0.)).max_h(px(42.))
                 .overflow_y_scroll().text_size(px(12.5)).line_height(px(17.)).pr(px(8.))
                 .text_color(if self.draft.error.is_some() && !self.confirm_close { t.danger } else { t.text_dim })
-                .child(self.status()));
+                .child(status));
         if self.confirm_close {
             footer = footer.child(self.button(Action::Stay, "Keep editing", t, cx))
                 .child(self.button(Action::Discard, "Discard", t, cx))
                 .child(self.button(Action::Save, "Save and close", t, cx));
-        } else {
+        } else if self.draft.dirty() || self.draft.saving {
             footer = footer.child(self.button(Action::Revert, "Revert", t, cx))
                 .child(self.button(Action::Save, "Save", t, cx));
         }
-        div().size_full().flex().flex_col().bg(fill)
+        let content = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(body)
+            .when(show_footer, |c| c.child(footer));
+        div().size_full().flex().when(!layout.sidebar, |s| s.flex_col()).bg(fill)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|view, _, _, _| view.echo.pending = None))
             .font_family(LauncherType::family()).text_size(px(14.)).line_height(px(19.)).text_color(t.text)
-            .child(navigation).child(body).child(footer)
+            .child(navigation).child(content)
     }
 }
 
@@ -756,7 +807,7 @@ mod gpui_settings_view_tests {
 
     #[test]
     fn direct_choices_wrap_in_visual_order_and_keep_one_keyboard_scroll_target() {
-        let rows = dashboard_rows(Page::Launcher, []);
+        let rows = [Page::Appearance, Page::Launcher].into_iter().flat_map(|p| dashboard_rows(p, [])).collect::<Vec<_>>();
         for options in [&Choice::MATERIALS[..], &Choice::LAYOUTS[..]] {
             for (i, &choice) in options.iter().enumerate() {
                 let next = options[(i + 1) % options.len()];

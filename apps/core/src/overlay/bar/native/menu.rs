@@ -10,7 +10,7 @@ use super::{
     window as win,
 };
 use crate::config::PanelBackground;
-use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_theme::{LauncherType, ThemeMode}, tray};
+use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_theme::{InkTransition, LauncherType, Theme, ThemeMode}, tray};
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -315,9 +315,7 @@ pub(super) fn request(
         } else {
             height.clamp(160, 354)
         },
-        if hit == Hit::Clock {
-            menu_policy::Anchor::Center
-        } else if hit.align_start() {
+        if hit.align_start() {
             menu_policy::Anchor::Start
         } else {
             menu_policy::Anchor::End
@@ -382,6 +380,13 @@ pub(super) fn request(
 }
 
 struct Menu {
+    motion: bool,
+    optic: Option<crate::overlay::refraction::popover::Optic>,
+    optical_attempted: bool,
+    reveal_wait: Option<Instant>,
+    optical_theme: Option<Theme>,
+    ink_transition: InkTransition,
+    optical_wake: async_channel::Sender<()>,
     backdrop: Surface,
     material: Material,
     page: Option<Page>,
@@ -566,15 +571,37 @@ fn tab_direction(key: &str, mut modifiers: Modifiers) -> Option<bool> {
 }
 
 impl Menu {
+    // Uncloaking and foreground activation can lag the GPUI presentation
+    // callback. Do not permanently select fallback on that first draw.
+    fn ready_for_optics(&mut self, hwnd: isize, window: &Window) -> bool {
+        if !crate::overlay::refraction::popover::enabled()
+            || (unsafe { GetForegroundWindow() as isize } == hwnd
+                && win::placed(hwnd, self.band) && win::revealed(hwnd))
+        {
+            return true;
+        }
+        if self.reveal_wait.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(120) {
+            return true;
+        }
+        window.request_animation_frame();
+        false
+    }
+
+    fn body_ink(&self) -> Rgba {
+        self.optical_theme.map_or_else(|| rgb(self.ink), |t| t.text)
+    }
     fn secondary(&self) -> Rgba {
+        if let Some(t) = self.optical_theme { return t.text_dim; }
         rgb(if self.light { 0x51545d } else { 0xbdc0c8 })
     }
 
     fn accent(&self) -> Rgba {
+        if let Some(t) = self.optical_theme { return t.text; }
         rgb(if self.light { 0x393fa5 } else { 0xb5b8ff })
     }
 
     fn hover_fill(&self) -> Rgba {
+        if let Some(t) = self.optical_theme { return t.hover_strong; }
         rgb(if self.light { 0xebecf4 } else { 0x303139 })
     }
 
@@ -619,7 +646,9 @@ impl Menu {
         };
         let revision = self.revision;
         let hover = self.hover_fill();
-        let pressed = rgb(if self.light { 0xdbdeee } else { 0x41434d });
+        let pressed = if let Some(t) = self.optical_theme {
+            t.pressed
+        } else { rgb(if self.light { 0xdbdeee } else { 0x41434d }) };
         button
             .cursor_pointer()
             .when(self.selected == Some(i), |s| {
@@ -677,7 +706,9 @@ impl Client for Menu {
     const ROLE: &'static str = "AppBar dropdown";
 
     fn surface(&mut self) -> &mut Surface { &mut self.backdrop }
-    fn style(&self) -> (PanelBackground, ThemeMode) { self.material.style(self.light) }
+    fn style(&self) -> (PanelBackground, ThemeMode) {
+        self.material.popup_style(self.light, self.optical_attempted && self.optic.as_ref().is_none_or(|o| o.fallback()))
+    }
     fn material_policy(&self) -> usize { super::acrylic::revision() }
     fn layout(&self, window: &Window, raw: isize) -> Layout {
         if self.done || !self.lifetime.live.load(Ordering::Acquire)
@@ -692,8 +723,53 @@ impl Client for Menu {
 
 impl Render for Menu {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.draw_acrylic(w, cx);
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
+        if self.presented && !self.done && !self.optical_attempted
+            && let Material::Glass { settings } = self.material
+            && self.ready_for_optics(hwnd, w) {
+            self.optical_attempted = true;
+            if crate::overlay::refraction::popover::enabled() {
+                if !super::acrylic_allowed(hwnd) {
+                    crate::logging::info("[gpui] AppBar dropdown optical fallback: Windows material policy denied");
+                } else if let Some(scope) = crate::overlay::refraction::popover::selected(
+                    self.previous.filter(|p| p.valid()).map(|p| p.hwnd)
+                ) {
+                    use crate::overlay::refraction::popover::Scope;
+                    let previous = self.previous;
+                    if scope == Scope::Display {
+                        crate::overlay::refraction::set_capture_exclusion(hwnd, true);
+                    }
+                    let life = self.lifetime.clone();
+                    let band = self.band;
+                    self.optic = crate::overlay::refraction::popover::Optic::start(
+                        hwnd, scope, (band.x, band.y, band.w, band.h), band.dpi,
+                        move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
+                            && (scope == Scope::Display || previous.is_some_and(|p| p.valid()))
+                            && super::acrylic::revision() == settings
+                            && unsafe {GetForegroundWindow() as isize} == hwnd
+                            && win::placed(hwnd, band) && win::revealed(hwnd),
+                        self.optical_wake.clone(),
+                    );
+                    if self.optic.is_none() {
+                        crate::logging::info("[gpui] AppBar dropdown optical fallback: could not start popup optics");
+                    }
+                } else {
+                    crate::logging::info("[gpui] AppBar dropdown optical fallback: no valid prior foreground window");
+                }
+            }
+        }
+        self.draw_acrylic(w, cx);
+        let ink = self.optic.as_ref().and_then(|o| o.ink());
+        let mut theme = Theme::for_mode(ink.map_or(ThemeMode::Dark, |tone| tone.mode())).optical_glass();
+        if self.ink_transition.sample(&mut theme, ink.is_some(), std::time::Instant::now()) {
+            w.request_animation_frame();
+        }
+        self.optical_theme = ink.map(|_| theme);
+        if self.optic.as_ref().is_some_and(|o| o.covering()) {
+            let weak=cx.weak_entity();
+            w.on_next_frame(move |_,cx| { let _=weak.update(cx,|v,_| { if let Some(o)=&v.optic {o.covered();} }); });
+            w.request_animation_frame();
+        }
         if !self.drawing
             && !self.done
             && win::owned(hwnd, self.lifetime.token)
@@ -752,7 +828,7 @@ impl Render for Menu {
             w.request_animation_frame();
             win::finish_paint(hwnd);
         }
-        let ink = rgb(self.ink);
+        let ink = self.body_ink();
         let mut list = div()
             .id("nex-menu-rows")
             .min_h_0()
@@ -861,6 +937,16 @@ impl Render for Menu {
                 });
             list = list.child(section.child(row));
         }
+        // Only animate the content on navigation. The capture surface,
+        // scroll targets and click bounds are stationary from frame one.
+        let list = if let Some(page) = self.page.filter(|_| self.motion) {
+            list.with_animation(("control-page", page as usize),
+                Animation::new(Duration::from_millis(120)),
+                |list, progress| list.opacity(1. - 0.16 * (1. - progress).powi(3)))
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
         div()
             .size_full()
             .flex()
@@ -869,8 +955,8 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .when(matches!(self.material, Material::Acrylic { .. }), |s| s.rounded(px(12.)))
-            .when(!self.backdrop.live(), |s| s.bg(rgb(self.surface)))
+            .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
+            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| s.bg(rgb(self.surface)))
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))
@@ -894,6 +980,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
         point(px(r.x as f32 / scale), px(r.y as f32 / scale)),
         size(px(r.w as f32 / scale), px(r.h as f32 / scale)),
     );
+    let (optical_wake, optical_recv) = async_channel::bounded(1);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -913,6 +1000,13 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 })
                 .detach();
                 Menu {
+                    motion: crate::overlay::platform::animations_enabled(),
+                    optic: None,
+                    optical_attempted: false,
+                    reveal_wait: None,
+                    optical_theme: None,
+                    ink_transition: Default::default(),
+                    optical_wake,
                     page: req.page,
                     calendar: req
                         .calendar
@@ -982,6 +1076,11 @@ pub(super) fn open(req: Request, cx: &mut App) {
         let _ = req.events.send(Reply::MenuFailed(req.lifetime.token));
         return;
     };
+    cx.spawn(async move |cx| {
+        while optical_recv.recv().await.is_ok() {
+            if handle.update(cx, |_,_,cx| cx.notify()).is_err() { break; }
+        }
+    }).detach();
     win::sync_client_size(hwnd, r);
     win::finish_paint(hwnd);
     cx.spawn(async move |cx| {
@@ -1156,8 +1255,19 @@ mod gpui_controls_lease_tests {
             lease.palette = (acrylic.surface, false, acrylic.material);
             assert!(!lease.changed(&acrylic, false));
             assert!(lease.changed(&glass, false));
-            for mode in [B::Black, B::White, B::Glass] {
+            // Scheduling a Glass popup is distinct from opening its optical
+            // face. It starts covered, and may request Acrylic only after
+            // the optical worker declines or finishes releasing its layer.
+            assert!(matches!(glass.material, super::Material::Glass { .. }));
+            let light = theme == Theme::Light;
+            assert_eq!(glass.material.popup_style(light, false).0, B::Black);
+            assert_eq!(glass.material.popup_style(light, true).0, B::Acrylic);
+            lease.palette = (glass.surface, false, glass.material);
+            assert!(!lease.changed(&glass, false));
+            assert!(lease.changed(&acrylic, false));
+            for mode in [B::Black, B::White] {
                 assert_eq!(sample(mode).material, super::Material::Solid);
+                assert!(lease.changed(&sample(mode), false));
             }
         }
     }

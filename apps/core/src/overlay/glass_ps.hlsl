@@ -37,12 +37,15 @@ cbuffer CB : register(b0)
     float4 uSub;    // xy: shift of the glass centre from the window centre, device px (sub pixel placement; also where a SHAPE sits inside a larger window)
                     // zw: extra shift of the outline only (test placement)
     float4 uOpt;    // x: 1 = the corners are not cut out here (the whole rectangle is covered; a window's corners are cut by the system)
-                    // y: share of the frost left at the very edge (it grows to the whole frost across the rim): less frost, more visible bending
+                    // y: share of the frost left at the edge in the historical filter.
+                    // z: foreground contrast mode (0 none, 1 white ink, 2 black ink).
+                    // w: 1 = balance softness in output pixels, across the bent shoulder.
     float4 uLensA;  // x: number of lenses (0: the lens loop does not run)  y: frost sigma CSS px  z: zoom  w: thickness (share of the rim width)
     float4 uLensB;  // x: rim width max CSS px  y: rim width as a share of the lens's short side  z: brightness  w: highlight line gain
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
+    float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -104,6 +107,52 @@ float3 TapSmooth(float2 q, float2 gx, float2 gy, float major, float lodFrost)
     return lerp(sh, fr, w);
 }
 
+// Device-space blur must follow the local warp. A constant source mip
+// looks artificially sharp where the rim minifies the scene and too fuzzy
+// where it magnifies. J maps output offsets to source offsets; its principal
+// axes describe the source-space footprint of the same soft output kernel.
+struct SoftFootprint
+{
+    float lod;
+    float2 spread;
+};
+
+SoftFootprint BalancedFootprint(float2 gx, float2 gy, float sigma)
+{
+    float xx = dot(float2(gx.x, gy.x), float2(gx.x, gy.x));
+    float yy = dot(float2(gx.y, gy.y), float2(gx.y, gy.y));
+    float xy = gx.x * gx.y + gy.x * gy.y;
+    float diff = xx - yy;
+    float gap = sqrt(max(0.0, diff * diff + 4.0 * xy * xy));
+    float larger = 0.5 * (xx + yy + gap);
+    float smaller = 0.5 * (xx + yy - gap);
+    // A folded contour can have a near-zero or unusually large derivative.
+    // Bound the footprint there: no sharp alias or far-reaching ghost taps.
+    float minor = clamp(sqrt(max(0.0, smaller)), 0.72, 3.0);
+    float major = clamp(sqrt(max(0.0, larger)), minor, 5.0);
+    float2 axis = abs(xy) > 0.00001
+        ? normalize(float2(xy, larger - xx))
+        : ((xx >= yy) ? float2(1.0, 0.0) : float2(0.0, 1.0));
+
+    SoftFootprint f;
+    f.lod = min(log2(max(1.0, 1.2 * sigma * minor)), MAX_LOD);
+    float rest = sigma * sqrt(max(0.0, major * major - minor * minor));
+    f.spread = axis * (min(rest, 4.0 * sigma) * 1.7320508);
+    return f;
+}
+
+float3 TapBalanced(float2 q, SoftFootprint f)
+{
+    float3 middle = tA.SampleLevel(sLin, q / uWin.zw, f.lod).rgb;
+    if (dot(f.spread, f.spread) < 0.12)
+        return middle;
+    float3 minus = tA.SampleLevel(sLin, (q - f.spread) / uWin.zw, f.lod).rgb;
+    float3 plus = tA.SampleLevel(sLin, (q + f.spread) / uWin.zw, f.lod).rgb;
+    // Three-node Gaussian quadrature: preserve the target footprint
+    // variance without running the full Snell solve for every filter tap.
+    return (4.0 * middle + minus + plus) / 6.0;
+}
+
 float4 VSMain(uint id : SV_VertexID) : SV_Position
 {
     float2 p = float2((id << 1) & 2, id & 2);
@@ -152,6 +201,47 @@ float ShapeDist(float2 p, float2 h, float r, out float2 n)
     return max(q.x, q.y) - r;
 }
 
+// Compact C2 positive part: exact max(x, 0) outside the join. Applied
+// only to the curve direction; it does not touch silhouette or distance.
+float ClassicPositive(float x, float k)
+{
+    float t = saturate((x + k) / (2.0 * k));
+    return (x >= k) ? x : k * t * t * t * (2.0 - t);
+}
+
+float2 ClassicWindowNormal(float2 p, float2 h, float r, float B)
+{
+    float rO = min(max(r, B), min(h.x, h.y));
+    if (uClassic.x <= 0.5)
+    {
+        float2 n;
+        ShapeDist(p, h, rO, n);
+        return n;
+    }
+    // The old larger optical radius already angles rays into the corner.
+    // But normalizing its positive quadrant abruptly starts/stops the
+    // tangent derivative; near the inside diagonal the nearest side
+    // also switches. Round these two changes without replacing the lens.
+    float2 q = abs(p) - (h - rO);
+    float k = min(clamp(0.27 * B, 4.0, 12.0), 0.40 * min(h.x, h.y));
+    k = max(k, 0.01);
+    float m = q.y + ClassicPositive(q.x - q.y, k);
+    q += ClassicPositive(k - m, k);
+    float2 n = float2(ClassicPositive(q.x, k), ClassicPositive(q.y, k));
+    float2 sg = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 refined = n * sg / max(length(n), 0.0001);
+    // Finish the local join before the short side's midpoint. Otherwise
+    // a compact pane can pick up a tiny vertical component on a straight
+    // side where its rounder optical radius almost reaches the midline.
+    float2 hi = min(float2(rO + k, rO + k), h - 1.0);
+    float2 lo = hi - min(float2(0.80 * k, 0.80 * k), 0.3 * hi);
+    float2 local = 1.0 - smoothstep(lo, hi, h - abs(p));
+    float2 original;
+    ShapeDist(p, h, rO, original);
+    float weight = local.x * local.y;
+    return weight <= 0.0 ? original : normalize(lerp(original, refined, weight));
+}
+
 // STEP 2. Height profile of the rim: a squircle, vertical at the edge (t = 0), flat on top (t = 1). 1 - (1-t)^4 written without the cancellation.
 float HeightProfile(float t)
 {
@@ -169,6 +259,46 @@ float RimShift(float t, float B, float T)
     float inc = atan(slope);
     float refr = asin(sin(inc) / IOR);
     return T * tan(inc - refr);
+}
+
+float LiquidSlope(float t)
+{
+    // Start relaxing immediately at the lip. A flat slope there can
+    // fold the ray map where adjacent side normals meet in the corner.
+    float shoulder = 1.0 - t;
+    return 1.5 * shoulder * shoulder * (1.0 + 0.6 * t);
+}
+
+// Opt-in Classic shoulder. Preserve the historical sign, shoulder extent
+// and zoom, but carry light inward along a bounded one-to-one path rather
+// than letting the large Snell offset sweep back over the same backdrop.
+// Both lobes and their first two derivatives vanish at their inner ends.
+// The straight inward map's slope is bounded below by
+// 1/zoom - 1.875 * (.29 + .025/.38), positive for Classic's 1.03 zoom.
+// The lower broad-lobe gain also leaves margin for the oblique corner field.
+float WindowRimShift(float t, float B, float depth)
+{
+    if (uClassic.y <= 0.5)
+        return RimShift(t, B, B * depth);
+    float a = saturate(t);
+    if (uClassic.w > 0.5)
+    {
+        // Smooth convex bevel. The slope and its derivative vanish at
+        // the planar interior. Trace a normal viewing ray through the
+        // air/glass interface to an effective image plane 1.08 B below.
+        // tan(i-r) = (tan(i)-tan(r))/(1+tan(i)*tan(r)), with Snell's
+        // sin(r)=sin(i)/IOR. At the lip tan(i)=1.5 gives 0.45 B shift.
+        float slope = LiquidSlope(a);
+        float transmitted = slope * rsqrt(IOR*IOR + (IOR*IOR - 1.0)*slope*slope);
+        float bend = (slope - transmitted) / (1.0 + slope * transmitted);
+        return B * 1.08 * saturate(depth / 2.4) * bend;
+    }
+    float b = saturate(t / 0.38);
+    // The small lobe rounds the outside lip; the broad one joins the
+    // original center image gradually over the full, existing shoulder.
+    float ea = 1.0 - a * a * a * (10.0 + a * (-15.0 + 6.0 * a));
+    float eb = 1.0 - b * b * b * (10.0 + b * (-15.0 + 6.0 * b));
+    return B * saturate(depth / 2.4) * (0.29 * ea + 0.025 * eb);
 }
 
 float SigmaToLod(float sigmaDevice)
@@ -273,6 +403,151 @@ float4 ApplyLens(uint i, float4 base, float2 pos)
     return o;
 }
 
+// Use relative, linear luminance for foreground legibility. These passes
+// are only enabled by the opted-in native launcher; historical shader
+// renders keep uOpt.z = 0 and never sample an ink decision.
+float3 LinearRgb(float3 rgb)
+{
+    return lerp(rgb / 12.92, pow((rgb + 0.055) / 1.055, 2.4), step(0.04045, rgb));
+}
+
+float3 EncodedRgb(float3 rgb)
+{
+    return lerp(rgb * 12.92, 1.055 * pow(rgb, 1.0 / 2.4) - 0.055, step(0.0031308, rgb));
+}
+
+// A tiny one-pixel R8 target sees only the categorical ink decision. The
+// samples and their aggregate never leave the GPU, including when WGC is on.
+float BaselineSceneInk()
+{
+    float2 size = 2.0 * uShape.xy * uShape.w;
+    float blacks = 0.0, whites = 0.0;
+    [loop] for (int y = 0; y < 8; ++y)
+    {
+        [loop] for (int x = 0; x < 8; ++x)
+        {
+            float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            float lit = dot(LinearRgb(rgb), LUMA_W);
+            // Choose the ink which needs the smallest visible lightness
+            // correction. Work in roughly perceptual space for this score.
+            float perceived = sqrt(lit);
+            blacks += max(0.0, sqrt(0.24) - perceived);
+            whites += max(0.0, perceived - sqrt(0.125));
+        }
+    }
+    return (blacks <= whites) ? 1.0 : 0.0;   // black ink, or white ink
+}
+
+float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
+{
+    // The unmodified #741 profile keeps its exact one-shot vote.
+    [branch] if (uClassic.z <= 0.5) return BaselineSceneInk();
+    float2 size = 2.0 * uShape.xy * uShape.w;
+    float lightVotes = 0.0;
+    float blackCost = 0.0, whiteCost = 0.0, dark = 0.0, bright = 0.0;
+    [loop] for (int y = 0; y < 8; ++y)
+    {
+        [loop] for (int x = 0; x < 8; ++x)
+        {
+            float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            if (uClassic.w > 0.5) rgb += 0.12 * rgb * (1.0 - rgb);
+            float lit = dot(LinearRgb(rgb), LUMA_W);
+            lightVotes += smoothstep(0.10, 0.26, lit);
+            float perceptual = sqrt(lit);
+            blackCost += max(0.0, sqrt(0.213) - perceptual);
+            // A bright accent can be locally compressed. Do not let it
+            // make the much larger dark area underneath the pane turn gray.
+            whiteCost += min(0.28, max(0.0, perceptual - sqrt(0.145)));
+            dark += 1.0 - smoothstep(0.12, 0.23, lit);
+            bright += smoothstep(0.20, 0.38, lit);
+        }
+    }
+    // Near equal black/white contrast, keep a dead band around the
+    // midpoint. Vote on the same modest midtone lift used by the lens.
+    if (uClassic.w > 0.5)
+    {
+        float threshold = uOpt.z > 1.5 ? 0.42 : (uOpt.z > 0.5 ? 0.58 : 0.5);
+        return lightVotes >= 64.0 * threshold ? 1.0 : 0.0;
+    }
+    dark /= 64.0;
+    bright /= 64.0;
+    float advantage = (whiteCost - blackCost) / 64.0;
+    // Previous ink is supplied only as the same categorical value the
+    // worker already knows. Uncertain mixtures hold the current ink;
+    // choosing black takes a clearly brighter scene, not a bright tile.
+    if (uOpt.z > 1.5)
+        return (dark >= 0.60 || (dark >= 0.45 && advantage < 0.026) || advantage < -0.038) ? 0.0 : 1.0;
+    if (uOpt.z > 0.5)
+        return (dark < 0.28 && (bright >= 0.54 || (dark < 0.14 && advantage > 0.070)) && advantage > 0.031) ? 1.0 : 0.0;
+    return (dark < 0.43 && (bright >= 0.48 || (dark < 0.14 && advantage > 0.065)) && advantage > 0.012) ? 1.0 : 0.0;
+}
+
+// A soft monotone toe applies only when the held foreground would
+// otherwise become illegible. Its caps are based on the actual dim
+// label tokens, not a decorative panel color. The residual slope keeps
+// bright and dark texture visible inside the tone limit.
+float3 BaselineReadableBody(float3 rgb, float ink)
+{
+    float3 lin = LinearRgb(rgb);
+    float before = dot(lin, LUMA_W);
+    // Preserve a slope even on an opposite checkerboard. A hard clamp
+    // would remove all detail and read as a flat gray background.
+    if (ink > 1.5 && before < 0.42)
+    {
+        float lifted = 0.24 + before * (0.42 - 0.24) / 0.42;
+        return EncodedRgb(lerp(lin, 1.0, (lifted - before) / (1.0 - before)));
+    }
+    if (ink < 1.5 && before > 0.07)
+    {
+        float softened = 0.07 + (before - 0.07) * (0.125 - 0.07) / (1.0 - 0.07);
+        return EncodedRgb(lin * (softened / before));
+    }
+    return rgb;
+}
+
+float3 ReadableBody(float3 rgb, float ink)
+{
+    [branch] if (uClassic.z <= 0.5) return BaselineReadableBody(rgb, ink);
+    float3 lin = LinearRgb(rgb);
+    float before = dot(lin, LUMA_W);
+    if (ink > 1.5 && before < 0.36)
+    {
+        float d = 0.36 - before;
+        float lifted = 0.36 - (0.25 * d + 0.75 * d / (1.0 + d / 0.09634)); // minimum 0.213
+        return EncodedRgb(lerp(lin, 1.0, saturate((lifted - before) / (1.0 - before))));
+    }
+    if (ink < 1.5 && before > 0.07)
+    {
+        float d = before - 0.07;
+        float softened = 0.07 + 0.07 * d + 0.93 * d / (1.0 + d / 0.01077); // maximum 0.145
+        return EncodedRgb(lin * (softened / before));
+    }
+    return rgb;
+}
+
+// Independent principal sections bend both axes through corners without
+// folding a radial map when travel exceeds the contour radius. The lighting
+// keeps its own narrower bevel and rounded normal.
+float2 LensOffset(float2 p, float2 h, float2 n, float rim)
+{
+    if (uClassic.w <= 0.5) return -n * rim;
+    if (uExt.y == 2.0) return 0.0;
+    float width = min(36.0, 0.96 * min(h.x, h.y));
+    float2 t = saturate((h - abs(p)) / width);
+    // Snell at the lip sets the ray travel. Ease the transmitted
+    // ray through zero to an opposing shoulder, then back to flat.
+    // Limit the falling slope to ~0.76 so adjacent rays stay ordered.
+    float slope = LiquidSlope(0.0);
+    float transmitted = slope * rsqrt(IOR*IOR + (IOR*IOR - 1.0)*slope*slope);
+    float pull = 1.36 * (slope - transmitted) / (1.0 + slope * transmitted);
+    float2 tail = clamp(t - 0.76, 0.0, 0.12);
+    float2 ramp = (min(t, 0.88) - tail * tail / 0.24) / 0.82;
+    float2 shift = (pull - (pull + 0.055) * ramp) * (1.0 - smoothstep(0.88, 1.0, t));
+    return -sign(p) * width * saturate(uA.x / 2.4) * shift;
+}
+
 float4 PSGlass(float4 pos : SV_Position) : SV_Target
 {
     const float s = uShape.w;
@@ -292,9 +567,8 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     // rounder outline showed inside the window and the wedge between the two read the backdrop from one far place.)
     // The rim light's DIRECTION (which side is lit) also comes from the smooth normal: with the outline's own, a light from one corner
     // showed a faint 45 degree line in the corners it does not face.
-    float rO = min(max(r, B), min(h.x, h.y));
-    float2 n, nTrue;
-    ShapeDist(p, h, rO, n);
+    float2 n = ClassicWindowNormal(p, h, r, B);
+    float2 nTrue;
     float D = -ShapeDist(p, h, r, nTrue);           // depth into the glass, CSS px
     float2 nE;                                      // outline: coverage, rim light and shadow use the outline's own centre (uSub.zw, zero in normal use); its normal is not used
     float2 pE = (pw - uSub.zw) / s;
@@ -307,7 +581,8 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
 
     // The read position without dispersion and its footprint (how far it moves per output pixel). Taken here, outside every branch,
     // for all pixels: screen derivatives are not allowed inside varying flow control. Outside the shape t = 0, so v stays continuous.
-    float2 v0 = -n * ((uExt.y == 2.0) ? 0.0 : RimShift(saturate(D / B), B, B * uA.x));
+    float rim = (uExt.y == 2.0) ? 0.0 : WindowRimShift(saturate(D / B), B, uA.x);
+    float2 v0 = LensOffset(p, h, n, rim);
     if (uA.w != 1.0) v0 += -p * (1.0 - 1.0 / uA.w);
     float2 q0 = pos.xy + uExt.z + v0 * s;
     // ddx_fine / ddy_fine (the pixel's own row pair / column pair), not ddx / ddy: those are allowed to take one value for the whole 2 x 2
@@ -337,13 +612,10 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     if (cov > 0.0)
     {
         // STEP 1: rim width B and thickness T
-        float T = B * uA.x;
         float t = saturate(D / B);
 
         // STEP 2 + 3: rim shift (inward) and zoom term; dispersion scales the WHOLE vector per channel
-        float rim = (uExt.y == 2.0) ? 0.0 : RimShift(t, B, T);
-        float2 v = -n * rim;
-        if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
+        float2 v = v0;
         if (uExt.y == 1.0) return float4(v.x, v.y, rim, B);
 
         float2 rp = pos.xy + uExt.z;                // this pixel in region px
@@ -364,8 +636,9 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         // bands. Sub-pixel separation then reads as colour rather than as a
         // fringe, so the rim keeps none of it and the body keeps a trace.
         float dispfade = smoothstep(0.0, 0.45, t);
-        float sep_px = min(uB.x * abs(rim) * s * dispfade, 0.35);
-        float disp = (abs(rim) > 1e-4) ? sep_px / (abs(rim) * s) : 0.0;
+        float travelDip = uClassic.w > 0.5 ? length(v) : abs(rim);
+        float sep_px = min(uB.x * travelDip * s * dispfade, 0.35);
+        float disp = (travelDip > 1e-4) ? sep_px / (travelDip * s) : 0.0;
         float3 k = float3(1.0 + disp, 1.0, 1.0 - disp);
         float3 c;
         if (uExt.w > 0.5 && lod < 0.001)
@@ -389,6 +662,29 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             c.g = tA.SampleLevel(sLin, (rp + v * (k.g * s)) / uWin.zw, lod).g;
             c.b = tA.SampleLevel(sLin, (rp + v * (k.b * s)) / uWin.zw, lod).b;
         }
+        else if (uOpt.w > 0.5 && uB.y > 0.0 && (uClassic.x <= 0.5 || t < 1.0))
+        {
+            SoftFootprint f = BalancedFootprint(gx, gy, uB.y * s);
+            if (uClassic.x > 0.5)
+            {
+                // Match the optical footprint under the bent shoulder.
+                // Fade to the exact WebView body filter and zoom, not
+                // to a second independently softened center.
+                float body = smoothstep(0.66, 1.0, t);
+                f.lod = lerp(f.lod, lod, body);
+                f.spread *= 1.0 - body;
+            }
+            if (sep_px < 0.0001)
+            {
+                c = TapBalanced(rp + v * s, f);
+            }
+            else
+            {
+                c.r = TapBalanced(rp + v * (k.r * s), f).r;
+                c.g = TapBalanced(rp + v * (k.g * s), f).g;
+                c.b = TapBalanced(rp + v * (k.b * s), f).b;
+            }
+        }
         else
         {
             c.r = TapSmooth(rp + v * (k.r * s), gx, gy, major, lod).r;
@@ -402,6 +698,11 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         c = saturate(c * (uB.w * uC.x) + 0.5 * (1.0 - uC.x));
         // STEP 5: tint
         c = lerp(c, uTint.rgb, uTint.a);
+
+        // Liquid ink adapts independently. Switching foreground must
+        // never darken a bright region or lift a dark center to gray.
+        if (uClassic.w > 0.5 && uOpt.z > 0.5)
+            c += 0.12 * c * (1.0 - c);
 
         // STEP 6: rim light and the inner dark line
         float ang = radians(uD.x);
@@ -418,8 +719,53 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float alpha = min(1.0, (ln + soft) * aa * uC.y);
         float dz = (Dd - 1.6 * rw) / (0.9 * rw);
         float shade = exp(-dz * dz) * uC.w * aa * (1.0 - lit);
+        [branch] if (uClassic.w > 0.5 && uExt.y != 2.0 && uA.x > 0.0 && t < 1.0)
+        {
+            // The bevel transmits a continuous image. A second, much
+            // narrower path returns color from across the local curvature.
+            // Model the lip as a circular fillet: its normal turns toward
+            // grazing incidence faster than the broad shoulder normal.
+            float lip = saturate(max(DE, 0.0) / max(0.17 * B, 1.25 / s));
+            float cosLip = sqrt(lip * (2.0 - lip));
+            float slope = LiquidSlope(t);
+            float cosI = rsqrt(1.0 + slope * slope);
+            float r0 = (IOR - 1.0) / (IOR + 1.0);
+            float fresnel = lerp(r0*r0, 1.0, pow(saturate(1.0 - cosI*cosLip), 5.0));
+
+            // Approximate internal reflection along a chord of the bevel.
+            // Compress the returning image into the lip, reversing its
+            // radial direction. Bound travel by local thickness, so wide
+            // panels never mirror an entire distant window at the edge.
+            float travel = lerp(1.82 * B, rim, smoothstep(0.0, 1.0, lip));
+            float2 edgeAt = clamp(rp - n * travel * s, 0.5, uWin.zw - 0.5);
+            // Suppress fine text in the compressed return without
+            // blurring the directly transmitted scene.
+            float spread = 1.1 + 2.0 * (4.0 * lip * (1.0 - lip));
+            float3 edge = tA.SampleLevel(sLin, edgeAt / uWin.zw, SigmaToLod(spread * s)).rgb;
+            float arc = 1.0 - smoothstep(0.28, 0.96, lip);
+            float reflection = lerp(fresnel, 0.86, arc) * (1.0 - smoothstep(0.0, 1.0, t));
+            c = lerp(c, edge, reflection * aa);
+
+            // Opposed key and bounce glints leave darker side facets.
+            // Light inherits the local color instead of whitening the rim.
+            float facingKey = dot(n, normalize(L * float2(0.46, 1.0)));
+            float key = saturate(facingKey);
+            float bounce = saturate(-facingKey);
+            float glint = key*key + 0.88*bounce*bounce;
+            float lineWeight = exp(-Dd*Dd / (rw*rw)) * aa;
+            float3 lightColor = lerp(float3(1, 1, 1), c, 0.34);
+            c = lerp(c, lightColor, glint * (0.76 * lineWeight + 0.18 * arc));
+            shade = 0.19 * (1.0 - glint) * lineWeight;
+            alpha = soft * aa * uC.y;
+        }
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
+        [branch] if (uOpt.z > 0.5 && uClassic.w <= 0.5)
+        {
+            // Keep the outer directional glint and the rounded lens ramp.
+            // No extra panel, per-label mask, or wider frost kernel.
+            c = lerp(c, ReadableBody(c, uOpt.z), smoothstep(2.0, 8.5, DE));
+        }
         col = c;
     }
 
@@ -437,4 +783,22 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     }
     if (uExt.x > 0.5 && (any(isnan(o)) || any(isinf(o)))) return float4(1, 0, 1, 1);
     return o;
+}
+
+// Test-only entry. Signed pixel-space motion is the real shader math;
+// no background image, ink classification or capture is involved.
+float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
+{
+    float s = uShape.w;
+    float2 p = (pos.xy - uWin.xy * 0.5 - uSub.xy) / s;
+    float2 h = uShape.xy;
+    float r = min(uShape.z, min(h.x, h.y));
+    float B = max(4.0, min(uA.z, min(2.0 * h.x, 2.0 * h.y) * uA.y));
+    float2 ignore;
+    float D = -ShapeDist(p, h, r, ignore);
+    float2 n = ClassicWindowNormal(p, h, r, B);
+    float2 v = LensOffset(p, h, n, WindowRimShift(saturate(D / B), B, uA.x));
+    if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
+    uint2 outBits = (uint2)round(saturate(0.5 + v / 384.0) * 65535);
+    return float4(outBits.x >> 8, outBits.x & 255, outBits.y >> 8, outBits.y & 255) / 255.0;
 }

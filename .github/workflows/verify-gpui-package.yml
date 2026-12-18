@@ -6,9 +6,24 @@ on:
   pull_request:
     paths:
       - '.github/workflows/verify-gpui-package.yml'
+      - '.github/scripts/dock-capture-fixture.ps1'
+      - 'scripts/windows/test-dock-live-glass.ps1'
       # Verify the exact portable package when Launcher ownership or the host changes.
       - 'apps/core/src/overlay/gpui_host.rs'
       - 'apps/core/src/overlay/host.rs'
+      # Changes in the native Launcher optical preset and shader change the exe.
+      - 'apps/core/src/overlay/glass_ps.hlsl'
+      - 'apps/core/src/overlay/glass_ps.rs'
+      - 'apps/core/src/overlay/refraction/launcher.rs'
+      # Shell material policy changes also affect the packaged executable.
+      - 'apps/core/src/overlay/gpui_acrylic.rs'
+      - 'apps/core/src/overlay/gpui_acrylic/**'
+      - 'apps/core/src/overlay/gpui_host/native_dock/**'
+      - 'apps/core/src/overlay/bar/native/acrylic/**'
+      - 'apps/core/src/overlay/refraction/dock.rs'
+      - 'apps/core/src/overlay/refraction/dock/**'
+      - 'apps/core/src/overlay/refraction/external.rs'
+      - 'apps/core/src/overlay/refraction/popover.rs'
       - 'Cargo.lock'
       - 'apps/core/Cargo.toml'
       - 'apps/ui/Cargo.toml'
@@ -75,6 +90,29 @@ jobs:
             throw "The archive does not contain the GPUI release build."
           }
           ./scripts/windows/test-gpui-entry-point.ps1 -Executable $exe
+      - name: Verify the packaged Dock presents live Glass over the generated window
+        id: live-dock
+        continue-on-error: true
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'nex-gpui-unpacked/bin/NexUIProcess.exe'
+          ./scripts/windows/test-dock-live-glass.ps1 -Executable $exe
+          ./scripts/windows/test-dock-live-glass.ps1 -Executable $exe -BelowWindow
+      - name: Record the live Dock verdict
+        env:
+          LIVE_DOCK_OUTCOME: ${{ steps.live-dock.outcome }}
+        run: |
+          "Packaged Dock live Glass: $env:LIVE_DOCK_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload the independently verified portable ZIP
+        if: ${{ steps.live-dock.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nex-live-dock-portable-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            artifacts/windows/gpui-verification/*.zip
+            artifacts/windows/gpui-verification/*-manifest.json
+          if-no-files-found: error
+          retention-days: 5
+
       - name: Install Inno Setup 7.1.1
         shell: pwsh
         run: |
@@ -84,9 +122,9 @@ jobs:
           Start-Process -FilePath $out -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
           $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "Inno Setup 7.1.1 did not install; ISCC.exe is missing at $iscc" }
-          $banner = (& $iscc 2>&1 | Select-Object -First 1)
-          if ($banner -notmatch '7') { throw "Expected the Inno Setup 7 compiler, got: $banner" }
-          Write-Host $banner
+          # The pinned 7.1.1 installer supplies this console stub. It has no
+          # PE version resource; the real compiler is exercised below.
+          Write-Host "Using pinned Inno Setup 7.1.1 at $iscc"
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Compile and verify the preview installer

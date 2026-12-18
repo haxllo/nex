@@ -344,6 +344,7 @@ pub(crate) fn reveal(epoch: u32) -> bool {
             *lease_probe().presented.lock().unwrap_or_else(|p| p.into_inner()) = Some(stamp);
         }
         GRANTED.store(epoch, Ordering::Release);
+        if crate::overlay::refraction::dock::explicitly_enabled() { wake_if_open(); }
         true
     } else {
         GRANTED.store(0, Ordering::Release);
@@ -351,6 +352,14 @@ pub(crate) fn reveal(epoch: u32) -> bool {
         false
     }
 }
+pub(crate) fn glass_owner(raw: isize, epoch: u32) -> bool {
+    visible_hwnd() == Some(raw)
+        && can_dispatch(epoch)
+        && bridge().value.lock().is_ok_and(|f| {
+            f.epoch == epoch && f.background == Some(PanelBackground::Glass)
+        })
+}
+
 pub(crate) fn can_dispatch(epoch: u32) -> bool {
     granted(epoch)
         && owns(epoch)
@@ -503,6 +512,9 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
             if !owns(epoch) {
                 if !active() {
                     hwnd::park(HWND_NATIVE.load(Ordering::Acquire));
+                    if let Some(handle) = window {
+                        let _ = handle.update(cx, |dock, _, _| dock.stop_lens());
+                    }
                 }
                 continue;
             }
@@ -523,6 +535,12 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
                 window = Some(handle);
             }
             let Some(handle) = window else { continue };
+            let raw = HWND_NATIVE.load(Ordering::Acquire);
+            let exclude = frame.background == Some(PanelBackground::Glass)
+                && crate::overlay::refraction::dock::explicitly_enabled();
+            if crate::overlay::refraction::launcher::capture_excluded(raw) != exclude {
+                crate::overlay::refraction::set_capture_exclusion(raw, exclude);
+            }
             let Ok((groups, rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;

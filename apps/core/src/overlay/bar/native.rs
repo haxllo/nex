@@ -7,7 +7,7 @@ mod lifetime;
 mod owner;
 pub(super) use owner::run;
 mod acrylic;
-pub(in crate::overlay) use acrylic::{acrylic_allowed, set_desktop_acrylic};
+pub(in crate::overlay) use acrylic::{acrylic_allowed, acrylic_refusal, set_desktop_acrylic};
 mod calendar;
 mod center;
 mod clock;
@@ -86,10 +86,7 @@ impl Model {
         let colour = super::bar_colour(config);
         let light_surface = super::surface_is_light(colour);
         Self {
-            material: acrylic::Material::requested(
-                config.background == crate::config::PanelBackground::Acrylic,
-                !light_surface,
-            ),
+            material: acrylic::Material::saved(config.background, !light_surface),
             surface: ((colour & 255) << 16) | (colour & 0xff00) | ((colour >> 16) & 255),
             light_surface,
             open: None,

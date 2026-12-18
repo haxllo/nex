@@ -23,7 +23,7 @@
 
 #![allow(dead_code)]
 
-use std::ffi::c_void;
+use std::{cell::Cell, ffi::c_void};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D};
@@ -35,10 +35,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RENDER_TARGET_VIEW_DESC,
     D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
     D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_USAGE_STAGING,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
     D3D11_RTV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC}};
 
 mod embedded {
     // Written by `build.rs`. Empty when the build machine could not run the
@@ -47,6 +48,13 @@ mod embedded {
     pub const PS_CROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_crop.dxbc"));
     pub const PS_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_down.dxbc"));
     pub const PS_GLASS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_glass.dxbc"));
+    #[cfg(test)]
+    pub const PS_WEBVIEW_REFERENCE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/ps_webview_reference.dxbc"));
+    #[cfg(test)]
+    pub const PS_CLASSIC_MAP: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/ps_classic_corner_map.dxbc"));
+    pub const PS_INK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ps_ink.dxbc"));
 }
 
 /// Highest mip of the frost pyramid the shader will ask for.
@@ -82,6 +90,17 @@ pub struct Look {
     pub light: f32,
     /// Share of the frost left on the outermost ring, so the bend stays visible.
     pub rim_frost: f32,
+    /// Keep the optical filter about the same width in output space even on
+    /// the curved shoulder. Only enabled for the native launcher's lens.
+    pub balance_frost: bool,
+    /// Compact smoothing of the historical rounded-box direction only.
+    pub classic_corner: bool,
+    /// Bounded, one-to-one Classic sampling, independent of palette/light.
+    pub classic_unfolded: bool,
+    /// Per-profile live ink; the archived and original optical profiles keep their exact palette.
+    pub live_ink: bool,
+    /// Shared refractive shell profile with a source-colored rim.
+    pub liquid: bool,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -106,6 +125,11 @@ impl Look {
             shade: 0.03,
             light: -135.0,
             rim_frost: 0.12,
+            balance_frost: false,
+            classic_corner: false,
+            classic_unfolded: false,
+            live_ink: false,
+            liquid: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -159,6 +183,11 @@ impl Look {
             shade: 0.0,
             light: -135.0,
             rim_frost: 1.0,
+            balance_frost: false,
+            classic_corner: false,
+            classic_unfolded: false,
+            live_ink: false,
+            liquid: false,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -198,6 +227,11 @@ impl Look {
             shade: 0.0,
             light: -135.0,
             rim_frost: 0.0,
+            balance_frost: false,
+            classic_corner: false,
+            classic_unfolded: false,
+            live_ink: false,
+            liquid: false,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -227,6 +261,7 @@ struct Cb {
     lens_c: [f32; 4],
     lens_t: [f32; 4],
     lens: [[f32; 4]; 3 * MAX_LENSES],
+    classic: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -320,6 +355,30 @@ unsafe fn srv_mip(
     view.ok_or_else(|| "region srv came back empty".to_string())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InkTone {
+    White = 1,
+    Black = 2,
+}
+
+/// A 1×1 R8 surface holds only the categorical ink decision. Never stage
+/// an image, RGB sample, histogram, or luma. Only a matching foreground
+/// receipt can change the mode exposed on the composition swap chain.
+pub(crate) struct SurfaceInk {
+    ps: ID3D11PixelShader,
+    result: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    staging: ID3D11Texture2D,
+    tone: Cell<Option<InkTone>>,
+    requalify_placement: Cell<bool>,
+}
+
+impl SurfaceInk {
+    pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
+    pub(crate) fn set_tone(&self, next: InkTone) { self.tone.set(Some(next)); }
+    pub(crate) fn requalify_placement(&self) { self.requalify_placement.set(true); }
+}
+
 pub struct GlassPs {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -335,6 +394,7 @@ pub struct GlassPs {
     region: std::cell::RefCell<Option<Region>>,
     /// What the last frame was drawn for, so a steady frame can say so.
     crop_key: std::cell::Cell<Option<(u32, u32, u32, u32, u32, u32)>>,
+    retained_glass: Cell<Option<Cb>>,
 }
 
 impl GlassPs {
@@ -407,7 +467,101 @@ impl GlassPs {
             smp_ani: smp_ani.ok_or("anisotropic sampler came back empty")?,
             region: std::cell::RefCell::new(None),
             crop_key: std::cell::Cell::new(None),
+            retained_glass: Cell::new(None),
         })
+    }
+
+    /// Only the native optical launcher creates this classifier, after the
+    /// scope/visibility/exclusion checks for the already authorized session.
+    pub(crate) fn surface_ink(&self, held: Option<InkTone>) -> Result<SurfaceInk, String> {
+        let ps = unsafe { shader_ps(&self.dev, embedded::PS_INK, "PSSurfaceInk")? };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1, Height: 1, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as _,
+            ..Default::default()
+        };
+        let texture = |desc: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D, String> {
+            let mut out = None;
+            unsafe { self.dev.CreateTexture2D(desc, None, Some(&mut out)) }
+                .map_err(|e| format!("ink surface: {e}"))?;
+            out.ok_or_else(|| "missing ink surface".into())
+        };
+        let result = texture(&desc)?;
+        let staging = texture(&D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING, BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as _,
+            ..desc
+        })?;
+        let mut target = None;
+        unsafe { self.dev.CreateRenderTargetView(&result, None, Some(&mut target)) }
+            .map_err(|e| format!("ink target: {e}"))?;
+        Ok(SurfaceInk {
+            ps, result, target: target.ok_or("missing ink target")?,
+            staging, tone: Cell::new(held), requalify_placement: Cell::new(false),
+        })
+    }
+
+    fn stage_ink(&self, ink: &SurfaceInk, srv: &ID3D11ShaderResourceView, cb: &Cb) {
+        unsafe {
+            self.pass(&ink.ps, &ink.target, 1, 1, srv, cb);
+            self.unbind();
+            self.ctx.CopyResource(&ink.staging, &ink.result);
+            // This tiny copy can be the only command queued on a still
+            // desktop. Submit it without a GPU wait so idle polling works.
+            self.ctx.Flush();
+        }
+    }
+
+    fn read_ink(&self, ink: &SurfaceInk, blocking: bool) -> Result<Option<InkTone>, String> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let flags = if blocking { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
+        unsafe {
+            match self.ctx.Map(&ink.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) {
+                Ok(()) => {}
+                Err(e) if !blocking && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+                Err(e) => return Err(format!("ink readback: {e}")),
+            }
+            let category = *mapped.pData.cast::<u8>();
+            self.ctx.Unmap(&ink.staging, 0);
+            match category {
+                0 => Ok(Some(InkTone::White)),
+                255 => Ok(Some(InkTone::Black)),
+                _ => Err("unrecognized binary optical ink vote".into()),
+            }
+        }
+    }
+
+    // Use the existing accepted, GPU-only crop. Caller only queues once
+    // per fresh placement frame at bounded cadence, never after hide.
+    pub(crate) fn queue_ink_probe(&self, ink: &SurfaceInk) -> Result<(), String> {
+        let slot = self.region.borrow();
+        let region = slot.as_ref().ok_or("no optical crop for ink vote")?;
+        let mut cb = self.retained_glass.get().ok_or("no retained optical placement")?;
+        cb.opt[2] = ink.tone().ok_or("no current optical ink")? as u8 as f32;
+        self.stage_ink(ink, &region.full, &cb);
+        Ok(())
+    }
+
+    pub(crate) fn poll_ink_probe(&self, ink: &SurfaceInk) -> Result<Option<InkTone>, String> {
+        self.read_ink(ink, false)
+    }
+
+    // Change the readable transfer, not the sampled source or optics.
+    // This handles an already accepted static desktop without restarting
+    // monitor capture or waiting for Windows to emit another frame.
+    pub(crate) fn redraw_retained(&self, target: &ID3D11RenderTargetView, next: InkTone) -> Result<(), String> {
+        let slot = self.region.borrow();
+        let region = slot.as_ref().ok_or("no optical crop to repaint")?;
+        let mut cb = self.retained_glass.get().ok_or("no retained optical placement")?;
+        cb.opt[2] = next as u8 as f32;
+        unsafe {
+            self.ctx.ClearRenderTargetView(target, &[0.0; 4]);
+            self.pass(&self.ps_glass, target, cb.win[0] as u32, cb.win[1] as u32, &region.full, &cb);
+        }
+        self.unbind();
+        Ok(())
     }
 
     /// Draw the material into `target` (the composition swap chain's buffer).
@@ -435,6 +589,67 @@ impl GlassPs {
         scale: f32,
         look: &Look,
         target: &ID3D11RenderTargetView,
+    ) -> Result<(), String> {
+        self.draw_with_surface_ink(source, source_box, source_size, buffer, panel, margin,
+            pad, radius_css, scale, look, target, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_with_surface_ink(
+        &self,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
+    ) -> Result<(), String> {
+        self.draw_pass(source, source_box, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, ink, &self.ps_glass)
+    }
+
+    #[cfg(test)]
+    pub(super) fn classic_fixture_shader(&self, map: bool) -> Result<ID3D11PixelShader, String> {
+        if map {
+            unsafe { shader_ps(&self.dev, embedded::PS_CLASSIC_MAP, "PSClassicCornerMap") }
+        } else {
+            unsafe { shader_ps(&self.dev, embedded::PS_WEBVIEW_REFERENCE, "v3.5.2 PSGlass") }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_classic_fixture(
+        &self, source: &ID3D11Texture2D, source_size: (u32, u32), buffer: (u32, u32),
+        panel: (u32, u32), margin: u32, pad: u32, radius_css: f32, scale: f32, look: &Look,
+        target: &ID3D11RenderTargetView, shader: &ID3D11PixelShader,
+    ) -> Result<(), String> {
+        self.draw_pass(source, None, source_size, buffer, panel, margin, pad, radius_css,
+            scale, look, target, None, shader)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pass(
+        &self,
+        source: &ID3D11Texture2D,
+        source_box: Option<&windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+        source_size: (u32, u32),
+        buffer: (u32, u32),
+        panel: (u32, u32),
+        margin: u32,
+        pad: u32,
+        radius_css: f32,
+        scale: f32,
+        look: &Look,
+        target: &ID3D11RenderTargetView,
+        ink: Option<&SurfaceInk>,
+        profile_shader: &ID3D11PixelShader,
     ) -> Result<(), String> {
         let (rw, rh) = source_size;
         if rw == 0 || rh == 0 {
@@ -487,10 +702,32 @@ impl GlassPs {
             ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 0.0]);
             // `glass_cb` reads the region's size, and this borrow is live: pass
             // the size rather than start a second borrow inside it.
-            let cb =
+            let mut cb =
                 self.glass_cb(buffer, panel, margin, pad, radius_css, scale, look, (rw, rh));
+            if let Some(ink) = ink {
+                let prior = ink.tone();
+                let requalify = ink.requalify_placement.replace(false);
+                let tone = if let Some(tone) = prior.filter(|_| !requalify) {
+                    tone
+                } else {
+                    // The first accepted image of a changed geometry must
+                    // qualify its own palette before revealing. Use the
+                    // old vote as hysteresis, not as the new crop’s ink.
+                    // Only this one-byte geometry receipt may wait, and
+                    // only on the optical worker, never for GPUI input.
+                    cb.opt[2] = prior.map_or(0., |tone| tone as u8 as f32);
+                    self.stage_ink(ink, &region.full, &cb);
+                    let selected = self.read_ink(ink, true)?.ok_or("missing placement ink vote")?;
+                    ink.tone.set(Some(selected));
+                    selected
+                };
+                cb.opt[2] = tone as u8 as f32;
+                self.retained_glass.set(look.live_ink.then_some(cb));
+            } else {
+                self.retained_glass.set(None);
+            }
             self.pass(
-                &self.ps_glass,
+                profile_shader,
                 target,
                 buffer.0,
                 buffer.1,
@@ -539,7 +776,13 @@ impl GlassPs {
             ],
             // x: 0 = cut the corners here (the window itself does not round),
             // y: the share of the frost left at the edge
-            opt: [0.0, look.rim_frost, 0.0, 0.0],
+            opt: [0.0, look.rim_frost, 0.0, if look.balance_frost { 1.0 } else { 0.0 }],
+            classic: [
+                if look.classic_corner { 1.0 } else { 0.0 },
+                if look.classic_unfolded { 1.0 } else { 0.0 },
+                if look.live_ink { 1.0 } else { 0.0 },
+                if look.liquid { 1.0 } else { 0.0 },
+            ],
             ..Cb::default()
         }
     }

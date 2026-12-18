@@ -1,0 +1,76 @@
+name: Verify Dock Classic Glass (synthetic)
+
+on:
+  pull_request:
+    paths:
+      - 'apps/core/src/overlay/refraction/dock/**'
+      - 'apps/core/src/overlay/refraction/dock.rs'
+      - 'apps/core/src/overlay/refraction/external.rs'
+      - 'apps/core/src/overlay/gpui_host/native_dock/**'
+      - '.github/workflows/verify-dock-glass.yml'
+      - '.github/scripts/dock-capture-fixture.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dock-glass-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dock-optics:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Dock placement and fallback; render only synthetic pixels
+        shell: pwsh
+        env:
+          NEX_TEST_DOCK_GLASS_DIR: ${{ github.workspace }}/artifacts/dock-glass
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_dock_ -- --nocapture
+      - name: Check Windows composition policy and clipped lower tree on hidden HWNDs
+        shell: pwsh
+        run: |
+          cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_modern_composition_hwnd_is_tested_without_the_legacy_manifest_hint -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p nex --lib --no-default-features --features gpui-panel hidden_overlay_can_rebind_its_clip_without_a_second_hwnd_or_frame -- --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nex-dock-classic-glass-${{ github.event.pull_request.head.sha }}
+          path: artifacts/dock-glass/
+          if-no-files-found: error
+
+      # Keep this separate from the synthetic checks: hosted Windows agents
+      # may not provide an interactive DWM desktop or a supported WGC device.
+      - name: Probe actual Windows Graphics Capture with a generated window
+        id: live-capture-probe
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ready = Join-Path $env:RUNNER_TEMP 'nex-dock-capture-fixture.txt'
+          Remove-Item $ready -ErrorAction SilentlyContinue
+          $script = Join-Path $env:GITHUB_WORKSPACE '.github/scripts/dock-capture-fixture.ps1'
+          $fixture = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -File `"$script`" -ReadyFile `"$ready`"" -PassThru
+          try {
+            for ($i = 0; $i -lt 40 -and !(Test-Path $ready); $i++) {
+              if ($fixture.HasExited) { throw 'Generated fixture exited before opening a window' }
+              Start-Sleep -Milliseconds 250
+            }
+            if (!(Test-Path $ready)) { throw 'Hosted runner did not open the generated fixture' }
+            $env:NEX_TEST_DOCK_CAPTURE_FIXTURE = $ready
+            cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_dock_live_capture_smoke -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (!$fixture.HasExited) { Stop-Process -Id $fixture.Id -ErrorAction SilentlyContinue }
+            Remove-Item $ready -ErrorAction SilentlyContinue
+          }
+      - name: Record live probe outcome separately
+        shell: pwsh
+        env:
+          PROBE_OUTCOME: ${{ steps.live-capture-probe.outcome }}
+        run: |
+          "Live WGC source probe (not Dock presentation): $env:PROBE_OUTCOME" >> $env:GITHUB_STEP_SUMMARY

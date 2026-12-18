@@ -250,7 +250,6 @@ impl Dock {
     }
     fn clear_picker(&mut self) {
         self.hover_open = None;
-        if self.menu.is_some() { self.glass.stop(); }
         super::forget_picker(std::mem::take(&mut self.picker_id));
         self.menu = None;
         self.menu_explicit = false;
@@ -264,7 +263,6 @@ impl Dock {
         if path.is_none() {
             self.clear_picker();
         } else {
-            if self.menu.is_none() { self.glass.stop(); }
             self.menu = path;
             self.picker_id = super::new_picker();
             if !self.menu_explicit && self.pointer_watch.is_none() {
@@ -690,11 +688,18 @@ impl Client for Dock {
 
 // Native Acrylic has one owner/commit. Optical Glass has separate ink
 // for each sheet but shares one transparent lower tree and keeps the gap clear.
-fn appearance(base: Theme, live: bool) -> (Theme, gpui::Rgba) {
+fn appearance(base: Theme, live: bool, optical_pending: bool) -> (Theme, gpui::Rgba) {
     if live {
         let mut theme = base.desktop_acrylic();
         theme.border = Theme::acrylic_edge();
         (theme, theme.panel_surface)
+    } else if optical_pending {
+        // Optical Glass is selected but its sheet has no verified frame yet
+        // (first reveal, picker appearing, a geometry the worker is re-clipping).
+        // Keep the glass tint instead of an opaque wall so the Dock never
+        // flashes black while it waits.
+        let theme = base.with_glass_ink(1.);
+        (theme, theme.glass_regular())
     } else {
         (base, solid_surface(base))
     }
@@ -752,7 +757,8 @@ impl Render for Dock {
         // The clipped Acrylic sheet and optical plan follow the drawn strip.
         super::hwnd::set_drawn_strip(Some(strip_px));
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
-        let plan = if background == PanelBackground::Glass && dock::explicitly_enabled() {
+        let optical = background == PanelBackground::Glass && dock::explicitly_enabled();
+        let plan = if optical {
             super::hwnd::optical_plan(window, raw, epoch, self.menu.is_some())
         } else {
             Err(Declined::CONSENT_OFF)
@@ -762,7 +768,7 @@ impl Render for Dock {
             background, self.glass.wants_lens(), self.glass.busy(),
         );
         let acrylic_live = self.draw_acrylic(window, cx);
-        let fallback = appearance(base, acrylic_live);
+        let fallback = appearance(base, acrylic_live, optical);
         if !self.surface.has_layer() && !self.surface.live()
             && let Some(optical) = self.glass.startable()
         {
@@ -986,9 +992,12 @@ mod gpui_dock_surface_tests {
             let mut theme = Theme::for_mode(mode);
             let expected = theme.bg_raised;
             theme.bg_raised.a = 0.;
-            let (solid, opaque) = appearance(theme, false);
+            let (solid, opaque) = appearance(theme, false, false);
             assert_eq!(opaque, expected);
             assert_eq!(opaque.a, 1.);
+            let (glass, tint) = appearance(theme, false, true);
+            assert_eq!(tint, glass.glass_regular());
+            assert!(tint.a > 0. && tint.a < 1.);
             let luminance = |c: gpui::Rgba| {
                 let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
                 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
@@ -998,7 +1007,7 @@ mod gpui_dock_surface_tests {
                 let foreground = luminance(text);
                 assert!((background.max(foreground) + 0.05) / (background.min(foreground) + 0.05) >= 4.5);
             }
-            let (live, fill) = appearance(theme, true);
+            let (live, fill) = appearance(theme, true, true);
             assert_eq!(fill, live.panel_surface);
             assert_eq!(fill.a, 0.);
         }

@@ -28,7 +28,7 @@ pub(crate) fn explicitly_enabled() -> bool {
 }
 
 impl Plan {
-    pub(crate) fn measure(
+    pub(crate) fn dock_measure(
         hwnd: isize,
         epoch: u32,
         size: (u32, u32),

@@ -1,7 +1,7 @@
 //! Test the GPU composition actually used by the Dock, without any
 //! HWND, capture permission, or real desktop source.
 use super::*;
-use crate::overlay::refraction::{external::Rect, glass_ps::InkTone, live::Sheet};
+use crate::overlay::refraction::{CORNER_RADIUS, external::Rect, glass_ps::InkTone, live::Sheet};
 use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::*};
 
 fn warp() -> (ID3D11Device, ID3D11DeviceContext) {

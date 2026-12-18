@@ -278,10 +278,16 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // Eligibility controls the lower tree only. It cannot tear down
         // the owner, or change the frame on a solid Glass/Acrylic fallback.
         let background = STYLE.get();
+        // A policy/geometry notification can arrive before GPUI's next draw.
+        // Only that draw may permit optics after clipped Acrylic has released
+        // the same lower target; `optics_selected()` is the policy and
+        // capture-exclusion gate.
+        let material = background == PanelBackground::Glass
+            && OPTICAL_PERMIT.get()
+            && optics_selected();
         // Publishing a plan is only geometry: the lens itself starts from
-        // GPUI's draw, after clipped Acrylic has released the same lower
-        // target. `optics_selected()` is the policy and capture-exclusion gate.
-        let optical = background == PanelBackground::Glass && optics_selected();
+        // GPUI's draw once the Acrylic layer has released the same target.
+        let optical = material;
         if reveal || s.background != Some(background) {
             let surface = if material {
                 "solid-until-presented"

@@ -304,7 +304,7 @@ impl Plan {
     fn valid(self, policy: &Policy) -> bool {
         physical_client(self.hwnd, self.geometry.size, self.geometry.dpi) == Some(self.origin)
             && self.backdrop.valid(self.hwnd, &self.areas())
-            && policy.allows(self)
+            && policy.allows(&self)
     }
 }
 

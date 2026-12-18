@@ -235,7 +235,7 @@ pub(super) fn optical_plan(
     use crate::overlay::refraction::dock::{Declined, Plan};
     let s = measured_sheets(window, raw).ok_or(Declined::PLACEMENT)?;
     if s.picker.is_some() != has_picker { return Err(Declined::PLACEMENT); }
-    Plan::measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, s.optical())
+    Plan::dock_measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, s.optical())
 }
 
 fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {

@@ -7,7 +7,7 @@ use crate::{
     config::PanelBackground,
     overlay::{
         gpui_theme::{Theme, ThemeMode},
-        refraction::glass_ps::InkTone,
+        glass_ps::InkTone,
     },
 };
 

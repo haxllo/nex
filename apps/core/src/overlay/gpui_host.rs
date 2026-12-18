@@ -821,6 +821,7 @@ struct PanelSpike {
     background: crate::config::PanelBackground,
     base_mode: ThemeMode,
     material_face: launcher_surface::Face,
+    acrylic_live: bool,
     ink_transition: super::gpui_theme::InkTransition,
     surface: Surface,
     policy_revision: usize,
@@ -881,12 +882,9 @@ struct PanelSpike {
 
 impl PanelSpike {
     fn panel_root(&self) -> gpui::Div {
-        let mut theme = self.theme;
-        if self.material_face == launcher_surface::Face::Frost {
-            // Reuse the existing physical 1px stroke, not a second border.
-            theme.border = Theme::acrylic_edge();
-        }
-        owned_window::panel(theme, self.material_face == launcher_surface::Face::Lens)
+        // A live lens owns the body and its antialiased edge on the lower
+        // tree; every other face paints its own fill and 1px stroke.
+        owned_window::panel(self.theme, self.material_face == launcher_surface::Face::Lens)
     }
 
     fn new(
@@ -932,6 +930,7 @@ impl PanelSpike {
             background: crate::config::PanelBackground::Black,
             base_mode: theme.mode,
             material_face: launcher_surface::Face::Solid,
+            acrylic_live: false,
             ink_transition: Default::default(),
             surface: Surface::default(),
             policy_revision: super::gpui_acrylic::revision(),
@@ -1225,33 +1224,33 @@ impl PanelSpike {
     }
 
     fn apply_palette(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        self.apply_foreground(mode, super::refraction::launcher::foreground(), cx);
+        self.apply_foreground(mode, cx);
     }
 
-    fn apply_foreground(
-        &mut self, mode: ThemeMode, palette: super::refraction::launcher::ForegroundPalette,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_foreground(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.base_mode = mode;
-        let optics_selected = self.background == crate::config::PanelBackground::Glass
-            && owned_window::optics_selected();
-        let (mut next, face) = launcher_surface::presentation(
-            mode,
-            palette.live.filter(|_| optics_selected).map(|ink| ink.mode()),
-            palette.covered.filter(|_| optics_selected).map(|ink| ink.mode()),
-            self.style().0 == crate::config::PanelBackground::Acrylic && self.surface.live(),
+        let ink = super::refraction::launcher::face().live;
+        let optical_pending = ink.is_none()
+            && self.background == crate::config::PanelBackground::Glass
+            && super::refraction::launcher::wants_lens();
+        let mut next = launcher_surface::optical_appearance(
+            launcher_surface::appearance(
+                Theme::for_mode(mode), self.acrylic_live, optical_pending,
+            ),
+            ink,
         );
-        self.ink_transition.sample(&mut next, face == launcher_surface::Face::Lens, std::time::Instant::now());
+        self.ink_transition
+            .sample(&mut next, ink.is_some(), std::time::Instant::now());
+        let face = launcher_surface::face(self.acrylic_live, ink.is_some());
         if self.material_face != face || self.theme.mode != next.mode
             || self.theme.text != next.text || self.theme.panel_surface != next.panel_surface
+            || self.theme.border != next.border
         {
             if self.material_face != face && self.background == crate::config::PanelBackground::Glass {
-                let face_name = match face {
-                    launcher_surface::Face::Solid => "solid",
-                    launcher_surface::Face::Frost => "clipped-acrylic",
-                    launcher_surface::Face::Lens => "optical-glass",
-                };
-                crate::logging::info(&format!("[gpui] Launcher material=glass face={face_name}"));
+                crate::logging::info(&format!(
+                    "[gpui] Launcher material=glass face={}",
+                    face.name()
+                ));
             }
             self.material_face = face;
             self.theme = next;
@@ -2664,7 +2663,9 @@ impl Client for PanelSpike {
 
     fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
         let background = launcher_surface::acrylic_background(
-            self.background, owned_window::optics_selected(), super::refraction::launcher::retiring(),
+            self.background,
+            super::refraction::launcher::wants_lens(),
+            super::refraction::launcher::busy(),
         );
         (background, self.base_mode)
     }
@@ -2675,16 +2676,27 @@ impl Render for PanelSpike {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
         self.sync_material_owner();
-        self.draw_acrylic(window, cx);
-        let mut foreground = super::refraction::launcher::foreground();
-        if let Some(cover) = foreground.receipt.take()
-            && self.background == crate::config::PanelBackground::Glass {
-            // In GPUI 0.2.2 this callback precedes the *next* frame draw,
-            // after this covered frame was submitted by the platform.
-            window.on_next_frame(move |_, _| cover.painted());
+        self.acrylic_live = self.draw_acrylic(window, cx);
+        // Start the lower optical lens only after any clipped Acrylic layer
+        // has released the same DirectComposition target. The plan itself was
+        // published by the posted placement (`owned_window::apply`).
+        if !self.surface.has_layer() && !self.surface.live()
+            && let Some(plan) = super::refraction::launcher::startable()
+        {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.surface.has_layer() || view.surface.live() {
+                        return;
+                    }
+                    if super::refraction::launcher::start(plan) {
+                        cx.notify();
+                    }
+                });
+            });
             window.request_animation_frame();
         }
-        self.apply_foreground(self.base_mode, foreground, cx);
+        self.apply_foreground(self.base_mode, cx);
         if self.ink_transition.active() {
             window.request_animation_frame();
         }

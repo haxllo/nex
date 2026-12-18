@@ -1,7 +1,7 @@
 //! Windows Graphics Capture only. Never substitute a cursor-baked mirror.
 //! Respect OS border policy, accept only matching source-sized BGRA,
 //! and release the pool/session on hide, unsupported state or display loss.
-use super::{Gpu, Ticket, View, may_capture};
+use super::Gpu;
 use crossbeam_channel::{Receiver, bounded};
 use windows::{
     Foundation::TypedEventHandler,
@@ -76,13 +76,6 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub(super) fn new(gpu: &Gpu, view: View, ticket: &Ticket) -> Result<Self> {
-        if !may_capture(view.hwnd, ticket) {
-            return Err(Error::new(E_FAIL, "launcher not current, visible and capture-excluded"));
-        }
-        Self::for_display(gpu, view.monitor, view.crop.display, || may_capture(view.hwnd, ticket))
-    }
-
     pub(in crate::overlay::refraction) fn for_display(
         gpu: &Gpu, monitor: isize, size: (u32, u32), eligible: impl Fn() -> bool,
     ) -> Result<Self> {

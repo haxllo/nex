@@ -8,6 +8,8 @@ on:
       - 'apps/core/src/overlay/refraction/launcher/optics_test/classic.rs'
       - 'apps/core/src/overlay/refraction/popover.rs'
       - 'apps/core/src/overlay/refraction/launcher.rs'
+      - 'apps/core/src/overlay/refraction/live.rs'
+      - 'apps/core/src/overlay/refraction/live/**'
       - 'apps/core/src/overlay/gpui_host/launcher_surface.rs'
       - 'apps/core/src/overlay/gpui_host/owned_window.rs'
       - 'apps/core/src/overlay/refraction/launcher/optics_test/webview-3.5.2-glass.hlsl'

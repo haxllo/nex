@@ -263,7 +263,7 @@ impl Plan {
     fn valid(self, policy: &Policy) -> bool {
         physical_client(self.hwnd, self.geometry.size, self.geometry.dpi) == Some(self.origin)
             && self.backdrop.valid(self.hwnd, &self.areas())
-            && (policy.valid)(self)
+            && policy.allows(self)
     }
 }
 
@@ -289,6 +289,15 @@ pub(crate) struct Policy {
     pub(super) source: &'static str,
     /// Name of the second sheet in the status line, e.g. "picker".
     pub(super) second: Option<&'static str>,
+}
+
+impl Policy {
+    fn allows(&self, plan: &Plan) -> bool {
+        (*self.valid)(plan)
+    }
+    fn poke(&self) {
+        (*self.wake)()
+    }
 }
 
 struct Show {
@@ -363,7 +372,7 @@ impl Drop for Work {
         // Destroy the lower tree AND the window capture before this fence;
         // a fallback must not try to bind the same DComp slot while occupied.
         self.0.pending_teardown.store(false, Ordering::Release);
-        (self.0.policy.wake)();
+        self.0.policy.poke();
     }
 }
 
@@ -455,6 +464,15 @@ impl Glass {
         }
     }
 
+    /// Clear a declined start so the same geometry can be qualified again
+    /// after a placement message (consent, exclusion or visibility may have
+    /// changed without changing the geometry).
+    pub(crate) fn retry(&mut self) {
+        if self.current.is_none() && !self.busy() && !self.failed() {
+            self.unavailable = false;
+        }
+    }
+
     /// Reject only the current start, never a successor or a live lens.
     /// The owner repaints so a lost next-frame qualification cannot leave
     /// the surface solid waiting for an unrelated foreground/model event.
@@ -527,7 +545,7 @@ impl Drop for Glass {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Face {
     pub(crate) live: Option<InkTone>,
 }
@@ -665,7 +683,7 @@ fn render(
         return Err("source changed after commit".into());
     }
     paint.acknowledge(&tickets)?;
-    (show.policy.wake)();
+    show.policy.poke();
     let (w, h) = size;
     let second = match show.policy.second {
         Some(name) => format!(" {name}={}", applied.geometry.planes[1].is_some()),
@@ -721,7 +739,7 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
         paint.draw(&retained)?;
         render(&presenter, show, paint, applied, *size, held)
     };
-    let wake_ui = &show.policy.wake;
+    let wake_ui: &(dyn Fn() + Send + Sync) = &*show.policy.wake;
     loop {
         crossbeam_channel::select_biased! {
             // Only a Stop can be sent while this lower tree owns its slot.
@@ -823,7 +841,7 @@ mod in_place_tests {
             second: Mutex::new(None),
             wake: bounded(1).0,
             policy: Policy {
-                valid: Arc::new(|_| true),
+                valid: Arc::new(|_: &Plan| true),
                 wake: Arc::new(|| {}),
                 role: "Test",
                 source: "display-backdrop",

@@ -2662,9 +2662,14 @@ impl Client for PanelSpike {
     }
 
     fn style(&self) -> (crate::config::PanelBackground, ThemeMode) {
+        // A selected, permitted lens keeps the lower target free for its plan
+        // to be published (and started from the next draw); a refused plan or
+        // a failed one leaves the window on its clipped Acrylic fallback.
+        let wants = owned_window::optics_selected()
+            && !super::refraction::launcher::declined();
         let background = launcher_surface::acrylic_background(
             self.background,
-            super::refraction::launcher::wants_lens(),
+            wants,
             super::refraction::launcher::busy(),
         );
         (background, self.base_mode)

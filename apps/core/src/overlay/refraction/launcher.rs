@@ -137,8 +137,8 @@ thread_local! {
     /// the plan; GPUI render reads the face and starts the lens once the
     /// clipped Acrylic target is released. Both run on the owner thread.
     static GLASS: RefCell<Glass> = RefCell::new(new_glass());
-    static LAST: Cell<(Option<InkTone>, bool, bool, bool, bool)> =
-        const { Cell::new((None, false, false, false, false)) };
+    static LAST: Cell<(Option<InkTone>, bool, bool, bool, bool, bool)> =
+        const { Cell::new((None, false, false, false, false, false)) };
 }
 
 fn new_glass() -> Glass {
@@ -235,6 +235,11 @@ pub(crate) fn startable() -> Option<Plan> {
     GLASS.with(|cell| cell.borrow().startable())
 }
 
+/// The published plan was refused before starting and awaits a new placement.
+pub(crate) fn declined() -> bool {
+    GLASS.with(|cell| cell.borrow().declined())
+}
+
 pub(crate) fn start(plan: Plan) -> bool {
     GLASS.with(|cell| cell.borrow_mut().start(plan))
 }
@@ -265,6 +270,7 @@ pub(crate) fn changed() -> bool {
             glass.busy(),
             glass.failed(),
             glass.startable().is_some(),
+            glass.declined(),
         )
     });
     LAST.replace(now) != now

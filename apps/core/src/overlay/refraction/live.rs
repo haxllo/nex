@@ -497,6 +497,12 @@ impl Glass {
         self.current.as_ref().is_some_and(|r| r.failed())
     }
 
+    /// The current plan was refused before it could start (placement, consent
+    /// or exclusion not settled yet) and waits for the next publication.
+    pub(crate) fn declined(&self) -> bool {
+        self.unavailable && self.plan.is_some() && self.current.is_none()
+    }
+
     pub(crate) fn startable(&self) -> Option<Plan> {
         if self.wants_lens() && self.current.is_none() && !self.busy() {
             self.plan

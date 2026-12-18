@@ -36,6 +36,7 @@ pub(super) struct Dock {
     menu_explicit: bool,
     picker_id: u64,
     pointer_watch: Option<Task<()>>,
+    hover_open: Option<(String, Task<()>)>,
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
 }
@@ -54,6 +55,7 @@ impl Dock {
             menu_explicit: false,
             picker_id: 0,
             pointer_watch: None,
+            hover_open: None,
             press: Default::default(),
             announced: None,
         }
@@ -69,8 +71,10 @@ impl Dock {
             self.picker_id,
             super::DISMISSED_PICKER.load(Ordering::Acquire),
         );
+        // A click in another app changes focus, not the display source.
+        // The measured plan below owns geometry and eligibility changes.
+        if new_epoch { self.glass.stop(); }
         if new_epoch || new_foreground || clicked_outside {
-            self.glass.stop();
             self.clear_picker();
             self.press = Default::default();
             self.announced = None;
@@ -125,6 +129,7 @@ impl Dock {
         }
     }
     fn clear_picker(&mut self) {
+        self.hover_open = None;
         if self.menu.is_some() { self.glass.stop(); }
         super::forget_picker(std::mem::take(&mut self.picker_id));
         self.menu = None;
@@ -132,6 +137,7 @@ impl Dock {
         self.pointer_watch = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.hover_open = None;
         if self.menu == path {
             return;
         }
@@ -189,6 +195,7 @@ impl Dock {
             button,
             cx.listener(move |this, _, _, cx| {
                 if super::granted(epoch) {
+                    this.hover_open = None;
                     this.press.start(epoch, code, control);
                 }
                 cx.stop_propagation();
@@ -288,8 +295,34 @@ impl Dock {
             .active(|s| s.bg(t.pressed))
             .when(active, |s| s.bg(t.hover))
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                if *over && !this.menu_explicit {
-                    this.choose((count > 1).then(|| hover_path.clone()), cx)
+                if !*over {
+                    if this.hover_open.as_ref().is_some_and(|(path, _)| path == &hover_path) {
+                        this.hover_open = None;
+                    }
+                } else if !this.menu_explicit {
+                    if count <= 1 || this.menu.as_ref() == Some(&hover_path) {
+                        this.choose((count > 1).then(|| hover_path.clone()), cx);
+                        return;
+                    }
+                    // Crossing a group on the way to another icon should
+                    // not resize the HWND and recreate both optical sheets.
+                    let path = hover_path.clone();
+                    let epoch = this.frame.epoch;
+                    let task = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(140)).await;
+                        let _ = this.update(cx, |dock, cx| {
+                            let windows = dock.frame.snapshot.as_ref()
+                                .and_then(|s| s.groups.iter().find(|g| g.path == path))
+                                .map_or(0, |g| g.windows.len());
+                            if super::granted(epoch) && model::hover_ready(
+                                epoch, dock.frame.epoch, dock.menu_explicit,
+                                dock.hover_open.as_ref().map(|(p, _)| p.as_str()), &path, windows,
+                            ) {
+                                dock.choose(Some(path), cx);
+                            }
+                        });
+                    });
+                    this.hover_open = Some((hover_path.clone(), task));
                 }
             }))
             .on_mouse_down(

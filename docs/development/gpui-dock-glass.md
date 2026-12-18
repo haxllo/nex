@@ -15,6 +15,11 @@ honored by Windows. Unsupported capture, privacy or compositor policy falls
 back to Acrylic (solid when Windows transparency is unavailable). Turning
 the setting off or hiding the Dock stops the session.
 
+The display source survives foreground changes on the same strip. Hovering
+a grouped icon for 140 ms opens the picker. Moving off or pressing the icon
+cancels the pending hover. Explicit right-click remains immediate. A real
+picker resize still requires a newly verified optical frame.
+
 ## Verification
 
 - Confirm real bend initially over a maximized generated pattern, then with a

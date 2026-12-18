@@ -1268,7 +1268,7 @@ impl PanelSpike {
             // Only a GPUI draw, not a geometry message, may enable a lens
             // after our clipped Acrylic target has been released.
             let permit = self.background == PanelBackground::Glass
-                && !self.surface.has_layer() && owned_window::optics_selected();
+                && !self.surface.has_layer() && owned_window::optics_requested();
             owned_window::request_material(self.background, permit);
         }
     }

@@ -27,6 +27,34 @@ use windows::{
     core::{Error, Interface, Result, factory},
 };
 
+use crate::overlay::refraction::external::Rect;
+use windows_sys::Win32::{
+    Foundation::RECT,
+    Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL, MonitorFromWindow},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::overlay::refraction) struct Display {
+    pub(in crate::overlay::refraction) monitor: isize,
+    pub(in crate::overlay::refraction) rect: Rect,
+}
+
+impl Display {
+    pub(in crate::overlay::refraction) fn measure(hwnd: isize) -> Option<Self> {
+        let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() { return None; }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
+        let RECT { left: l, top: t, right: r, bottom: b } = info.rcMonitor;
+        let rect = Rect { l, t, r, b };
+        rect.size()?;
+        Some(Self { monitor: monitor as isize, rect })
+    }
+}
+
 pub(in crate::overlay::refraction) struct Capture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -52,13 +80,20 @@ impl Capture {
         if !may_capture(view.hwnd, ticket) {
             return Err(Error::new(E_FAIL, "launcher not current, visible and capture-excluded"));
         }
+        Self::for_display(gpu, view.monitor, view.crop.display, || may_capture(view.hwnd, ticket))
+    }
+
+    pub(in crate::overlay::refraction) fn for_display(
+        gpu: &Gpu, monitor: isize, size: (u32, u32), eligible: impl Fn() -> bool,
+    ) -> Result<Self> {
+        if !eligible() { return Err(E_FAIL.into()); }
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(E_NOTIMPL.into());
         }
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForMonitor(HMONITOR(view.monitor as _))? };
-        Self::for_item(gpu, item, view.crop.display, false, || may_capture(view.hwnd, ticket))
+            unsafe { interop.CreateForMonitor(HMONITOR(monitor as _))? };
+        Self::for_item(gpu, item, size, false, eligible)
     }
 
     // Share checked BGRA texture acquisition; callers own source selection and consent.

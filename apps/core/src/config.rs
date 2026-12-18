@@ -658,6 +658,8 @@ pub struct Config {
     pub launcher_glass_display_capture: bool,
     /// Explicit permission to sample the foreground window for local refraction.
     pub appbar_glass_window_capture: bool,
+    /// Explicit permission to sample the display behind an AppBar dropdown for local refraction.
+    pub appbar_glass_display_capture: bool,
     pub panel_background: PanelBackground,
     /// Compact (bar-only when idle) or expanded (idle app feed).
     pub view_mode: ViewMode,
@@ -750,6 +752,7 @@ impl Default for Config {
             dock_glass_display_capture: false,
             launcher_glass_display_capture: false,
             appbar_glass_window_capture: false,
+            appbar_glass_display_capture: false,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
             idle_cache_trim_ms: 900,
@@ -1341,6 +1344,10 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str("# Opt in to local window capture for AppBar Liquid Glass.\n");
     text.push_str("appbar_glass_window_capture = ");
     text.push_str(if cfg.appbar_glass_window_capture { "true" } else { "false" });
+    text.push('\n');
+    text.push_str("# Opt in to local display capture for AppBar Liquid Glass.\n");
+    text.push_str("appbar_glass_display_capture = ");
+    text.push_str(if cfg.appbar_glass_display_capture { "true" } else { "false" });
     text.push('\n');
     text.push_str("# Panel background: glass (live refraction) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
     text.push_str("panel_background = ");

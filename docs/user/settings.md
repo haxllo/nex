@@ -57,6 +57,7 @@ These are the keys people change first.
 | `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
 | `launcher_glass_display_capture` | `false` | Allow local display capture while the Glass Launcher is visible. |
 | `dock_glass_display_capture` | `false` | Allow local display capture for the Glass Dock and its picker. |
+| `appbar_glass_display_capture` | `false` | Allow whole-display capture for open Glass dropdowns. Takes priority over AppBar window capture. |
 | `appbar_glass_window_capture` | `false` | Allow capture of the previously focused app window while a Glass dropdown is open. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
@@ -96,11 +97,16 @@ Windows tray menu follow Windows. No screen-capture permission is needed.
 
 For **Liquid Glass**, choose **Settings → Appearance**. Under **Live refraction**,
 enable each surface you want and select **Save**. The Launcher and Dock can
-each capture their entire display. AppBar menus can capture the entire
-previous app window if it covers the menu and passes the source checks.
+each capture their entire display. AppBar dropdowns have two options.
+
+- **Allow window capture for AppBar Glass** samples the previous app window
+  when it covers the menu and passes the source checks.
+- **Allow display capture for AppBar Glass** samples the whole monitor while
+  a dropdown is open. Choose this to refract wallpaper or several windows.
+  If both switches are on, display capture takes priority.
 Windows may ask to hide the capture border. If you decline or Windows
 requires the border, it can remain visible while Glass is active. Turn off
-display capture for both Launcher and Dock to stop monitor capture.
+display capture for Launcher, Dock and AppBar to stop monitor capture.
 Nex processes the frames locally and
 does not save or send them. These choices persist when switching materials.
 Without permission or a usable source,

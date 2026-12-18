@@ -44,13 +44,16 @@ thread_local! {
 
 pub(super) fn custom_edge() -> bool { chrome::custom() }
 
-/// The optical preview is never selected merely by changing the theme.
-/// A single environment opt-in plus the existing ownership and policy checks
-/// determine whether to reserve the lower target for true refraction.
-pub(super) fn optics_selected() -> bool {
-    chrome::custom() && launcher::requested(PanelBackground::Glass, EXCLUDED.get())
+/// The first GPUI draw can precede installation of the custom contour.
+/// Reserve the slot now, but bind only after apply() verifies the contour.
+pub(super) fn optics_requested() -> bool {
+    launcher::requested(PanelBackground::Glass, EXCLUDED.get())
         && !launcher::failed()
         && super::owner_hwnd().is_some_and(crate::overlay::bar::native::acrylic_allowed)
+}
+
+pub(super) fn optics_selected() -> bool {
+    chrome::custom() && optics_requested()
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {

@@ -11,7 +11,7 @@ use super::{
         self,
         gate::Ticket,
         geometry::Crop,
-        source::Capture,
+        source::{Capture, Display},
     },
 };
 use crate::overlay::gpui_host::native_dock;
@@ -23,20 +23,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows::{
-    Graphics::Capture::{GraphicsCaptureItem, GraphicsCaptureSession},
-    Win32::{
-        Graphics::Gdi::HMONITOR,
-        System::WinRT::{
-            Graphics::Capture::IGraphicsCaptureItemInterop,
-            RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
-        },
-    },
-    core::factory,
-};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
-    Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONULL, MonitorFromWindow},
+    Graphics::Gdi::ClientToScreen,
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::GetClientRect,
@@ -54,28 +44,6 @@ pub(crate) fn set_display_consent(allowed: bool) {
 
 pub(crate) fn explicitly_enabled() -> bool {
     DISPLAY_CONSENT.load(Ordering::Acquire)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Display {
-    monitor: isize,
-    rect: Rect,
-}
-
-impl Display {
-    fn measure(hwnd: isize) -> Option<Self> {
-        let monitor = unsafe { MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONULL) };
-        if monitor.is_null() { return None; }
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
-        let RECT { left: l, top: t, right: r, bottom: b } = info.rcMonitor;
-        let rect = Rect { l, t, r, b };
-        rect.size()?;
-        Some(Self { monitor: monitor as isize, rect })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -478,16 +446,8 @@ fn run(commands: &Receiver<Option<Work>>, show: &Show) -> Result<(), String> {
         return Err("owner or source changed before binding".into());
     }
     let presenter = Presenter::bind(&gpu.device, HWND(plan.hwnd as _), w, h, false)?;
-    if !GraphicsCaptureSession::IsSupported().map_err(|e| e.to_string())? {
-        return Err("Windows display capture unsupported".into());
-    }
-    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-        .map_err(|e| e.to_string())?;
-    let item: GraphicsCaptureItem = unsafe {
-        interop.CreateForMonitor(HMONITOR(plan.display.monitor as _))
-    }.map_err(|e| format!("Dock display source rejected: {e}"))?;
-    let source = Capture::for_item(
-        &gpu, item, plan.display.rect.size().ok_or("Dock display is empty")?, false, eligible,
+    let source = Capture::for_display(&gpu, plan.display.monitor,
+        plan.display.rect.size().ok_or("Dock display is empty")?, eligible,
     ).map_err(|e| format!("display capture could not start: {e}"))?;
     let mut timeout = after(WAIT);
     let pulse = tick(Duration::from_millis(40));

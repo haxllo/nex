@@ -1,11 +1,10 @@
-//! A popup can opt in to live optics for its lifetime, on its own lower DComp
-//! tree. It never owns a strip, a shell reservation, a screenshot or a monitor
-//! capture. Without a single certified window underneath, use Desktop Acrylic.
+//! One independently authorized source per visible dropdown. Window-only
+//! permission never falls through to a display item.
 use super::{
     BLUR_PAD, Gpu, HWND, Presenter,
-    external::{Capture, External, Rect},
+    external::{External, Rect, own_windows_excluded},
     glass_ps,
-    launcher::{gate::Ticket, palette::Watch, liquid_look, geometry::Crop, material_target, now_qpc},
+    launcher::{source::{Capture as Source, Display}, capture_excluded, gate::Ticket, palette::Watch, liquid_look, geometry::Crop, material_target, now_qpc},
 };
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
 use std::{
@@ -27,12 +26,50 @@ const COVERED: u8 = 3;
 const FALLBACK: u8 = 4;
 static WINDOW_CONSENT: AtomicBool = AtomicBool::new(false);
 
+static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_display_consent(allowed: bool) {
+    DISPLAY_CONSENT.store(allowed, Ordering::Release);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::overlay) enum Scope {
+    Display,
+    Window(isize),
+}
+
+fn scope(display: bool, window: bool, previous: Option<isize>) -> Option<Scope> {
+    if display {
+        Some(Scope::Display)
+    } else if window {
+        previous.map(Scope::Window)
+    } else {
+        None
+    }
+}
+
+pub(in crate::overlay) fn selected(previous: Option<isize>) -> Option<Scope> {
+    if !super::enabled() { return None; }
+    scope(DISPLAY_CONSENT.load(Ordering::Acquire),
+          WINDOW_CONSENT.load(Ordering::Acquire) || preview_override(), previous)
+}
+
+impl Scope {
+    fn allowed(self) -> bool {
+        let previous = match self {
+            Self::Window(hwnd) => Some(hwnd),
+            Self::Display => None,
+        };
+        selected(previous) == Some(self)
+    }
+}
+
 pub(crate) fn set_window_consent(allowed: bool) {
     WINDOW_CONSENT.store(allowed, Ordering::Release);
 }
 
 pub(in crate::overlay) fn enabled() -> bool {
-    (WINDOW_CONSENT.load(Ordering::Acquire) || preview_override()) && super::enabled()
+    (DISPLAY_CONSENT.load(Ordering::Acquire) || WINDOW_CONSENT.load(Ordering::Acquire) || preview_override()) && super::enabled()
 }
 
 pub(in crate::overlay) fn preview_override() -> bool {
@@ -54,13 +91,13 @@ pub(in crate::overlay) struct Optic {
 impl Optic {
     pub(in crate::overlay) fn start(
         owner: isize,
-        prev: isize,
+        scope: Scope,
         physical: (i32, i32, i32, i32),
         dpi: u32,
         current: impl Fn() -> bool + Send + 'static,
         wake: async_channel::Sender<()>,
     ) -> Option<Self> {
-        if !enabled() || !current() {
+        if !scope.allowed() || !current() {
             return None;
         }
         let (x, y, w, h) = physical;
@@ -82,7 +119,7 @@ impl Optic {
                     // Drop the DComp tree, all source frames and WGC before asking
                     // for Desktop Acrylic on the same lower tree.
                     if let Err(reason) = session(
-                        owner, prev, sheet, dpi, &worker_ticket, &current, &stop, &flag, &wake,
+                        owner, scope, sheet, dpi, &worker_ticket, &current, &stop, &flag, &wake,
                     ) {
                         crate::logging::info(&format!(
                             "[gpui] AppBar dropdown optical fallback: {reason}"
@@ -120,7 +157,7 @@ impl Optic {
 // The AppBar reserves space *outside* a maximized application's visible
 // frame. Use the already-qualified app bounds, not the monitor origin; Crop
 // shrinks its symmetric support if the popup is close to the work-area edge.
-fn source_crop(sheet: Rect, source: Rect, dpi: u32) -> Option<Crop> {
+fn source_crop(sheet: Rect, source: Rect, dpi: u32, scope: Scope) -> Option<Crop> {
     let (w, h) = sheet.size()?;
     Crop::measure(
         (source.l, source.t, source.r, source.b),
@@ -130,14 +167,18 @@ fn source_crop(sheet: Rect, source: Rect, dpi: u32) -> Option<Crop> {
             i32::try_from(w).ok()?,
             i32::try_from(h).ok()?,
         ),
-        (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32,
+        match scope {
+            // The strip itself must not enter a monitor crop or veto the lens.
+            Scope::Display => 0,
+            Scope::Window(_) => (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32,
+        },
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn session(
     owner: isize,
-    prev: isize,
+    scope: Scope,
     sheet: Rect,
     dpi: u32,
     ticket: &Ticket,
@@ -149,10 +190,22 @@ fn session(
     if !current() || !(96..=768).contains(&dpi) {
         return Err("ineligible placement".into());
     }
-    let ext = External::measure(prev, owner, &[sheet])?;
-    let (w, h) = sheet.size().ok_or("empty sheet")?;
-    let b = ext.bounds;
-    let crop = source_crop(sheet, b, dpi).ok_or("partial source")?;
+    enum Backdrop {
+        Display(Display),
+        Window(External),
+    }
+    let (backdrop, b) = match scope {
+        Scope::Display => {
+            let d = Display::measure(owner).ok_or("popup display unavailable")?;
+            (Backdrop::Display(d), d.rect)
+        }
+        Scope::Window(prev) => {
+            let e = External::measure(prev, owner, &[sheet])?;
+            (Backdrop::Window(e), e.bounds)
+        }
+    };
+    let crop = source_crop(sheet, b, dpi, scope).ok_or("partial source")?;
+    let (w, h) = crop.panel;
     let (cw, ch) = crop.size();
     let sample = Rect {
         l: b.l + crop.left as i32,
@@ -160,11 +213,16 @@ fn session(
         r: b.l + (crop.left + cw) as i32,
         b: b.t + (crop.top + ch) as i32,
     };
-    let eligible = || enabled() && current() && ext.is_current(owner, &[sample]);
+    let eligible = || scope.allowed() && current() && match backdrop {
+        Backdrop::Display(d) => capture_excluded(owner) && Display::measure(owner) == Some(d)
+            && own_windows_excluded(&[sample], None),
+        Backdrop::Window(e) => e.is_current(owner, &[sample]),
+    };
     if !current() {
         return Err("popup ownership changed before capture".into());
     }
-    ext.check_current(owner, &[sample])?;
+    if let Backdrop::Window(ext) = backdrop { ext.check_current(owner, &[sample])?; }
+    if !eligible() { return Err("popup source no longer eligible".into()); }
     let gpu = Gpu::acquire(HWND(owner as _))?;
     let shader = glass_ps::GlassPs::new(&gpu.device, &gpu.context)?;
     let surface_ink = shader.surface_ink(None)?;
@@ -172,7 +230,10 @@ fn session(
     let look = liquid_look();
     let presenter = Presenter::bind(&gpu.device, HWND(owner as _), w, h, false)?;
     let mut last = now_qpc().ok_or("no compositor clock")?;
-    let source = Capture::new(&gpu, ext, eligible).map_err(|e| e.to_string())?;
+    let source = match backdrop {
+        Backdrop::Display(d) => Source::for_display(&gpu, d.monitor, crop.display, eligible),
+        Backdrop::Window(ext) => ext.capture(&gpu, eligible),
+    }.map_err(|e| e.to_string())?;
     let region = D3D11_BOX {
         left: crop.left,
         top: crop.top,
@@ -210,7 +271,7 @@ fn session(
                     draw?;
                     drop(texture); drop(target);
                     frame.Close().map_err(|e|e.to_string())?;
-                    if !enabled() || !current() {break;}
+                    if !eligible() {break;}
                     presenter.present()?;
                     watch.note_frame(stamp, Instant::now());
                     if state.load(Ordering::Acquire)==STARTING {
@@ -220,7 +281,10 @@ fn session(
                         state.store(LIVE,Ordering::Release);
                         let _=wake.try_send(());
                         deadline=never();
-                        crate::logging::info("[gpui] AppBar dropdown: ClassicUnfolded live, external-window only, cursor off");
+                        crate::logging::info(match scope {
+                            Scope::Display => "[gpui] AppBar dropdown: Liquid live, display, cursor off",
+                            Scope::Window(_) => "[gpui] AppBar dropdown: Liquid live, external-window only, cursor off",
+                        });
                     }
                 }
             }
@@ -303,7 +367,12 @@ mod tests {
                 r: -900 + px(308),
                 b: work_top + px(258),
             };
-            let crop = source_crop(sheet, source, dpi).unwrap();
+            let monitor = Rect { t: strip_top, ..source };
+            let display = source_crop(sheet, monitor, dpi, Scope::Display).unwrap();
+            assert_eq!(display.pad, 0);
+            assert_eq!(display.size(), sheet.size().unwrap());
+            assert_eq!(display.top, (sheet.t - strip_top) as u32);
+            let crop = source_crop(sheet, source, dpi, Scope::Window(7)).unwrap();
             assert_eq!(crop.pad, px(4) as u32);
             assert_eq!(crop.top, 0);
             assert_eq!(crop.top + crop.pad, (sheet.t - work_top) as u32);
@@ -316,11 +385,21 @@ mod tests {
                         ..sheet
                     },
                     source,
-                    dpi
+                    dpi,
+                    Scope::Window(7),
                 )
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn dropdown_scope_cannot_expand_without_explicit_display_permission() {
+        assert_eq!(scope(false, false, Some(7)), None);
+        assert_eq!(scope(false, true, None), None);
+        assert_eq!(scope(false, true, Some(7)), Some(Scope::Window(7)));
+        assert_eq!(scope(true, false, None), Some(Scope::Display));
+        assert_eq!(scope(true, true, Some(7)), Some(Scope::Display));
     }
 
     #[test]

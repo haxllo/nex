@@ -400,7 +400,7 @@ fn session(
     let surface_ink = shader.surface_ink(held_ink)?;
     let adapt = view.optics.adapts_ink();
     if adapt && held_ink.is_some() { surface_ink.requalify_placement(); }
-    let source = source::Capture::new(&gpu, view, &work.request.ticket).map_err(|e| format!("start: {e}"))?;
+    let mut source = source::Capture::new(&gpu, view, &work.request.ticket).map_err(|e| format!("start: {e}"))?;
     let mut size = (w, h);
     let mut deadline = after(Duration::from_secs(2));
     let mut refresh_after_resize = false;
@@ -423,17 +423,29 @@ fn session(
                 palette = Watch::default();
                 if adapt { surface_ink.requalify_placement(); }
                 // Exclusion can leave the monitor feed unchanged on resize.
-                // Keep the established one-shot bounded refresh unchanged.
-                // No old crop is used merely to avoid an opaque cover.
+                // Allow two 60 Hz frames for an active display. On a still
+                // desktop request a new WGC frame without rebuilding DComp.
                 refresh_after_resize = true;
-                deadline = after(Duration::from_millis(240));
+                deadline = after(if view.optics == LauncherOptics::Liquid {
+                    Duration::from_millis(34)
+                } else {
+                    Duration::from_millis(240)
+                });
             }
             recv(permission) -> _ => {
                 if !display_allowed() { return Err("display permission withdrawn".into()); }
             }
             recv(deadline) -> _ => {
                 if refresh_after_resize && work.request.ticket.current() {
-                    return Ok(SessionStep::Refresh(surface_ink.tone()));
+                    if view.optics != LauncherOptics::Liquid {
+                        return Ok(SessionStep::Refresh(surface_ink.tone()));
+                    }
+                    drop(source);
+                    source = source::Capture::new(&gpu, work.request.view, &work.request.ticket)
+                        .map_err(|e| format!("resize capture: {e}"))?;
+                    refresh_after_resize = false;
+                    deadline = after(Duration::from_secs(2));
+                    continue;
                 }
                 return Err("no fresh frame".into());
             }

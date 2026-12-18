@@ -14,6 +14,7 @@ pub(super) struct Values {
     dock_glass_display_capture: bool,
     launcher_glass_display_capture: bool,
     appbar_glass_window_capture: bool,
+    appbar_glass_display_capture: bool,
     launch_at_startup: bool,
     pub panel_background: PanelBackground,
     view_mode: ViewMode,
@@ -39,6 +40,7 @@ impl Values {
             dock_glass_display_capture: cfg.dock_glass_display_capture,
             launcher_glass_display_capture: cfg.launcher_glass_display_capture,
             appbar_glass_window_capture: cfg.appbar_glass_window_capture,
+            appbar_glass_display_capture: cfg.appbar_glass_display_capture,
             launch_at_startup: cfg.launch_at_startup,
             panel_background: cfg.panel_background,
             view_mode: cfg.view_mode,
@@ -67,7 +69,7 @@ pub(super) enum Page {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Field {
-    Bar, Dock, AutoHide, DockGlass, LauncherGlass, AppBarGlass, Startup, Material, Layout, Grid, Fill, Pins,
+    Bar, Dock, AutoHide, DockGlass, LauncherGlass, AppBarGlass, AppBarDisplay, Startup, Material, Layout, Grid, Fill, Pins,
     Mode, Files, Folders, Results, Dsl, Provider,
 }
 
@@ -144,7 +146,7 @@ impl Page {
         use Field::*;
         match self {
             Self::Desktop => &[Bar, Dock, AutoHide, Startup],
-            Self::Appearance => &[Material, LauncherGlass, DockGlass, AppBarGlass],
+            Self::Appearance => &[Material, LauncherGlass, DockGlass, AppBarGlass, AppBarDisplay],
             Self::Launcher => &[Layout, Grid, Fill, Pins],
             Self::Search => &[Mode, Files, Folders, Results, Dsl, Provider],
             Self::Folders => &[],
@@ -161,6 +163,7 @@ impl Field {
             Self::DockGlass => "Allow display capture for Dock Glass",
             Self::LauncherGlass => "Allow display capture for Launcher Glass",
             Self::AppBarGlass => "Allow window capture for AppBar Glass",
+            Self::AppBarDisplay => "Allow display capture for AppBar Glass",
             Self::Startup => "Launch Nex at sign-in",
             Self::Material => "Shell material",
             Self::Layout => "Launcher on open",
@@ -188,6 +191,7 @@ impl Field {
             Self::DockGlass => v.dock_glass_display_capture,
             Self::LauncherGlass => v.launcher_glass_display_capture,
             Self::AppBarGlass => v.appbar_glass_window_capture,
+            Self::AppBarDisplay => v.appbar_glass_display_capture,
             Self::Startup => v.launch_at_startup,
             Self::Grid => v.grid_view,
             Self::Fill => v.quick_launch_auto_fill,
@@ -320,6 +324,7 @@ impl Draft {
             Field::DockGlass => v.dock_glass_display_capture = !v.dock_glass_display_capture,
             Field::LauncherGlass => v.launcher_glass_display_capture = !v.launcher_glass_display_capture,
             Field::AppBarGlass => v.appbar_glass_window_capture = !v.appbar_glass_window_capture,
+            Field::AppBarDisplay => v.appbar_glass_display_capture = !v.appbar_glass_display_capture,
             Field::Startup => v.launch_at_startup = !v.launch_at_startup,
             Field::Grid => v.grid_view = !v.grid_view,
             Field::Fill => v.quick_launch_auto_fill = !v.quick_launch_auto_fill,
@@ -496,13 +501,14 @@ mod gpui_settings_tests {
     #[test]
     fn glass_permission_changes_never_enable_other_sources() {
         let cfg = Config::default();
-        for field in [Field::LauncherGlass, Field::DockGlass, Field::AppBarGlass] {
+        for field in [Field::LauncherGlass, Field::DockGlass, Field::AppBarGlass, Field::AppBarDisplay] {
             let mut draft = Draft::from_config(&cfg, false, "off");
             draft.change(field, true);
             let saved = apply_desktop(&cfg, &draft.begin_save().unwrap(), false).unwrap();
             assert_eq!(saved.launcher_glass_display_capture, field == Field::LauncherGlass);
             assert_eq!(saved.dock_glass_display_capture, field == Field::DockGlass);
             assert_eq!(saved.appbar_glass_window_capture, field == Field::AppBarGlass);
+            assert_eq!(saved.appbar_glass_display_capture, field == Field::AppBarDisplay);
         }
     }
 
@@ -535,7 +541,8 @@ mod gpui_settings_tests {
         assert!(tested.contains("dockGlassDisplayCapture"));
         assert!(tested.contains("launcherGlassDisplayCapture"));
         assert!(tested.contains("appbarGlassWindowCapture"));
-        assert_eq!(tested.len(), 18);
+        assert!(tested.contains("appbarGlassDisplayCapture"));
+        assert_eq!(tested.len(), 19);
     }
 
     #[test]

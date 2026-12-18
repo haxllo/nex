@@ -260,15 +260,8 @@ fn glass_source_coverage_declines_a_sample_past_the_work_area() {
     assert!(check_coverage(source, &[]).is_err());
 }
 
-pub(super) struct Capture(source::Capture);
-impl std::ops::Deref for Capture {
-    type Target = source::Capture;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl Capture {
-    pub(super) fn new(gpu: &Gpu, src: External, eligible: impl Fn() -> bool) -> Result<Self> {
+impl External {
+    pub(super) fn capture(self, gpu: &Gpu, eligible: impl Fn() -> bool) -> Result<source::Capture> {
         if !eligible() {
             return Err(E_FAIL.into());
         }
@@ -276,8 +269,8 @@ impl Capture {
             return Err(E_NOTIMPL.into());
         }
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(src.hwnd as _))? };
-        source::Capture::for_item(gpu, item, src.size(), true, eligible).map(Self)
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(self.hwnd as _))? };
+        source::Capture::for_item(gpu, item, self.size(), true, eligible)
     }
 }
 #[cfg(test)]
@@ -315,7 +308,7 @@ mod tests {
         let sample = Rect { l: b.l + 24, t: b.b - 100, r: b.l + 320, b: b.b - 24 };
         let source = External::measure(hwnd, own, &[sample]).expect("fixture source eligibility");
         let gpu = Gpu::acquire(HWND(hwnd as _)).expect("live Windows D3D device");
-        let capture = Capture::new(&gpu, source, || source.is_current(own, &[sample]))
+        let capture = source.capture(&gpu, || source.is_current(own, &[sample]))
             .expect("start scoped Windows Graphics Capture for fixture");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
         loop {

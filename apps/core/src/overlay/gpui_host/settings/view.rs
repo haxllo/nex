@@ -60,7 +60,7 @@ fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<B
         let label = match field {
             Bar | Dock | AutoHide => "Desktop",
             Material => "Appearance",
-            DockGlass | LauncherGlass | AppBarGlass => "Live refraction",
+            DockGlass | LauncherGlass | AppBarGlass | AppBarDisplay => "Live refraction",
             Startup => "Startup & shortcut",
             Layout | Grid => "Launcher",
             Fill | Pins => "Quick Launch",
@@ -94,6 +94,7 @@ fn field_hint(field: Field) -> Option<&'static str> {
         Field::LauncherGlass => Some("Samples the whole display while the Launcher or All Apps is open."),
         Field::DockGlass => Some("Samples the whole display while the Dock or its picker is visible."),
         Field::AppBarGlass => Some("Samples the entire previous app window only while a dropdown is open."),
+        Field::AppBarDisplay => Some("Samples the whole display while a dropdown is open, including wallpaper. Overrides window capture."),
         Field::Fill => Some("Fill empty slots after pinned apps."),
         Field::Dsl => Some("Use operators and prefixes to narrow a query."),
         _ => None,

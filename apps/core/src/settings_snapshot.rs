@@ -46,6 +46,8 @@ struct SettingsSaveCfg {
     launcher_glass_display_capture: Option<bool>,
     #[serde(default, rename = "appbarGlassWindowCapture")]
     appbar_glass_window_capture: Option<bool>,
+    #[serde(default, rename = "appbarGlassDisplayCapture")]
+    appbar_glass_display_capture: Option<bool>,
     #[serde(default, rename = "maxResults")]
     max_results: Option<u16>,
     #[serde(default, rename = "quickLaunchMaxItems")]
@@ -133,6 +135,9 @@ pub(crate) fn apply(base: &Config, raw: &str) -> Result<Config, String> {
     }
     if let Some(v) = cfg_obj.appbar_glass_window_capture {
         cfg.appbar_glass_window_capture = v;
+    }
+    if let Some(v) = cfg_obj.appbar_glass_display_capture {
+        cfg.appbar_glass_display_capture = v;
     }
     if let Some(v) = cfg_obj.max_results {
         crate::settings::validate_max_results(v)
@@ -245,6 +250,7 @@ pub(crate) fn build(cfg: &Config, theme: &str, dock_enabled: bool, dock_status: 
         "dockGlassDisplayCapture": cfg.dock_glass_display_capture,
         "launcherGlassDisplayCapture": cfg.launcher_glass_display_capture,
         "appbarGlassWindowCapture": cfg.appbar_glass_window_capture,
+        "appbarGlassDisplayCapture": cfg.appbar_glass_display_capture,
         "maxResults": cfg.max_results,
         "quickLaunchMaxItems": cfg.quick_launch.max_items,
         "quickLaunchAutoFill": cfg.quick_launch.auto_fill,

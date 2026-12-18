@@ -383,6 +383,7 @@ struct Menu {
     motion: bool,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
+    reveal_wait: Option<Instant>,
     optical_theme: Option<Theme>,
     ink_transition: InkTransition,
     optical_wake: async_channel::Sender<()>,
@@ -570,6 +571,22 @@ fn tab_direction(key: &str, mut modifiers: Modifiers) -> Option<bool> {
 }
 
 impl Menu {
+    // Uncloaking and foreground activation can lag the GPUI presentation
+    // callback. Do not permanently select fallback on that first draw.
+    fn ready_for_optics(&mut self, hwnd: isize, window: &Window) -> bool {
+        if !crate::overlay::refraction::popover::enabled()
+            || (unsafe { GetForegroundWindow() as isize } == hwnd
+                && win::placed(hwnd, self.band) && win::revealed(hwnd))
+        {
+            return true;
+        }
+        if self.reveal_wait.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(120) {
+            return true;
+        }
+        window.request_animation_frame();
+        false
+    }
+
     fn body_ink(&self) -> Rgba {
         self.optical_theme.map_or_else(|| rgb(self.ink), |t| t.text)
     }
@@ -708,18 +725,27 @@ impl Render for Menu {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
         if self.presented && !self.done && !self.optical_attempted
-            && let Material::Glass { settings } = self.material {
+            && let Material::Glass { settings } = self.material
+            && self.ready_for_optics(hwnd, w) {
             self.optical_attempted = true;
             if crate::overlay::refraction::popover::enabled() {
                 if !super::acrylic_allowed(hwnd) {
                     crate::logging::info("[gpui] AppBar dropdown optical fallback: Windows material policy denied");
-                } else if let Some(previous) = self.previous.filter(|p| p.valid()) {
+                } else if let Some(scope) = crate::overlay::refraction::popover::selected(
+                    self.previous.filter(|p| p.valid()).map(|p| p.hwnd)
+                ) {
+                    use crate::overlay::refraction::popover::Scope;
+                    let previous = self.previous;
+                    if scope == Scope::Display {
+                        crate::overlay::refraction::set_capture_exclusion(hwnd, true);
+                    }
                     let life = self.lifetime.clone();
                     let band = self.band;
                     self.optic = crate::overlay::refraction::popover::Optic::start(
-                        hwnd, previous.hwnd, (band.x, band.y, band.w, band.h), band.dpi,
+                        hwnd, scope, (band.x, band.y, band.w, band.h), band.dpi,
                         move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
-                            && previous.valid() && super::acrylic::revision() == settings
+                            && (scope == Scope::Display || previous.is_some_and(|p| p.valid()))
+                            && super::acrylic::revision() == settings
                             && unsafe {GetForegroundWindow() as isize} == hwnd
                             && win::placed(hwnd, band) && win::revealed(hwnd),
                         self.optical_wake.clone(),
@@ -977,6 +1003,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     motion: crate::overlay::platform::animations_enabled(),
                     optic: None,
                     optical_attempted: false,
+                    reveal_wait: None,
                     optical_theme: None,
                     ink_transition: Default::default(),
                     optical_wake,

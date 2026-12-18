@@ -121,6 +121,12 @@ palette cannot ensure contrast over every detail on mixed backgrounds.
 The classic unfolded profile keeps its opaque handoff because its shader
 changes brightness with the foreground.
 
+On first show the Launcher can reserve the lower surface before the custom
+frame is installed. It still checks the final contour before starting capture.
+Liquid resize waits 34 ms for a new display frame, then refreshes the
+capture session once on a still desktop, keeping the device, shader and
+presenter. A new crop must commit before its cover can lift.
+
 With `classic-unfolded`, each compact or expanded placement votes on its own first accepted crop,
 holding the previous polarity only inside the new crop’s hysteresis.
 The previous geometry cannot acknowledge the new frame. If WGC does not
@@ -677,14 +683,13 @@ process override on a disposable test desktop, set
 $env:NEX_GPUI_APPBAR_POPOVER_GLASS = 'allow-foreground-window-capture'
 ```
 
-Then start Nex. Nothing opts in implicitly: launcher monitor consent does not
-apply. Only the popup's measured and bounded region is copied to the GPU lens.
-The capture item is one external window, never a monitor. Windows must confirm
+Then start Nex. With AppBar display capture off, this grants only one
+external window. Launcher and Dock permissions never apply here. Windows must confirm
 cursor and secondary-window capture are both off. The same Windows permission controls the border. Windows can refuse this or omit unsupported API properties. No
 frames, paths or window names are logged or written to disk. There's no image
 readback, synthetic wallpaper substitute or screen-sharing change.
 
-This preview conservatively refuses shell/Explorer, Nex, layered or ambiguous
+The window-only path conservatively refuses shell/Explorer, Nex, layered or ambiguous
 windows. A partially covered background, unknown bounds, loss of foreground or
 policy, or changed source geometry retires optics. A maximized app's exact
 visible work-area bounds can still qualify: the shader's padding contracts to
@@ -693,8 +698,18 @@ sources the dropdown uses clipped capture-free Acrylic; with transparency off
 it uses solid. These are **not refraction**. The worker checks after placement
 and the popup remains covered until the lower-tree frame is committed. The
 Liquid profile uses the popup's 12-DIP corners and an independent
-adaptive palette based on the captured window. Close the popup to release
-its source. Disable the switch and remove any process override to revoke access.
+adaptive palette based on the captured region.
+
+For wallpaper and mixed backgrounds, **Allow display capture for AppBar Glass**
+authorizes the entire dropdown monitor and takes priority over window capture.
+It defaults off, including when upgrading from window-only permission.
+Nex verifies the popup's capture exclusion, placement, monitor and overlapping
+Nex windows. Only the exact popup crop enters the shared lens, with zero
+padding to keep the reserved strip out. A failed source never escalates to
+another scope. Closing the menu releases capture. Disable both switches and
+remove any process override to revoke all dropdown access.
+The popup allows up to 120 ms for activation and uncloaking before deciding
+whether to use the fallback. Hover and press feedback stay in the GPUI tree.
 
 ## Historical WebView Glass on the bar: one capture, two presenters
 

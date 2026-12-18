@@ -5,13 +5,13 @@ use super::{
     BLUR_PAD, Gpu, HWND, Presenter,
     external::{Capture, External, Rect},
     glass_ps,
-    launcher::{classic_unfolded_look, geometry::Crop, material_target, now_qpc},
+    launcher::{liquid_look, geometry::Crop, material_target, now_qpc},
 };
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -25,13 +25,23 @@ const LIVE: u8 = 1;
 const COVER: u8 = 2;
 const COVERED: u8 = 3;
 const FALLBACK: u8 = 4;
-pub(in crate::overlay) fn enabled() -> bool {
-    consent(
-        std::env::var("NEX_GPUI_APPBAR_POPOVER_GLASS")
-            .ok()
-            .as_deref(),
-    ) && super::enabled()
+static WINDOW_CONSENT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_window_consent(allowed: bool) {
+    WINDOW_CONSENT.store(allowed, Ordering::Release);
 }
+
+pub(in crate::overlay) fn enabled() -> bool {
+    (WINDOW_CONSENT.load(Ordering::Acquire) || preview_override()) && super::enabled()
+}
+
+pub(in crate::overlay) fn preview_override() -> bool {
+    static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREVIEW.get_or_init(|| {
+        consent(std::env::var("NEX_GPUI_APPBAR_POPOVER_GLASS").ok().as_deref())
+    })
+}
+
 fn consent(value: Option<&str>) -> bool {
     value == Some("allow-foreground-window-capture")
 }
@@ -145,7 +155,7 @@ fn session(
         r: b.l + (crop.left + cw) as i32,
         b: b.t + (crop.top + ch) as i32,
     };
-    let eligible = || current() && ext.is_current(owner, &[sample]);
+    let eligible = || enabled() && current() && ext.is_current(owner, &[sample]);
     if !current() {
         return Err("popup ownership changed before capture".into());
     }
@@ -157,7 +167,7 @@ fn session(
     } else {
         glass_ps::InkTone::White
     }))?;
-    let look = classic_unfolded_look();
+    let look = liquid_look();
     let presenter = Presenter::bind(&gpu.device, HWND(owner as _), w, h, false)?;
     let mut last = now_qpc().ok_or("no compositor clock")?;
     let source = Capture::new(&gpu, ext, eligible).map_err(|e| e.to_string())?;
@@ -193,7 +203,7 @@ fn session(
                     draw?;
                     drop(texture); drop(target);
                     frame.Close().map_err(|e|e.to_string())?;
-                    if !current() {break;}
+                    if !enabled() || !current() {break;}
                     presenter.present()?;
                     if state.load(Ordering::Acquire)==STARTING {
                         unsafe {presenter.dcomp.WaitForCommitCompletion()}.map_err(|e|e.to_string())?;

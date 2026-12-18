@@ -49,12 +49,15 @@ These are the keys people change first.
 | `max_results` | `20` | Rows shown per query, 5 to 100 |
 | `show_files` | `true` | Include files in results |
 | `show_folders` | `true` | Include folders in results |
-| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` uses the capture-free fallback described below unless live refraction is explicitly enabled for testing; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
+| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` uses the capture-free fallback described below unless live refraction is explicitly enabled; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
 | `dock_enabled` | `false` | **Dock** shows running apps and keeps the Windows taskbar hidden while Nex runs, including during search, auto-hide and fullscreen. Requires one display. AppBar is optional. |
 | `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
+| `launcher_glass_display_capture` | `false` | Allow local display capture while the Glass Launcher is visible. |
+| `dock_glass_display_capture` | `false` | Allow local display capture for the Glass Dock and its picker. |
+| `appbar_glass_window_capture` | `false` | Allow capture of the previously focused app window while a Glass dropdown is open. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
 
 In **Settings → Desktop**, choose AppBar and Dock independently,
@@ -80,7 +83,7 @@ In GPUI builds the native Dock stays active when you switch between Black,
 White, Acrylic and Liquid Glass. Changing the theme does not hand the
 taskbar back to Windows.
 
-In Settings → Launcher → **Appearance across Nex**, choose **Acrylic**.
+In Settings → Appearance → **Shell material**, choose **Acrylic**.
 Settings previews the choice locally; **Save** applies it to the launcher
 (including All Apps, Clipboard, Media and Power), Dock and window list,
 AppBar and its menus, and the indexing notice. Blur follows each rounded
@@ -91,7 +94,13 @@ On unsupported systems, with transparency disabled or with High Contrast,
 Nex uses a readable solid background instead. System dialogs and the
 Windows tray menu follow Windows. No screen-capture permission is needed.
 
-Choosing **Liquid Glass** does not start capture. Without a separate test opt-in,
+For **Liquid Glass**, choose **Settings → Appearance**. Under **Live refraction**,
+enable each surface you want and select **Save**. The Launcher and Dock can
+each capture their entire display. AppBar menus can capture the entire
+previous app window if it covers the menu and passes the source checks.
+Windows shows its capture indicator. Nex processes the frames locally and
+does not save or send them. These choices persist when switching materials.
+Without permission or a usable source,
 the Launcher (including All Apps), Dock and AppBar menus use native Acrylic
 when available, or solid backgrounds when Windows cannot provide Acrylic. The
 AppBar strip uses capture-free wallpaper translucency when available. Settings
@@ -209,11 +218,13 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 
 ### Native Settings navigation
 
-Use the tabs at the top to move between Desktop, Launcher, Search and Folders.
+Use the sidebar or Ctrl+1 through Ctrl+5 to switch between Desktop,
+Appearance, Launcher, Search and Folders. Narrow windows move navigation
+to the top. Save and Revert appear when there are pending changes.
 The Desktop illustration shows the proposed AppBar and Dock layout, not the
 current state of the Windows taskbar. It disappears in smaller windows.
 
-On Launcher, select a material or a starting layout directly. Tab moves
+Choose a material in Appearance and a starting layout in Launcher. Tab moves
 between controls. The left and right arrow keys move between choices in a
 group. Save (Ctrl+S) applies changes across all tabs. Revert discards the
 draft. When you close Settings with unsaved edits, you can keep editing,

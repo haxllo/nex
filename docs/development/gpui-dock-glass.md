@@ -1,6 +1,6 @@
 # GPUI Dock Liquid Glass
 
-Select **Liquid Glass**, then open **Settings → Desktop** and enable
+Select **Liquid Glass**, then open **Settings → Appearance** and enable
 **Allow display capture for Dock Glass**. Save and close Settings. This choice
 is off by default; it is separate from selecting the material and is not
 granted by any old Dock environment variable.

@@ -1,11 +1,11 @@
-//! Render a size-specific profile per sheet, then copy
+//! Render the shared lens independently per sheet, then copy
 //! both premultiplied faces into one transparent composited frame.
 //! Text ink is independent: e.g. a dark strip and bright popup can share
 //! the same underlying app without either lending the other its ink.
 use super::{
     Geometry, Plane, Presenter,
     launcher::{
-        classic_unfolded_look,
+        liquid_look,
         gate::{CoverToken, Ticket},
         palette::{self, Watch},
     },
@@ -19,24 +19,6 @@ use windows::Win32::Graphics::{
     Direct3D11::*,
     Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
 };
-
-// The strip is a thin control, not a miniature launcher. Keep the center
-// registered to the backdrop as width changes; use the bounded Classic ray
-// path only near its contour. The roomier picker still uses ClassicUnfolded.
-fn strip_look() -> Look {
-    Look {
-        bezel: 0.44,
-        max_bezel: 24.0,
-        zoom: 1.0,
-        blur: 1.0,
-        dispersion: 0.0,
-        saturate: 1.04,
-        rim: 0.22,
-        rim_width: 0.58,
-        dock_bubble: true,
-        ..classic_unfolded_look()
-    }
-}
 
 struct Lens {
     shader: GlassPs,
@@ -156,7 +138,7 @@ impl Composite {
             device: device.clone(),
             context: context.clone(),
             geometry,
-            looks: [strip_look(), classic_unfolded_look()],
+            looks: [liquid_look(), liquid_look()],
             lenses,
         })
     }

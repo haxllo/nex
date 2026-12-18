@@ -258,7 +258,7 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
             let flat = render(&lens);
             lens.looks[0] = Look {
                 bezel: 0.32, max_bezel: 18.0, zoom: 1.0, blur: 1.5, dispersion: 0.0,
-                saturate: 1.12, rim: 0.28, rim_width: 0.48, ..classic_unfolded_look()
+                saturate: 1.12, rim: 0.28, rim_width: 0.48, ..crate::overlay::refraction::launcher::classic_unfolded_look()
             };
             let classic = render(&lens);
             let idx = |x: u32, y: u32| (y * size.0 + x) as usize;
@@ -299,14 +299,20 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
     };
     for dpi in [96u32, 120, 144] {
         let scale = dpi as f32 / 96.0;
-        for width in [160u32, 180, 200, 220, 240] {
-            let size = ((width * dpi + 48) / 96, (56 * dpi + 48) / 96);
+        // Exercise both 16-DIP shell and 12-DIP dropdown contours.
+        for (width, height, radius) in [
+            (160u32, 56u32, CORNER_RADIUS), (180, 56, CORNER_RADIUS),
+            (200, 56, CORNER_RADIUS), (220, 56, CORNER_RADIUS), (240, 56, CORNER_RADIUS),
+            (760, 60, CORNER_RADIUS), (760, 520, CORNER_RADIUS),
+            (308, 254, 12.), (244, 280, 12.),
+        ] {
+            let size = ((width * dpi + 48) / 96, (height * dpi + 48) / 96);
             let input = sample_fixture(&dev, size, size.1 / 2);
             let output = surface(&dev, size).unwrap();
             let target = rtv(&dev, &output).unwrap();
             shader.draw_classic_fixture(
-                &input, size, size, size, 0, 0, CORNER_RADIUS, scale,
-                &strip_look(), &target, &map_shader,
+                &input, size, size, size, 0, 0, radius, scale,
+                &liquid_look(), &target, &map_shader,
             ).unwrap();
             shader.unbind();
             let map = readback(&dev, &ctx, &output, size);
@@ -317,9 +323,9 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
             assert!(cx.abs() < 0.01 && cy.abs() < 0.01, "center shifted");
             let visible = |x: u32, y: u32| {
                 let h = (size.0 as f32 / (2.0 * scale), size.1 as f32 / (2.0 * scale));
-                let qx = ((x as f32 + 0.5) / scale - h.0).abs() - (h.0 - CORNER_RADIUS);
-                let qy = ((y as f32 + 0.5) / scale - h.1).abs() - (h.1 - CORNER_RADIUS);
-                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) <= CORNER_RADIUS - 1.5
+                let qx = ((x as f32 + 0.5) / scale - h.0).abs() - (h.0 - radius);
+                let qy = ((y as f32 + 0.5) / scale - h.1).abs() - (h.1 - radius);
+                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) <= radius - 1.5
             };
             for y in 1..size.1 - 1 {
                 for x in 1..size.0 - 1 {

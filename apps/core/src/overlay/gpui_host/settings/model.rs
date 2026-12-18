@@ -12,6 +12,8 @@ pub(super) struct Values {
     pub dock_enabled: bool,
     pub dock_auto_hide: bool,
     dock_glass_display_capture: bool,
+    launcher_glass_display_capture: bool,
+    appbar_glass_window_capture: bool,
     launch_at_startup: bool,
     pub panel_background: PanelBackground,
     view_mode: ViewMode,
@@ -35,6 +37,8 @@ impl Values {
             dock_enabled,
             dock_auto_hide: cfg.dock_auto_hide,
             dock_glass_display_capture: cfg.dock_glass_display_capture,
+            launcher_glass_display_capture: cfg.launcher_glass_display_capture,
+            appbar_glass_window_capture: cfg.appbar_glass_window_capture,
             launch_at_startup: cfg.launch_at_startup,
             panel_background: cfg.panel_background,
             view_mode: cfg.view_mode,
@@ -55,6 +59,7 @@ impl Values {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Page {
     Desktop,
+    Appearance,
     Launcher,
     Search,
     Folders,
@@ -62,7 +67,7 @@ pub(super) enum Page {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Field {
-    Bar, Dock, AutoHide, DockGlass, Startup, Material, Layout, Grid, Fill, Pins,
+    Bar, Dock, AutoHide, DockGlass, LauncherGlass, AppBarGlass, Startup, Material, Layout, Grid, Fill, Pins,
     Mode, Files, Folders, Results, Dsl, Provider,
 }
 
@@ -123,11 +128,12 @@ impl Choice {
 }
 
 impl Page {
-    pub const ALL: [Self; 4] = [Self::Desktop, Self::Launcher, Self::Search, Self::Folders];
+    pub const ALL: [Self; 5] = [Self::Desktop, Self::Appearance, Self::Launcher, Self::Search, Self::Folders];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Desktop => "Desktop",
+            Self::Appearance => "Appearance",
             Self::Launcher => "Launcher",
             Self::Search => "Search",
             Self::Folders => "Folders",
@@ -137,8 +143,9 @@ impl Page {
     pub fn fields(self) -> &'static [Field] {
         use Field::*;
         match self {
-            Self::Desktop => &[Bar, Dock, AutoHide, DockGlass, Startup],
-            Self::Launcher => &[Material, Layout, Grid, Fill, Pins],
+            Self::Desktop => &[Bar, Dock, AutoHide, Startup],
+            Self::Appearance => &[Material, LauncherGlass, DockGlass, AppBarGlass],
+            Self::Launcher => &[Layout, Grid, Fill, Pins],
             Self::Search => &[Mode, Files, Folders, Results, Dsl, Provider],
             Self::Folders => &[],
         }
@@ -152,8 +159,10 @@ impl Field {
             Self::Dock => "Dock",
             Self::AutoHide => "Auto-hide Dock",
             Self::DockGlass => "Allow display capture for Dock Glass",
+            Self::LauncherGlass => "Allow display capture for Launcher Glass",
+            Self::AppBarGlass => "Allow window capture for AppBar Glass",
             Self::Startup => "Launch Nex at sign-in",
-            Self::Material => "Appearance across Nex",
+            Self::Material => "Shell material",
             Self::Layout => "Launcher on open",
             Self::Grid => "Show apps in a grid",
             Self::Fill => "Include recent apps",
@@ -177,6 +186,8 @@ impl Field {
             Self::Dock => v.dock_enabled,
             Self::AutoHide => v.dock_auto_hide,
             Self::DockGlass => v.dock_glass_display_capture,
+            Self::LauncherGlass => v.launcher_glass_display_capture,
+            Self::AppBarGlass => v.appbar_glass_window_capture,
             Self::Startup => v.launch_at_startup,
             Self::Grid => v.grid_view,
             Self::Fill => v.quick_launch_auto_fill,
@@ -307,6 +318,8 @@ impl Draft {
             Field::Dock => v.dock_enabled = !v.dock_enabled,
             Field::AutoHide => v.dock_auto_hide = !v.dock_auto_hide,
             Field::DockGlass => v.dock_glass_display_capture = !v.dock_glass_display_capture,
+            Field::LauncherGlass => v.launcher_glass_display_capture = !v.launcher_glass_display_capture,
+            Field::AppBarGlass => v.appbar_glass_window_capture = !v.appbar_glass_window_capture,
             Field::Startup => v.launch_at_startup = !v.launch_at_startup,
             Field::Grid => v.grid_view = !v.grid_view,
             Field::Fill => v.quick_launch_auto_fill = !v.quick_launch_auto_fill,
@@ -481,6 +494,19 @@ mod gpui_settings_tests {
     }
 
     #[test]
+    fn glass_permission_changes_never_enable_other_sources() {
+        let cfg = Config::default();
+        for field in [Field::LauncherGlass, Field::DockGlass, Field::AppBarGlass] {
+            let mut draft = Draft::from_config(&cfg, false, "off");
+            draft.change(field, true);
+            let saved = apply_desktop(&cfg, &draft.begin_save().unwrap(), false).unwrap();
+            assert_eq!(saved.launcher_glass_display_capture, field == Field::LauncherGlass);
+            assert_eq!(saved.dock_glass_display_capture, field == Field::DockGlass);
+            assert_eq!(saved.appbar_glass_window_capture, field == Field::AppBarGlass);
+        }
+    }
+
+    #[test]
     fn every_edit_crosses_the_real_desktop_validator_as_one_field() {
         let cfg = Config::default();
         let initial = Values::from_config(&cfg, true);
@@ -507,7 +533,9 @@ mod gpui_settings_tests {
             }
         }
         assert!(tested.contains("dockGlassDisplayCapture"));
-        assert_eq!(tested.len(), 16);
+        assert!(tested.contains("launcherGlassDisplayCapture"));
+        assert!(tested.contains("appbarGlassWindowCapture"));
+        assert_eq!(tested.len(), 18);
     }
 
     #[test]

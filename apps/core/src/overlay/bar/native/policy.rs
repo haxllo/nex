@@ -16,13 +16,12 @@ pub(super) struct CenterLayout {
     pub output_label: bool,
 }
 
-// Bound each lane against the widest clock (110 time + 122 date + 26
-// padding/gap). Expensive labels only appear once the busier right lane
-// can also hold both privacy symbols and a charging 100% battery.
+// Reserve the larger of both lanes, including the widest time and date,
+// charging meter, privacy indicators and direct sound/network targets.
 pub(super) fn center_layout(width: i32, dpi: u32) -> CenterLayout {
     let units = i64::from(width) * 96 / i64::from(dpi.max(96));
     CenterLayout {
-        date: units >= 880,
+        date: units >= 1080,
         long_search: units >= 880,
         mic_label: units >= 960,
         output_label: units >= 1260,
@@ -43,21 +42,15 @@ mod gpui_bar_layout_tests {
     }
 
     #[test]
-    fn control_center_side_lanes_never_displace_the_clock() {
+    fn device_changes_never_displace_search() {
         for dpi in [96, 120, 144, 192] {
             for dip in 680..=1920 {
                 let layout = center_layout(dip * dpi / 96, dpi as u32);
                 let clock = TIME_CAP + 16 + if layout.date { DATE_CAP + 10 } else { 0 };
-                let lane = (dip - clock) / 2 - SIDE_INSET as i32;
-                let left = if layout.long_search { 285 } else { 190 };
-                // Includes the 11-DIP extra gap used with the output label.
-                let right = 235
-                    + if layout.mic_label { 72 } else { 0 }
-                    + if layout.output_label {
-                        OUTPUT_CAP + 11
-                    } else {
-                        0
-                    };
+                let lane = (dip - if layout.long_search { 208 } else { 92 }) / 2 - SIDE_INSET as i32;
+                let left = 188 + if layout.mic_label { 72 } else { 0 }
+                    + if layout.output_label { OUTPUT_CAP + 11 } else { 0 };
+                let right = clock + 146;
                 assert!(lane >= left && lane >= right, "{dip} DIP at {dpi} DPI");
             }
             let compact = center_layout(800 * dpi / 96, dpi as u32);

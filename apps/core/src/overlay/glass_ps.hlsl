@@ -45,7 +45,7 @@ cbuffer CB : register(b0)
     float4 uLensC;  // x: dark line gain  y: shadow opacity (0 = none)  z: shadow offset y CSS px  w: shadow blur CSS px
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
-    float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = Dock bubble shoulder
+    float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -261,6 +261,14 @@ float RimShift(float t, float B, float T)
     return T * tan(inc - refr);
 }
 
+float LiquidSlope(float t)
+{
+    // Start relaxing immediately at the lip. A flat slope there can
+    // fold the ray map where adjacent side normals meet in the corner.
+    float shoulder = 1.0 - t;
+    return 1.5 * shoulder * shoulder * (1.0 + 0.6 * t);
+}
+
 // Opt-in Classic shoulder. Preserve the historical sign, shoulder extent
 // and zoom, but carry light inward along a bounded one-to-one path rather
 // than letting the large Snell offset sweep back over the same backdrop.
@@ -275,14 +283,15 @@ float WindowRimShift(float t, float B, float depth)
     float a = saturate(t);
     if (uClassic.w > 0.5)
     {
-        // A wide curved shoulder carries the backdrop visibly into the
-        // Dock, then eases back to the unwarped center. The small lip
-        // lobe increases the edge roll without a second contour. Bounded
-        // slopes on the flat rails leave > 0.11 of source motion per DIP.
-        float b = saturate(t / 0.50);
-        float ea = 1.0 - a * a * a * (10.0 + a * (-15.0 + 6.0 * a));
-        float eb = 1.0 - b * b * b * (10.0 + b * (-15.0 + 6.0 * b));
-        return B * saturate(depth / 2.4) * (0.43 * ea + 0.02 * eb);
+        // Smooth convex bevel. The slope and its derivative vanish at
+        // the planar interior. Trace a normal viewing ray through the
+        // air/glass interface to an effective image plane 1.08 B below.
+        // tan(i-r) = (tan(i)-tan(r))/(1+tan(i)*tan(r)), with Snell's
+        // sin(r)=sin(i)/IOR. At the lip tan(i)=1.5 gives 0.45 B shift.
+        float slope = LiquidSlope(a);
+        float transmitted = slope * rsqrt(IOR*IOR + (IOR*IOR - 1.0)*slope*slope);
+        float bend = (slope - transmitted) / (1.0 + slope * transmitted);
+        return B * 1.08 * saturate(depth / 2.4) * bend;
     }
     float b = saturate(t / 0.38);
     // The small lobe rounds the outside lip; the broad one joins the
@@ -681,8 +690,19 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             // the mirror tap to actual captured texel centers.
             float2 edgeAt = clamp(rp + n * (DE + 1.25) * s, 0.5, uWin.zw - 0.5);
             float3 edge = tA.SampleLevel(sLin, edgeAt / uWin.zw, 0.0).rgb;
+            // Schlick reflectance on the same normal as the refracted ray.
+            // Keep the spatially varying reflection separate from the
+            // directional highlight. Both disappear on the flat interior.
+            float slope = LiquidSlope(t);
+            float cosI = rsqrt(1.0 + slope * slope);
+            float r0 = (IOR - 1.0) / (IOR + 1.0);
+            float fresnel = lerp(r0*r0, 1.0, pow(1.0 - cosI, 5.0));
             float arc = exp(-max(DE, 0.0) * 1.65) * aa;
-            c = lerp(c, edge, arc * (0.32 + 0.30 * max(lit, back)));
+            float reflection = fresnel * (1.0 - smoothstep(0.0, 1.0, t));
+            c = lerp(c, edge, reflection + arc * (0.26 + 0.28 * max(lit, back)));
+            float3 normal = float3(n * slope, 1.0) * cosI;
+            float spec = saturate(dot(normal, float3(L * 0.8, 0.6)));
+            alpha = saturate(alpha + pow(spec, 32.0) * arc * 0.42);
         }
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);

@@ -11,7 +11,6 @@ pub(super) struct Rect {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Anchor {
     Start,
-    Center,
     End,
 }
 
@@ -52,7 +51,6 @@ pub(super) fn place(
     let anchor = i64::from(strip.x) + (i64::from(strip.w) * i64::from(edge) + 5000) / 10_000;
     let anchor = match alignment {
         Anchor::Start => anchor,
-        Anchor::Center => i64::from(strip.x) + (i64::from(strip.w) - i64::from(w)) / 2,
         Anchor::End => anchor - i64::from(w),
     };
     let x = i32::try_from(anchor).ok()?.clamp(x0, x1.checked_sub(w)?);
@@ -90,8 +88,8 @@ mod gpui_menu_policy_tests {
                 h: 640,
             };
             let first = place(strip, work, 100, dpi, 284, Anchor::Start, 244).unwrap();
-            let clock = place(strip, work, 5010, dpi, 430, Anchor::Center, 350).unwrap();
-            assert!((2 * clock.x + clock.w - (2 * strip.x + strip.w)).abs() <= 1);
+            let clock = place(strip, work, 9900, dpi, 430, Anchor::End, 350).unwrap();
+            assert_eq!(clock.x + clock.w, -19);
             assert_eq!(first.x, -1901);
             assert_eq!(first.y, work.y + (4 * dpi as i32 + 48) / 96);
             let right = place(strip, work, 8000, dpi, 284, Anchor::End, 306).unwrap();

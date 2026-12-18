@@ -29,7 +29,7 @@ use crate::config::PanelBackground;
 use crossbeam_channel::{Receiver, Sender, after, never, tick, unbounded};
 use std::{
     cell::{Cell, RefCell},
-    sync::{OnceLock, atomic::{AtomicUsize, Ordering}},
+    sync::{OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -49,6 +49,7 @@ struct View {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LauncherOptics {
+    Liquid,
     OpticalBaseline,
     ClassicCorner,
     ClassicUnfolded,
@@ -57,13 +58,14 @@ enum LauncherOptics {
 impl LauncherOptics {
     fn parse(value: Option<&str>) -> Self {
         match value {
+            None | Some("liquid") => Self::Liquid,
             Some("classic-corner") => Self::ClassicCorner,
             Some("classic-unfolded") => Self::ClassicUnfolded,
             _ => Self::OpticalBaseline,
         }
     }
 
-    fn adapts_ink(self) -> bool { self == Self::ClassicUnfolded }
+    fn adapts_ink(self) -> bool { matches!(self, Self::ClassicUnfolded | Self::Liquid) }
 
     fn for_process() -> Self {
         static PROFILE: OnceLock<LauncherOptics> = OnceLock::new();
@@ -120,6 +122,23 @@ pub(crate) fn retiring() -> bool {
     LOWER_SLOT.occupied()
 }
 
+static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_display_consent(allowed: bool) {
+    DISPLAY_CONSENT.store(allowed, Ordering::Release);
+}
+
+fn display_allowed() -> bool {
+    DISPLAY_CONSENT.load(Ordering::Acquire) || preview_override()
+}
+
+pub(in crate::overlay) fn preview_override() -> bool {
+    static PREVIEW: OnceLock<bool> = OnceLock::new();
+    *PREVIEW.get_or_init(|| {
+        monitor_preview_allowed(std::env::var("NEX_GPUI_LAUNCHER_MATERIALS").ok().as_deref())
+    })
+}
+
 fn monitor_preview_allowed(value: Option<&str>) -> bool {
     value == Some("allow-monitor-capture")
 }
@@ -127,7 +146,7 @@ fn monitor_preview_allowed(value: Option<&str>) -> bool {
 pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
     background == PanelBackground::Glass
         && excluded
-        && monitor_preview_allowed(std::env::var("NEX_GPUI_LAUNCHER_MATERIALS").ok().as_deref())
+        && display_allowed()
         && super::enabled()
         && crate::overlay::platform::transparency_enabled()
 }
@@ -350,7 +369,7 @@ pub(in crate::overlay) fn capture_excluded(hwnd: isize) -> bool {
 }
 
 fn may_capture(hwnd: isize, ticket: &Ticket) -> bool {
-    ticket.current() && owner_visible(hwnd) && capture_excluded(hwnd)
+    display_allowed() && ticket.current() && owner_visible(hwnd) && capture_excluded(hwnd)
 }
 
 enum SessionStep {
@@ -389,6 +408,7 @@ fn session(
     let mut palette = Watch::default();
     let pulse = if adapt { tick(palette::PULSE) } else { never() };
     let idle = never();
+    let permission = tick(Duration::from_millis(80));
     loop {
         let colors = if palette.active() { &pulse } else { &idle };
         crossbeam_channel::select_biased! {
@@ -409,6 +429,9 @@ fn session(
                 refresh_after_resize = true;
                 deadline = after(Duration::from_millis(240));
             }
+            recv(permission) -> _ => {
+                if !display_allowed() { return Err("display permission withdrawn".into()); }
+            }
             recv(deadline) -> _ => {
                 if refresh_after_resize && work.request.ticket.current() {
                     return Ok(SessionStep::Refresh(surface_ink.tone()));
@@ -426,6 +449,7 @@ fn session(
                 refresh_ink(&gpu, &presenter, &shader, &surface_ink, &work.request.ticket, &mut palette, view.hwnd)?;
             }
             recv(source.frames) -> event => {
+                if !display_allowed() { return Err("display permission withdrawn".into()); }
                 event.map_err(|_| "frame notification closed")?;
                 let Some(frame) = source.acquire().map_err(|e| format!("frame: {e}"))? else { continue };
                 let stamp = frame.SystemRelativeTime().map_err(|e| format!("timestamp: {e}"))?;
@@ -448,6 +472,7 @@ fn session(
                 render(&gpu, &presenter, &shader, &surface_ink, current, &texture)?;
                 drop(texture);
                 frame.Close().map_err(|e| format!("release: {e}"))?;
+                if !display_allowed() { return Err("display permission withdrawn".into()); }
                 if !work.request.ticket.current() {
                     continue;
                 }
@@ -586,7 +611,27 @@ pub(super) fn classic_unfolded_look() -> glass_ps::Look {
         .expect("Glass always has an optical preset")
 }
 
+/// Shared by the Launcher, Dock strip and picker, and AppBar popovers.
+/// Preserve the screen registration of the center, even on a resize.
+pub(super) fn liquid_look() -> glass_ps::Look {
+    glass_ps::Look {
+        bezel: 0.44,
+        max_bezel: 24.0,
+        zoom: 1.0,
+        blur: 0.55,
+        dispersion: 0.018,
+        saturate: 1.06,
+        rim: 0.24,
+        rim_width: 0.58,
+        liquid: true,
+        ..classic_unfolded_look()
+    }
+}
+
 fn profile_look(background: PanelBackground, optics: LauncherOptics) -> Option<glass_ps::Look> {
+    if optics == LauncherOptics::Liquid {
+        return (background == PanelBackground::Glass).then(liquid_look);
+    }
     let mut look = launcher_look(background)?;
     look.classic_corner = matches!(optics, LauncherOptics::ClassicCorner | LauncherOptics::ClassicUnfolded);
     look.classic_unfolded = optics == LauncherOptics::ClassicUnfolded;
@@ -641,7 +686,13 @@ mod tests {
     fn gpui_classic_corner_profile_is_exact_and_does_not_grant_capture() {
         use LauncherOptics::*;
         use PanelBackground::*;
-        for value in [None, Some(""), Some("depth-preview"), Some("Classic-Corner")] {
+        assert_eq!(LauncherOptics::parse(None), Liquid);
+        assert!(profile_look(Acrylic, Liquid).is_none());
+        let lens = profile_look(Glass, Liquid).unwrap();
+        assert!(lens.liquid && lens.live_ink && lens.classic_unfolded);
+        assert_eq!(lens.zoom, 1.);
+        assert!(lens.blur < 1.);
+        for value in [Some(""), Some("depth-preview"), Some("Classic-Corner")] {
             assert_eq!(LauncherOptics::parse(value), OpticalBaseline);
         }
         let selected = LauncherOptics::parse(Some("classic-corner"));

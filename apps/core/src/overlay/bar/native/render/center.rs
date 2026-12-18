@@ -1,5 +1,5 @@
-//! Page-free Control Center strip. The centered *clock* is the flex pivot;
-//! equal zero-basis side lanes absorb device, privacy and update changes.
+//! Search stays centered as privacy, power and audio state change.
+//! Sound and network have their own anchors for direct device access.
 use super::super::policy::{DATE_CAP, OUTPUT_CAP, SIDE_INSET, TIME_CAP, center_layout};
 use super::{Hit, STATUS_FONT, Strip, Tones, alpha, glyph};
 use crate::overlay::gpui_theme::LauncherType;
@@ -31,6 +31,9 @@ impl Strip {
             );
         let search = self
             .button("bar-search", Hit::Search)
+            .w(px(if layout.long_search { 208. } else { 92. }))
+            .bg(alpha(ink, 0.055))
+            .rounded_full()
             .px(px(8.))
             .gap(px(7.))
             .text_size(px(12.5))
@@ -42,7 +45,7 @@ impl Strip {
                 "Search"
             });
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
-        let left = lane().child(brand).child(divider(ink)).child(search);
+        let mut left = lane().child(brand).child(divider(ink));
 
         let clock = self
             .button("bar-clock", Hit::Clock)
@@ -55,6 +58,7 @@ impl Strip {
             .when(layout.date && !m.clock.date.is_empty(), |s| {
                 s.child(
                     div()
+                        .text_color(alpha(ink, 0.84))
                         .max_w(px(DATE_CAP as f32))
                         .truncate()
                         .child(m.clock.date.clone()),
@@ -62,38 +66,14 @@ impl Strip {
             })
             .child(
                 div()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .max_w(px(TIME_CAP as f32))
                     .truncate()
                     .child(m.clock.time.clone()),
             );
 
-        let mut right = lane()
-            .justify_end()
-            .font(STATUS_FONT.clone())
-            .text_size(px(12.));
-        if m.privacy.camera {
-            right = right.child(glyph("controls-camera.svg", 16., rgb(tones.camera)));
-        }
-        if m.privacy.microphone {
-            let mic = rgb(tones.microphone);
-            right = right
-                .child(glyph("controls-mic.svg", 16., mic))
-                .when(layout.mic_label, |s| {
-                    s.child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(mic)
-                            .child("Mic in use"),
-                    )
-                });
-        }
-        if m.privacy.microphone || m.privacy.camera {
-            right = right.child(divider(ink));
-        }
-
-        let mut controls = self
-            .button("bar-controls", Hit::Controls)
+        let mut sound = self
+            .button("bar-sound", Hit::Sound)
             .px(px(8.))
             .gap(px(11.))
             .child(glyph(
@@ -106,7 +86,7 @@ impl Strip {
                 ink,
             ));
         if let Some(name) = m.mic_output.as_ref().filter(|_| layout.output_label) {
-            controls = controls.child(
+            sound = sound.child(
                 div()
                     .max_w(px(OUTPUT_CAP as f32))
                     .truncate()
@@ -114,7 +94,26 @@ impl Strip {
                     .child(name.clone()),
             );
         }
-        controls = controls.child(glyph(
+        left = left.child(sound);
+        if m.privacy.camera {
+            left = left.child(glyph("controls-camera.svg", 16., rgb(tones.camera)));
+        }
+        if m.privacy.microphone {
+            let mic = rgb(tones.microphone);
+            left = left
+                .child(glyph("controls-mic.svg", 16., mic))
+                .when(layout.mic_label, |s| {
+                    s.child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(mic)
+                            .child("Mic in use"),
+                    )
+                });
+        }
+
+        let network = self.button("bar-network", Hit::Network).w(px(30.)).child(glyph(
             if m.wired {
                 "bar-wired.svg"
             } else {
@@ -127,6 +126,8 @@ impl Strip {
                 alpha(ink, tones.off)
             },
         ));
+        let mut controls = self.button("bar-controls", Hit::Controls)
+            .px(px(6.)).gap(px(7.));
         if let Some(b) = m.battery {
             let color = tones
                 .battery_warning(b.percent, b.charging)
@@ -171,7 +172,6 @@ impl Strip {
                     ),
             );
         }
-        // Use the same rounded open state as Nex and Calendar.
         controls = controls.child(glyph("controls-home.svg", 17., ink));
         div()
             .flex()
@@ -188,7 +188,8 @@ impl Strip {
             .when(wallpaper, |s| s.bg(alpha(rgb(if m.light_surface { 0xffffff } else { 0 }), super::appearance::WALLPAPER_SCRIM)))
             .when(!wallpaper && !self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)
-            .child(clock)
-            .child(right.child(controls))
+            .child(search)
+            .child(lane().justify_end().gap(px(2.)).font(STATUS_FONT.clone())
+                .text_size(px(12.)).child(network).child(controls).child(divider(ink)).child(clock))
     }
 }

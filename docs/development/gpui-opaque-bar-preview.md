@@ -67,10 +67,10 @@ of an old, pre-switch taskbar preference.
 
 ### Control Center
 
-There are four strip targets. **Nex** owns the existing update action and
-shows a dot when an update is available. **Search** opens the launcher.
-The centered **clock** opens Calendar. The **speaker, connection, optional
-battery and sliders** are one target opening Controls. Compact layouts
+**Nex** shows an update dot and opens the application menu. The speaker
+opens Sound beside the privacy indicators. **Search** stays centered.
+Network opens directly from the connection symbol. Battery and sliders
+open Controls, and the clock at the right edge opens Calendar. Compact layouts
 shorten Search and drop the date before sacrificing the time. A live mic
 gets a privacy symbol; with enough room and an unambiguous endpoint, the
 speaker also names the current Windows default. This is not a claim that
@@ -107,8 +107,8 @@ $env:NEX_SKIP_STARTUP_SYNC = '1'
 - [ ] In this launch only, find `[nex][bar] page-free GPUI strip presented`.
       No `[nex][bar] page seeded`, `page initialized` or `strip pane ready`.
       One reserve (30/38/45 pixels at 100/125/150%). Explorer and tray remain.
-- [ ] With a blank editor, open Nex, Search and the centered calendar.
-      The clock stays centered when the Controls summary changes.
+- [ ] With a blank editor, open Nex, Search and Calendar.
+      Search stays centered when the Controls summary changes.
 - [ ] Click anywhere in the right-hand status group. Confirm the diagnostic
       `[nex][bar] native Control Center presented`. Expand/collapse Sound.
       Open Mixer and microphone, Display, Network and Bluetooth. Backspace

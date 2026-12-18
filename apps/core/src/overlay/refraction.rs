@@ -27,7 +27,7 @@ pub(crate) mod dock;
 #[cfg(feature = "gpui-panel")]
 mod external;
 #[cfg(feature = "gpui-panel")]
-pub(in crate::overlay) mod popover;
+pub(crate) mod popover;
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};

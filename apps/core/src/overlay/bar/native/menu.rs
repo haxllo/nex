@@ -315,9 +315,7 @@ pub(super) fn request(
         } else {
             height.clamp(160, 354)
         },
-        if hit == Hit::Clock {
-            menu_policy::Anchor::Center
-        } else if hit.align_start() {
+        if hit.align_start() {
             menu_policy::Anchor::Start
         } else {
             menu_policy::Anchor::End
@@ -382,6 +380,7 @@ pub(super) fn request(
 }
 
 struct Menu {
+    motion: bool,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
     optical_face: bool,
@@ -584,6 +583,9 @@ impl Menu {
     }
 
     fn hover_fill(&self) -> Rgba {
+        if self.optical_face {
+            return if self.light { rgba(0xffffff55) } else { rgba(0x00000044) };
+        }
         rgb(if self.light { 0xebecf4 } else { 0x303139 })
     }
 
@@ -628,7 +630,9 @@ impl Menu {
         };
         let revision = self.revision;
         let hover = self.hover_fill();
-        let pressed = rgb(if self.light { 0xdbdeee } else { 0x41434d });
+        let pressed = if self.optical_face {
+            if self.light { rgba(0xffffff88) } else { rgba(0x00000077) }
+        } else { rgb(if self.light { 0xdbdeee } else { 0x41434d }) };
         button
             .cursor_pointer()
             .when(self.selected == Some(i), |s| {
@@ -903,6 +907,16 @@ impl Render for Menu {
                 });
             list = list.child(section.child(row));
         }
+        // Only animate the content on navigation. The capture surface,
+        // scroll targets and click bounds are stationary from frame one.
+        let list = if let Some(page) = self.page.filter(|_| self.motion) {
+            list.with_animation(("control-page", page as usize),
+                Animation::new(Duration::from_millis(120)),
+                |list, progress| list.opacity(1. - 0.16 * (1. - progress).powi(3)))
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
         div()
             .size_full()
             .flex()
@@ -956,6 +970,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 })
                 .detach();
                 Menu {
+                    motion: crate::overlay::platform::animations_enabled(),
                     optic: None,
                     optical_attempted: false,
                     optical_face: false,

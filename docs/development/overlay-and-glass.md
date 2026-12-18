@@ -54,9 +54,10 @@ Glass worker and the older opaque-shadow experiment unchanged.
 
 ## GPUI optical launcher preview
 
-The native launcher is the default in a GPUI build. Its material preview is
-**not** on by default: it requires an explicit process-local
-`NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` opt-in. Use a disposable
+In Settings → Appearance, select Liquid Glass and explicitly allow Launcher
+display capture. The legacy process override
+`NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` also grants permission
+independently of the switch. Use a disposable
 Windows desktop without private content. This grants the preview access to
 **the whole monitor** containing the launcher while it is visible in Glass. Windows' capture indicator stays enabled. No frames are saved,
 read back to the CPU or transmitted by this path. The worker reads only
@@ -66,17 +67,18 @@ including during rollback or recovery.
 
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
-HWND. It draws the pre-WebView-retirement Snell lens with the original
-circular 16-DIP silhouette, 2-DIP center frost, thickness 2.4, 42.1%
-shoulder capped at 44 DIP, 1.03 center zoom, capped subpixel dispersion,
-1.32 saturation, -135° light and the original specular/shade falloffs.
-Our soft blur target is **2.0 DIP** in the compact and expanded launcher:
-2.0, 2.5, or 3.0 physical pixels at 100%, 125%, and 150%. The old mode
-used only 12% of the blur *level* at the outer rim (not 12% of the radius);
-the native mode uses the same softness target all the way to the rim.
+HWND. The default Liquid lens keeps the 16-DIP contour and a registered
+center. All three surfaces use a 0.55-DIP blur target, 1.06 saturation and
+subpixel dispersion. The convex shoulder spans 44% of the short side up to
+24 DIP. For normalized inward distance t, the slope is
+`1.5 (1 − t)² (1 + 0.6t)`. Snell refraction with index 1.5 and effective
+plane depth 1.08 times the shoulder width gives up to 10.8 DIP of bend.
+The same slope drives Schlick reflectance and the directional highlight.
+The thin reflected edge samples the existing crop. The flat body receives
+no displacement or extra reflection.
 A bounded directional footprint derived from the local warp Jacobian
 compensates for changing magnification. It does not blur the outline,
-edge light, or foreground. The 0.35-DIP specular line retains its one
+edge light, or foreground. The 0.58-DIP specular line retains its one
 physical-pixel minimum. At higher DPI the surrounding source pad scales
 with the lens; it still
 never crosses outputs. The foreground stays transparent except its ink
@@ -96,9 +98,9 @@ cooldown and a quantized 5%-step luminance ramp. The new preview leaves
 out that whole-panel wash. The GPU chooses one black- or white-ink palette for the launcher as a whole.
 Only that binary choice reaches the foreground; no image, image sample,
 luminance, statistic, or histogram is read to the CPU, stored, logged or sent.
-The combined `classic-unfolded` profile can vote on new accepted frames up
+Liquid and `classic-unfolded` can vote on new accepted frames up
 to five times per second, with a non-blocking one-byte poll. The original
-`classic-corner` comparison and the no-profile default retain their original
+`classic-corner` comparison and the `baseline` comparison retain their original
 fixed vote and transfer. A distinct crop owns the vote in the combined path.
 The vote holds the foreground in ambiguous mixtures and favors white ink
 on a dark-majority pane, so a bright island does not lift the whole scene.
@@ -179,8 +181,8 @@ disposable Windows desktop with generated content, set the existing
 `NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` consent and additionally
 `NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-corner`. The profile variable alone
 does not start capture or change its bounds. The log reports
-`profile=ClassicCorner` only after a valid frame. Restart without the
-profile variable to compare the #738 preset in the same binary. Remove
+`profile=ClassicCorner` only after a valid frame. Restart with the
+profile set to `baseline` to compare the #738 preset in the same binary. Remove
 the capture opt-in and restart after the session.
 
 The original Classic Corner profile intentionally retains WebView's signed
@@ -637,7 +639,7 @@ if a second GPUI window still exists.
 
 ## Native GPUI Dock optical preview
 
-The native Dock and its grouped-window picker can reuse the ClassicUnfolded
+The native Dock and its grouped-window picker use the Liquid
 profile without changing the Launcher or the taskbar lease. Each face has its
 own circular-corner optical geometry and adaptive foreground ink, but both
 are composited into the same transparent lower tree. The strip's placement
@@ -662,7 +664,8 @@ transparency or high contrast use the existing solid face.
 With Glass selected, the normal dropdown fallback is Windows' clipped Desktop
 Acrylic (solid if the compositor cannot provide it). To explicitly opt into
 **local capture of the entire previously focused application window** while a
-dropdown is open, on a *disposable synthetic Windows desktop only*, set:
+dropdown is open, enable AppBar window capture in Appearance. For a
+process override on a disposable test desktop, set
 
 ```powershell
 $env:NEX_GPUI_APPBAR_POPOVER_GLASS = 'allow-foreground-window-capture'
@@ -684,10 +687,9 @@ fit rather than reaching upward into the reserved strip. On wallpaper/unsupporte
 sources the dropdown uses clipped capture-free Acrylic; with transparency off
 it uses solid. These are **not refraction**. The worker checks after placement
 and the popup remains covered until the lower-tree frame is committed. The
-ClassicUnfolded profile uses the popup's 12-DIP corners and fixed theme-matched
+Liquid profile uses the popup's 12-DIP corners and fixed theme-matched
 ink protection, not the Launcher's adaptive palette. Close the popup to release
-its source; unset the variable and restart to remove the opt-in. Settings and
-launcher opt-ins are unchanged; no release/default cutover.
+its source. Disable the switch and remove any process override to revoke access.
 
 ## Historical WebView Glass on the bar: one capture, two presenters
 
@@ -792,12 +794,12 @@ reason `ui_warm_release_ms` exists as a knob.
 - [testing.md](testing.md) for how to verify layout and glass work
 - [../adr/](../adr/) for the stack and renderer decisions
 
-### Dock bubble shoulder (preview)
-The Dock strip alone uses a 24-DIP optical shoulder with an approximately
+### Shared Liquid lens verification
+The Dock strip uses a 24-DIP optical shoulder with an approximately
 10.8-DIP inward edge displacement, fading continuously to an unmagnified
 center. A thin, backdrop-colored reflected rim uses one tap inside the
 already validated source crop; this does not extend capture or alter the
-16-DIP outline. Launcher, picker and AppBar retain their separate profiles.
+16-DIP outline. Launcher, picker and AppBar share this profile.
 The synthetic Dock tests check the signed GPU ray map for a visible minimum
 displacement and no folding at three scales, plus a moving color boundary
 and diagonal line rendered with the old and new presets.

@@ -696,10 +696,11 @@ fn appearance(base: Theme, live: bool, optical_pending: bool) -> (Theme, gpui::R
     } else if optical_pending {
         // Optical Glass is selected but its sheet has no verified frame yet
         // (first reveal, picker appearing, a geometry the worker is re-clipping).
-        // Keep the glass tint instead of an opaque wall so the Dock never
-        // flashes black while it waits.
+        // Clear glass has no tint of its own, so bridge the frame or two with a
+        // light scrim instead of an opaque wall or a dark fill: those are what
+        // read as the Dock flashing black while it waits.
         let theme = base.with_glass_ink(1.);
-        (theme, theme.glass_regular())
+        (theme, theme.glass_pending())
     } else {
         (base, solid_surface(base))
     }
@@ -996,8 +997,8 @@ mod gpui_dock_surface_tests {
             assert_eq!(opaque, expected);
             assert_eq!(opaque.a, 1.);
             let (glass, tint) = appearance(theme, false, true);
-            assert_eq!(tint, glass.glass_regular());
-            assert!(tint.a > 0. && tint.a < 1.);
+            assert_eq!(tint, glass.glass_pending());
+            assert!(tint.a > 0. && tint.a <= 0.25);
             let luminance = |c: gpui::Rgba| {
                 let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
                 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)

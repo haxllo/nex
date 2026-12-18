@@ -662,8 +662,12 @@ Dock no longer relies on a foreground-window environment flag. **Allow display
 capture for Dock Glass**, off by default, permits local sampling of the Dock's
 display only while Glass is selected and the Dock is visible. Windows controls
 the capture border. Nex excludes cursor pixels, checks its own capture
-exclusion, and falls back to clipped Acrylic (or solid) when required.
-See [the Dock verification checklist](gpui-dock-glass.md).
+exclusion, and falls back to clipped Acrylic (or solid) when required. A
+geometry change on the live surface re-clips in the same worker and reuses the
+`Presenter`: its visual keeps the identity transform at rest and holds a
+temporary offset equal to the window's move only while the replacement frame
+is composed, so the finished frame stays on the same screen pixels through a
+resize. See [the Dock verification checklist](gpui-dock-glass.md).
 
 ## Native AppBar: wallpaper strip, optional optical popovers
 

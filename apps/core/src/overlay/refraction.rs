@@ -1448,7 +1448,9 @@ struct Presenter {
     swapchain: IDXGISwapChain1,
     /// Composition tree: the backbuffer alpha carries the rounded silhouette.
     /// DirectComposition composes in device pixels, so the visual keeps its
-    /// identity transform and the buffer maps 1:1.
+    /// identity transform and the buffer maps 1:1. The only offset ever set is
+    /// the temporary hold that keeps a finished frame on the same screen pixels
+    /// while the window has resized and the replacement frame is composed.
     ///
     /// Held, not read: dropping the device/target/visual would tear the tree
     /// down and blank the layer.
@@ -1541,6 +1543,20 @@ impl Presenter {
             )
         }
         .map_err(|e| format!("ResizeBuffers failed: {e:?}"))
+    }
+
+    /// Keep a finished frame registered to the screen while a changed
+    /// geometry is composed. The window moved or resized; the pixels did not.
+    /// Device pixels, matching the identity transform the tree composes in.
+    fn offset(&self, x: f32, y: f32) -> Result<(), String> {
+        unsafe {
+            // `SetOffsetX2`/`SetOffsetY2` are the float overloads; the plain
+            // names take an `IDCompositionAnimation`.
+            self.visual.SetOffsetX2(x).map_err(|e| format!("composition offset: {e:?}"))?;
+            self.visual.SetOffsetY2(y).map_err(|e| format!("composition offset: {e:?}"))?;
+            self.dcomp.Commit().map_err(|e| format!("composition commit: {e:?}"))?;
+        }
+        Ok(())
     }
 }
 

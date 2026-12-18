@@ -245,6 +245,16 @@ impl Theme {
         color
     }
 
+    /// The light scrim a sheet paints while its verified optical frame is on
+    /// the way. Clear glass has no tint of its own, so this only bridges the
+    /// frame or two before the material lands; an opaque or dark fill here
+    /// is what read as the Dock flashing black.
+    pub(crate) fn glass_pending(&self) -> Rgba {
+        let mut color = self.bg_opaque;
+        color.a = 0.25;
+        color
+    }
+
     /// `--glass-thick`: 64% of `--bg-opaque`.
     pub(crate) fn glass_thick(&self) -> Rgba {
         let mut color = self.bg_opaque;

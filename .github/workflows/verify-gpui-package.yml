@@ -122,9 +122,9 @@ jobs:
           Start-Process -FilePath $out -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
           $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "Inno Setup 7.1.1 did not install; ISCC.exe is missing at $iscc" }
-          $version = (Get-Item -LiteralPath $iscc).VersionInfo
-          if ($version.FileMajorPart -ne 7) { throw "Expected the Inno Setup 7 compiler, got: $($version.FileVersion)" }
-          Write-Host "Inno Setup compiler $($version.FileVersion)"
+          # The pinned 7.1.1 installer supplies this console stub. It has no
+          # PE version resource; the real compiler is exercised below.
+          Write-Host "Using pinned Inno Setup 7.1.1 at $iscc"
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Compile and verify the preview installer

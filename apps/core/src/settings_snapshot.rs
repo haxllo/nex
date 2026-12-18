@@ -40,7 +40,7 @@ struct SettingsSaveCfg {
     dock_enabled: Option<bool>,
     #[serde(default, rename = "dockAutoHide")]
     dock_auto_hide: Option<bool>,
-    #[serde(default)]
+    #[serde(default, rename = "dockGlassDisplayCapture")]
     dock_glass_display_capture: Option<bool>,
     #[serde(default, rename = "maxResults")]
     max_results: Option<u16>,

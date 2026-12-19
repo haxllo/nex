@@ -3034,6 +3034,19 @@ pub(crate) fn spawn(
                                 owned_window::hide();
                                 unsafe { ShowWindow(hwnd as _, SW_HIDE) };
                                 mirror_wake.set_visible(false);
+                                // The hidden window's GPUI swap chain still holds the
+                                // last visible frame; Windows sends no paint to a hidden
+                                // window, so force one transparent frame now. The next
+                                // reveal then never displays stale content first.
+                                let _ = window.update(cx, |_, _, cx| cx.notify());
+                                unsafe {
+                                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                        hwnd as _,
+                                        0x0400 + 5, // WM_USER + 5, GPUI force update
+                                        0,
+                                        0,
+                                    )
+                                };
                             }
                             PanelAction::Focus | PanelAction::RetryFocus => {
                                 let retry = action == PanelAction::RetryFocus;

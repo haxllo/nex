@@ -33,6 +33,7 @@ use std::{
 use windows::Win32::Graphics::{
     Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D},
     Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows_sys::Win32::{
@@ -597,18 +598,39 @@ pub(crate) struct Face {
     pub(crate) live: Option<InkTone>,
 }
 
+/// Reuse the surface's worker device across reveal cycles: capture and
+/// presentation still stop on hide, but the D3D11 device (adapter selection
+/// and driver init) stays warm, shortening the next reveal's first frame.
+fn worker_gpu<'a>(cache: &'a mut Option<Gpu>, hwnd: isize) -> Result<&'a Gpu, String> {
+    let handle = HWND(hwnd as _);
+    let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+    let wanted = super::monitor_adapter_luid(monitor);
+    if cache.as_ref().is_none_or(|gpu| gpu.adapter_luid != wanted) {
+        *cache = None;
+        *cache = Some(Gpu::acquire(handle)?);
+    }
+    Ok(cache.as_ref().expect("glass device"))
+}
+
 fn worker(commands: Receiver<Option<Work>>, wake: Receiver<()>) {
     let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+    let mut cache: Option<Gpu> = None;
     for work in commands.iter().flatten() {
         if !work.0.first.current() {
             continue;
         }
         let result = if initialized {
-            run(&commands, &wake, &work.0)
+            match worker_gpu(&mut cache, work.0.plan().hwnd) {
+                Ok(gpu) => run(&commands, &wake, &work.0, gpu),
+                Err(error) => Err(error),
+            }
         } else {
             Err("cannot initialize WinRT".into())
         };
         if let Err(error) = result {
+            // A device lost or removed during this show is reacquired fresh
+            // for the next one.
+            cache = None;
             work.0.fail();
             if work.0.first.failed() {
                 crate::logging::warn(&format!(
@@ -809,6 +831,11 @@ fn render(
         return Err("source changed after commit".into());
     }
     paint.acknowledge(&tickets)?;
+    let [first, second] = [tickets[0].as_ref().and_then(Ticket::ink), tickets[1].as_ref().and_then(Ticket::ink)];
+    crate::logging::info(&format!(
+        "[gpui] {} live Glass ink={first:?} second={second:?}",
+        show.policy.role,
+    ));
     show.policy.poke();
     let (w, h) = size;
     let second = match show.policy.second {
@@ -822,29 +849,36 @@ fn render(
     Ok(true)
 }
 
-fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> Result<(), String> {
+fn run(
+    commands: &Receiver<Option<Work>>,
+    wake: &Receiver<()>,
+    show: &Show,
+    gpu: &Gpu,
+) -> Result<(), String> {
     let mut applied = show.plan();
     let eligible = || show.first.current() && show.plan().valid(&show.policy);
     if !eligible() {
         return Err("owner or source changed before preparation".into());
     }
-    let gpu = Gpu::acquire(HWND(applied.hwnd as _))?;
-    let mut paint = paint::Composite::new(&gpu.device, &gpu.context, applied.geometry)?;
-    let mut size = applied.geometry.size;
     let backdrop = applied
         .backdrop
         .rect()
         .size()
         .ok_or("glass backdrop is empty")?;
+    // Start display capture first: the pool and session are ready while the
+    // crop pyramid and composition target are built, so the first captured
+    // frame is not queued behind that preparation on every reveal.
+    let source = applied
+        .backdrop
+        .capture(gpu, eligible)
+        .map_err(|e| format!("capture could not start: {e}"))?;
     let retained = desktop_texture(&gpu.device, backdrop)?;
-    if !eligible() {
+    let mut paint = paint::Composite::new(&gpu.device, &gpu.context, applied.geometry)?;
+    let mut size = applied.geometry.size;
+    if !(show.first.current() && show.plan().valid(&show.policy)) {
         return Err("owner or source changed before binding".into());
     }
     let presenter = Presenter::bind(&gpu.device, HWND(applied.hwnd as _), size.0, size.1, false)?;
-    let source = applied
-        .backdrop
-        .capture(&gpu, eligible)
-        .map_err(|e| format!("capture could not start: {e}"))?;
     let mut timeout = after(WAIT);
     // 16 ms also paces the curvature morph after an in-place resize.
     let pulse = tick(Duration::from_millis(16));
@@ -864,7 +898,7 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
                   morph: &mut Option<Morph>|
      -> Result<bool, String> {
         let Some(desired) = geometry_change(show, *applied, stale)? else { return Ok(false) };
-        let held = retarget(&gpu, &presenter, paint, applied, size, desired, morph)?;
+        let held = retarget(gpu, &presenter, paint, applied, size, desired, morph)?;
         advance_morph(paint, morph, Instant::now());
         paint.draw(&retained)?;
         render(&presenter, show, paint, applied, *size, held)
@@ -911,7 +945,7 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
                 };
                 let staged = match geometry_change(show, applied, &mut stale) {
                     Ok(Some(desired)) => retarget(
-                        &gpu,
+                        gpu,
                         &presenter,
                         &mut paint,
                         &mut applied,

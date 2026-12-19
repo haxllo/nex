@@ -158,9 +158,10 @@ mod tests {
 
             let pending = appearance(base, false, true);
             assert_eq!(face(false, false), Face::Solid);
-            assert_eq!(pending.panel_surface, base.with_glass_ink(1.).glass_pending());
-            assert!(pending.panel_surface.a > 0. && pending.panel_surface.a <= 0.25);
-            // No guessed foreground before the scene votes its ink.
+            // Nothing is painted until the first verified lens frame: no
+            // scrim flash and no guessed foreground ink.
+            assert_eq!(pending.panel_surface.a, 0.);
+            assert_eq!(pending.border.a, 0.);
             assert_eq!(pending.text.a, 0.);
             assert_eq!(pending.text_dim.a, 0.);
             assert_eq!(pending.accent.a, 0.);

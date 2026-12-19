@@ -383,7 +383,20 @@ pub(crate) fn cancel() {
     let previous = DESIRED.swap(0, Ordering::AcqRel);
     PLACED.store(0, Ordering::Release);
     GRANTED.store(0, Ordering::Release);
-    hwnd::conceal(HWND_NATIVE.load(Ordering::Acquire));
+    let raw = HWND_NATIVE.load(Ordering::Acquire);
+    hwnd::conceal(raw);
+    if raw != 0 {
+        // Force one transparent GPUI frame into the hidden window's swap
+        // chain so uncloaking never displays the previous content first.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                raw as _,
+                0x0400 + 5, // WM_USER + 5, GPUI force update
+                0,
+                0,
+            )
+        };
+    }
     if previous != 0 {
         let _ = bridge().tx.try_send(());
     }

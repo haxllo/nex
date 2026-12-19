@@ -694,11 +694,9 @@ fn appearance(base: Theme, live: bool, optical_pending: bool) -> (Theme, gpui::R
         theme.border = Theme::acrylic_edge();
         (theme, theme.panel_surface)
     } else if optical_pending {
-        // Optical Glass is selected but its sheet has no verified frame yet
-        // (first reveal, picker appearing, a geometry the worker is re-clipping).
-        // Clear glass has no tint of its own, so bridge the frame or two with a
-        // light scrim instead of an opaque wall or a dark fill: those are what
-        // read as the Dock flashing black while it waits.
+        // Optical Glass is selected but its sheet has no verified frame yet.
+        // Paint nothing rather than a scrim or guessed ink: the desktop stays
+        // visible until the lens frame and its ink arrive together.
         let theme = base.pending_glass();
         (theme, theme.panel_surface)
     } else {
@@ -765,28 +763,50 @@ impl Render for Dock {
             Err(Declined::CONSENT_OFF)
         };
         self.glass.select(plan.ok());
+        // A placement-only decline on the way back from hidden (the window is
+        // not granted/visible yet) is a pending lens, never an Acrylic
+        // fallback: requesting Acrylic there committed a clipped frost layer
+        // and exterior shadow right as the Dock revealed.
+        let placement_pending = matches!(&plan, Err(Declined(why)) if *why == Declined::PLACEMENT.0);
+        let lens_pending = self.glass.wants_lens() || placement_pending;
         self.acrylic_background = acrylic_background(
-            background, self.glass.wants_lens(), self.glass.busy(),
+            background, lens_pending, self.glass.busy(),
         );
+        let had_layer = self.surface.has_layer() || self.surface.live();
         let acrylic_live = self.draw_acrylic(window, cx);
-        let fallback = appearance(base, acrylic_live, optical);
+        let fallback = appearance(base, acrylic_live, optical && lens_pending);
         if !self.surface.has_layer() && !self.surface.live()
             && let Some(optical) = self.glass.startable()
         {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |dock, cx| {
-                    if dock.surface.has_layer() || dock.surface.live() {
-                        return;
-                    }
-                    let ready = super::hwnd::optical_plan(window, raw, epoch, dock.menu.is_some()) == Ok(optical);
-                    let changed = if ready { dock.glass.start(optical) } else { dock.glass.decline(optical) };
-                    if changed { cx.notify(); }
+            if !had_layer {
+                // Nothing to release: start the worker in this frame instead
+                // of waiting a frame for the next draw.
+                let changed = self.glass.start(optical);
+                if changed {
+                    cx.notify();
+                }
+            } else {
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    let _ = weak.update(cx, |dock, cx| {
+                        if dock.surface.has_layer() || dock.surface.live() {
+                            return;
+                        }
+                        let ready = super::hwnd::optical_plan(window, raw, epoch, dock.menu.is_some()) == Ok(optical);
+                        let changed = if ready { dock.glass.start(optical) } else { dock.glass.decline(optical) };
+                        if changed { cx.notify(); }
+                    });
                 });
-            });
-            window.request_animation_frame();
+                window.request_animation_frame();
+            }
         }
         let [strip_face, picker_face] = self.glass.faces();
+        // The pending live sheet paints nothing in the top tree (no scrim, no
+        // guessed ink), but icons are images and would otherwise float over
+        // the desktop before the glass lands. Hide each sheet's content until
+        // its own verified frame and ink are live.
+        let strip_hidden = optical && lens_pending && strip_face.live.is_none();
+        let picker_hidden = optical && lens_pending && picker_face.live.is_none();
         let status = if background == PanelBackground::Glass && super::granted(epoch) {
             let actual = if strip_face.live.is_some() { "classic-unfolded" }
                 else if acrylic_live { "clipped-acrylic" } else { "solid" };
@@ -854,7 +874,14 @@ impl Render for Dock {
             .flex_col()
             .justify_end()
             .font_family(LauncherType::family())
-            .text_color(t.text);
+            .text_color(t.text)
+            .opacity(
+                if !super::granted(epoch) || (strip_hidden && (self.menu.is_none() || picker_hidden)) {
+                    0.
+                } else {
+                    1.
+                },
+            );
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             root = root.child(
                 div()
@@ -871,6 +898,7 @@ impl Render for Dock {
                     .border_1()
                     .border_color(picker_theme.border)
                     .text_color(picker_theme.text)
+                    .opacity(if picker_hidden { 0. } else { 1. })
                     .child(self.chooser(g, picker_theme, cx)),
             );
         }
@@ -997,8 +1025,9 @@ mod gpui_dock_surface_tests {
             assert_eq!(opaque, expected);
             assert_eq!(opaque.a, 1.);
             let (glass, tint) = appearance(theme, false, true);
-            assert_eq!(tint, glass.glass_pending());
-            assert!(tint.a > 0. && tint.a <= 0.25);
+            // Pending paints nothing until the verified lens frame is live.
+            assert_eq!(tint.a, 0.);
+            assert_eq!(glass.panel_surface.a, 0.);
             assert_eq!(glass.text.a, 0.);
             assert_eq!(glass.accent.a, 0.);
             let luminance = |c: gpui::Rgba| {

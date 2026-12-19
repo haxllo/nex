@@ -149,10 +149,11 @@ retained backdrop frame, the finished frame holds its screen pixels with a
 temporary visual offset through the resize, and the acknowledgement stays live
 (see [the Dock note](gpui-dock-glass.md)). The old 34 ms resize deadline, the
 one-time capture refresh and the opaque ink cover are gone. While the first
-verified frame for a placement is pending, the sheet paints the light
-`glass_pending` scrim (25% of the opaque fill), never an opaque block, and
-its foreground tokens stay transparent until the scene-voted ink is live, so a
-bright backdrop with black ink never shows a guessed white foreground first.
+verified frame for a placement is pending, the sheet paints nothing: the
+desktop stays visible until the lens frame and its scene-voted ink arrive
+together, so there is no scrim flash, no opaque block and no guessed white
+foreground. With no clipped Acrylic layer to release, the worker starts in
+the same draw instead of waiting a frame.
 
 With `classic-unfolded`, each compact or expanded placement votes on its own
 first accepted crop, holding the previous polarity only inside the new crop's
@@ -739,7 +740,7 @@ the popup's own 12-DIP corner radius, with an independent adaptive palette
 based on the captured region. The lens plan is published when the optics
 qualify; the worker starts from GPUI's next frame once any clipped Acrylic
 target has been released. Until the first verified frame commits, the sheet
-paints the light `glass_pending` scrim instead of an opaque cover.
+paints nothing (transparent) instead of a scrim or an opaque cover.
 
 The window-only path conservatively refuses shell/Explorer, Nex, layered or ambiguous
 windows. A partially covered background, unknown bounds, loss of foreground or

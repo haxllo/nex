@@ -884,7 +884,19 @@ impl PanelSpike {
     fn panel_root(&self) -> gpui::Div {
         // A live lens owns the body and its antialiased edge on the lower
         // tree; every other face paints its own fill and 1px stroke.
-        owned_window::panel(self.theme, self.material_face == launcher_surface::Face::Lens)
+        let root = owned_window::panel(self.theme, self.material_face == launcher_surface::Face::Lens);
+        // While the first live lens frame and its scene-voted ink are still
+        // pending, paint nothing: icons are images and would otherwise float
+        // over the desktop before the glass sheet arrives.
+        let pending = self.background == crate::config::PanelBackground::Glass
+            && self.material_face == launcher_surface::Face::Solid
+            && super::refraction::launcher::wants_lens()
+            && super::refraction::launcher::ink().is_none();
+        if pending || !owned_window::is_active() {
+            root.opacity(0.)
+        } else {
+            root
+        }
     }
 
     fn new(
@@ -2681,25 +2693,34 @@ impl Render for PanelSpike {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
         self.sync_material_owner();
+        let had_layer = self.surface.has_layer() || self.surface.live();
         self.acrylic_live = self.draw_acrylic(window, cx);
         // Start the lower optical lens only after any clipped Acrylic layer
         // has released the same DirectComposition target. The plan itself was
-        // published by the posted placement (`owned_window::apply`).
+        // published by the posted placement (`owned_window::apply`). With no
+        // layer to release the worker starts in this frame instead of waiting
+        // for the next draw, shortening the pending reveal.
         if !self.surface.has_layer() && !self.surface.live()
             && let Some(plan) = super::refraction::launcher::startable()
         {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.surface.has_layer() || view.surface.live() {
-                        return;
-                    }
-                    if super::refraction::launcher::start(plan) {
-                        cx.notify();
-                    }
+            if !had_layer {
+                if super::refraction::launcher::start(plan) {
+                    cx.notify();
+                }
+            } else {
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.surface.has_layer() || view.surface.live() {
+                            return;
+                        }
+                        if super::refraction::launcher::start(plan) {
+                            cx.notify();
+                        }
+                    });
                 });
-            });
-            window.request_animation_frame();
+                window.request_animation_frame();
+            }
         }
         self.apply_foreground(self.base_mode, cx);
         if self.ink_transition.active() {
@@ -3013,6 +3034,19 @@ pub(crate) fn spawn(
                                 owned_window::hide();
                                 unsafe { ShowWindow(hwnd as _, SW_HIDE) };
                                 mirror_wake.set_visible(false);
+                                // The hidden window's GPUI swap chain still holds the
+                                // last visible frame; Windows sends no paint to a hidden
+                                // window, so force one transparent frame now. The next
+                                // reveal then never displays stale content first.
+                                let _ = window.update(cx, |_, _, cx| cx.notify());
+                                unsafe {
+                                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                        hwnd as _,
+                                        0x0400 + 5, // WM_USER + 5, GPUI force update
+                                        0,
+                                        0,
+                                    )
+                                };
                             }
                             PanelAction::Focus | PanelAction::RetryFocus => {
                                 let retry = action == PanelAction::RetryFocus;

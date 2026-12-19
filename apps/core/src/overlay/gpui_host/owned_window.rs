@@ -122,6 +122,12 @@ pub(super) fn hide() {
     ACTIVE.set(None);
 }
 
+/// Whether the launcher session is placed/shown. Frames painted while hidden
+/// stay fully transparent so reshown windows never flash a stale panel.
+pub(super) fn is_active() -> bool {
+    ACTIVE.get().is_some()
+}
+
 pub(super) fn show(hwnd: isize, desired: f64) -> bool {
     let mut cursor = POINT::default();
     let monitor = unsafe {

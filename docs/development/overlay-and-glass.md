@@ -75,17 +75,18 @@ transmitted ray bends along the smooth normal of the rounded contour over a
 shoulder of 48% of the short side, capped at 36 DIP. Both the bend direction
 and its inward depth come from one optical rounded box whose corner radius is
 the shoulder width, so a corner turns the pull continuously through a quarter
-circle instead of joining two straight axis pulls at a right angle. Near the
-lip inside a corner arc the bend instead hugs the true outline radius: it
-follows the radial outline normal, with travel capped by the local curvature
-radius so the pull stays one-to-one, and fades back to the optical normal
-before the arc centre where opposing outline normals collide. The lip slope of
-1.5, index of 1.5 and effective depth of 1.36 shoulder widths set peak travel
-to 56.7% of the shoulder, inside that optical radius; a bounded ramp reverses
-the offset to −5.5% at 88% of the shoulder, then eases back to zero with zero
-slope. The optical box's distance field only creases at full shoulder depth
-where the shoulder is already flat, so adjacent rays stay ordered around the
-corners.
+circle instead of joining two straight axis pulls at a right angle. The
+optical corner radius is kept close to the true contour radius: max(r, 24 DIP)
+capped by the sheet's half short side. The shoulder width is min(36 DIP, 72%
+of the half short side, 1.32 optical radii): the 72% cap leaves a flat middle
+on short sheets so the top and bottom bends never meet in a horizontal seam,
+and the radius cap keeps the 56.7% peak lip travel inside the optical corner
+radius so adjacent rays stay ordered. The lip slope of 1.5, index of 1.5 and
+effective depth of 1.36 shoulder widths set peak travel to 56.7% of the
+shoulder; a bounded ramp reverses the offset to −5.5% at 88% of the shoulder,
+then eases back to zero with zero slope. The optical box's distance field only
+creases at full shoulder depth where the shoulder is already flat, so no
+straight seam appears inside a corner.
 
 Lighting retains a separate bevel covering 44% of the short side up to
 24 DIP. A rounded lip modulates Schlick reflectance. A second ray approximates

@@ -98,10 +98,9 @@ pub(super) fn lens_parameters(geometry: Geometry) -> [(f32, f32); 2] {
         let Some(plane) = plane else { continue };
         let half_w = plane.sheet.w as f32 / (2.0 * scale);
         let half_h = plane.sheet.h as f32 / (2.0 * scale);
-        let width = 36.0f32.min(0.96 * half_w.min(half_h));
-        let radius = (plane.sheet.radius_dip as f32)
-            .max(width)
-            .min(half_w.min(half_h));
+        let half = half_w.min(half_h);
+        let radius = (plane.sheet.radius_dip as f32).max(24.0).min(half);
+        let width = 36.0f32.min(0.72 * half).min(1.32 * radius);
         out[i] = (width, radius);
     }
     out

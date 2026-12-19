@@ -27,9 +27,11 @@ The display source survives foreground changes on the same strip. Hovering
 a grouped icon for 140 ms opens the picker. Moving off or pressing the icon
 cancels the pending hover. Explicit right-click remains immediate. An
 in-place resize also morphs the lens shoulder width and optical corner radius
-from the previous sheet's values over about 180 ms instead of snapping; near
-a corner lip the bend follows the true outline radius with a curvature-capped
-travel so corners bend tightly without folding the picture.
+from the previous sheet's values over about 180 ms instead of snapping. The
+optical corner radius stays close to the true contour radius (max(r, 24 DIP))
+and short sheets keep a flat middle, so corners carry one continuous curve
+with no straight seam inside them and no horizontal divide across a short
+strip; the rim sheen fades over a few pixels instead of a hard hairline.
 
 A geometry change while the surface is live does not stop the capture or the
 composition target. The Dock publishes the new plan and pokes the worker, the

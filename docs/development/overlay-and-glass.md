@@ -150,7 +150,9 @@ temporary visual offset through the resize, and the acknowledgement stays live
 (see [the Dock note](gpui-dock-glass.md)). The old 34 ms resize deadline, the
 one-time capture refresh and the opaque ink cover are gone. While the first
 verified frame for a placement is pending, the sheet paints the light
-`glass_pending` scrim (25% of the opaque fill), never an opaque block.
+`glass_pending` scrim (25% of the opaque fill), never an opaque block, and
+its foreground tokens stay transparent until the scene-voted ink is live, so a
+bright backdrop with black ink never shows a guessed white foreground first.
 
 With `classic-unfolded`, each compact or expanded placement votes on its own
 first accepted crop, holding the previous polarity only inside the new crop's

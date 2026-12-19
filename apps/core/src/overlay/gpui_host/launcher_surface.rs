@@ -53,9 +53,7 @@ pub(super) fn appearance(base: Theme, acrylic_live: bool, optical_pending: bool)
         theme.border = Theme::acrylic_edge();
         theme
     } else if optical_pending {
-        let mut theme = base.with_glass_ink(1.);
-        theme.panel_surface = theme.glass_pending();
-        theme
+        base.pending_glass()
     } else {
         base
     }
@@ -162,6 +160,10 @@ mod tests {
             assert_eq!(face(false, false), Face::Solid);
             assert_eq!(pending.panel_surface, base.with_glass_ink(1.).glass_pending());
             assert!(pending.panel_surface.a > 0. && pending.panel_surface.a <= 0.25);
+            // No guessed foreground before the scene votes its ink.
+            assert_eq!(pending.text.a, 0.);
+            assert_eq!(pending.text_dim.a, 0.);
+            assert_eq!(pending.accent.a, 0.);
 
             let frosted = appearance(base, true, false);
             assert_eq!(face(true, false), Face::Frost);

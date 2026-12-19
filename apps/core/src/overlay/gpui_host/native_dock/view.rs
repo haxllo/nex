@@ -699,8 +699,8 @@ fn appearance(base: Theme, live: bool, optical_pending: bool) -> (Theme, gpui::R
         // Clear glass has no tint of its own, so bridge the frame or two with a
         // light scrim instead of an opaque wall or a dark fill: those are what
         // read as the Dock flashing black while it waits.
-        let theme = base.with_glass_ink(1.);
-        (theme, theme.glass_pending())
+        let theme = base.pending_glass();
+        (theme, theme.panel_surface)
     } else {
         (base, solid_surface(base))
     }
@@ -999,6 +999,8 @@ mod gpui_dock_surface_tests {
             let (glass, tint) = appearance(theme, false, true);
             assert_eq!(tint, glass.glass_pending());
             assert!(tint.a > 0. && tint.a <= 0.25);
+            assert_eq!(glass.text.a, 0.);
+            assert_eq!(glass.accent.a, 0.);
             let luminance = |c: gpui::Rgba| {
                 let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
                 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)

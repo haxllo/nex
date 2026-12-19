@@ -1461,6 +1461,10 @@ struct Presenter {
     target: IDCompositionTarget,
     #[allow(dead_code)]
     visual: IDCompositionVisual,
+    /// The visual is attached to the window only together with the first
+    /// finished frame, so DirectComposition never shows an uninitialized
+    /// swap-chain buffer before the lens has drawn.
+    attached: std::cell::Cell<bool>,
 }
 
 impl Presenter {
@@ -1502,28 +1506,39 @@ impl Presenter {
             .map_err(|e| format!("composition target failed: {e:?}"))?;
         let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
             .map_err(|e| format!("composition visual failed: {e:?}"))?;
-        unsafe {
-            visual
-                .SetContent(&swapchain)
-                .map_err(|e| format!("composition content failed: {e:?}"))?;
-            target
-                .SetRoot(&visual)
-                .map_err(|e| format!("composition root failed: {e:?}"))?;
-            dcomp
-                .Commit()
-                .map_err(|e| format!("composition commit failed: {e:?}"))?;
-        }
         Ok(Self {
             swapchain,
             dcomp,
             target,
             visual,
+            attached: std::cell::Cell::new(false),
         })
+    }
+
+    /// Attach the visual to the window only once the first finished frame is
+    /// in its backbuffer, then commit the tree.
+    fn attach(&self) -> Result<(), String> {
+        if self.attached.replace(true) {
+            return Ok(());
+        }
+        unsafe {
+            self.visual
+                .SetContent(&self.swapchain)
+                .map_err(|e| format!("composition content failed: {e:?}"))?;
+            self.target
+                .SetRoot(&self.visual)
+                .map_err(|e| format!("composition root failed: {e:?}"))?;
+            self.dcomp
+                .Commit()
+                .map_err(|e| format!("composition commit failed: {e:?}"))?;
+        }
+        Ok(())
     }
 
     /// Present the backbuffer. `Present(0)` avoids the extra vblank wait that
     /// throttled the glass to ~20 FPS while the desktop was also presenting.
     fn present(&self) -> Result<(), String> {
+        self.attach()?;
         unsafe {
             self.swapchain
                 .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))

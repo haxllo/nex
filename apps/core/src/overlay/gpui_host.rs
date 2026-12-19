@@ -892,7 +892,7 @@ impl PanelSpike {
             && self.material_face == launcher_surface::Face::Solid
             && super::refraction::launcher::wants_lens()
             && super::refraction::launcher::ink().is_none();
-        if pending {
+        if pending || !owned_window::is_active() {
             root.opacity(0.)
         } else {
             root

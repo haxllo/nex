@@ -875,11 +875,13 @@ impl Render for Dock {
             .justify_end()
             .font_family(LauncherType::family())
             .text_color(t.text)
-            .opacity(if strip_hidden && (self.menu.is_none() || picker_hidden) {
-                0.
-            } else {
-                1.
-            });
+            .opacity(
+                if !super::granted(epoch) || (strip_hidden && (self.menu.is_none() || picker_hidden)) {
+                    0.
+                } else {
+                    1.
+                },
+            );
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             root = root.child(
                 div()

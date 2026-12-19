@@ -527,25 +527,33 @@ float3 ReadableBody(float3 rgb, float ink)
     return rgb;
 }
 
-// Independent principal sections bend both axes through corners without
-// folding a radial map when travel exceeds the contour radius. The lighting
-// keeps its own narrower bevel and rounded normal.
-float2 LensOffset(float2 p, float2 h, float2 n, float rim)
+// The liquid shell bends like one lens: the pull follows the radial normal of
+// a rounded box whose corner radius is the shoulder width, and its depth is
+// that same box's distance field, so a corner turns the bend continuously
+// through a quarter circle instead of joining straight horizontal and
+// vertical pulls at a right angle. That box's distance field creases only at
+// full shoulder depth (where the shoulder is already flat), and peak lip
+// travel (0.567 * width) stays inside its radius, so adjacent rays remain
+// ordered. The historic profiles keep their own `-n * rim` section bend.
+float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
 {
     if (uClassic.w <= 0.5) return -n * rim;
     if (uExt.y == 2.0) return 0.0;
     float width = min(36.0, 0.96 * min(h.x, h.y));
-    float2 t = saturate((h - abs(p)) / width);
+    float rO = min(max(r, width), min(h.x, h.y));
+    float2 bendN;
+    float depth = -ShapeDist(p, h, rO, bendN);
+    float t = saturate(depth / width);
     // Snell at the lip sets the ray travel. Ease the transmitted
     // ray through zero to an opposing shoulder, then back to flat.
     // Limit the falling slope to ~0.76 so adjacent rays stay ordered.
     float slope = LiquidSlope(0.0);
     float transmitted = slope * rsqrt(IOR*IOR + (IOR*IOR - 1.0)*slope*slope);
     float pull = 1.36 * (slope - transmitted) / (1.0 + slope * transmitted);
-    float2 tail = clamp(t - 0.76, 0.0, 0.12);
-    float2 ramp = (min(t, 0.88) - tail * tail / 0.24) / 0.82;
-    float2 shift = (pull - (pull + 0.055) * ramp) * (1.0 - smoothstep(0.88, 1.0, t));
-    return -sign(p) * width * saturate(uA.x / 2.4) * shift;
+    float tail = clamp(t - 0.76, 0.0, 0.12);
+    float ramp = (min(t, 0.88) - tail * tail / 0.24) / 0.82;
+    float shift = (pull - (pull + 0.055) * ramp) * (1.0 - smoothstep(0.88, 1.0, t));
+    return -bendN * width * saturate(uA.x / 2.4) * shift;
 }
 
 float4 PSGlass(float4 pos : SV_Position) : SV_Target
@@ -582,7 +590,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     // The read position without dispersion and its footprint (how far it moves per output pixel). Taken here, outside every branch,
     // for all pixels: screen derivatives are not allowed inside varying flow control. Outside the shape t = 0, so v stays continuous.
     float rim = (uExt.y == 2.0) ? 0.0 : WindowRimShift(saturate(D / B), B, uA.x);
-    float2 v0 = LensOffset(p, h, n, rim);
+    float2 v0 = LensOffset(p, h, r, n, rim);
     if (uA.w != 1.0) v0 += -p * (1.0 - 1.0 / uA.w);
     float2 q0 = pos.xy + uExt.z + v0 * s;
     // ddx_fine / ddy_fine (the pixel's own row pair / column pair), not ddx / ddy: those are allowed to take one value for the whole 2 x 2
@@ -797,7 +805,7 @@ float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
     float2 ignore;
     float D = -ShapeDist(p, h, r, ignore);
     float2 n = ClassicWindowNormal(p, h, r, B);
-    float2 v = LensOffset(p, h, n, WindowRimShift(saturate(D / B), B, uA.x));
+    float2 v = LensOffset(p, h, r, n, WindowRimShift(saturate(D / B), B, uA.x));
     if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);
     uint2 outBits = (uint2)round(saturate(0.5 + v / 384.0) * 65535);
     return float4(outBits.x >> 8, outBits.x & 255, outBits.y >> 8, outBits.y & 255) / 255.0;

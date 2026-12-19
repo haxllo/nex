@@ -1576,6 +1576,22 @@ impl Presenter {
     }
 }
 
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if !self.attached.replace(false) {
+            return;
+        }
+        // Commit the removal of the old lens tree. Dropping the COM objects
+        // alone can leave the last committed frame composed on the window,
+        // which then shows for a frame when the window is revealed again.
+        unsafe {
+            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
+            let _ = self.target.SetRoot(None::<&IDCompositionVisual>);
+            let _ = self.dcomp.Commit();
+        }
+    }
+}
+
 struct Engine {
     /// Corner radius of the surface's silhouette, logical px. The panel rounds
     /// at `CORNER_RADIUS`; a full-width strip passes 0 so its edges are square.

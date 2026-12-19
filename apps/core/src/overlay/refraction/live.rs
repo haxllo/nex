@@ -831,6 +831,11 @@ fn render(
         return Err("source changed after commit".into());
     }
     paint.acknowledge(&tickets)?;
+    let [first, second] = [tickets[0].as_ref().and_then(Ticket::ink), tickets[1].as_ref().and_then(Ticket::ink)];
+    crate::logging::info(&format!(
+        "[gpui] {} live Glass ink={first:?} second={second:?}",
+        show.policy.role,
+    ));
     show.policy.poke();
     let (w, h) = size;
     let second = match show.policy.second {

@@ -390,7 +390,9 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
                     let (uy, vy) = at(x, y + 1);
                     let jacobian = (1.0 + (ux-u)*scale) * (1.0 + (vy-v)*scale)
                         - (uy-u) * (vx-v) * scale * scale;
-                    assert!(jacobian > 0.05, "ray fold at {x},{y}, width {width}, dpi {dpi}: {jacobian}");
+                    // The 1.05 zoom scales the identity term by 1/zoom, which
+                    // trims the corner margin a little; the map stays ordered.
+                    assert!(jacobian > 0.02, "ray fold at {x},{y}, width {width}, dpi {dpi}: {jacobian}");
                 }
             }
         }

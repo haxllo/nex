@@ -46,6 +46,7 @@ cbuffer CB : register(b0)
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
+    float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -528,19 +529,27 @@ float3 ReadableBody(float3 rgb, float ink)
 }
 
 // The liquid shell bends like one lens: the pull follows the radial normal of
-// a rounded box whose corner radius is the shoulder width, and its depth is
-// that same box's distance field, so a corner turns the bend continuously
-// through a quarter circle instead of joining straight horizontal and
-// vertical pulls at a right angle. That box's distance field creases only at
-// full shoulder depth (where the shoulder is already flat), and peak lip
-// travel (0.567 * width) stays inside its radius, so adjacent rays remain
-// ordered. The historic profiles keep their own `-n * rim` section bend.
+// one optical rounded box, and its depth is that box's distance field, so a
+// corner turns the bend continuously through a quarter circle with no straight
+// seam inside the corner. The optical corner radius is kept close to the true
+// contour radius r (max(r, 24) CSS px) while the shoulder width (and so the
+// peak lip travel, 0.567 * width) is capped to stay inside it, so adjacent
+// rays stay ordered. Short sheets also keep a flat middle: the shoulder never
+// takes more than 72% of the half height, so top and bottom bends do not meet
+// in a horizontal seam. The historic profiles keep their own `-n * rim` bend.
 float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
 {
     if (uClassic.w <= 0.5) return -n * rim;
     if (uExt.y == 2.0) return 0.0;
-    float width = min(36.0, 0.96 * min(h.x, h.y));
-    float rO = min(max(r, width), min(h.x, h.y));
+    float half = min(h.x, h.y);
+    float rB = min(max(r, 24.0), half);
+    float width = min(min(36.0, 0.72 * half), 1.32 * rB);
+    float rO = rB;
+    if (uLiquid.x > 0.0)
+    {
+        rO = min(uLiquid.y > 0.0 ? uLiquid.y : rB, half);
+        width = min(uLiquid.x, min(0.98 * half, 1.32 * rO));
+    }
     float2 bendN;
     float depth = -ShapeDist(p, h, rO, bendN);
     float t = saturate(depth / width);
@@ -760,7 +769,10 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             float key = saturate(facingKey);
             float bounce = saturate(-facingKey);
             float glint = key*key + 0.88*bounce*bounce;
-            float lineWeight = exp(-Dd*Dd / (rw*rw)) * aa;
+            // Gradual bevel sheen: the rim light fades over a few CSS px
+            // instead of a hard hairline, so the lip reads as rounded glass.
+            float lineW = max(2.4 * rw, 0.10 * B * s);
+            float lineWeight = exp(-pow(Dd / lineW, 1.6)) * aa;
             float3 lightColor = lerp(float3(1, 1, 1), c, 0.34);
             c = lerp(c, lightColor, glint * (0.76 * lineWeight + 0.18 * arc));
             shade = 0.19 * (1.0 - glint) * lineWeight;

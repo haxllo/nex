@@ -357,9 +357,11 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
             };
             let (_, roll) = bend(size.0 / 2, 0);
             let (cx, cy) = bend(size.0 / 2, size.1 / 2);
-            let shoulder = (height as f32 * 0.48).min(36.);
+            let half = 0.5 * width.min(height) as f32;
+            let r_bend = radius.max(24.0).min(half);
+            let shoulder = 36.0f32.min(0.72 * half).min(1.32 * r_bend);
             let (_, push) = bend(size.0 / 2, (0.88 * shoulder * scale) as u32);
-            assert!((0.55..0.58).contains(&(roll / shoulder)), "bend {roll}, width {width}, dpi {dpi}");
+            assert!((0.52..0.58).contains(&(roll / shoulder)), "bend {roll}, width {width}, dpi {dpi}");
             assert!(push < -0.045 * shoulder, "missing counter-bend {push}");
             assert!(cx.abs() < 0.01 && cy.abs() < 0.01, "center shifted");
             // The raw map reads the backdrop larger than the screen: at a

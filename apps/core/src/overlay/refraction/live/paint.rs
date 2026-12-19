@@ -88,6 +88,24 @@ impl Lens {
     }
 }
 
+/// Shoulder width and optical corner radius of each sheet, CSS px, derived
+/// from the sheet size and contour radius exactly as the shader's automatic
+/// defaults do. Zero marks an absent sheet.
+pub(super) fn lens_parameters(geometry: Geometry) -> [(f32, f32); 2] {
+    let scale = geometry.dpi as f32 / 96.0;
+    let mut out = [(0.0f32, 0.0f32); 2];
+    for (i, plane) in geometry.planes.into_iter().enumerate() {
+        let Some(plane) = plane else { continue };
+        let half_w = plane.sheet.w as f32 / (2.0 * scale);
+        let half_h = plane.sheet.h as f32 / (2.0 * scale);
+        let half = half_w.min(half_h);
+        let radius = (plane.sheet.radius_dip as f32).max(24.0).min(half);
+        let width = 36.0f32.min(0.72 * half).min(1.32 * radius);
+        out[i] = (width, radius);
+    }
+    out
+}
+
 pub(super) struct Composite {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -108,13 +126,40 @@ impl Composite {
                 lenses[i] = Some(Lens::new(device, context, p)?);
             }
         }
+        let params = lens_parameters(geometry);
+        let mut looks = [liquid_look(), liquid_look()];
+        for i in 0..2 {
+            if lenses[i].is_some() {
+                looks[i].liquid_width = params[i].0;
+                looks[i].liquid_radius = params[i].1;
+            }
+        }
         Ok(Self {
             device: device.clone(),
             context: context.clone(),
             geometry,
-            looks: [liquid_look(), liquid_look()],
+            looks,
             lenses,
         })
+    }
+
+    /// Publish explicit lens parameters for each sheet so a resize can
+    /// interpolate the shoulder width and optical corner radius.
+    pub(super) fn set_lens_parameters(&mut self, params: [(f32, f32); 2]) {
+        for (i, (width, radius)) in params.into_iter().enumerate() {
+            if self.lenses[i].is_some() && width > 0.0 {
+                self.looks[i].liquid_width = width;
+                self.looks[i].liquid_radius = radius;
+            }
+        }
+    }
+
+    /// The lens parameters currently published to the shader.
+    pub(super) fn current_lens_parameters(&self) -> [(f32, f32); 2] {
+        [
+            (self.looks[0].liquid_width, self.looks[0].liquid_radius),
+            (self.looks[1].liquid_width, self.looks[1].liquid_radius),
+        ]
     }
 
     pub(super) fn draw(&self, source: &ID3D11Texture2D) -> Result<(), String> {

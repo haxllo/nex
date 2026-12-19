@@ -344,13 +344,36 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
             shader.unbind();
             let map = readback(&dev, &ctx, &output, size);
             let at = |x, y| decode(map[(y * size.0 + x) as usize]);
-            let (_, roll) = at(size.0 / 2, 0);
-            let (cx, cy) = at(size.0 / 2, size.1 / 2);
+            // The map carries the raw lens offset: the zoom magnification of
+            // the backdrop plus the rim bend. Subtract the zoom term so these
+            // probes still measure only the bend.
+            let look = liquid_look();
+            let zoom = 1.0 - 1.0 / look.zoom;
+            let bend = |x: u32, y: u32| {
+                let (u, v) = at(x, y);
+                let px_ = (x as f32 + 0.5 - size.0 as f32 * 0.5) / scale;
+                let py_ = (y as f32 + 0.5 - size.1 as f32 * 0.5) / scale;
+                (u + px_ * zoom, v + py_ * zoom)
+            };
+            let (_, roll) = bend(size.0 / 2, 0);
+            let (cx, cy) = bend(size.0 / 2, size.1 / 2);
             let shoulder = (height as f32 * 0.48).min(36.);
-            let (_, push) = at(size.0 / 2, (0.88 * shoulder * scale) as u32);
+            let (_, push) = bend(size.0 / 2, (0.88 * shoulder * scale) as u32);
             assert!((0.55..0.58).contains(&(roll / shoulder)), "bend {roll}, width {width}, dpi {dpi}");
             assert!(push < -0.045 * shoulder, "missing counter-bend {push}");
             assert!(cx.abs() < 0.01 && cy.abs() < 0.01, "center shifted");
+            // The raw map reads the backdrop larger than the screen: at a
+            // point clear of the rim the offset is exactly the zoom shift.
+            if width == 760 && height == 520 {
+                let y = size.1 / 2;
+                let x = size.0 / 2 + (40.0 * scale) as u32;
+                let (u, v) = at(x, y);
+                let px_ = (x as f32 + 0.5 - size.0 as f32 * 0.5) / scale;
+                let py_ = (y as f32 + 0.5 - size.1 as f32 * 0.5) / scale;
+                assert!((u - (-px_ * zoom)).abs() < 0.05, "zoom shift {u} at {px_}");
+                assert!((v - (-py_ * zoom)).abs() < 0.05, "zoom shift {v} at {py_}");
+                assert!(u < -1.5, "body backdrop is magnified, not left at 1:1");
+            }
             let visible = |x: u32, y: u32| {
                 let h = (size.0 as f32 / (2.0 * scale), size.1 as f32 / (2.0 * scale));
                 let qx = ((x as f32 + 0.5) / scale - h.0).abs() - (h.0 - radius);

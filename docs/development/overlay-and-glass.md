@@ -68,8 +68,9 @@ including during rollback or recovery.
 GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
 The shader owns the lower tree of the **same** capture-excluded launcher
 HWND. The default Liquid lens keeps the 16-DIP contour and a registered
-center. All three surfaces use a 0.55-DIP blur target, 1.06 saturation and
-subpixel dispersion. The transmitted ray bends independently along each axis
+center. All three surfaces zoom the backdrop a little (`LIQUID_ZOOM`, 1.05)
+and soften it with the same subtle blur (`LIQUID_BLUR`, 2 CSS px sigma) before
+the lens displacement, plus 1.06 saturation and subpixel dispersion. The transmitted ray bends independently along each axis
 over 48% of the short side, capped at 36 DIP. The lip slope of 1.5,
 index of 1.5 and effective depth of 1.36 shoulder widths set peak travel
 to 56.7% of the shoulder. A bounded ramp reverses the offset to −5.5%
@@ -125,12 +126,13 @@ The Launcher uses the shared live Glass engine (`refraction/live.rs`), the
 same one the Dock uses. It is one full-window sheet sized to the physical
 client rect with the Launcher's 16-DIP corner radius, padded and clamped inside
 the monitor it is on. Every live sheet (Dock strip and picker, Launcher, AppBar
-dropdown) uses the Liquid look with one uniform moderate backdrop blur
-(`LIQUID_BLUR`, sigma 4 CSS px) taken from the crop's 13-tap mip pyramid before
-the lens displacement, with the frost kept even to the edge (`rim_frost` 1.0).
-That is clearly softer than the historical 2 CSS px lens and far short of
-Windows Acrylic frost (`ACRYLIC_BLUR`, 18 CSS px): it calms a busy backdrop
-without hazing the pane or leaving a sharp ring at the rim. Compact search, results and the app library are geometry
+dropdown) uses the Liquid look: the backdrop is read slightly magnified
+(`LIQUID_ZOOM`, 1.05) and softened with one subtle uniform blur (`LIQUID_BLUR`,
+2 CSS px sigma) from the crop's 13-tap mip pyramid before the lens
+displacement, with the frost kept even to the edge (`rim_frost` 1.0). That is a
+light softening far short of Windows Acrylic frost (`ACRYLIC_BLUR`, 18 CSS px):
+it calms a busy backdrop without hazing the pane or leaving a sharp ring at the
+rim. Compact search, results and the app library are geometry
 changes on that same live surface: the worker re-clips in place from its
 retained backdrop frame, the finished frame holds its screen pixels with a
 temporary visual offset through the resize, and the acknowledgement stays live
@@ -665,9 +667,9 @@ One surface is one non-activating HWND whose lower DirectComposition tree
 carries one or two sheets (the Dock strip and its picker; the Launcher; a
 dropdown) over a display or external-window backdrop. Each sheet has its own
 geometry and DIP corner radius (16 for the Launcher, the Dock strip and the
-picker; 12 for a dropdown), its own adaptive ink, and the same uniform Liquid
-lens blur (`LIQUID_BLUR`, 4 CSS px sigma, even to the edge), so every glass
-window matches; each surface supplies its own consent, ownership,
+picker; 12 for a dropdown), its own adaptive ink, and the same Liquid lens
+zoom (`LIQUID_ZOOM`, 1.05) and subtle uniform blur (`LIQUID_BLUR`, 2 CSS px
+sigma, even to the edge), so every glass window matches; each surface supplies its own consent, ownership,
 capture-exclusion and refusal policy plus its log names. Geometry changes on
 the same window, epoch and backdrop re-clip in place; a new window, display,
 epoch or policy retires the show.

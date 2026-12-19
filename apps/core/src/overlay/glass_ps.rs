@@ -200,11 +200,15 @@ impl Look {
 pub const ACRYLIC_BLUR: f32 = 18.0;
 
 /// Uniform blur for the live Glass lens, CSS px sigma. The shared Liquid look
-/// (Dock strip and picker, Launcher, AppBar dropdowns) blurs the whole backdrop
-/// with this before the lens displacement: enough to calm a busy wallpaper or
-/// window without frosting it like Acrylic ([`ACRYLIC_BLUR`]) or leaving the
-/// backdrop as crisp as the historical 2 CSS px lens.
-pub const LIQUID_BLUR: f32 = 4.0;
+/// (Dock strip and picker, Launcher, AppBar dropdowns) gives the whole backdrop
+/// this much softening before the lens displacement and zoom: enough to calm a
+/// busy wallpaper or window without frosting it like Acrylic ([`ACRYLIC_BLUR`]).
+pub const LIQUID_BLUR: f32 = 2.0;
+
+/// Backdrop magnification of the live Glass lens, applied before the lens
+/// displacement: the background under every glass sheet is read slightly
+/// larger than the screen, so the pane sits a touch closer than the desktop.
+pub const LIQUID_ZOOM: f32 = 1.05;
 
 impl Look {
     /// A solid surface: the strip's own colour, no backdrop at all.
@@ -864,7 +868,7 @@ unsafe fn shader_ps(
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, ACRYLIC_BLUR, LIQUID_BLUR};
+    use super::{Look, ACRYLIC_BLUR, LIQUID_BLUR, LIQUID_ZOOM};
 
     /// Acrylic is the lens with its optics taken out. If any of these come back
     /// non-zero the material bends or splits colour again, which is glass, not
@@ -920,14 +924,13 @@ mod tests {
         assert_eq!(acrylic.blur, ACRYLIC_BLUR);
     }
 
-    /// The live Glass blur is a uniform middle ground: clearly softer than the
-    /// historical lens, well short of Acrylic frost, and inside what the mip
-    /// pyramid expresses cleanly.
+    /// The live Glass blur is a light, uniform softening: well short of Acrylic
+    /// frost, inside what the mip pyramid expresses cleanly, and the zoom is a
+    /// small magnification rather than a reshape.
     #[test]
-    fn liquid_blur_is_moderate_and_not_frost() {
-        let lens = Look::clear([0.0; 4]).blur;
-        assert!(LIQUID_BLUR > lens, "softer than the historical lens");
-        assert!(LIQUID_BLUR >= 3.0 && LIQUID_BLUR <= 8.0, "moderate sigma");
-        assert!(LIQUID_BLUR * 2.0 < ACRYLIC_BLUR, "not frosting");
+    fn liquid_blur_is_subtle_and_not_frost() {
+        assert!(LIQUID_BLUR >= 1.0 && LIQUID_BLUR <= 4.0, "subtle sigma");
+        assert!(LIQUID_BLUR * 4.0 < ACRYLIC_BLUR, "not frosting");
+        assert!(LIQUID_ZOOM > 1.0 && LIQUID_ZOOM <= 1.1, "a little zoom");
     }
 }

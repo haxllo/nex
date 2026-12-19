@@ -15,12 +15,13 @@ honored by Windows. Unsupported capture, privacy or compositor policy falls
 back to Acrylic (solid when Windows transparency is unavailable). Turning
 the setting off or hiding the Dock stops the session.
 
-The strip, picker, Launcher and AppBar dropdowns share the Liquid look with a
-uniform moderate backdrop blur (`LIQUID_BLUR`, sigma 4 CSS px) applied from the
-crop's mip pyramid before displacement and kept even to the edge, so all glass
-windows match: softer than the historical 2 CSS px lens, well short of Acrylic
-frost (18 CSS px). Text and icons drawn by the window itself stay crisp; only
-the refracted backdrop is softened, and the rim bend remains visible.
+The strip, picker, Launcher and AppBar dropdowns share the Liquid look: the
+backdrop is read slightly magnified (`LIQUID_ZOOM`, 1.05) and softened with a
+subtle uniform blur (`LIQUID_BLUR`, 2 CSS px sigma) applied from the crop's mip
+pyramid before displacement and kept even to the edge, so all glass windows
+match and the result stays well short of Acrylic frost (18 CSS px). Text and
+icons drawn by the window itself stay crisp; only the refracted backdrop is
+softened and zoomed a little, and the rim bend remains visible.
 
 The display source survives foreground changes on the same strip. Hovering
 a grouped icon for 140 ms opens the picker. Moving off or pressing the icon

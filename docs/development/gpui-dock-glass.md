@@ -46,12 +46,15 @@ While the replacement is composed the finished frame stays registered to the
 same screen pixels (a temporary DirectComposition visual offset equal to the
 window's move), so a window that grew upward for a picker never shows the old
 frame in the wrong place. A picker plane that just appeared gets its own
-receipt; until that frame commits, that sheet paints a light translucent
-scrim (`glass_pending`, 25% of the opaque fill) instead of the opaque wall or
-the darker `glass_regular` tint, because the verified Clear glass has no tint
-of its own and a dark scrim is what read as the Dock flashing black. Changing
-display, DPI, consent, capture exclusion or window identity still retires the
-whole show.
+receipt; a pending live sheet (first reveal, picker plane just appeared)
+paints nothing until its verified frame and scene-voted ink land together, so
+there is no scrim flash, guessed foreground ink or Acrylic flash while a
+worker restarts. On reveal a placement-only decline (window not yet granted)
+is treated as pending Glass rather than an Acrylic fallback, so no clipped
+Acrylic layer or exterior shadow commits on the way back from hidden, and the
+worker starts in the same draw when no Acrylic layer holds the lower target.
+Changing display, DPI, consent, capture exclusion or window identity still
+retires the whole show.
 
 While optical Glass is enabled the strip still snaps to a new width instead of
 animating, because the swappable geometry is verified per frame. With Solid

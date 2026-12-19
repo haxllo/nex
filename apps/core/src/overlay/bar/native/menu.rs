@@ -978,19 +978,11 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
-            .when(
-                !self.backdrop.live() && (self.optical_theme.is_none() || pending),
-                |s| {
-                    if pending {
-                        // Waiting for the first verified lens frame: the same light
-                        // scrim the Launcher and Dock paint, never an opaque block.
-                        let mode = if self.light { ThemeMode::Light } else { ThemeMode::Dark };
-                        s.bg(Theme::for_mode(mode).pending_glass().panel_surface)
-                    } else {
-                        s.bg(rgb(self.surface))
-                    }
-                },
-            )
+            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| {
+                // A pending optical theme is transparent, so the popup paints
+                // nothing until the verified lens frame and its ink arrive.
+                s.bg(rgb(self.surface))
+            })
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))

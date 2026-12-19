@@ -262,13 +262,13 @@ impl Theme {
         color
     }
 
-    /// The pending optical Glass surface: its ink has not been voted yet.
-    /// Keep the light scrim, but leave every ink and control token transparent
-    /// so the first frame never paints a guessed white or black foreground
-    /// that the verified scene palette then flips.
+    /// The pending optical Glass surface: its first verified frame has not
+    /// landed yet, so neither the scrim nor any ink is painted. The desktop
+    /// stays visible until the lens frame and its scene-voted ink arrive
+    /// together, instead of flashing a scrim or a guessed foreground first.
     pub(crate) fn pending_glass(mut self) -> Self {
         let mut theme = self.with_glass_ink(1.);
-        theme.panel_surface = theme.glass_pending();
+        theme.panel_surface.a = 0.;
         for color in [
             &mut theme.bg,
             &mut theme.bg_raised,

@@ -678,6 +678,60 @@ fn geometry_change(
     Ok(Some(desired))
 }
 
+/// How long the lens shoulder width and optical corner radius glide from the
+/// previous geometry's values to the new one after an in-place resize.
+const MORPH: Duration = Duration::from_millis(180);
+
+/// Curvature morph across a resize: the backdrop is already re-clipped to the
+/// new geometry, and its bend parameters ease over a few frames from the old
+/// sheet's values to the new ones instead of snapping.
+struct Morph {
+    started: Instant,
+    from: [(f32, f32); 2],
+    to: [(f32, f32); 2],
+}
+
+impl Morph {
+    fn begin(from: [(f32, f32); 2], to: [(f32, f32); 2]) -> Option<Self> {
+        let changed = (0..2).any(|i| from[i] != to[i] && from[i].0 > 0.0 && to[i].0 > 0.0);
+        changed.then(|| Self {
+            started: Instant::now(),
+            from,
+            to,
+        })
+    }
+
+    /// Interpolated parameters at `now` (ease-out cubic) and whether the
+    /// morph has settled on its target. A sheet that appeared or vanished
+    /// takes its target directly.
+    fn sample(&self, now: Instant) -> ([(f32, f32); 2], bool) {
+        let raw = (now.duration_since(self.started).as_secs_f32() / MORPH.as_secs_f32()).min(1.0);
+        let k = 1.0 - (1.0 - raw).powi(3);
+        let mut out = self.to;
+        for i in 0..2 {
+            if self.from[i].0 > 0.0 && self.to[i].0 > 0.0 {
+                out[i] = (
+                    self.from[i].0 + (self.to[i].0 - self.from[i].0) * k,
+                    self.from[i].1 + (self.to[i].1 - self.from[i].1) * k,
+                );
+            }
+        }
+        (out, raw >= 1.0)
+    }
+}
+
+/// Advance an active curvature morph on the composite and settle it on the
+/// exact target parameters when the morph completes.
+fn advance_morph(paint: &mut paint::Composite, morph: &mut Option<Morph>, now: Instant) {
+    if let Some(m) = morph.as_ref() {
+        let (params, done) = m.sample(now);
+        paint.set_lens_parameters(params);
+        if done {
+            *morph = None;
+        }
+    }
+}
+
 /// Same capture, same composition target: only the crops and maybe the
 /// swapchain size change, so the new frame replaces the old one without an
 /// empty optical surface in between. While the replacement is composed the
@@ -691,6 +745,7 @@ fn retarget(
     applied: &mut Plan,
     size: &mut (u32, u32),
     desired: Plan,
+    morph: &mut Option<Morph>,
 ) -> Result<bool, String> {
     let (nw, nh) = desired.geometry.size;
     let (dx, dy) = (
@@ -703,9 +758,23 @@ fn retarget(
         // screen pixels while the replacement is composed.
         presenter.offset(dx, dy)?;
     }
-    let next = paint::Composite::new(&gpu.device, &gpu.context, desired.geometry)?;
+    let from = paint.current_lens_parameters();
+    let to = paint::lens_parameters(desired.geometry);
+    let mut next = paint::Composite::new(&gpu.device, &gpu.context, desired.geometry)?;
     if (nw, nh) != *size {
         presenter.resize(nw, nh)?;
+    }
+    *morph = Morph::begin(from, to);
+    if morph.is_some() {
+        // Start the new geometry on the old curvature so it glides instead of
+        // snapping; the shader's explicit overrides need a real sheet.
+        let mut start = from;
+        for i in 0..2 {
+            if start[i].0 <= 0.0 {
+                start[i] = to[i];
+            }
+        }
+        next.set_lens_parameters(start);
     }
     *paint = next;
     *size = (nw, nh);
@@ -777,22 +846,26 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
         .capture(&gpu, eligible)
         .map_err(|e| format!("capture could not start: {e}"))?;
     let mut timeout = after(WAIT);
-    let pulse = tick(Duration::from_millis(40));
+    // 16 ms also paces the curvature morph after an in-place resize.
+    let pulse = tick(Duration::from_millis(16));
     let mut accepted = 0;
     // A geometry the owner measured before its window settled can be stale by
     // the time its frame arrives. Skip those instead of tearing the optical
     // surface down; a placement that stays stale still fails open.
     let mut stale: Option<Instant> = None;
+    let mut morph: Option<Morph> = None;
     // Compose a published geometry from the retained backdrop image, so a
     // picker opening or closing on a static desktop is re-clipped at once
     // instead of waiting for Windows to emit an unrelated frame.
     let reclip = |paint: &mut paint::Composite,
                   applied: &mut Plan,
                   size: &mut (u32, u32),
-                  stale: &mut Option<Instant>|
+                  stale: &mut Option<Instant>,
+                  morph: &mut Option<Morph>|
      -> Result<bool, String> {
         let Some(desired) = geometry_change(show, *applied, stale)? else { return Ok(false) };
-        let held = retarget(&gpu, &presenter, paint, applied, size, desired)?;
+        let held = retarget(&gpu, &presenter, paint, applied, size, desired, morph)?;
+        advance_morph(paint, morph, Instant::now());
         paint.draw(&retained)?;
         render(&presenter, show, paint, applied, *size, held)
     };
@@ -807,13 +880,19 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
             recv(pulse) -> _ => {
                 if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
                 paint.vote(&show.tickets(), wake_ui)?;
-                if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
+                let reclipped = reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)?;
+                if reclipped {
                     timeout = never();
+                }
+                if morph.is_some() && !reclipped {
+                    advance_morph(&mut paint, &mut morph, Instant::now());
+                    paint.draw(&retained)?;
+                    render(&presenter, show, &paint, &applied, size, false)?;
                 }
             }
             recv(wake) -> _ => {
                 if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
-                if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
+                if reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)? {
                     timeout = never();
                 }
             }
@@ -831,9 +910,15 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
                     gpu.context.CopySubresourceRegion(&retained, 0, 0, 0, 0, &texture, 0, None)
                 };
                 let staged = match geometry_change(show, applied, &mut stale) {
-                    Ok(Some(desired)) => {
-                        retarget(&gpu, &presenter, &mut paint, &mut applied, &mut size, desired)
-                    }
+                    Ok(Some(desired)) => retarget(
+                        &gpu,
+                        &presenter,
+                        &mut paint,
+                        &mut applied,
+                        &mut size,
+                        desired,
+                        &mut morph,
+                    ),
                     Ok(None) => Ok(false),
                     Err(error) => Err(error),
                 };
@@ -844,6 +929,7 @@ fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> R
                         return Err(error);
                     }
                 };
+                advance_morph(&mut paint, &mut morph, Instant::now());
                 paint.draw(&texture)?;
                 drop(texture);
                 frame.Close().map_err(|e| e.to_string())?;
@@ -877,6 +963,25 @@ mod in_place_tests {
             Backdrop::Display(display),
         )
         .expect("valid glass geometry")
+    }
+
+    #[test]
+    fn a_resize_morphs_curvature_between_sheet_parameters_and_settles() {
+        let from = [(28.8, 28.8), (0.0, 0.0)];
+        let to = [(36.0, 36.0), (30.0, 30.0)];
+        let morph = Morph::begin(from, to).expect("changed sheet parameters morph");
+        let (start, done) = morph.sample(morph.started);
+        assert!(!done);
+        // An appearing second sheet takes its target immediately.
+        assert_eq!(start[1], to[1]);
+        assert!((start[0].0 - from[0].0).abs() < 0.01);
+        let (end, done) = morph.sample(morph.started + MORPH + Duration::from_millis(1));
+        assert!(done);
+        assert_eq!(end, to);
+        let (mid, _) = morph.sample(morph.started + MORPH / 2);
+        assert!(mid[0].0 > from[0].0 && mid[0].0 < to[0].0);
+        assert!(mid[0].1 > from[0].1 && mid[0].1 < to[0].1);
+        assert!(Morph::begin(from, from).is_none());
     }
 
     #[test]

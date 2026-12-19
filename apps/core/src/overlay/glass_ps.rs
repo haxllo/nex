@@ -101,6 +101,11 @@ pub struct Look {
     pub live_ink: bool,
     /// Shared refractive shell profile with a source-colored rim.
     pub liquid: bool,
+    /// Explicit Liquid shoulder width and optical corner radius, CSS px.
+    /// Zero derives them from the sheet size and contour radius; the live
+    /// engine publishes measured values so a resize can interpolate them.
+    pub liquid_width: f32,
+    pub liquid_radius: f32,
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
@@ -130,6 +135,8 @@ impl Look {
             classic_unfolded: false,
             live_ink: false,
             liquid: false,
+            liquid_width: 0.0,
+            liquid_radius: 0.0,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -188,6 +195,8 @@ impl Look {
             classic_unfolded: false,
             live_ink: false,
             liquid: false,
+            liquid_width: 0.0,
+            liquid_radius: 0.0,
             tint,
             shadow: [0.16, 2.0, 30.0],
         }
@@ -243,6 +252,8 @@ impl Look {
             classic_unfolded: false,
             live_ink: false,
             liquid: false,
+            liquid_width: 0.0,
+            liquid_radius: 0.0,
             tint,
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
@@ -273,6 +284,7 @@ struct Cb {
     lens_t: [f32; 4],
     lens: [[f32; 4]; 3 * MAX_LENSES],
     classic: [f32; 4],
+    liquid: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -794,6 +806,7 @@ impl GlassPs {
                 if look.live_ink { 1.0 } else { 0.0 },
                 if look.liquid { 1.0 } else { 0.0 },
             ],
+            liquid: [look.liquid_width, look.liquid_radius, 0.0, 0.0],
             ..Cb::default()
         }
     }

@@ -46,6 +46,7 @@ cbuffer CB : register(b0)
     float4 uLensT;  // tint rgb, a
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
+    float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -528,19 +529,26 @@ float3 ReadableBody(float3 rgb, float ink)
 }
 
 // The liquid shell bends like one lens: the pull follows the radial normal of
-// a rounded box whose corner radius is the shoulder width, and its depth is
+// a rounded box whose corner radius is the optical radius, and its depth is
 // that same box's distance field, so a corner turns the bend continuously
 // through a quarter circle instead of joining straight horizontal and
 // vertical pulls at a right angle. That box's distance field creases only at
 // full shoulder depth (where the shoulder is already flat), and peak lip
 // travel (0.567 * width) stays inside its radius, so adjacent rays remain
-// ordered. The historic profiles keep their own `-n * rim` section bend.
+// ordered. Near the lip the bend hugs the true outline's radius r: inside the
+// corner arc it follows the radial outline normal, with travel capped by the
+// local curvature radius so the pull stays one-to-one, and fades back to the
+// optical normal before the arc centre where outline normals collide. The
+// historic profiles keep their own `-n * rim` section bend.
 float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
 {
     if (uClassic.w <= 0.5) return -n * rim;
     if (uExt.y == 2.0) return 0.0;
-    float width = min(36.0, 0.96 * min(h.x, h.y));
-    float rO = min(max(r, width), min(h.x, h.y));
+    float autoWidth = min(36.0, 0.96 * min(h.x, h.y));
+    float width = (uLiquid.x > 0.0) ? min(uLiquid.x, 0.98 * min(h.x, h.y)) : autoWidth;
+    float rO = (uLiquid.y > 0.0) ? min(uLiquid.y, min(h.x, h.y))
+                                 : min(max(r, width), min(h.x, h.y));
+    rO = max(rO, width);
     float2 bendN;
     float depth = -ShapeDist(p, h, rO, bendN);
     float t = saturate(depth / width);
@@ -553,7 +561,33 @@ float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
     float tail = clamp(t - 0.76, 0.0, 0.12);
     float ramp = (min(t, 0.88) - tail * tail / 0.24) / 0.82;
     float shift = (pull - (pull + 0.055) * ramp) * (1.0 - smoothstep(0.88, 1.0, t));
-    return -bendN * width * saturate(uA.x / 2.4) * shift;
+    float mag = width * saturate(uA.x / 2.4) * shift;
+    float2 dir = bendN;
+    float2 qt = abs(p) - (h - r);
+    [branch] if (qt.x > 0.0 && qt.y > 0.0)
+    {
+        float R = length(qt);
+        if (R > 0.05)
+        {
+            // 1 at the arc, 0 where the arc meets a straight edge; also 0
+            // before the arc centre, where opposing outline normals collide.
+            float edgeW = smoothstep(0.0, 0.35 * r, min(qt.x, qt.y));
+            float lipW = 1.0 - smoothstep(0.30 * r, 0.85 * r, r - R);
+            float cornerW = edgeW * lipW;
+            if (cornerW > 0.0)
+            {
+                float2 sg = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+                float2 nT = qt / R * sg;
+                dir = normalize(lerp(bendN, nT, cornerW));
+                // Keep the pull inside the local curvature radius (the blended
+                // field turns at roughly cornerW / R + (1 - cornerW) / rO) so
+                // adjacent rays stay ordered around the tighter corner.
+                float turn = cornerW / R + (1.0 - cornerW) / rO;
+                mag = min(mag, 0.652 * saturate(uA.x / 2.4) / max(turn, 1e-4));
+            }
+        }
+    }
+    return -dir * mag;
 }
 
 float4 PSGlass(float4 pos : SV_Position) : SV_Target

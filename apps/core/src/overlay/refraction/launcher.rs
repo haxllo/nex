@@ -349,7 +349,10 @@ mod tests {
             let monitor = (-1920, 0, 0, 1080);
             for height in [60, 186, 520] {
                 let size = (px(760), px(height));
-                let origin = (-1920 + (1920 - size.0 as i32) / 2, 270);
+                // Keep the full lens padding inside the 1080-pixel-tall monitor
+                // at every scale: the tall library at 150% nearly fills it.
+                let top = 270.min(1080 - size.1 as i32 - px(BLUR_PAD) as i32);
+                let origin = (-1920 + (1920 - size.0 as i32) / 2, top);
                 let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP };
                 let display = source::Display {
                     monitor: 7,

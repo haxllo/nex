@@ -199,6 +199,13 @@ impl Look {
 /// small to carry it.
 pub const ACRYLIC_BLUR: f32 = 18.0;
 
+/// Uniform blur for the live Glass lens, CSS px sigma. The shared Liquid look
+/// (Dock strip and picker, Launcher, AppBar dropdowns) blurs the whole backdrop
+/// with this before the lens displacement: enough to calm a busy wallpaper or
+/// window without frosting it like Acrylic ([`ACRYLIC_BLUR`]) or leaving the
+/// backdrop as crisp as the historical 2 CSS px lens.
+pub const LIQUID_BLUR: f32 = 4.0;
+
 impl Look {
     /// A solid surface: the strip's own colour, no backdrop at all.
     ///
@@ -857,7 +864,7 @@ unsafe fn shader_ps(
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, ACRYLIC_BLUR};
+    use super::{Look, ACRYLIC_BLUR, LIQUID_BLUR};
 
     /// Acrylic is the lens with its optics taken out. If any of these come back
     /// non-zero the material bends or splits colour again, which is glass, not
@@ -911,5 +918,16 @@ mod tests {
         assert!(acrylic.blur > lens.blur * 4.0);
         assert!(acrylic.blur >= 8.0 && acrylic.blur <= 32.0);
         assert_eq!(acrylic.blur, ACRYLIC_BLUR);
+    }
+
+    /// The live Glass blur is a uniform middle ground: clearly softer than the
+    /// historical lens, well short of Acrylic frost, and inside what the mip
+    /// pyramid expresses cleanly.
+    #[test]
+    fn liquid_blur_is_moderate_and_not_frost() {
+        let lens = Look::clear([0.0; 4]).blur;
+        assert!(LIQUID_BLUR > lens, "softer than the historical lens");
+        assert!(LIQUID_BLUR >= 3.0 && LIQUID_BLUR <= 8.0, "moderate sigma");
+        assert!(LIQUID_BLUR * 2.0 < ACRYLIC_BLUR, "not frosting");
     }
 }

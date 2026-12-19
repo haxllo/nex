@@ -294,13 +294,18 @@ pub(super) fn classic_unfolded_look() -> glass_ps::Look {
 }
 
 /// Shared by the Launcher, Dock strip and picker, and AppBar popovers.
-/// Preserve the screen registration of the center, even on a resize.
+/// Preserve the screen registration of the center, even on a resize. Every
+/// live sheet zooms the backdrop a little (LIQUID_ZOOM) and softens it with the
+/// same subtle blur (LIQUID_BLUR), frost kept even to the edge (rim_frost 1.0),
+/// before the lens displacement — all glass windows match and the rim never
+/// leaves a sharp ring.
 pub(super) fn liquid_look() -> glass_ps::Look {
     glass_ps::Look {
         bezel: 0.44,
         max_bezel: 24.0,
-        zoom: 1.0,
-        blur: 0.55,
+        zoom: glass_ps::LIQUID_ZOOM,
+        blur: glass_ps::LIQUID_BLUR,
+        rim_frost: 1.0,
         dispersion: 0.018,
         saturate: 1.06,
         rim: 0.24,
@@ -401,8 +406,11 @@ mod tests {
         assert!(profile_look(Acrylic, Liquid).is_none());
         let lens = profile_look(Glass, Liquid).unwrap();
         assert!(lens.liquid && lens.live_ink && lens.classic_unfolded);
-        assert_eq!(lens.zoom, 1.);
-        assert!(lens.blur < 1.);
+        assert_eq!(lens.zoom, glass_ps::LIQUID_ZOOM);
+        assert!(lens.zoom > 1. && lens.zoom <= 1.1);
+        assert_eq!(lens.blur, glass_ps::LIQUID_BLUR);
+        assert_eq!(lens.rim_frost, 1.);
+        assert!(lens.blur >= 1. && lens.blur * 4. < glass_ps::ACRYLIC_BLUR);
         for value in [Some(""), Some("depth-preview"), Some("Classic-Corner")] {
             assert_eq!(LauncherOptics::parse(value), OpticalBaseline);
         }

@@ -199,6 +199,17 @@ impl Look {
 /// small to carry it.
 pub const ACRYLIC_BLUR: f32 = 18.0;
 
+/// Uniform blur for the live Glass lens, CSS px sigma. The shared Liquid look
+/// (Dock strip and picker, Launcher, AppBar dropdowns) gives the whole backdrop
+/// this much softening before the lens displacement and zoom: enough to calm a
+/// busy wallpaper or window without frosting it like Acrylic ([`ACRYLIC_BLUR`]).
+pub const LIQUID_BLUR: f32 = 2.0;
+
+/// Backdrop magnification of the live Glass lens, applied before the lens
+/// displacement: the background under every glass sheet is read slightly
+/// larger than the screen, so the pane sits a touch closer than the desktop.
+pub const LIQUID_ZOOM: f32 = 1.05;
+
 impl Look {
     /// A solid surface: the strip's own colour, no backdrop at all.
     ///
@@ -857,7 +868,7 @@ unsafe fn shader_ps(
 
 #[cfg(test)]
 mod tests {
-    use super::{Look, ACRYLIC_BLUR};
+    use super::{Look, ACRYLIC_BLUR, LIQUID_BLUR, LIQUID_ZOOM};
 
     /// Acrylic is the lens with its optics taken out. If any of these come back
     /// non-zero the material bends or splits colour again, which is glass, not
@@ -911,5 +922,15 @@ mod tests {
         assert!(acrylic.blur > lens.blur * 4.0);
         assert!(acrylic.blur >= 8.0 && acrylic.blur <= 32.0);
         assert_eq!(acrylic.blur, ACRYLIC_BLUR);
+    }
+
+    /// The live Glass blur is a light, uniform softening: well short of Acrylic
+    /// frost, inside what the mip pyramid expresses cleanly, and the zoom is a
+    /// small magnification rather than a reshape.
+    #[test]
+    fn liquid_blur_is_subtle_and_not_frost() {
+        assert!(LIQUID_BLUR >= 1.0 && LIQUID_BLUR <= 4.0, "subtle sigma");
+        assert!(LIQUID_BLUR * 4.0 < ACRYLIC_BLUR, "not frosting");
+        assert!(LIQUID_ZOOM > 1.0 && LIQUID_ZOOM <= 1.1, "a little zoom");
     }
 }

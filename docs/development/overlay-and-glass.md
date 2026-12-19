@@ -70,12 +70,16 @@ The shader owns the lower tree of the **same** capture-excluded launcher
 HWND. The default Liquid lens keeps the 16-DIP contour and a registered
 center. All three surfaces zoom the backdrop a little (`LIQUID_ZOOM`, 1.05)
 and soften it with the same subtle blur (`LIQUID_BLUR`, 2 CSS px sigma) before
-the lens displacement, plus 1.06 saturation and subpixel dispersion. The transmitted ray bends independently along each axis
-over 48% of the short side, capped at 36 DIP. The lip slope of 1.5,
-index of 1.5 and effective depth of 1.36 shoulder widths set peak travel
-to 56.7% of the shoulder. A bounded ramp reverses the offset to −5.5%
-at 88% of the shoulder, then eases back to zero with zero slope. Each
-axis stays ordered even when travel exceeds the corner radius.
+the lens displacement, plus 1.06 saturation and subpixel dispersion. The
+transmitted ray bends along the smooth normal of the rounded contour over a
+shoulder of 48% of the short side, capped at 36 DIP. The bend direction comes
+from an optical rounded box whose corner radius is the shoulder width, so a
+corner turns the pull continuously through a quarter circle instead of joining
+two straight axis pulls at a right angle. The lip slope of 1.5, index of 1.5
+and effective depth of 1.36 shoulder widths set peak travel to 56.7% of the
+shoulder, inside that optical radius; a bounded ramp reverses the offset to
+−5.5% at 88% of the shoulder, then eases back to zero with zero slope, so
+adjacent rays stay ordered around the corners.
 
 Lighting retains a separate bevel covering 44% of the short side up to
 24 DIP. A rounded lip modulates Schlick reflectance. A second ray approximates

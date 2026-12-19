@@ -801,6 +801,12 @@ impl Render for Dock {
             }
         }
         let [strip_face, picker_face] = self.glass.faces();
+        // The pending live sheet paints nothing in the top tree (no scrim, no
+        // guessed ink), but icons are images and would otherwise float over
+        // the desktop before the glass lands. Hide each sheet's content until
+        // its own verified frame and ink are live.
+        let strip_hidden = optical && lens_pending && strip_face.live.is_none();
+        let picker_hidden = optical && lens_pending && picker_face.live.is_none();
         let status = if background == PanelBackground::Glass && super::granted(epoch) {
             let actual = if strip_face.live.is_some() { "classic-unfolded" }
                 else if acrylic_live { "clipped-acrylic" } else { "solid" };
@@ -868,7 +874,12 @@ impl Render for Dock {
             .flex_col()
             .justify_end()
             .font_family(LauncherType::family())
-            .text_color(t.text);
+            .text_color(t.text)
+            .opacity(if strip_hidden && (self.menu.is_none() || picker_hidden) {
+                0.
+            } else {
+                1.
+            });
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             root = root.child(
                 div()
@@ -885,6 +896,7 @@ impl Render for Dock {
                     .border_1()
                     .border_color(picker_theme.border)
                     .text_color(picker_theme.text)
+                    .opacity(if picker_hidden { 0. } else { 1. })
                     .child(self.chooser(g, picker_theme, cx)),
             );
         }

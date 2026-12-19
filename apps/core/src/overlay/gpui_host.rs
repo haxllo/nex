@@ -884,7 +884,19 @@ impl PanelSpike {
     fn panel_root(&self) -> gpui::Div {
         // A live lens owns the body and its antialiased edge on the lower
         // tree; every other face paints its own fill and 1px stroke.
-        owned_window::panel(self.theme, self.material_face == launcher_surface::Face::Lens)
+        let root = owned_window::panel(self.theme, self.material_face == launcher_surface::Face::Lens);
+        // While the first live lens frame and its scene-voted ink are still
+        // pending, paint nothing: icons are images and would otherwise float
+        // over the desktop before the glass sheet arrives.
+        let pending = self.background == crate::config::PanelBackground::Glass
+            && self.material_face == launcher_surface::Face::Solid
+            && super::refraction::launcher::wants_lens()
+            && super::refraction::launcher::ink().is_none();
+        if pending {
+            root.opacity(0.)
+        } else {
+            root
+        }
     }
 
     fn new(

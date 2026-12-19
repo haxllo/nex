@@ -783,11 +783,15 @@ impl Render for Menu {
         }
         let ink = self.optic.as_ref().and_then(|o| o.ink());
         let pending = ink.is_none() && self.optic.as_ref().is_some_and(|o| o.pending());
-        let mut theme = Theme::for_mode(ink.map_or(ThemeMode::Dark, |tone| tone.mode())).optical_glass();
+        let mut theme = match ink {
+            Some(tone) => Theme::for_mode(tone.mode()).optical_glass(),
+            None => Theme::for_mode(if self.light { ThemeMode::Light } else { ThemeMode::Dark })
+                .pending_glass(),
+        };
         if self.ink_transition.sample(&mut theme, ink.is_some(), std::time::Instant::now()) {
             w.request_animation_frame();
         }
-        self.optical_theme = ink.map(|_| theme);
+        self.optical_theme = (ink.is_some() || pending).then_some(theme);
         if !self.drawing
             && !self.done
             && win::owned(hwnd, self.lifetime.token)
@@ -974,16 +978,19 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
-            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| {
-                if pending {
-                    // Waiting for the first verified lens frame: the same light
-                    // scrim the Launcher and Dock paint, never an opaque block.
-                    let mode = if self.light { ThemeMode::Light } else { ThemeMode::Dark };
-                    s.bg(Theme::for_mode(mode).with_glass_ink(1.).glass_pending())
-                } else {
-                    s.bg(rgb(self.surface))
-                }
-            })
+            .when(
+                !self.backdrop.live() && (self.optical_theme.is_none() || pending),
+                |s| {
+                    if pending {
+                        // Waiting for the first verified lens frame: the same light
+                        // scrim the Launcher and Dock paint, never an opaque block.
+                        let mode = if self.light { ThemeMode::Light } else { ThemeMode::Dark };
+                        s.bg(Theme::for_mode(mode).pending_glass().panel_surface)
+                    } else {
+                        s.bg(rgb(self.surface))
+                    }
+                },
+            )
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(13.))

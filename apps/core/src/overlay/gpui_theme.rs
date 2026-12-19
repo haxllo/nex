@@ -262,6 +262,48 @@ impl Theme {
         color
     }
 
+    /// The pending optical Glass surface: its ink has not been voted yet.
+    /// Keep the light scrim, but leave every ink and control token transparent
+    /// so the first frame never paints a guessed white or black foreground
+    /// that the verified scene palette then flips.
+    pub(crate) fn pending_glass(mut self) -> Self {
+        let mut theme = self.with_glass_ink(1.);
+        theme.panel_surface = theme.glass_pending();
+        for color in [
+            &mut theme.bg,
+            &mut theme.bg_raised,
+            &mut theme.text,
+            &mut theme.text_dim,
+            &mut theme.text_faint,
+            &mut theme.text_select,
+            &mut theme.accent,
+            &mut theme.accent_fg,
+            &mut theme.border,
+            &mut theme.border_strong,
+            &mut theme.divider,
+            &mut theme.panel_edge,
+            &mut theme.panel_glint,
+            &mut theme.panel_highlight,
+            &mut theme.panel_reflection,
+            &mut theme.hover,
+            &mut theme.hover_strong,
+            &mut theme.pressed,
+            &mut theme.sel,
+            &mut theme.sel_border,
+            &mut theme.focus,
+            &mut theme.danger,
+            &mut theme.danger_border,
+            &mut theme.danger_wash,
+            &mut theme.icon_bg,
+            &mut theme.kbd_bg,
+            &mut theme.track,
+            &mut theme.scrollbar_thumb,
+        ] {
+            color.a = 0.;
+        }
+        theme
+    }
+
     /// Applies the runtime `--glass-ink` the way the CSS `color-mix` rules do:
     /// text moves toward white on dark glass and toward black on light glass,
     /// with dim and faint text mixed at 90% and 85% of the ink.

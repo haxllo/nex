@@ -69,11 +69,8 @@ pub(super) fn request_material(background: PanelBackground, allow_optics: bool) 
     if (style_changed || previous_permit != allow_optics)
         && let Some(mut s) = ACTIVE.get()
     {
-        // A Glass failure stays latched while the same mode falls back.
-        // Revoking a queued/active lens still retires its exact ticket.
-        if style_changed || (!allow_optics && !launcher::failed()) {
-            launcher::stop();
-        }
+        // `apply` publishes or retires the live glass plan for this material.
+        // A live lens keeps running until the posted placement decides.
         s.applied = None;
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
@@ -281,11 +278,16 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // Eligibility controls the lower tree only. It cannot tear down
         // the owner, or change the frame on a solid Glass/Acrylic fallback.
         let background = STYLE.get();
-        // A policy/geometry notification can arrive before GPUI's next
-        // draw. Only that draw may permit optics after clipped Acrylic
-        // has released the same lower target.
+        // A policy/geometry notification can arrive before GPUI's next draw.
+        // Only that draw may permit optics after clipped Acrylic has released
+        // the same lower target; `optics_selected()` is the policy and
+        // capture-exclusion gate.
         let material = background == PanelBackground::Glass
-            && OPTICAL_PERMIT.get() && optics_selected();
+            && OPTICAL_PERMIT.get()
+            && optics_selected();
+        // Publishing a plan is only geometry: the lens itself starts from
+        // GPUI's draw once the Acrylic layer has released the same target.
+        let optical = material;
         if reveal || s.background != Some(background) {
             let surface = if material {
                 "solid-until-presented"
@@ -300,7 +302,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 "[gpui] launcher owner=gpui background={background:?} surface={surface}"
             ));
         }
-        if material {
+        if optical {
             launcher::present(
                 s.hwnd,
                 s.monitor,
@@ -310,6 +312,9 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 background,
             );
         } else if background != PanelBackground::Glass || !launcher::failed() {
+            // A failed Glass lens stays latched on its Acrylic fallback until
+            // hide, a material change or a display change retires it, so an
+            // unavailable capture is not retried on every placement.
             launcher::stop();
         }
         s.background = Some(background);

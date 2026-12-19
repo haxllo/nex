@@ -65,7 +65,7 @@ impl Dock {
             icons: HashMap::new(),
             frame: Frame::default(),
             surface: Surface::default(),
-            glass: Glass::default(),
+            glass: dock::new_glass(),
             ink_transitions: Default::default(),
             acrylic_background: PanelBackground::Black,
             material_status: None,
@@ -980,7 +980,7 @@ mod gpui_dock_surface_tests {
         for panel in [Acrylic, Black, White] {
             assert_eq!(acrylic_background(panel, false, false), panel);
         }
-        let without_optics = super::Glass::default();
+        let without_optics = dock::new_glass();
         assert_eq!(acrylic_background(Glass, without_optics.wants_lens(), without_optics.busy()), Acrylic);
         assert_eq!(acrylic_background(Glass, false, true), Glass);
         assert_eq!(acrylic_background(Glass, true, false), Glass);

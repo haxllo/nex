@@ -1,10 +1,14 @@
 //! Opt-in native launcher material. GPUI 0.2.2 binds the top DirectComposition
-//! tree. The lower tree on the *same* excluded HWND holds the optical surface:
-//! no sibling to align, cloak, focus, clip or independently exclude.
+//! tree on the launcher HWND; the lower tree on the *same* excluded HWND holds
+//! the optical Glass surface from `refraction::live`: no sibling to align,
+//! cloak, focus, clip or independently exclude.
 //!
-//! The UI sends measured geometry and polls one acknowledgement on its existing
-//! mirror tick. It never waits for a frame. An old size, even A -> B -> A, and
-//! a previous show each own different readiness flags. Opaque until proven.
+//! The launcher is one full-window sheet sized to its own client rect, with
+//! the same 16-DIP corner radius as its rounded contour. Its height changes
+//! between compact search, results and the app library; on the live surface
+//! that is a geometry change, so the worker re-clips in place from the
+//! retained backdrop frame while the finished frame stays on its screen
+//! pixels. Opaque until a verified frame for the exact placement lands.
 pub(super) mod gate;
 pub(super) mod geometry;
 pub(super) mod palette;
@@ -12,10 +16,19 @@ pub(super) mod source;
 #[cfg(test)]
 mod optics_test;
 
-use self::{gate::{CoverToken, InkFrame, Ticket}, geometry::Crop, palette::Watch};
-use super::{BLUR_PAD, CORNER_RADIUS, Gpu, HWND, Presenter, glass_ps};
+use super::{
+    BLUR_PAD, CORNER_RADIUS, Gpu, Presenter,
+    external::Rect,
+    glass_ps::{self, InkTone},
+    live::{Backdrop, Face, Glass, Plan, Policy, Sheet},
+};
+use crate::config::PanelBackground;
 use crate::overlay::gpui_theme::ThemeMode;
-use glass_ps::InkTone;
+use std::{
+    cell::{Cell, RefCell},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
+};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, ID3D11RenderTargetView};
 
 impl InkTone {
     pub(crate) fn mode(self) -> ThemeMode {
@@ -25,27 +38,11 @@ impl InkTone {
         }
     }
 }
-use crate::config::PanelBackground;
-use crossbeam_channel::{Receiver, Sender, after, never, tick, unbounded};
-use std::{
-    cell::{Cell, RefCell},
-    sync::{OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}},
-    time::{Duration, Instant},
-};
-use windows::Win32::{
-    Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D, ID3D11RenderTargetView},
-    System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct View {
-    hwnd: isize,
-    monitor: isize,
-    crop: Crop,
-    dpi: u32,
-    background: PanelBackground,
-    optics: LauncherOptics,
-}
+/// The launcher's own rounded contour radius in DIP; the sheet silhouette
+/// matches it so there is no double edge (CORNER_RADIUS, kept in sync by a
+/// test).
+const RADIUS_DIP: u16 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LauncherOptics {
@@ -67,59 +64,13 @@ impl LauncherOptics {
 
     fn adapts_ink(self) -> bool { matches!(self, Self::ClassicUnfolded | Self::Liquid) }
 
+    #[allow(dead_code)]
     fn for_process() -> Self {
         static PROFILE: OnceLock<LauncherOptics> = OnceLock::new();
         *PROFILE.get_or_init(|| {
             Self::parse(std::env::var("NEX_GPUI_LAUNCHER_GLASS_PROFILE").ok().as_deref())
         })
     }
-}
-
-#[derive(Clone)]
-struct Request {
-    view: View,
-    ticket: Ticket,
-}
-
-// A queued command is already a possible owner of the lower target.
-// GPUI cannot bind Acrylic while a command is in flight, during a one-shot
-// refresh, or until the worker's Presenter and source have both dropped.
-#[derive(Default)]
-struct LowerSlot(AtomicUsize);
-
-impl LowerSlot {
-    fn reserve(&self) -> Reservation<'_> {
-        self.0.fetch_add(1, Ordering::AcqRel);
-        Reservation(self)
-    }
-
-    fn occupied(&self) -> bool { self.0.load(Ordering::Acquire) != 0 }
-}
-
-struct Reservation<'a>(&'a LowerSlot);
-impl Drop for Reservation<'_> {
-    fn drop(&mut self) { self.0.0.fetch_sub(1, Ordering::AcqRel); }
-}
-
-static LOWER_SLOT: LowerSlot = LowerSlot(AtomicUsize::new(0));
-struct Work {
-    request: Request,
-    _slot: Reservation<'static>,
-}
-
-struct Bridge {
-    sender: Sender<Option<Work>>,
-    current: Option<Request>,
-}
-
-thread_local! {
-    static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
-    static LAST: Cell<(Option<InkTone>, bool, bool)> = const { Cell::new((None, false, false)) };
-    static START_FAILED: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(crate) fn retiring() -> bool {
-    LOWER_SLOT.occupied()
 }
 
 static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
@@ -151,71 +102,6 @@ pub(crate) fn requested(background: PanelBackground, excluded: bool) -> bool {
         && crate::overlay::platform::transparency_enabled()
 }
 
-pub(crate) fn changed() -> bool {
-    let now = (ink(), retiring(), failed());
-    LAST.replace(now) != now
-}
-
-#[cfg(test)]
-pub(crate) fn live() -> bool { ink().is_some() }
-
-pub(crate) struct PaletteCover(Ticket, CoverToken);
-
-impl PaletteCover {
-    pub(crate) fn painted(self) { self.0.cover_painted(self.1); }
-}
-
-/// The foreground theme and the panel fill must consume the same
-/// snapshot. Never independently reopen the background while rendering.
-pub(crate) struct ForegroundPalette {
-    pub(crate) live: Option<InkTone>,
-    pub(crate) covered: Option<InkTone>,
-    pub(crate) receipt: Option<PaletteCover>,
-}
-
-pub(crate) fn foreground() -> ForegroundPalette {
-    let mut view = ForegroundPalette { live: None, covered: None, receipt: None };
-    BRIDGE.with_borrow(|slot| {
-        if let Some(r) = slot.as_ref().and_then(|bridge| bridge.current.as_ref()) {
-            match r.ticket.frame() {
-                InkFrame::Solid => {}
-                InkFrame::Live(ink) => view.live = Some(ink),
-                InkFrame::Cover(ink, receipt) => {
-                    view.covered = Some(ink);
-                    view.receipt = receipt.map(|token| PaletteCover(r.ticket.clone(), token));
-                }
-            }
-        }
-    });
-    view
-}
-
-pub(crate) fn ink() -> Option<InkTone> {
-    BRIDGE.with_borrow(|slot| {
-        slot.as_ref()
-            .and_then(|bridge| bridge.current.as_ref())
-            .and_then(|request| request.ticket.ink())
-    })
-}
-
-pub(crate) fn failed() -> bool {
-    START_FAILED.get() || BRIDGE.with_borrow(|slot| {
-        slot.as_ref().and_then(|b| b.current.as_ref()).is_some_and(|r| r.ticket.failed())
-    })
-}
-
-pub(crate) fn stop() {
-    START_FAILED.set(false);
-    BRIDGE.with_borrow_mut(|slot| {
-        if let Some(bridge) = slot
-            && let Some(request) = bridge.current.take()
-        {
-            request.ticket.retire();
-            let _ = bridge.sender.send(None);
-        }
-    });
-}
-
 // WGC timestamps use the compositor's QPC clock in 100 ns units. A frame
 // queued before this exact placement must never open the foreground gate.
 pub(super) fn now_qpc() -> Option<i64> {
@@ -232,6 +118,78 @@ pub(super) fn now_qpc() -> Option<i64> {
     i64::try_from(i128::from(count) * 10_000_000 / i128::from(hz)).ok()
 }
 
+pub(in crate::overlay) fn capture_excluded(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    let mut affinity = 0;
+    (unsafe { GetWindowDisplayAffinity(hwnd as _, &mut affinity) != 0 })
+        && affinity == WDA_EXCLUDEFROMCAPTURE
+}
+
+fn owner_visible(hwnd: isize) -> bool {
+    crate::overlay::gpui_host::owner_hwnd() == Some(hwnd)
+        && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
+}
+
+thread_local! {
+    /// The launcher's optical owner. `present()` (posted placement) publishes
+    /// the plan; GPUI render reads the face and starts the lens once the
+    /// clipped Acrylic target is released. Both run on the owner thread.
+    static GLASS: RefCell<Glass> = RefCell::new(new_glass());
+    static LAST: Cell<(Option<InkTone>, bool, bool, bool, bool, bool)> =
+        const { Cell::new((None, false, false, false, false, false)) };
+}
+
+fn new_glass() -> Glass {
+    Glass::new(Policy {
+        valid: Arc::new(|plan: &Plan| {
+            requested(PanelBackground::Glass, capture_excluded(plan.hwnd))
+                && owner_visible(plan.hwnd)
+        }),
+        // The launcher polls `changed()` on its visible mirror tick, so a
+        // receipt or ink change repaints without a capture-thread callback.
+        wake: Arc::new(|| {}),
+        role: "Launcher",
+        source: "display-backdrop",
+        second: None,
+    })
+}
+
+/// The plan for one launcher placement: a single sheet covering the whole
+/// physical client, padded and clamped inside the monitor it is on.
+fn measure(
+    hwnd: isize,
+    monitor: isize,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+    (x, y, w, h): (i32, i32, i32, i32),
+    dpi: u32,
+) -> Option<Plan> {
+    if !requested(PanelBackground::Glass, capture_excluded(hwnd)) || !owner_visible(hwnd) {
+        return None;
+    }
+    if !(96..=768).contains(&dpi) {
+        return None;
+    }
+    let w = u32::try_from(w).ok().filter(|w| *w > 0)?;
+    let h = u32::try_from(h).ok().filter(|h| *h > 0)?;
+    let sheet = Sheet { x: 0, y: 0, w, h, radius_dip: RADIUS_DIP };
+    let display = source::Display {
+        monitor,
+        rect: Rect { l: left, t: top, r: right, b: bottom },
+    };
+    let plan = Plan::measure(
+        hwnd,
+        0,
+        (w, h),
+        dpi,
+        [Some(sheet), None],
+        (x, y),
+        Backdrop::Display(display),
+    )?;
+    super::external::own_windows_excluded(&plan.areas(), Some(hwnd)).then_some(plan)
+}
+
 pub(crate) fn present(
     hwnd: isize,
     monitor: isize,
@@ -243,370 +201,79 @@ pub(crate) fn present(
     if background != PanelBackground::Glass {
         return stop();
     }
-    if failed() {
-        // Do not continuously reopen Windows capture if the GPU or source
-        // failed. Restart is allowed after hiding or leaving this material.
-        return;
-    }
-    let display = (bounds.left, bounds.top, bounds.right, bounds.bottom);
-    // The original 58 px catches the lens neighborhood at 96 DPI; scale
-    // the padded neighborhood, not the crop origin or the visible contour.
-    let pad = (u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96) as u32;
-    let Some(crop) = Crop::measure(display, client, pad) else {
-        stop();
-        START_FAILED.set(true);
-        crate::logging::warn("[gpui] launcher lens unavailable: capture crop does not fit the monitor");
-        return;
-    };
-    let Some(after_qpc) = now_qpc() else {
-        stop();
-        START_FAILED.set(true);
-        crate::logging::warn("[gpui] launcher lens unavailable: no compositor clock");
-        return;
-    };
-    let view = View {
-        hwnd,
-        monitor,
-        crop,
-        dpi,
-        background,
-        optics: LauncherOptics::for_process(),
-    };
-    BRIDGE.with_borrow_mut(|slot| {
-        if slot.is_none() {
-            let (sender, commands) = unbounded();
-            if std::thread::Builder::new()
-                .name("gpui-launcher-material".into())
-                .spawn(move || worker(commands))
-                .is_err()
-            {
-                START_FAILED.set(true);
-                crate::logging::warn("[gpui] launcher lens unavailable: no worker");
-                return;
-            }
-            *slot = Some(Bridge {
-                sender,
-                current: None,
-            });
-        }
-        let Some(bridge) = slot else { return };
-        if bridge.current.as_ref().is_some_and(|r| r.view == view) {
-            return;
-        }
-        let request = Request {
-            view,
-            ticket: Ticket::new(after_qpc),
-        };
-        if let Some(old) = bridge.current.replace(request.clone()) {
-            old.ticket.retire();
-        }
-        let work = Work { request, _slot: LOWER_SLOT.reserve() };
-        if bridge.sender.send(Some(work)).is_err() {
-            *slot = None;
-            START_FAILED.set(true);
-            crate::logging::warn("[gpui] launcher lens unavailable: worker disconnected");
-        }
+    let bid = (
+        bounds.left,
+        bounds.top,
+        bounds.right,
+        bounds.bottom,
+    );
+    let plan = measure(hwnd, monitor, bid, client, dpi);
+    GLASS.with(|cell| {
+        let mut glass = cell.borrow_mut();
+        glass.retry();
+        glass.select(plan);
     });
 }
 
-fn worker(commands: Receiver<Option<Work>>) {
-    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-        crate::logging::warn("[gpui] launcher lens unavailable: cannot initialize WinRT");
-        // Mark every request that gets through the spawn race without ever
-        // accepting GPU work or capture. The foreground stays solid.
-        for work in commands.iter().flatten() {
-            work.request.ticket.fail();
-        }
-        return;
-    }
-    let mut next = None;
-    loop {
-        let mut latest = match next.take() {
-            Some(request) => Some(request),
-            None => match commands.recv() {
-                Ok(value) => value.map(|r| (r, None)),
-                Err(_) => break,
-            },
-        };
-        while let Ok(newer) = commands.try_recv() {
-            latest = newer.map(|r| (r, None));
-        }
-        let Some((mut work, held)) = latest else { continue };
-        match session(&commands, &mut work, held) {
-            // Keep the reservation while a static backdrop causes the
-            // existing one-shot session refresh.
-            Ok(SessionStep::Refresh(ink)) => next = Some((work, ink)),
-            Ok(SessionStep::Switch(value)) => {
-                work.request.ticket.retire();
-                next = value.map(|r| (r, None));
-            }
-            Err(error) => {
-                work.request.ticket.fail();
-                if work.request.ticket.failed() {
-                    crate::logging::warn(&format!(
-                        "[gpui] launcher refracting lens stopped: {error}; using native fallback"
-                    ));
-                }
-            }
-        }
-    }
-    unsafe { RoUninitialize() };
+pub(crate) fn stop() {
+    GLASS.with(|cell| cell.borrow_mut().stop());
 }
 
-fn owner_visible(hwnd: isize) -> bool {
-    crate::overlay::gpui_host::owner_hwnd() == Some(hwnd)
-        && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd as _) != 0 }
+pub(crate) fn failed() -> bool {
+    GLASS.with(|cell| cell.borrow().failed())
 }
 
-pub(in crate::overlay) fn capture_excluded(hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    };
-    let mut affinity = 0;
-    (unsafe { GetWindowDisplayAffinity(hwnd as _, &mut affinity) != 0 })
-        && affinity == WDA_EXCLUDEFROMCAPTURE
+pub(crate) fn wants_lens() -> bool {
+    GLASS.with(|cell| cell.borrow().wants_lens())
 }
 
-fn may_capture(hwnd: isize, ticket: &Ticket) -> bool {
-    display_allowed() && ticket.current() && owner_visible(hwnd) && capture_excluded(hwnd)
+pub(crate) fn busy() -> bool {
+    GLASS.with(|cell| cell.borrow().busy())
 }
 
-enum SessionStep {
-    Switch(Option<Work>),
-    Refresh(Option<InkTone>),
+pub(crate) fn startable() -> Option<Plan> {
+    GLASS.with(|cell| cell.borrow().startable())
 }
 
-fn session(
-    commands: &Receiver<Option<Work>>,
-    work: &mut Work,
-    held_ink: Option<InkTone>,
-) -> Result<SessionStep, String> {
-    let view = work.request.view;
-    if !work.request.ticket.current() || !owner_visible(view.hwnd) {
-        return Ok(SessionStep::Switch(None));
-    }
-    let hwnd = HWND(view.hwnd as _);
-    let gpu = Gpu::acquire(hwnd)?;
-    let shader = glass_ps::GlassPs::new(&gpu.device, &gpu.context)?;
-    let (w, h) = view.crop.panel;
-    let presenter = Presenter::bind(&gpu.device, hwnd, w, h, false)?;
-    // Do not begin a session if a hide arrived during slow GPU setup.
-    if let Ok(next) = commands.try_recv() {
-        return Ok(SessionStep::Switch(next));
-    }
-    if !work.request.ticket.current() || !owner_visible(view.hwnd) {
-        return Ok(SessionStep::Switch(None));
-    }
-    let surface_ink = shader.surface_ink(held_ink)?;
-    let adapt = view.optics.adapts_ink();
-    if adapt && held_ink.is_some() { surface_ink.requalify_placement(); }
-    let mut source = source::Capture::new(&gpu, view, &work.request.ticket).map_err(|e| format!("start: {e}"))?;
-    let mut size = (w, h);
-    let mut deadline = after(Duration::from_secs(2));
-    let mut refresh_after_resize = false;
-    let mut palette = Watch::default();
-    let pulse = if adapt { tick(palette::PULSE) } else { never() };
-    let idle = never();
-    let permission = tick(Duration::from_millis(80));
-    loop {
-        let colors = if palette.active() { &pulse } else { &idle };
-        crossbeam_channel::select_biased! {
-            recv(commands) -> next => {
-                let Some(next) = next.ok().flatten() else { return Ok(SessionStep::Switch(None)) };
-                if (next.request.view.monitor, next.request.view.crop.display, next.request.view.hwnd)
-                    != (view.monitor, view.crop.display, view.hwnd) {
-                    return Ok(SessionStep::Switch(Some(next)));
-                }
-                *work = next;
-                // Never reuse a pending vote for the old crop. The GPU command
-                // stream orders reuse of the one-byte staging buffer.
-                palette = Watch::default();
-                if adapt { surface_ink.requalify_placement(); }
-                // Exclusion can leave the monitor feed unchanged on resize.
-                // Allow two 60 Hz frames for an active display. On a still
-                // desktop request a new WGC frame without rebuilding DComp.
-                refresh_after_resize = true;
-                deadline = after(if view.optics == LauncherOptics::Liquid {
-                    Duration::from_millis(34)
-                } else {
-                    Duration::from_millis(240)
-                });
-            }
-            recv(permission) -> _ => {
-                if !display_allowed() { return Err("display permission withdrawn".into()); }
-            }
-            recv(deadline) -> _ => {
-                if refresh_after_resize && work.request.ticket.current() {
-                    if view.optics != LauncherOptics::Liquid {
-                        return Ok(SessionStep::Refresh(surface_ink.tone()));
-                    }
-                    drop(source);
-                    source = source::Capture::new(&gpu, work.request.view, &work.request.ticket)
-                        .map_err(|e| format!("resize capture: {e}"))?;
-                    refresh_after_resize = false;
-                    deadline = after(Duration::from_secs(2));
-                    continue;
-                }
-                return Err("no fresh frame".into());
-            }
-            recv(source.closed) -> _ => return Err("display closed".into()),
-            recv(colors) -> _ => {
-                if !owner_visible(view.hwnd) || !work.request.ticket.current() {
-                    return Ok(SessionStep::Switch(None));
-                }
-                if !capture_excluded(view.hwnd) {
-                    return Err("launcher lost capture exclusion".into());
-                }
-                if view.optics == LauncherOptics::Liquid {
-                    palette.update_liquid(&shader, &surface_ink, &work.request.ticket, Instant::now())?;
-                } else {
-                    refresh_ink(&gpu, &presenter, &shader, &surface_ink, &work.request.ticket, &mut palette, view.hwnd)?;
-                }
-            }
-            recv(source.frames) -> event => {
-                if !display_allowed() { return Err("display permission withdrawn".into()); }
-                event.map_err(|_| "frame notification closed")?;
-                let Some(frame) = source.acquire().map_err(|e| format!("frame: {e}"))? else { continue };
-                let stamp = frame.SystemRelativeTime().map_err(|e| format!("timestamp: {e}"))?;
-                if !owner_visible(view.hwnd) {
-                    return Ok(SessionStep::Switch(None));
-                }
-                if !capture_excluded(view.hwnd) {
-                    return Err("launcher lost capture exclusion".into());
-                }
-                if !work.request.ticket.accepts(stamp.Duration) || (adapt && !palette.fresh_frame(stamp.Duration)) {
-                    frame.Close().map_err(|e| format!("release: {e}"))?;
-                    continue;
-                }
-                let current = work.request.view;
-                if size != current.crop.panel {
-                    size = current.crop.panel;
-                    presenter.resize(size.0, size.1)?;
-                }
-                let texture = source.texture(&frame).map_err(|e| format!("surface: {e}"))?;
-                render(&gpu, &presenter, &shader, &surface_ink, current, &texture)?;
-                drop(texture);
-                frame.Close().map_err(|e| format!("release: {e}"))?;
-                if !display_allowed() { return Err("display permission withdrawn".into()); }
-                if !work.request.ticket.current() {
-                    continue;
-                }
-                presenter.present()?;
-                if work.request.ticket.pending() {
-                    unsafe { presenter.dcomp.WaitForCommitCompletion() }
-                        .map_err(|e| format!("commit: {e}"))?;
-                    deadline = never();
-                    refresh_after_resize = false;
-                    let ink = surface_ink.tone().ok_or("missing optical ink")?;
-                    if !work.request.ticket.acknowledge(ink) {
-                        continue;
-                    }
-                    crate::logging::info(&format!(
-                        "[gpui] launcher material={:?} refracting lens presented {}x{}px dpi={} lower-tree cursor=off profile={:?}",
-                        current.background, size.0, size.1, current.dpi, current.optics
-                    ));
-                }
-                if adapt { palette.note_frame(stamp.Duration, Instant::now()); }
-            }
-        }
-    }
+/// The published plan was refused before starting and awaits a new placement.
+pub(crate) fn declined() -> bool {
+    GLASS.with(|cell| cell.borrow().declined())
 }
 
-fn refresh_ink(
-    gpu: &Gpu,
-    presenter: &Presenter,
-    shader: &glass_ps::GlassPs,
-    surface: &glass_ps::SurfaceInk,
-    ticket: &Ticket,
-    watch: &mut Watch,
-    owner: isize,
-) -> Result<(), String> {
-    let now = Instant::now();
-    let Some(held) = surface.tone() else { return Ok(()) };
-    if let Some((cover, since)) = watch.handoff {
-        if ticket.protected_by(cover) {
-            // GPUI submitted the opaque cover before its next-frame callback.
-            // Wait for the compositor only on this rare handoff and on this
-            // worker, never in the input or drawing thread.
-            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-                return Err("opaque ink handoff was not flushed".into());
-            }
-            if !ticket.protected_by(cover) { return Ok(()) }
-            if !owner_visible(owner) || !capture_excluded(owner) {
-                return Err("launcher retired or lost exclusion during ink handoff".into());
-            }
-            let target = material_target(gpu, presenter)?;
-            shader.redraw_retained(&target, cover.tone())?;
-            drop(target);
-            presenter.present()?;
-            unsafe { presenter.dcomp.WaitForCommitCompletion() }
-                .map_err(|e| format!("ink handoff commit: {e}"))?;
-            if !owner_visible(owner) || !capture_excluded(owner) {
-                return Err("launcher retired or lost exclusion before ink reveal".into());
-            }
-            if ticket.reveal_covered(cover) {
-                surface.set_tone(cover.tone());
-                watch.switched(Instant::now());
-            }
-        } else if now.duration_since(since) >= palette::COVER_TIMEOUT
-            && ticket.cancel_unpainted(cover, held) {
-            // Rendering stalled; lower tree is still paired with old ink.
-            watch.switched(now);
-        }
-        return Ok(());
-    }
-    if let Some(probe) = watch.pending {
-        if now.duration_since(probe.queued) >= palette::PROBE_TIMEOUT {
-            watch.pending.take();
-        } else if let Some(result) = shader.poll_ink_probe(surface)? {
-            watch.hint(result, held, now);
-        }
-    }
-    if let Some(next) = watch.ready(now)
-        && let Some(cover) = ticket.arm_cover(next) {
-        watch.handoff = Some((cover, now));
-        return Ok(());
-    }
-    if watch.start_probe(now) { shader.queue_ink_probe(surface)?; }
-    Ok(())
+pub(crate) fn start(plan: Plan) -> bool {
+    GLASS.with(|cell| cell.borrow_mut().start(plan))
 }
 
-fn render(
-    gpu: &Gpu,
-    presenter: &Presenter,
-    shader: &glass_ps::GlassPs,
-    surface_ink: &glass_ps::SurfaceInk,
-    view: View,
-    source: &ID3D11Texture2D,
-) -> Result<(), String> {
-    let crop = view.crop;
-    let (w, h) = crop.size();
-    let region = D3D11_BOX {
-        left: crop.left,
-        top: crop.top,
-        right: crop.left + w,
-        bottom: crop.top + h,
-        front: 0,
-        back: 1,
-    };
-    let target = material_target(gpu, presenter)?;
-    let look = profile_look(view.background, view.optics).ok_or("opaque style")?;
-    let draw = shader.draw_with_surface_ink(
-        source,
-        Some(&region),
-        crop.size(),
-        crop.panel,
-        crop.panel,
-        0,
-        crop.pad,
-        CORNER_RADIUS,
-        view.dpi as f32 / 96.0,
-        &look,
-        &target,
-        Some(surface_ink),
-    );
-    shader.unbind();
-    draw
+pub(crate) fn decline(plan: Plan) -> bool {
+    GLASS.with(|cell| cell.borrow_mut().decline(plan))
+}
+
+pub(crate) fn face() -> Face {
+    GLASS.with(|cell| cell.borrow().faces()[0])
+}
+
+pub(crate) fn ink() -> Option<InkTone> {
+    face().live
+}
+
+#[cfg(test)]
+pub(crate) fn live() -> bool {
+    ink().is_some()
+}
+
+pub(crate) fn changed() -> bool {
+    let now = GLASS.with(|cell| {
+        let glass = cell.borrow();
+        (
+            glass.faces()[0].live,
+            glass.wants_lens(),
+            glass.busy(),
+            glass.failed(),
+            glass.startable().is_some(),
+            glass.declined(),
+        )
+    });
+    LAST.replace(now) != now
 }
 
 pub(super) fn material_target(gpu: &Gpu, presenter: &Presenter) -> Result<ID3D11RenderTargetView, String> {
@@ -661,7 +328,7 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
     // The WebView launcher before #706 called this exact constructor in
     // Engine::present_shader. Keep its Snell bend, shoulder, center detail,
     // subtle dispersion and light. The historical tint is off; the sharper
-    // shoulder now shares the body’s 2-DIP softness.
+    // shoulder now shares the body's 2-DIP softness.
     let mut look = glass_ps::Look::clear([0.; 4]);
     look.rim_frost = 1.;
     look.balance_frost = true;
@@ -672,24 +339,53 @@ fn launcher_look(background: PanelBackground) -> Option<glass_ps::Look> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::refraction::external::Rect;
 
     #[test]
-    fn gpui_launcher_material_reserves_the_slot_before_send_and_until_the_last_work_drops() {
-        let slot = LowerSlot::default();
-        assert!(!slot.occupied());
-        let queued = slot.reserve();
-        assert!(slot.occupied());
-        let newer = slot.reserve();
-        drop(queued);
-        assert!(slot.occupied());
-        let refreshing = newer;
-        assert!(slot.occupied());
-        drop(refreshing);
-        assert!(!slot.occupied());
+    fn launcher_sheet_fits_its_own_window_sizes_and_clamps_to_the_monitor() {
+        // Compact search, results and app library at 100/125/150%.
+        for dpi in [96u32, 120, 144] {
+            let px = |dip: u32| (dip * dpi + 48) / 96;
+            let monitor = (-1920, 0, 0, 1080);
+            for height in [60, 186, 520] {
+                let size = (px(760), px(height));
+                // Keep the full lens padding inside the 1080-pixel-tall monitor
+                // at every scale: the tall library at 150% nearly fills it.
+                let top = 270.min(1080 - size.1 as i32 - px(BLUR_PAD) as i32);
+                let origin = (-1920 + (1920 - size.0 as i32) / 2, top);
+                let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP };
+                let display = source::Display {
+                    monitor: 7,
+                    rect: Rect { l: monitor.0, t: monitor.1, r: monitor.2, b: monitor.3 },
+                };
+                let plan = Plan::measure(
+                    11, 0, size, dpi, [Some(sheet), None], origin, Backdrop::Display(display),
+                )
+                .expect("fits inside the monitor");
+                let crop = plan.geometry.planes[0].unwrap().crop;
+                assert_eq!(crop.panel, size);
+                assert_eq!(crop.pad, px(BLUR_PAD));
+                assert_eq!(plan.geometry.planes[1], None);
+                assert_eq!(plan.geometry.planes[0].unwrap().sheet.radius_dip, 16);
+            }
+            // A launcher at the very top of its monitor loses the top pad
+            // instead of moving the desktop or sampling outside.
+            let size = (px(760), px(60));
+            let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP };
+            let display = source::Display {
+                monitor: 7,
+                rect: Rect { l: 0, t: 0, r: 1920, b: 1080 },
+            };
+            let plan = Plan::measure(
+                11, 0, size, dpi, [Some(sheet), None], (0, 0), Backdrop::Display(display),
+            )
+            .expect("clamped pad still fits");
+            assert_eq!(plan.geometry.planes[0].unwrap().crop.pad, 0);
+        }
     }
 
     #[test]
-    fn gpui_launcher_material_consent_cannot_be_inherited_from_other_surfaces() {
+    fn launcher_material_consent_cannot_be_inherited_from_other_surfaces() {
         assert!(monitor_preview_allowed(Some("allow-monitor-capture")));
         for value in [None, Some(""), Some("1"), Some("allow-foreground-window-capture")] {
             assert!(!monitor_preview_allowed(value));
@@ -748,5 +444,6 @@ mod tests {
         assert!(lens.balance_frost);
         assert_eq!(lens.shadow[0], 0.);
         assert_eq!(CORNER_RADIUS, 16.);
+        assert_eq!(RADIUS_DIP as f32, CORNER_RADIUS);
     }
 }

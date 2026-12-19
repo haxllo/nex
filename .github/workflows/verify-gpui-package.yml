@@ -15,6 +15,8 @@ on:
       - 'apps/core/src/overlay/glass_ps.hlsl'
       - 'apps/core/src/overlay/glass_ps.rs'
       - 'apps/core/src/overlay/refraction/launcher.rs'
+      - 'apps/core/src/overlay/refraction/live.rs'
+      - 'apps/core/src/overlay/refraction/live/**'
       # Shell material policy changes also affect the packaged executable.
       - 'apps/core/src/overlay/gpui_acrylic.rs'
       - 'apps/core/src/overlay/gpui_acrylic/**'

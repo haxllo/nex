@@ -1,0 +1,919 @@
+//! Shared live optical Glass surface.
+//!
+//! One nonactivating HWND whose lower DirectComposition tree carries one or
+//! two independent rounded sheets over a captured backdrop: the Dock strip and
+//! picker, the Launcher panel, an AppBar dropdown. Display or window capture is
+//! separately authorized in Settings. All frames stay on the local GPU; only
+//! checked, padded sheet crops reach the lens shader.
+//!
+//! A live show owns one persistent worker. A geometry change is published in
+//! place: the same capture and the same composition target re-clip a new crop
+//! set from the retained backdrop frame, while the finished frame stays
+//! registered to the same screen pixels with a temporary visual offset.
+mod paint;
+use super::{
+    BLUR_PAD, Gpu, HWND, Presenter,
+    external::{External, Rect, own_windows_excluded},
+    glass_ps::InkTone,
+    launcher::{
+        self,
+        gate::Ticket,
+        geometry::Crop,
+        source::{Capture, Display},
+    },
+};
+use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use windows::Win32::Graphics::{
+    Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D},
+    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows_sys::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::ClientToScreen,
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetClientRect},
+};
+
+const WAIT: Duration = Duration::from_secs(2);
+
+/// One optical sheet inside the owner window, in physical pixels. `radius_dip`
+/// is the sheet's visual corner radius (16 for the Dock and Launcher, 12 for
+/// an AppBar dropdown) so the lower silhouette matches the window's own
+/// rounded contour.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Sheet {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) radius_dip: u16,
+}
+
+impl Sheet {
+    fn inside(self, size: (u32, u32)) -> bool {
+        self.w != 0
+            && self.h != 0
+            && self
+                .x
+                .checked_add(self.w)
+                .is_some_and(|right| right <= size.0)
+            && self
+                .y
+                .checked_add(self.h)
+                .is_some_and(|bottom| bottom <= size.1)
+    }
+    fn at(self, origin: (i32, i32)) -> Option<Rect> {
+        let x = origin.0.checked_add(i32::try_from(self.x).ok()?)?;
+        let y = origin.1.checked_add(i32::try_from(self.y).ok()?)?;
+        Some(Rect {
+            l: x,
+            t: y,
+            r: x.checked_add(i32::try_from(self.w).ok()?)?,
+            b: y.checked_add(i32::try_from(self.h).ok()?)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Plane {
+    pub(super) sheet: Sheet,
+    pub(super) crop: Crop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Geometry {
+    pub(super) size: (u32, u32),
+    pub(super) dpi: u32,
+    pub(super) planes: [Option<Plane>; 2],
+}
+
+impl Geometry {
+    /// `source` is the captured pixel space the crop coordinates address;
+    /// `within` bounds the lens padding in the same space, so a dropdown can
+    /// keep its blur halo off the AppBar strip while its crop still addresses
+    /// the full monitor texture.
+    fn measure(
+        size: (u32, u32),
+        dpi: u32,
+        sheets: [Option<Sheet>; 2],
+        origin: (i32, i32),
+        source: Rect,
+        within: Rect,
+    ) -> Option<Self> {
+        let first = sheets[0]?;
+        if dpi == 0
+            || !first.inside(size)
+            || sheets[1].is_some_and(|p| {
+                !p.inside(size) || p.y.checked_add(p.h).is_none_or(|bottom| bottom >= first.y)
+            })
+        {
+            return None;
+        }
+        let within = Rect {
+            l: within.l.max(source.l),
+            t: within.t.max(source.t),
+            r: within.r.min(source.r),
+            b: within.b.min(source.b),
+        };
+        if within.l >= within.r || within.t >= within.b {
+            return None;
+        }
+        let wanted = u32::try_from((u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96)).ok()?;
+        let mut planes = [None, None];
+        for (i, sheet) in sheets.into_iter().enumerate() {
+            let Some(s) = sheet else { continue };
+            let Rect { l: x, t: y, .. } = s.at(origin)?;
+            let w = i32::try_from(s.w).ok()?;
+            let h = i32::try_from(s.h).ok()?;
+            // Refuse a sheet that leaves the capturable area: padding is clamped
+            // inside `within`, never sampled from outside it.
+            let pad = u32::try_from(x - within.l)
+                .ok()?
+                .min(u32::try_from(y - within.t).ok()?)
+                .min(u32::try_from(within.r - x - w).ok()?)
+                .min(u32::try_from(within.b - y - h).ok()?)
+                .min(wanted);
+            let crop = Crop::measure(
+                (source.l, source.t, source.r, source.b),
+                (x, y, w, h),
+                pad,
+            )?;
+            planes[i] = Some(Plane { sheet: s, crop });
+        }
+        Some(Self { size, dpi, planes })
+    }
+
+    fn source_areas(self, source: Rect) -> Option<[Option<Rect>; 2]> {
+        let mut areas = [None, None];
+        for (i, plane) in self.planes.into_iter().enumerate() {
+            if let Some(Plane { crop, .. }) = plane {
+                let (w, h) = crop.size();
+                areas[i] = Some(
+                    Sheet {
+                        x: crop.left,
+                        y: crop.top,
+                        w,
+                        h,
+                        radius_dip: 0,
+                    }
+                    .at((source.l, source.t))?,
+                );
+            }
+        }
+        Some(areas)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn placement_test_crops(
+    size: (u32, u32),
+    dpi: u32,
+    sheets: [Option<Sheet>; 2],
+    origin: (i32, i32),
+    (l, t, r, b): (i32, i32, i32, i32),
+) -> Option<[Option<(i32, i32, i32, i32)>; 2]> {
+    let source = Rect { l, t, r, b };
+    let geometry = Geometry::measure(size, dpi, sheets, origin, source, source)?;
+    Some(
+        geometry
+            .source_areas(source)?
+            .map(|r| r.map(|r| (r.l, r.t, r.r, r.b))),
+    )
+}
+
+/// Public status categories contain no title, path or window identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Declined(pub(crate) &'static str);
+
+impl Declined {
+    pub(crate) const CONSENT_OFF: Self = Self("display capture not allowed in Settings");
+    pub(crate) const PLACEMENT: Self = Self("waiting for matching placement");
+    pub(crate) const fn new(reason: &'static str) -> Self {
+        Self(reason)
+    }
+}
+
+/// What the sheets refract. Both sources deliver frames in their own pixel
+/// space, which is what the plan's crops address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Backdrop {
+    Display(Display),
+    Window(External),
+}
+
+impl Backdrop {
+    fn rect(self) -> Rect {
+        match self {
+            Self::Display(d) => d.rect,
+            Self::Window(w) => w.bounds,
+        }
+    }
+    fn valid(self, hwnd: isize, areas: &[Rect]) -> bool {
+        match self {
+            Self::Display(d) => Display::measure(hwnd) == Some(d) && own_windows_excluded(areas, None),
+            Self::Window(e) => e.is_current(hwnd, areas),
+        }
+    }
+    fn capture(
+        self, gpu: &Gpu, eligible: impl Fn() -> bool,
+    ) -> Result<Capture, String> {
+        match self {
+            Self::Display(d) => {
+                let size = d.rect.size().ok_or("glass display is empty")?;
+                Capture::for_display(gpu, d.monitor, size, eligible)
+                    .map_err(|e| format!("display capture could not start: {e}"))
+            }
+            Self::Window(e) => e
+                .capture(gpu, eligible)
+                .map_err(|e| format!("window capture could not start: {e}")),
+        }
+    }
+}
+
+/// One measured placement of a live surface. Identity (`hwnd`, `epoch`,
+/// `backdrop`) decides whether a change reuses the running capture or retires
+/// it; origin, size and the sheet crops may change in place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Plan {
+    pub(crate) hwnd: isize,
+    pub(crate) epoch: u32,
+    pub(crate) origin: (i32, i32),
+    pub(crate) geometry: Geometry,
+    pub(super) backdrop: Backdrop,
+    pub(super) areas: [Option<Rect>; 2],
+}
+
+impl Plan {
+    pub(super) fn measure(
+        hwnd: isize,
+        epoch: u32,
+        size: (u32, u32),
+        dpi: u32,
+        sheets: [Option<Sheet>; 2],
+        origin: (i32, i32),
+        backdrop: Backdrop,
+    ) -> Option<Self> {
+        let source = backdrop.rect();
+        Self::measure_within(hwnd, epoch, size, dpi, sheets, origin, backdrop, source)
+    }
+
+    /// Measure a plan whose lens padding must stay inside `within` (a sub-rect
+    /// of the backdrop's pixel space in the same coordinates), e.g. the work
+    /// area below the AppBar strip for a dropdown's display capture.
+    pub(super) fn measure_within(
+        hwnd: isize,
+        epoch: u32,
+        size: (u32, u32),
+        dpi: u32,
+        sheets: [Option<Sheet>; 2],
+        origin: (i32, i32),
+        backdrop: Backdrop,
+        within: Rect,
+    ) -> Option<Self> {
+        let source = backdrop.rect();
+        let geometry = Geometry::measure(size, dpi, sheets, origin, source, within)?;
+        let areas = geometry.source_areas(source)?;
+        Some(Self {
+            hwnd,
+            epoch,
+            origin,
+            geometry,
+            backdrop,
+            areas,
+        })
+    }
+
+    pub(super) fn areas(self) -> Vec<Rect> {
+        self.areas.iter().flatten().copied().collect()
+    }
+
+    /// Same window, presentation generation and backdrop. Origin, size and
+    /// sheet crops may move; the live capture and composition target survive
+    /// that in place.
+    fn same_surface(self, other: Self) -> bool {
+        self.hwnd == other.hwnd && self.epoch == other.epoch && self.backdrop == other.backdrop
+    }
+
+    fn valid(self, policy: &Policy) -> bool {
+        physical_client(self.hwnd, self.geometry.size, self.geometry.dpi) == Some(self.origin)
+            && self.backdrop.valid(self.hwnd, &self.areas())
+            && policy.allows(&self)
+    }
+}
+
+pub(super) fn physical_client(hwnd: isize, size: (u32, u32), dpi: u32) -> Option<(i32, i32)> {
+    let mut box_ = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    (unsafe {
+        GetDpiForWindow(hwnd as _) == dpi
+            && GetClientRect(hwnd as _, &mut box_) != 0
+            && ClientToScreen(hwnd as _, &mut origin) != 0
+    } && (box_.right, box_.bottom) == (size.0 as i32, size.1 as i32))
+        .then_some((origin.x, origin.y))
+}
+
+/// What a surface owns beyond the shared geometry: whether it may still show
+/// (consent, ownership, capture exclusion, refusing overlays), where a receipt
+/// change wakes the UI, and the names its status line uses.
+#[derive(Clone)]
+pub(crate) struct Policy {
+    pub(super) valid: Arc<dyn Fn(&Plan) -> bool + Send + Sync>,
+    pub(super) wake: Arc<dyn Fn() + Send + Sync>,
+    pub(super) role: &'static str,
+    pub(super) source: &'static str,
+    /// Name of the second sheet in the status line, e.g. "picker".
+    pub(super) second: Option<&'static str>,
+}
+
+impl Policy {
+    fn allows(&self, plan: &Plan) -> bool {
+        (*self.valid)(plan)
+    }
+    fn poke(&self) {
+        (*self.wake)()
+    }
+}
+
+struct Show {
+    /// Latest plan the owner measured. The worker re-reads it on every frame,
+    /// pulse and wake so a resize or picker change reuses the running capture
+    /// instead of tearing the optical surface down and falling back to solid.
+    plan: Mutex<Plan>,
+    first: Ticket,
+    second: Mutex<Option<Ticket>>,
+    /// Poked when the owner publishes a new plan, so a re-clip is composed
+    /// from the retained backdrop image instead of waiting for Windows to
+    /// emit another captured frame (a static desktop emits none).
+    wake: Sender<()>,
+    policy: Policy,
+    pending_teardown: Arc<AtomicBool>,
+}
+
+impl Show {
+    fn plan(&self) -> Plan {
+        *self.plan.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn tickets(&self) -> [Option<Ticket>; 2] {
+        [
+            Some(self.first.clone()),
+            self.second.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        ]
+    }
+    fn fail(&self) {
+        self.first.fail();
+        if let Some(ticket) = self.second.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            ticket.fail();
+        }
+    }
+    fn failed(&self) -> bool {
+        self.first.failed()
+            || self
+                .second
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(Ticket::failed)
+    }
+    fn retire(&self) {
+        self.first.retire();
+        if let Some(ticket) = self.second.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            ticket.retire();
+        }
+    }
+    /// Publish a new geometry for the same surface. A second sheet that
+    /// appears gets its own receipt; an already-live first receipt stays live
+    /// throughout.
+    fn update(&self, next: Plan) {
+        *self.plan.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        let mut second = self.second.lock().unwrap_or_else(|p| p.into_inner());
+        if next.geometry.planes[1].is_none() {
+            *second = None;
+        } else if second.is_none()
+            && let Some(stamp) = launcher::now_qpc()
+        {
+            *second = Some(Ticket::new(stamp));
+        }
+        drop(second);
+        // A full channel already holds a wake, which reads this latest plan.
+        let _ = self.wake.try_send(());
+    }
+}
+
+struct Work(Arc<Show>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        // Destroy the lower tree AND the window capture before this fence;
+        // a fallback must not try to bind the same DComp slot while occupied.
+        self.0.pending_teardown.store(false, Ordering::Release);
+        self.0.policy.poke();
+    }
+}
+
+pub(crate) struct Glass {
+    policy: Policy,
+    plan: Option<Plan>,
+    current: Option<Arc<Show>>,
+    retiring: Option<Arc<AtomicBool>>,
+    sender: Option<Sender<Option<Work>>>,
+    wake: Option<Sender<()>>,
+    unavailable: bool,
+}
+
+impl Glass {
+    pub(crate) fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            plan: None,
+            current: None,
+            retiring: None,
+            sender: None,
+            wake: None,
+            unavailable: false,
+        }
+    }
+
+    pub(crate) fn select(&mut self, next: Option<Plan>) {
+        if self.plan == next {
+            return;
+        }
+        let same_surface = matches!((self.plan, next), (Some(a), Some(b)) if a.same_surface(b));
+        if !same_surface {
+            self.stop();
+            self.plan = next;
+            return;
+        }
+        self.plan = next;
+        if let (Some(show), Some(plan)) = (&self.current, next) {
+            // Geometry-only change while the optical surface is live: the
+            // worker re-clips its composite in place. The first receipt stays
+            // live, so there is no fallback frame.
+            show.update(plan);
+        } else {
+            // Still starting or waiting to retry on this geometry.
+            self.unavailable = false;
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.plan = None;
+        self.unavailable = false;
+        if let Some(show) = self.current.take() {
+            show.retire();
+            self.retiring = Some(show.pending_teardown.clone());
+            if let Some(sender) = &self.sender {
+                // Queue already has at most one Work; a retired Work may never
+                // start. No blocking send from drawing or input handlers.
+                let _ = sender.try_send(None);
+            }
+        }
+    }
+
+    pub(crate) fn wants_lens(&self) -> bool {
+        self.plan.is_some()
+            && !self.unavailable
+            && !self.current.as_ref().is_some_and(|r| r.failed())
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.retiring
+            .as_ref()
+            .is_some_and(|a| a.load(Ordering::Acquire))
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|r| r.pending_teardown.load(Ordering::Acquire))
+    }
+
+    /// The last show failed (source, compositor or policy refused it).
+    pub(crate) fn failed(&self) -> bool {
+        self.current.as_ref().is_some_and(|r| r.failed())
+    }
+
+    /// The current plan was refused before it could start (placement, consent
+    /// or exclusion not settled yet) and waits for the next publication.
+    pub(crate) fn declined(&self) -> bool {
+        self.unavailable && self.plan.is_some() && self.current.is_none()
+    }
+
+    pub(crate) fn startable(&self) -> Option<Plan> {
+        if self.wants_lens() && self.current.is_none() && !self.busy() {
+            self.plan
+        } else {
+            None
+        }
+    }
+
+    /// Clear a declined start so the same geometry can be qualified again
+    /// after a placement message (consent, exclusion or visibility may have
+    /// changed without changing the geometry).
+    pub(crate) fn retry(&mut self) {
+        if self.current.is_none() && !self.busy() && !self.failed() {
+            self.unavailable = false;
+        }
+    }
+
+    /// Reject only the current start, never a successor or a live lens.
+    /// The owner repaints so a lost next-frame qualification cannot leave
+    /// the surface solid waiting for an unrelated foreground/model event.
+    pub(crate) fn decline(&mut self, plan: Plan) -> bool {
+        if self.startable() != Some(plan) {
+            return false;
+        }
+        self.unavailable = true;
+        true
+    }
+
+    pub(crate) fn start(&mut self, plan: Plan) -> bool {
+        if self.startable() != Some(plan) {
+            return false;
+        }
+        if !plan.valid(&self.policy) {
+            return self.decline(plan);
+        }
+        let Some(stamp) = launcher::now_qpc() else {
+            return self.decline(plan);
+        };
+        if self.sender.is_none() {
+            // At most a canceled show and a hide command can be pending.
+            let (sender, rx) = bounded(2);
+            let (wake, wake_rx) = bounded(1);
+            if std::thread::Builder::new()
+                .name("gpui-glass-material".into())
+                .spawn(move || worker(rx, wake_rx))
+                .is_err()
+            {
+                return self.decline(plan);
+            }
+            self.sender = Some(sender);
+            self.wake = Some(wake);
+        }
+        let show = Arc::new(Show {
+            plan: Mutex::new(plan),
+            first: Ticket::new(stamp),
+            second: Mutex::new(plan.geometry.planes[1].map(|_| Ticket::new(stamp))),
+            wake: self.wake.clone().expect("wake sender exists with the worker"),
+            policy: self.policy.clone(),
+            pending_teardown: Arc::new(AtomicBool::new(true)),
+        });
+        let result = self
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send(Some(Work(show.clone())));
+        if result.is_ok() {
+            self.current = Some(show);
+        } else {
+            self.unavailable = true;
+        }
+        true
+    }
+
+    pub(crate) fn faces(&self) -> [Face; 2] {
+        let Some(show) = self.current.as_ref() else { return [Face::default(), Face::default()] };
+        let second = show.second.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        [
+            Face { live: show.first.ink() },
+            Face { live: second.as_ref().and_then(Ticket::ink) },
+        ]
+    }
+}
+
+impl Drop for Glass {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Face {
+    pub(crate) live: Option<InkTone>,
+}
+
+fn worker(commands: Receiver<Option<Work>>, wake: Receiver<()>) {
+    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+    for work in commands.iter().flatten() {
+        if !work.0.first.current() {
+            continue;
+        }
+        let result = if initialized {
+            run(&commands, &wake, &work.0)
+        } else {
+            Err("cannot initialize WinRT".into())
+        };
+        if let Err(error) = result {
+            work.0.fail();
+            if work.0.first.failed() {
+                crate::logging::warn(&format!(
+                    "[gpui] {} optical surface unavailable: {error}; retaining fallback",
+                    work.0.policy.role
+                ));
+            }
+        }
+    }
+    if initialized {
+        unsafe { RoUninitialize() };
+    }
+}
+
+/// A GPU copy of the last accepted backdrop frame. Windows emits no new
+/// capture frame while the backdrop is static (the hovering surface is excluded
+/// from capture), so a geometry the owner publishes between frames is
+/// re-clipped from this image instead of waiting for unrelated screen change.
+fn desktop_texture(device: &ID3D11Device, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        ..Default::default()
+    };
+    let mut out = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut out)) }
+        .map_err(|e| format!("glass retained texture: {e}"))?;
+    out.ok_or_else(|| "missing retained backdrop texture".into())
+}
+
+/// Read the geometry the owner published. `None` when it matches what is
+/// already presented or has not settled yet; an error when the surface
+/// identity changed or a placement stayed invalid long enough to fail open.
+/// Whether the surface may still show and its backdrop still matches: the
+/// window is the one selected, consent is on, capture exclusion holds and no
+/// uncapturable own window overlaps the sampled area.
+fn surface_current(show: &Show) -> bool {
+    let plan = show.plan();
+    show.first.current()
+        && show.policy.allows(&plan)
+        && plan.backdrop.valid(plan.hwnd, &plan.areas())
+}
+
+fn geometry_change(
+    show: &Show, applied: Plan, stale: &mut Option<Instant>,
+) -> Result<Option<Plan>, String> {
+    let desired = show.plan();
+    if desired == applied {
+        return Ok(None);
+    }
+    if !desired.same_surface(applied) {
+        return Err("glass surface changed during presentation".into());
+    }
+    if !desired.valid(&show.policy) {
+        let since = *stale.get_or_insert_with(Instant::now);
+        if since.elapsed() > Duration::from_millis(600) {
+            return Err("glass placement stayed stale".into());
+        }
+        return Ok(None);
+    }
+    *stale = None;
+    Ok(Some(desired))
+}
+
+/// Same capture, same composition target: only the crops and maybe the
+/// swapchain size change, so the new frame replaces the old one without an
+/// empty optical surface in between. While the replacement is composed the
+/// finished frame stays registered to the screen (visual offset), so a window
+/// resize never shows the old picture in the wrong place. Returns whether an
+/// offset is held for `render` to clear.
+fn retarget(
+    gpu: &Gpu,
+    presenter: &Presenter,
+    paint: &mut paint::Composite,
+    applied: &mut Plan,
+    size: &mut (u32, u32),
+    desired: Plan,
+) -> Result<bool, String> {
+    let (nw, nh) = desired.geometry.size;
+    let (dx, dy) = (
+        (applied.origin.0 - desired.origin.0) as f32,
+        (applied.origin.1 - desired.origin.1) as f32,
+    );
+    let held = dx != 0. || dy != 0.;
+    if held {
+        // First, before anything slow: the finished frame stays on the same
+        // screen pixels while the replacement is composed.
+        presenter.offset(dx, dy)?;
+    }
+    let next = paint::Composite::new(&gpu.device, &gpu.context, desired.geometry)?;
+    if (nw, nh) != *size {
+        presenter.resize(nw, nh)?;
+    }
+    *paint = next;
+    *size = (nw, nh);
+    *applied = desired;
+    Ok(held)
+}
+
+/// Present the composed frame and acknowledge any receipt that was waiting
+/// for it. Returns whether a receipt was acknowledged.
+fn render(
+    presenter: &Presenter,
+    show: &Show,
+    paint: &paint::Composite,
+    applied: &Plan,
+    size: (u32, u32),
+    held: bool,
+) -> Result<bool, String> {
+    if !show.first.current() {
+        return Err("source changed during draw".into());
+    }
+    if held {
+        presenter.offset(0., 0.)?;
+    }
+    paint.present(presenter)?;
+    let tickets = show.tickets();
+    if !tickets.iter().flatten().any(Ticket::pending) {
+        return Ok(false);
+    }
+    unsafe { presenter.dcomp.WaitForCommitCompletion() }
+        .map_err(|e| format!("first optical frame commit: {e}"))?;
+    if !show.first.current() {
+        return Err("source changed after commit".into());
+    }
+    paint.acknowledge(&tickets)?;
+    show.policy.poke();
+    let (w, h) = size;
+    let second = match show.policy.second {
+        Some(name) => format!(" {name}={}", applied.geometry.planes[1].is_some()),
+        None => String::new(),
+    };
+    crate::logging::info(&format!(
+        "[gpui] {} live Glass presented {w}x{h}px dpi={}{second} source={} cursor=off",
+        show.policy.role, applied.geometry.dpi, show.policy.source,
+    ));
+    Ok(true)
+}
+
+fn run(commands: &Receiver<Option<Work>>, wake: &Receiver<()>, show: &Show) -> Result<(), String> {
+    let mut applied = show.plan();
+    let eligible = || show.first.current() && show.plan().valid(&show.policy);
+    if !eligible() {
+        return Err("owner or source changed before preparation".into());
+    }
+    let gpu = Gpu::acquire(HWND(applied.hwnd as _))?;
+    let mut paint = paint::Composite::new(&gpu.device, &gpu.context, applied.geometry)?;
+    let mut size = applied.geometry.size;
+    let backdrop = applied
+        .backdrop
+        .rect()
+        .size()
+        .ok_or("glass backdrop is empty")?;
+    let retained = desktop_texture(&gpu.device, backdrop)?;
+    if !eligible() {
+        return Err("owner or source changed before binding".into());
+    }
+    let presenter = Presenter::bind(&gpu.device, HWND(applied.hwnd as _), size.0, size.1, false)?;
+    let source = applied
+        .backdrop
+        .capture(&gpu, eligible)
+        .map_err(|e| format!("capture could not start: {e}"))?;
+    let mut timeout = after(WAIT);
+    let pulse = tick(Duration::from_millis(40));
+    let mut accepted = 0;
+    // A geometry the owner measured before its window settled can be stale by
+    // the time its frame arrives. Skip those instead of tearing the optical
+    // surface down; a placement that stays stale still fails open.
+    let mut stale: Option<Instant> = None;
+    // Compose a published geometry from the retained backdrop image, so a
+    // picker opening or closing on a static desktop is re-clipped at once
+    // instead of waiting for Windows to emit an unrelated frame.
+    let reclip = |paint: &mut paint::Composite,
+                  applied: &mut Plan,
+                  size: &mut (u32, u32),
+                  stale: &mut Option<Instant>|
+     -> Result<bool, String> {
+        let Some(desired) = geometry_change(show, *applied, stale)? else { return Ok(false) };
+        let held = retarget(&gpu, &presenter, paint, applied, size, desired)?;
+        paint.draw(&retained)?;
+        render(&presenter, show, paint, applied, *size, held)
+    };
+    let wake_ui: &(dyn Fn() + Send + Sync) = &*show.policy.wake;
+    loop {
+        crossbeam_channel::select_biased! {
+            // Only a Stop can be sent while this lower tree owns its slot.
+            // Do not consume a new Work here.
+            recv(commands) -> _ => return Ok(()),
+            recv(timeout) -> _ => return Err("no fresh backdrop frame".into()),
+            recv(source.closed) -> _ => return Err("backdrop capture closed".into()),
+            recv(pulse) -> _ => {
+                if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
+                paint.vote(&show.tickets(), wake_ui)?;
+                if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
+                    timeout = never();
+                }
+            }
+            recv(wake) -> _ => {
+                if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
+                if reclip(&mut paint, &mut applied, &mut size, &mut stale)? {
+                    timeout = never();
+                }
+            }
+            recv(source.frames) -> ready => {
+                ready.map_err(|_| "capture frame channel closed")?;
+                if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()); }
+                let Some(frame) = source.acquire().map_err(|e| e.to_string())? else { continue };
+                let stamp = frame.SystemRelativeTime().map_err(|e| e.to_string())?.Duration;
+                if stamp <= accepted || !show.first.accepts(stamp) {
+                    frame.Close().map_err(|e| e.to_string())?;
+                    continue;
+                }
+                let texture = source.texture(&frame).map_err(|e| e.to_string())?;
+                unsafe {
+                    gpu.context.CopySubresourceRegion(&retained, 0, 0, 0, 0, &texture, 0, None)
+                };
+                let staged = match geometry_change(show, applied, &mut stale) {
+                    Ok(Some(desired)) => {
+                        retarget(&gpu, &presenter, &mut paint, &mut applied, &mut size, desired)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(error),
+                };
+                let held = match staged {
+                    Ok(held) => held,
+                    Err(error) => {
+                        let _ = frame.Close();
+                        return Err(error);
+                    }
+                };
+                paint.draw(&texture)?;
+                drop(texture);
+                frame.Close().map_err(|e| e.to_string())?;
+                if render(&presenter, show, &paint, &applied, size, held)? {
+                    timeout = never();
+                }
+                paint.note_frame(stamp, Instant::now());
+                accepted = stamp;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    fn plan(epoch: u32, with_picker: bool) -> Plan {
+        let source = Rect { l: 0, t: 0, r: 1920, b: 1080 };
+        let strip = Sheet { x: 20, y: 128, w: 200, h: 56, radius_dip: 16 };
+        let picker = with_picker.then_some(Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16 });
+        let origin = (200, 400);
+        let display = Display { monitor: 7, rect: source };
+        Plan::measure(
+            11,
+            epoch,
+            (320, 184),
+            96,
+            [Some(strip), picker],
+            origin,
+            Backdrop::Display(display),
+        )
+        .expect("valid glass geometry")
+    }
+
+    #[test]
+    fn geometry_changes_reuse_the_surface_but_a_new_window_or_epoch_does_not() {
+        let strip = plan(2, false);
+        let with_picker = plan(2, true);
+        assert!(strip.same_surface(with_picker));
+        assert_ne!(strip, with_picker);
+        assert!(!strip.same_surface(plan(3, false)));
+        assert!(!strip.same_surface(Plan { hwnd: 12, ..strip }));
+    }
+
+    #[test]
+    fn an_appearing_picker_takes_its_own_receipt_without_retiring_the_strip() {
+        let strip_only = plan(2, false);
+        let show = Show {
+            plan: Mutex::new(strip_only),
+            first: Ticket::new(0),
+            second: Mutex::new(None),
+            wake: bounded(1).0,
+            policy: Policy {
+                valid: Arc::new(|_: &Plan| true),
+                wake: Arc::new(|| {}),
+                role: "Test",
+                source: "display-backdrop",
+                second: Some("picker"),
+            },
+            pending_teardown: Arc::new(AtomicBool::new(false)),
+        };
+        show.update(plan(2, true));
+        let picker = show.second.lock().unwrap().clone().expect("picker receipt");
+        assert!(show.first.pending());
+        assert!(picker.pending());
+        assert!(show.first.current());
+        show.update(strip_only);
+        assert!(show.second.lock().unwrap().is_none());
+        show.first.fail();
+        assert!(show.failed());
+    }
+}

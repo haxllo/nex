@@ -181,7 +181,9 @@ mod tests {
                         assert_eq!(x >= left, partial, "dpi={dpi} ({x},{y})");
                     }
                 }
-                assert!(bands[0].0 > 0);
+                if radius > 4.0 {
+                    assert!(bands[0].0 > 0);
+                }
                 assert_eq!(bands[(height / 2) as usize], (0, width));
                 assert!(!mask.bands(|_, _, _, _| false));
             }

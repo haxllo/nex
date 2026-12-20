@@ -383,8 +383,10 @@ struct Menu {
     motion: bool,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
+    optical_pending: bool,
     reveal_wait: Option<Instant>,
     optical_theme: Option<Theme>,
+    theme: Theme,
     ink_transition: InkTransition,
     optical_wake: async_channel::Sender<()>,
     backdrop: Surface,
@@ -427,6 +429,9 @@ impl Menu {
             return;
         }
         self.done = true;
+        if let Some(optic) = self.optic.take() {
+            optic.stop();
+        }
         // Check before withdrawing the active popup (which can change foreground).
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
         let was_ours = win::owned(hwnd, self.lifetime.token)
@@ -588,25 +593,22 @@ impl Menu {
     }
 
     fn body_ink(&self) -> Rgba {
-        self.optical_theme.map_or_else(|| rgb(self.ink), |t| t.text)
+        self.theme.text
     }
     fn secondary(&self) -> Rgba {
-        if let Some(t) = self.optical_theme { return t.text_dim; }
-        rgb(if self.light { 0x51545d } else { 0xbdc0c8 })
+        self.theme.text_dim
     }
 
     fn accent(&self) -> Rgba {
-        if let Some(t) = self.optical_theme { return t.text; }
-        rgb(if self.light { 0x393fa5 } else { 0xb5b8ff })
+        self.theme.accent
     }
 
     fn hover_fill(&self) -> Rgba {
-        if let Some(t) = self.optical_theme { return t.hover_strong; }
-        rgb(if self.light { 0xebecf4 } else { 0x303139 })
+        self.theme.hover
     }
 
     fn focus_ink(&self) -> Rgba {
-        rgb(if self.light { 0x5659ce } else { 0x9498ff })
+        self.theme.focus
     }
 
     fn divider(&self) -> Div {
@@ -615,11 +617,7 @@ impl Menu {
             .h(px(rhythm::SEPARATOR))
             .pt(px(rhythm::SMALL_GAP))
             .px(px(rhythm::INSET))
-            .child(div().h(px(rhythm::STROKE)).bg(rgb(if self.light {
-                0xdedfe4
-            } else {
-                0x38393e
-            })))
+            .child(div().h(px(rhythm::STROKE)).bg(self.theme.divider))
     }
 
     fn section(&self, separate: bool) -> Div {
@@ -646,13 +644,13 @@ impl Menu {
         };
         let revision = self.revision;
         let hover = self.hover_fill();
-        let pressed = if let Some(t) = self.optical_theme {
-            t.pressed
-        } else { rgb(if self.light { 0xdbdeee } else { 0x41434d }) };
+        let pressed = self.theme.pressed;
+        let selected = self.theme.sel;
+        let focus = self.focus_ink();
         button
             .cursor_pointer()
             .when(self.selected == Some(i), |s| {
-                s.bg(hover).border_color(self.focus_ink())
+                s.bg(selected).border_color(focus)
             })
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
@@ -707,7 +705,21 @@ impl Client for Menu {
 
     fn surface(&mut self) -> &mut Surface { &mut self.backdrop }
     fn style(&self) -> (PanelBackground, ThemeMode) {
-        self.material.popup_style(self.light, self.optical_attempted && self.optic.as_ref().is_none_or(|o| o.fallback()))
+        let glass = matches!(self.material, Material::Glass { .. });
+        let planned = glass && {
+            let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
+            hwnd != 0
+                && crate::overlay::refraction::popover::enabled()
+                && super::acrylic_allowed(hwnd)
+                && crate::overlay::refraction::popover::selected(
+                    self.previous.filter(|p| p.valid()).map(|p| p.hwnd),
+                )
+                .is_some()
+        };
+        let fallback = glass
+            && (!planned
+                || (self.optical_attempted && self.optic.as_ref().is_none_or(|o| o.fallback())));
+        self.material.popup_style(self.light, fallback)
     }
     fn material_policy(&self) -> usize { super::acrylic::revision() }
     fn layout(&self, window: &Window, raw: isize) -> Layout {
@@ -717,13 +729,26 @@ impl Client for Menu {
         {
             return Layout::Waiting;
         }
-        Layout::single(window, raw, 12)
+        Layout::single(window, raw, 16)
     }
 }
 
 impl Render for Menu {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
+        let glass = matches!(self.material, Material::Glass { .. });
+        let scope = if glass
+            && crate::overlay::refraction::popover::enabled()
+            && hwnd != 0
+            && super::acrylic_allowed(hwnd)
+        {
+            crate::overlay::refraction::popover::selected(
+                self.previous.filter(|p| p.valid()).map(|p| p.hwnd),
+            )
+        } else {
+            None
+        };
+        let optical_planned = scope.is_some();
         if self.presented && !self.done && !self.optical_attempted
             && let Material::Glass { settings } = self.material
             && self.ready_for_optics(hwnd, w) {
@@ -731,9 +756,7 @@ impl Render for Menu {
             if crate::overlay::refraction::popover::enabled() {
                 if !super::acrylic_allowed(hwnd) {
                     crate::logging::info("[gpui] AppBar dropdown optical fallback: Windows material policy denied");
-                } else if let Some(scope) = crate::overlay::refraction::popover::selected(
-                    self.previous.filter(|p| p.valid()).map(|p| p.hwnd)
-                ) {
+                } else if let Some(scope) = scope {
                     use crate::overlay::refraction::popover::Scope;
                     let previous = self.previous;
                     if scope == Scope::Display {
@@ -759,39 +782,39 @@ impl Render for Menu {
             }
         }
         self.draw_acrylic(w, cx);
-        // Start the lower optical lens only after any clipped Acrylic layer has
-        // released the same DirectComposition target. The plan itself was
-        // published when the optics qualified in this render.
+        // With no clipped Acrylic layer to release, launch the lower lens in
+        // this draw instead of waiting a frame (the Launcher and Dock path).
         if !self.backdrop.has_layer()
             && !self.backdrop.live()
             && let Some(plan) = self.optic.as_ref().and_then(|o| o.startable())
+            && let Some(o) = self.optic.as_ref()
+            && o.launch(plan)
         {
-            let weak = cx.weak_entity();
-            w.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |v, cx| {
-                    if v.backdrop.has_layer() || v.backdrop.live() {
-                        return;
-                    }
-                    if let Some(o) = &v.optic
-                        && o.launch(plan)
-                    {
-                        cx.notify();
-                    }
-                });
-            });
-            w.request_animation_frame();
+            cx.notify();
         }
         let ink = self.optic.as_ref().and_then(|o| o.ink());
-        let pending = ink.is_none() && self.optic.as_ref().is_some_and(|o| o.pending());
-        let mut theme = match ink {
-            Some(tone) => Theme::for_mode(tone.mode()).optical_glass(),
-            None => Theme::for_mode(if self.light { ThemeMode::Light } else { ThemeMode::Dark })
-                .pending_glass(),
+        let pending = glass
+            && ink.is_none()
+            && optical_planned
+            && self.optic.as_ref().is_none_or(|o| o.pending());
+        let base = if self.light { ThemeMode::Light } else { ThemeMode::Dark };
+        let mut theme = if let Some(tone) = ink {
+            Theme::for_mode(tone.mode()).optical_glass()
+        } else if pending {
+            Theme::for_mode(base).pending_glass()
+        } else if self.backdrop.live() {
+            let mut t = Theme::for_mode(base).desktop_acrylic();
+            t.border = Theme::acrylic_edge();
+            t
+        } else {
+            Theme::for_mode(base)
         };
         if self.ink_transition.sample(&mut theme, ink.is_some(), std::time::Instant::now()) {
             w.request_animation_frame();
         }
-        self.optical_theme = (ink.is_some() || pending).then_some(theme);
+        self.theme = theme;
+        self.optical_pending = pending;
+        self.optical_theme = ink.map(|_| theme);
         if !self.drawing
             && !self.done
             && win::owned(hwnd, self.lifetime.token)
@@ -894,10 +917,12 @@ impl Render for Menu {
                 .target(i, cx)
                 .h(px(rhythm::height(r)))
                 .when(r.heading, |s| {
-                    s.font_weight(FontWeight::SEMIBOLD)
+                    s.px(px(rhythm::INSET))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(11.))
                         .text_color(self.secondary())
                 })
+                .when(!r.heading, |s| s.text_size(px(14.)).line_height(px(20.)))
                 .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
                 .when(!r.detail.is_empty(), |s| {
                     s.child(
@@ -905,6 +930,7 @@ impl Render for Menu {
                             .max_w(px(118.))
                             .truncate()
                             .text_size(px(12.))
+                            .line_height(px(16.))
                             .text_color(self.secondary())
                             .child(r.detail.clone()),
                     )
@@ -915,30 +941,27 @@ impl Render for Menu {
                         // the last state Windows reported, never an optimistic flip.
                         let active = !on;
                         let track = if active {
-                            if self.light { 0x2559bd } else { 0x769ffa }
-                        } else if self.light {
-                            0x787d84
+                            self.theme.accent
                         } else {
-                            0x626870
+                            self.theme.track
+                        };
+                        let knob = if active {
+                            self.theme.accent_fg
+                        } else {
+                            self.theme.bg_raised
                         };
                         row.child(
                             div()
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .w(px(26.))
-                                .h(px(15.))
+                                .w(px(30.))
+                                .h(px(18.))
                                 .px(px(2.))
                                 .rounded_full()
-                                .bg(rgb(track))
+                                .bg(track)
                                 .when(active, |s| s.justify_end())
-                                .child(div().size(px(11.)).rounded_full().bg(rgb(
-                                    if active && !self.light {
-                                        0x14223b
-                                    } else {
-                                        0xffffff
-                                    },
-                                ))),
+                                .child(div().size(px(14.)).rounded_full().bg(knob)),
                         )
                     }
                     Choice::Windows(_) => row.child(
@@ -977,19 +1000,18 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .when(!matches!(self.material, Material::Solid), |s| s.rounded(px(12.)))
-            .when(self.optical_theme.is_none() && !self.backdrop.live(), |s| {
-                // A pending optical theme is transparent, so the popup paints
-                // nothing until the verified lens frame and its ink arrive.
-                s.bg(rgb(self.surface))
-            })
+            .rounded(px(16.))
+            .when(!self.backdrop.live(), |s| s.bg(self.theme.panel_surface))
             .text_color(ink)
             .font_family(LauncherType::family())
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .when(self.backdrop.live(), |s| {
-                s.relative().child(crate::overlay::gpui_acrylic::outline(12.))
+                s.relative().child(crate::overlay::gpui_acrylic::outline(16.))
             })
+            // Pending live Glass paints nothing: the popup stays transparent
+            // until the first verified lens frame and its ink arrive together.
+            .when(self.optical_pending, |s| s.opacity(0.))
             .child(self.header(cx))
             .child(self.divider())
             .child(list)
@@ -1029,8 +1051,10 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     motion: crate::overlay::platform::animations_enabled(),
                     optic: None,
                     optical_attempted: false,
+                    optical_pending: false,
                     reveal_wait: None,
                     optical_theme: None,
+                    theme: Theme::for_mode(if req.light { ThemeMode::Light } else { ThemeMode::Dark }),
                     ink_transition: Default::default(),
                     optical_wake,
                     page: req.page,
@@ -1079,19 +1103,30 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 win::withdraw(hwnd, v.lifetime.token);
                 return None;
             }
-            // Give the actual top-level popup its own DWM-antialiased outline,
-            // rather than intersecting a rounded WebView with a one-bit GDI region.
+            // The GPUI root, clipped Acrylic layer and optical lens each draw
+            // the same 16-DIP rounded contour. Turn off DWM's own rounding and
+            // border so the system does not add a second, smaller stale corner
+            // or outline around the popup.
             use windows_sys::Win32::Graphics::Dwm::{
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_DONOTROUND, DwmSetWindowAttribute,
             };
             unsafe {
+                let round = DWMWCP_DONOTROUND;
                 DwmSetWindowAttribute(
                     hwnd as _,
                     DWMWA_WINDOW_CORNER_PREFERENCE as _,
-                    &DWMWCP_ROUND as *const _ as _,
+                    &round as *const _ as _,
                     4,
-                )
-            };
+                );
+                let none: u32 = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(
+                    hwnd as _,
+                    DWMWA_BORDER_COLOR as _,
+                    &none as *const _ as _,
+                    4,
+                );
+            }
             cx.notify();
             Some(hwnd)
         })

@@ -53,8 +53,9 @@ impl Menu {
         cx: &mut Context<Self>,
     ) -> Div {
         let cells = cal.month.cells(locale.first, cal.today);
-        let quiet = if self.optical_theme.is_some() { self.secondary() } else { rgb(if self.light { 0x606269 } else { 0xa4a7ae }) };
-        let accent = rgb(if self.light { 0x2453b6 } else { 0x9dbfff });
+        let quiet = self.secondary();
+        let accent = self.theme.accent;
+        let accent_fg = self.theme.accent_fg;
         let mut grid = div().pb(px(rhythm::SMALL_GAP)).child(
             div()
                 .flex()
@@ -116,7 +117,7 @@ impl Menu {
                             .when(d.today, |s| {
                                 s.bg(accent)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if self.light { 0xffffff } else { 0x0f1c39 }))
+                                    .text_color(accent_fg)
                             })
                             .child(d.number.to_string()),
                     ),
@@ -149,7 +150,7 @@ impl Menu {
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.accent())
             .when(clear && self.confirming, |s| {
-                s.text_color(rgb(if self.light { 0x9e2526 } else { 0xffaaa8 }))
+                s.text_color(self.theme.danger)
             })
             .child(label);
         let mut content = div().min_w_0().flex_1().flex().flex_col().gap(px(1.));

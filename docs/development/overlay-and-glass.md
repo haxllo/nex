@@ -744,7 +744,11 @@ released. Until the first verified frame commits, the sheet paints nothing
 (transparent) and hides its content instead of flashing the solid fallback or
 a stale frame, so the glass and ink arrive together. Without optical consent
 the popup uses clipped Acrylic from its first frame rather than a solid
-fallback followed by Acrylic.
+fallback followed by Acrylic. One persistent worker per capture scope stays
+warm between popups (the GPU device and shaders are reused; capture still
+stops when the popup closes), so a dropdown's glass lands at Launcher speed.
+DWM's own popup rounding and border are disabled so only the 16-DIP GPUI /
+Acrylic / lens contour defines the edge.
 
 The window-only path conservatively refuses shell/Explorer, Nex, layered or ambiguous
 windows. A partially covered background, unknown bounds, loss of foreground or

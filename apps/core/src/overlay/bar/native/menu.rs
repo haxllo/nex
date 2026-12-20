@@ -429,6 +429,9 @@ impl Menu {
             return;
         }
         self.done = true;
+        if let Some(optic) = self.optic.take() {
+            optic.stop();
+        }
         // Check before withdrawing the active popup (which can change foreground).
         let hwnd = self.lifetime.hwnd.load(Ordering::Acquire);
         let was_ours = win::owned(hwnd, self.lifetime.token)
@@ -1100,19 +1103,30 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 win::withdraw(hwnd, v.lifetime.token);
                 return None;
             }
-            // Give the actual top-level popup its own DWM-antialiased outline,
-            // rather than intersecting a rounded WebView with a one-bit GDI region.
+            // The GPUI root, clipped Acrylic layer and optical lens each draw
+            // the same 16-DIP rounded contour. Turn off DWM's own rounding and
+            // border so the system does not add a second, smaller stale corner
+            // or outline around the popup.
             use windows_sys::Win32::Graphics::Dwm::{
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_DONOTROUND, DwmSetWindowAttribute,
             };
             unsafe {
+                let round = DWMWCP_DONOTROUND;
                 DwmSetWindowAttribute(
                     hwnd as _,
                     DWMWA_WINDOW_CORNER_PREFERENCE as _,
-                    &DWMWCP_ROUND as *const _ as _,
+                    &round as *const _ as _,
                     4,
-                )
-            };
+                );
+                let none: u32 = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(
+                    hwnd as _,
+                    DWMWA_BORDER_COLOR as _,
+                    &none as *const _ as _,
+                    4,
+                );
+            }
             cx.notify();
             Some(hwnd)
         })

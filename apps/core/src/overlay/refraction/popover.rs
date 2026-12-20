@@ -2,9 +2,11 @@
 //! permission never falls through to a display item.
 //!
 //! A live dropdown is one full-window sheet on the shared live Glass engine at
-//! its own 12-DIP corner radius. A Display capture keeps its lens padding inside
-//! the monitor's work area, so the AppBar strip neither enters the crop nor
-//! vetoes the lens; a Window capture refracts the previous foreground window.
+//! the Launcher's 16-DIP corner radius. A Display capture keeps its lens
+//! padding inside the monitor's work area, so the AppBar strip neither enters
+//! the crop nor vetoes the lens; a Window capture refracts the previous
+//! foreground window. Each scope keeps one persistent worker so the GPU device
+//! and shaders stay warm between popup opens, like the Dock and Launcher.
 use super::{
     external::{External, Rect, own_windows_excluded},
     glass_ps,
@@ -14,7 +16,7 @@ use super::{
 use std::{
     cell::RefCell,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -88,11 +90,84 @@ fn consent(value: Option<&str>) -> bool {
     value == Some("allow-foreground-window-capture")
 }
 
-/// One visible dropdown's lens. The plan is published here and the worker is
-/// started from GPUI's next frame once any clipped Acrylic layer has released
-/// the same DirectComposition target.
+/// The active popup's identity for the shared worker. The policy reads this
+/// instead of capturing one popup's state, so the worker and its D3D11 device
+/// survive across popup windows.
+struct Control {
+    hwnd: isize,
+    scope: Scope,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+    wake: async_channel::Sender<()>,
+}
+
+struct Shared {
+    glass: Glass,
+    control: Arc<Mutex<Option<Control>>>,
+    generation: u64,
+}
+
+impl Shared {
+    fn new(source: &'static str) -> Self {
+        let control: Arc<Mutex<Option<Control>>> = Arc::new(Mutex::new(None));
+        let valid_control = control.clone();
+        let wake_control = control.clone();
+        let glass = Glass::new(Policy {
+            valid: Arc::new(move |plan: &Plan| {
+                let guard = valid_control.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(c) = guard.as_ref() else { return false };
+                c.hwnd == plan.hwnd
+                    && c.scope.allowed()
+                    && (c.current)()
+                    && match c.scope {
+                        Scope::Display => capture_excluded(plan.hwnd),
+                        Scope::Window(_) => true,
+                    }
+            }),
+            wake: Arc::new(move || {
+                if let Some(c) = wake_control.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    let _ = c.wake.try_send(());
+                }
+            }),
+            role: "AppBar dropdown",
+            source,
+            second: None,
+        });
+        Self {
+            glass,
+            control,
+            generation: 0,
+        }
+    }
+
+    fn stop_if(&mut self, generation: u64) {
+        if self.generation != generation {
+            return;
+        }
+        self.glass.stop();
+        *self.control.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+thread_local! {
+    /// One warm worker per capture scope. Popups are sequential, so one
+    /// worker each keeps the D3D11 device, shaders and pipeline warm without
+    /// leaving capture running while no popup is open.
+    static DISPLAY: RefCell<Shared> = RefCell::new(Shared::new("display-backdrop"));
+    static WINDOW: RefCell<Shared> = RefCell::new(Shared::new("external-window"));
+}
+
+fn with_shared<R>(display: bool, f: impl FnOnce(&Shared) -> R, default: R) -> R {
+    if display {
+        DISPLAY.with(|s| f(&s.borrow()))
+    } else {
+        WINDOW.with(|s| f(&s.borrow()))
+    }
+}
+
+/// One visible dropdown's lens handle over the persistent scope worker.
 pub(in crate::overlay) struct Optic {
-    glass: RefCell<Glass>,
+    generation: u64,
+    display: bool,
 }
 
 impl Optic {
@@ -109,63 +184,108 @@ impl Optic {
         }
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
         let plan = plan(owner, scope, physical, dpi)?;
-        let policy = Policy {
-            valid: Arc::new({
-                let current = current.clone();
-                move |plan: &Plan| {
-                    scope.allowed()
-                        && current()
-                        && match scope {
-                            Scope::Display => capture_excluded(plan.hwnd),
-                            Scope::Window(_) => true,
-                        }
-                }
-            }),
-            wake: Arc::new(move || {
-                let _ = wake.try_send(());
-            }),
-            role: "AppBar dropdown",
-            source: match scope {
-                Scope::Display => "display-backdrop",
-                Scope::Window(_) => "external-window",
-            },
-            second: None,
-        };
-        let mut glass = Glass::new(policy);
-        glass.select(Some(plan));
-        Some(Self {
-            glass: RefCell::new(glass),
-        })
+        let display = scope == Scope::Display;
+        // Retire any previous popup's lens on the other scope worker too.
+        if display {
+            WINDOW.with(|s| {
+                let mut s = s.borrow_mut();
+                let previous = s.generation;
+                s.stop_if(previous);
+            });
+        } else {
+            DISPLAY.with(|s| {
+                let mut s = s.borrow_mut();
+                let previous = s.generation;
+                s.stop_if(previous);
+            });
+        }
+        let cell = if display { &DISPLAY } else { &WINDOW };
+        let generation = cell.with(|s| {
+            let mut s = s.borrow_mut();
+            s.generation = s.generation.wrapping_add(1);
+            let generation = s.generation;
+            *s.control.lock().unwrap_or_else(|p| p.into_inner()) = Some(Control {
+                hwnd: owner,
+                scope,
+                current,
+                wake,
+            });
+            s.glass.stop();
+            s.glass.retry();
+            s.glass.select(Some(plan));
+            generation
+        });
+        Some(Self { generation, display })
     }
 
     pub(in crate::overlay) fn ink(&self) -> Option<glass_ps::InkTone> {
-        self.glass.borrow().faces()[0].live
+        let generation = self.generation;
+        with_shared(
+            self.display,
+            |s| (s.generation == generation).then(|| s.glass.faces()[0].live).flatten(),
+            None,
+        )
     }
 
     pub(in crate::overlay) fn live(&self) -> bool {
         self.ink().is_some()
     }
 
-    /// The lens was requested but has not produced a verified frame yet; the
-    /// sheet paints the Launcher's light pending scrim instead of an opaque
-    /// fill until the ink arrives.
+    /// The lens was requested but has not produced a verified frame yet.
     pub(in crate::overlay) fn pending(&self) -> bool {
-        self.glass.borrow().wants_lens()
+        let generation = self.generation;
+        with_shared(
+            self.display,
+            |s| s.generation == generation && s.glass.wants_lens(),
+            false,
+        )
     }
 
     /// No lens is pending or live, so the dropdown falls back to clipped
     /// Acrylic (solid when Windows refuses it).
     pub(in crate::overlay) fn fallback(&self) -> bool {
-        !self.glass.borrow().wants_lens()
+        !self.pending()
     }
 
     pub(in crate::overlay) fn startable(&self) -> Option<Plan> {
-        self.glass.borrow().startable()
+        let generation = self.generation;
+        with_shared(
+            self.display,
+            |s| (s.generation == generation).then(|| s.glass.startable()).flatten(),
+            None,
+        )
     }
 
     /// Returns whether the state changed so the caller repaints the fallback.
     pub(in crate::overlay) fn launch(&self, plan: Plan) -> bool {
-        self.glass.borrow_mut().start(plan)
+        let generation = self.generation;
+        if self.display {
+            DISPLAY.with(|s| {
+                let mut s = s.borrow_mut();
+                s.generation == generation && s.glass.start(plan)
+            })
+        } else {
+            WINDOW.with(|s| {
+                let mut s = s.borrow_mut();
+                s.generation == generation && s.glass.start(plan)
+            })
+        }
+    }
+
+    /// Stop this dropdown's lens (and capture) when the popup closes.
+    pub(in crate::overlay) fn stop(&self) {
+        let generation = self.generation;
+        if self.display {
+            DISPLAY.with(|s| s.borrow_mut().stop_if(generation));
+        } else {
+            WINDOW.with(|s| s.borrow_mut().stop_if(generation));
+        }
+    }
+}
+
+impl Drop for Optic {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

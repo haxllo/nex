@@ -107,7 +107,7 @@ impl Menu {
             .child(label)
             .when_some(percent.filter(|_| home && self.band.w * 96 >= self.band.dpi as i32 * 298), |s, n| {
                 s.child(div().flex_none().w(px(38.)).h(px(3.)).rounded_full()
-                    .bg(if self.light { rgba(0x10182033) } else { rgba(0xffffff38) })
+                    .bg(self.theme.track)
                     .child(div().h_full().w(px(0.38 * f32::from(n.min(100))))
                         .rounded_full().bg(self.accent())))
             })

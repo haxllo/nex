@@ -73,7 +73,9 @@ impl Menu {
             .drag
             .filter(|(r, rev, _)| *r == rail && *rev == revision)
             .map_or(level, |(_, _, v)| v);
-        let accent = rgb(if self.light { 0x2559bd } else { 0x94b3ff });
+        let accent = self.theme.accent;
+        let track = self.theme.track;
+        let knob = self.theme.bg_raised;
         div()
             .id(("popup-slider", index))
             .flex_none()
@@ -85,7 +87,7 @@ impl Menu {
             .px(px(rhythm::TARGET_PAD))
             .rounded(px(rhythm::RADIUS))
             .when(self.selected == Some(index), |s| {
-                s.bg(self.hover_fill()).border_color(self.focus_ink())
+                s.bg(self.theme.sel).border_color(self.theme.sel_border)
             })
             .child(
                 div()
@@ -117,7 +119,7 @@ impl Menu {
                             .w_full()
                             .h(px(4.))
                             .rounded_full()
-                            .bg(rgb(if self.light { 0xc0c3c9 } else { 0x54565c }))
+                            .bg(track)
                             .child(
                                 div()
                                     .relative()
@@ -132,9 +134,11 @@ impl Menu {
                                         div()
                                             .absolute()
                                             .right(px(-4.))
-                                            .size(px(9.))
+                                            .size(px(14.))
                                             .rounded_full()
-                                            .bg(accent),
+                                            .bg(knob)
+                                            .border_1()
+                                            .border_color(accent),
                                     ),
                             ),
                     )

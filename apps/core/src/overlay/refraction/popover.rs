@@ -19,8 +19,9 @@ use std::{
     },
 };
 
-/// Matches the dropdown window's own rounded contour (see `Menu::render`).
-const DROPDOWN_RADIUS_DIP: u16 = 12;
+/// Matches the dropdown window's own rounded contour (see `Menu::render`),
+/// the Launcher's 16-DIP radius.
+const DROPDOWN_RADIUS_DIP: u16 = 16;
 static WINDOW_CONSENT: AtomicBool = AtomicBool::new(false);
 static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
 
@@ -273,7 +274,7 @@ mod tests {
             )
             .expect("dropdown geometry inside the work area");
             let plane = placed.geometry.planes[0].expect("dropdown sheet");
-            assert_eq!(plane.sheet.radius_dip, 12);
+            assert_eq!(plane.sheet.radius_dip, 16);
             let crop = plane.crop;
             assert_eq!(crop.panel, band);
             assert_eq!(crop.display, monitor.size().unwrap());

@@ -2,16 +2,18 @@
 //! row and divider meets the same content rail, even under keyboard focus.
 use super::menu_model::Row;
 
-pub(super) const FRAME: f32 = 8.;
-pub(super) const INSET: f32 = 8.;
-pub(super) const GAP: f32 = 8.;
+// Match the Launcher's airy rhythm: the content rail stays at 16 DIP, rows
+// are 40 DIP with the Launcher's 8 DIP radius, and the frame breathes more.
+pub(super) const FRAME: f32 = 10.;
+pub(super) const INSET: f32 = 6.;
+pub(super) const GAP: f32 = 10.;
 pub(super) const SMALL_GAP: f32 = 4.;
-pub(super) const RADIUS: f32 = 6.;
-pub(super) const BUTTON: f32 = 28.;
-pub(super) const ROW: f32 = 32.;
+pub(super) const RADIUS: f32 = 8.;
+pub(super) const BUTTON: f32 = 34.;
+pub(super) const ROW: f32 = 40.;
 pub(super) const DOUBLE: f32 = ROW * 2.;
-pub(super) const SLIDER: f32 = 54.;
-pub(super) const HEADING: f32 = 24.;
+pub(super) const SLIDER: f32 = 58.;
+pub(super) const HEADING: f32 = 26.;
 // Reserve an invisible stroke when not selected. Label, slider and focus
 // geometry stay still as users switch from pointer to keyboard.
 pub(super) const STROKE: f32 = 1.;
@@ -48,8 +50,8 @@ mod gpui_popup_rhythm_tests {
             let rail = px(FRAME + INSET);
             assert_eq!(rail, px(FRAME + STROKE + TARGET_PAD));
             assert_eq!(rail, dpi / 6);
-            assert_eq!(px(ROW), dpi / 3);
-            assert_eq!(px(BUTTON), 7 * dpi / 24);
+            assert_eq!(px(ROW), (dpi as f32 * ROW / 96.).round() as i32);
+            assert_eq!(px(BUTTON), (dpi as f32 * BUTTON / 96.).round() as i32);
         }
     }
     #[test]
@@ -66,7 +68,7 @@ mod gpui_popup_rhythm_tests {
                 .collect(),
             ..Default::default()
         };
-        assert_eq!(CONTROLS_HEIGHT, 254);
+        assert_eq!(CONTROLS_HEIGHT, 312);
         let expanded = Page::Outputs.panel(&machine, false);
         let outputs = &expanded.rows[Page::Outputs.header_len()..];
         assert_eq!(outputs.len(), 6);
@@ -93,6 +95,6 @@ mod gpui_popup_rhythm_tests {
                 ..Row::new("Settings", "", None)
             },
         ];
-        assert_eq!(natural_height(&rows), 53 + 24 + 54 + 9 + 32);
+        assert_eq!(natural_height(&rows), 63 + 26 + 58 + 9 + 40);
     }
 }

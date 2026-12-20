@@ -681,7 +681,7 @@ One surface is one non-activating HWND whose lower DirectComposition tree
 carries one or two sheets (the Dock strip and its picker; the Launcher; a
 dropdown) over a display or external-window backdrop. Each sheet has its own
 geometry and DIP corner radius (16 for the Launcher, the Dock strip and the
-picker; 12 for a dropdown), its own adaptive ink, and the same Liquid lens
+picker; 16 for a dropdown, matching the Launcher), its own adaptive ink, and the same Liquid lens
 zoom (`LIQUID_ZOOM`, 1.05) and subtle uniform blur (`LIQUID_BLUR`, 2 CSS px
 sigma, even to the edge), so every glass window matches; each surface supplies its own consent, ownership,
 capture-exclusion and refusal policy plus its log names. Geometry changes on
@@ -736,11 +736,15 @@ frames, paths or window names are logged or written to disk. There's no image
 readback, synthetic wallpaper substitute or screen-sharing change.
 
 A live dropdown is one full-window sheet on the shared live Glass engine at
-the popup's own 12-DIP corner radius, with an independent adaptive palette
-based on the captured region. The lens plan is published when the optics
-qualify; the worker starts from GPUI's next frame once any clipped Acrylic
-target has been released. Until the first verified frame commits, the sheet
-paints nothing (transparent) instead of a scrim or an opaque cover.
+the Launcher's 16-DIP corner radius, with an independent adaptive palette
+based on the captured region and the Launcher's monochrome theme tokens,
+typography and rhythm. The lens plan is published when the optics qualify; the
+worker starts in the same draw once any clipped Acrylic target has been
+released. Until the first verified frame commits, the sheet paints nothing
+(transparent) and hides its content instead of flashing the solid fallback or
+a stale frame, so the glass and ink arrive together. Without optical consent
+the popup uses clipped Acrylic from its first frame rather than a solid
+fallback followed by Acrylic.
 
 The window-only path conservatively refuses shell/Explorer, Nex, layered or ambiguous
 windows. A partially covered background, unknown bounds, loss of foreground or

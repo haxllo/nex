@@ -591,10 +591,38 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     float2 pE = (pw - uSub.zw) / s;
     float DE = -ShapeDist(pE, h, r, nE);
     // STEP 7: edge coverage. Point mode: crisp, a pixel whose centre is 0.5 px or more inside is fully covered (the screenshot's clip).
-    // Smooth mode: a ramp one pixel wide centred on the contour (the pixel's covered share), so the outline has no steps.
-    float cov = (uExt.w > 0.5) ? saturate(DE * s * 2.0) : saturate(DE * s + 0.5);
-    // A window: the system cuts the corners itself, to its own curve. Cutting them here too leaves the pixels between the two curves empty.
-    if (uOpt.x > 0.5) cov = 1.0;
+    // Smooth mode: a ramp one pixel wide centred on the contour. The Liquid
+    // live silhouette supersamples the band (8x8 sub-pixel area coverage) so
+    // curved corners match Chromium/Skia-quality anti-aliasing instead of a
+    // single centre-distance sample; historical profiles keep their pinned
+    // one-pixel ramp.
+    float cov;
+    if (uOpt.x > 0.5) {
+        // A window: the system cuts the corners itself, to its own curve.
+        cov = 1.0;
+    } else if (uExt.w > 0.5) {
+        cov = saturate(DE * s * 2.0);
+    } else if (uClassic.w > 0.5) {
+        float dev = DE * s;
+        if (dev <= -0.75) {
+            cov = 0.0;
+        } else if (dev >= 0.75) {
+            cov = 1.0;
+        } else {
+            float acc = 0.0;
+            [loop] for (int sy = 0; sy < 8; ++sy) {
+                [loop] for (int sx = 0; sx < 8; ++sx) {
+                    float2 offset = (float2(sx, sy) + 0.5) / 8.0 - 0.5;
+                    float2 ignore;
+                    float depth = -ShapeDist(pE + offset / s, h, r, ignore);
+                    acc += saturate(depth * s * 8.0 + 0.5);
+                }
+            }
+            cov = acc / 64.0;
+        }
+    } else {
+        cov = saturate(DE * s + 0.5);
+    }
 
     // The read position without dispersion and its footprint (how far it moves per output pixel). Taken here, outside every branch,
     // for all pixels: screen derivatives are not allowed inside varying flow control. Outside the shape t = 0, so v stays continuous.

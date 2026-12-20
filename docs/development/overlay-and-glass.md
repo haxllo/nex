@@ -136,7 +136,10 @@ changes brightness with the foreground.
 The Launcher uses the shared live Glass engine (`refraction/live.rs`), the
 same one the Dock uses. It is one full-window sheet sized to the physical
 client rect with the Launcher's 16-DIP corner radius, padded and clamped inside
-the monitor it is on. Every live sheet (Dock strip and picker, Launcher, AppBar
+the monitor it is on. Near the silhouette the Liquid coverage is supersampled
+(8x8 sub-pixel area coverage in the shader) so curved corners carry the same
+smooth anti-aliasing as the WebView/Chromium clip; the GDI contour mask keeps
+pixels up to 0.75 px outside the outline so partial coverage is never shaved. Every live sheet (Dock strip and picker, Launcher, AppBar
 dropdown) uses the Liquid look: the backdrop is read slightly magnified
 (`LIQUID_ZOOM`, 1.05) and softened with one subtle uniform blur (`LIQUID_BLUR`,
 2 CSS px sigma) from the crop's 13-tap mip pyramid before the lens

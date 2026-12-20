@@ -101,7 +101,10 @@ the selected ink. Changing ink cannot dim the center or lift a dark window.
 A bounded directional footprint derived from the local warp Jacobian
 compensates for changing magnification. It does not blur the outline,
 edge light, or foreground. The 0.58-DIP specular line retains its one
-physical-pixel minimum. At higher DPI the surrounding source pad scales
+physical-pixel minimum and is symmetric in |depth|: pixels whose centres fall
+just outside the contour while still carrying partial coverage are lit rather
+than turning the sheen into an undefined (NaN) colour that would cut the lip
+short around corners. At higher DPI the surrounding source pad scales
 with the lens; it still
 never crosses outputs. The foreground stays transparent except its ink
 and controls, and never paints a second outline over the shader. Apple's [Liquid Glass

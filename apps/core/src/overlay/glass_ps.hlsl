@@ -800,7 +800,13 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             // Gradual bevel sheen: the rim light fades over a few CSS px
             // instead of a hard hairline, so the lip reads as rounded glass.
             float lineW = max(2.4 * rw, 0.10 * B * s);
-            float lineWeight = exp(-pow(Dd / lineW, 1.6)) * aa;
+            // abs(): a partial-coverage pixel near a curved edge can have its
+            // centre just OUTSIDE the contour (Dd < 0). pow(negative, 1.6) is
+            // undefined -> NaN colour, which erased the lip on exactly those
+            // corner pixels and made the rim line look 1 px inward where the
+            // arc starts and ends. The sheen is symmetric about the contour,
+            // like the classic squared Gaussian.
+            float lineWeight = exp(-pow(abs(Dd) / lineW, 1.6)) * aa;
             float3 lightColor = lerp(float3(1, 1, 1), c, 0.34);
             c = lerp(c, lightColor, glint * (0.76 * lineWeight + 0.18 * arc));
             shade = 0.19 * (1.0 - glint) * lineWeight;

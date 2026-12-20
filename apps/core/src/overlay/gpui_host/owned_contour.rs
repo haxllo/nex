@@ -54,12 +54,15 @@ impl Contour {
                 self.y + bottom,
             )
         };
+        // WebView kept its hard native region 2 px outside the panel so it
+        // could never shave the rounded anti-aliasing; a tight contour region
+        // can clip a few corner pixels once the GPU edge curve and the integer
+        // region disagree. Keep that same 2 px slack around the supersampled
+        // Liquid edge support (~0.69 px outside the contour).
+        const SLACK: f32 = 2.0;
         while row < self.height / 2 {
-            // The supersampled Liquid edge can carry partial coverage up to
-            // ~0.69 px outside the contour (sub-sample diagonal + ramp), so
-            // keep every such pixel in the region instead of shaving it.
             let dy = (self.radius - (row as f32 + 0.5)).max(0.);
-            let limit = self.radius + 0.75;
+            let limit = self.radius + 0.75 + SLACK;
             let inset = (self.radius + 0.5 - (limit * limit - dy * dy).max(0.).sqrt()).floor() as i32;
             if inset <= 0 {
                 break;
@@ -174,7 +177,7 @@ mod tests {
                     let dy = (radius - y.min(height - 1 - y) as f32 - 0.5).max(0.);
                     for x in 0..(radius.ceil() as i32 + 2).min(width / 2) {
                         let dx = (radius - x as f32 - 0.5).max(0.);
-                        let partial = dx.hypot(dy) < radius + 0.75;
+                        let partial = dx.hypot(dy) < radius + 0.75 + 2.0;
                         assert_eq!(x >= left, partial, "dpi={dpi} ({x},{y})");
                     }
                 }

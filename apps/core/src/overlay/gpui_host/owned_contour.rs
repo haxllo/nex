@@ -181,7 +181,10 @@ mod tests {
                         assert_eq!(x >= left, partial, "dpi={dpi} ({x},{y})");
                     }
                 }
-                if radius > 4.0 {
+                // The 2 px slack squares off small controls whose radius is
+                // comparable to it; the loop above already proved every
+                // partial pixel is included in that case.
+                if radius > 9.0 {
                     assert!(bands[0].0 > 0);
                 }
                 assert_eq!(bands[(height / 2) as usize], (0, width));

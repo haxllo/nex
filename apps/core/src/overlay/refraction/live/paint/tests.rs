@@ -277,7 +277,14 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
             assert_eq!(tuned[center], flat[center], "center moved at {dpi} DPI, frame {frame}");
             assert_eq!(tuned[center][3], 255);
             assert_eq!(tuned[0], [0; 4]);
-            assert!(tuned.iter().zip(&classic).all(|(a, b)| a[3] == b[3]));
+            // Same silhouette: the Liquid look now supersamples the corner
+            // coverage while the classic look keeps the one-pixel ramp, so
+            // partial edge alpha can differ by a few levels only.
+            assert!(tuned.iter().zip(&classic).all(|(a, b)| {
+                a[3].abs_diff(b[3]) <= 32
+                    && (a[3] == 0 || b[3] != 0)
+                    && (a[3] == 255 || b[3] != 255)
+            }));
             assert!((px(20)..size.0 - px(20)).any(|x| {
                 (px(3)..px(13)).any(|y| tuned[idx(x, y)] != flat[idx(x, y)])
             }), "no measurable bend at {dpi} DPI, frame {frame}");

@@ -76,7 +76,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows_numerics::Vector2;
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffectGroup, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
@@ -1465,8 +1466,10 @@ struct Presenter {
     /// finished frame, so DirectComposition never shows an uninitialized
     /// swap-chain buffer before the lens has drawn.
     attached: std::cell::Cell<bool>,
-    /// Last opacity committed on the visual; avoids redundant DComp commits.
+    /// Last opacity committed on the effect group; avoids redundant DComp commits.
     opacity: std::cell::Cell<f32>,
+    #[allow(dead_code)]
+    effect: IDCompositionEffectGroup,
 }
 
 impl Presenter {
@@ -1508,6 +1511,16 @@ impl Presenter {
             .map_err(|e| format!("composition target failed: {e:?}"))?;
         let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
             .map_err(|e| format!("composition visual failed: {e:?}"))?;
+        let effect: IDCompositionEffectGroup = unsafe { dcomp.CreateEffectGroup() }
+            .map_err(|e| format!("composition effect group failed: {e:?}"))?;
+        unsafe {
+            effect
+                .SetOpacity2(1.0)
+                .map_err(|e| format!("composition effect opacity: {e:?}"))?;
+            visual
+                .SetEffect(&effect)
+                .map_err(|e| format!("composition effect bind: {e:?}"))?;
+        }
         Ok(Self {
             swapchain,
             dcomp,
@@ -1515,6 +1528,7 @@ impl Presenter {
             visual,
             attached: std::cell::Cell::new(false),
             opacity: std::cell::Cell::new(1.0),
+            effect,
         })
     }
 
@@ -1572,7 +1586,7 @@ impl Presenter {
             return Ok(());
         }
         unsafe {
-            self.visual
+            self.effect
                 .SetOpacity2(value)
                 .map_err(|e| format!("composition opacity: {e:?}"))?;
             self.dcomp

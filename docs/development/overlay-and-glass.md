@@ -694,11 +694,11 @@ sigma, even to the edge), so every glass window matches; each surface supplies i
 capture-exclusion and refusal policy plus its log names. Geometry changes on
 the same window, epoch and backdrop re-clip in place, and the lens shoulder
 width and optical corner radius glide from the previous sheet's values to the
-new ones over about 180 ms (composed from the retained backdrop frame at the
+new ones over about 160 ms (composed from the retained backdrop frame at the
 16 ms pulse) so a Launcher or Dock resize morphs its curvature instead of
 snapping; a retarget mid-glide redirects the destination without restarting
 the clock. The Launcher also tweens its bottom edge/client height over that
-same 180 ms ease-out (top anchor fixed, intermediate plans published per
+same 160 ms ease-out (top anchor fixed, intermediate plans published per
 frame, content crossfading 135 ms), and the Dock animates its strip width,
 slot slide and leaving-icon fade on every face including live Glass, where the
 sheet is re-clipped in place from the retained backdrop on each sampled width.

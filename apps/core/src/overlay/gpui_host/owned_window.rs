@@ -171,7 +171,7 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
 
 // Called by render only when visible. Post instead of moving an HWND while
 // GPUI is laying out an element. Several updates collapse to the latest size.
-// A height change is tweened over 180 ms ease-out (same curve as the lens
+// A height change is tweened over 160 ms ease-out (same curve as the lens
 // curvature morph); retargeting mid-flight starts from the sampled height.
 pub(super) fn request_height(desired: f64) {
     let Some(mut s) = ACTIVE.get() else { return };

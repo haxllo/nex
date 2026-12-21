@@ -702,7 +702,7 @@ fn geometry_change(
 
 /// How long the lens shoulder width and optical corner radius glide from the
 /// previous geometry's values to the new one after an in-place resize.
-const MORPH: Duration = Duration::from_millis(180);
+const MORPH: Duration = Duration::from_millis(160);
 
 /// Curvature morph across a resize: the backdrop is already re-clipped to the
 /// new geometry, and its bend parameters ease over a few frames from the old
@@ -725,7 +725,7 @@ impl Morph {
 
     /// Redirect an in-flight morph to a newer geometry without restarting its
     /// clock. Per-frame geometry animation (a Launcher height tween feeding new
-    /// plans) would otherwise restart the 180 ms tween on every frame and make
+    /// plans) would otherwise restart the 160 ms tween on every frame and make
     /// the curvature lag behind the bounds until after the bounds settled.
     fn retarget(&mut self, to: [(f32, f32); 2]) {
         self.to = to;

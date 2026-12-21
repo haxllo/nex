@@ -9,7 +9,7 @@ pub(crate) const CLOSE: Duration = Duration::from_millis(100);
 pub(crate) const ENTRANCE: Duration = Duration::from_millis(140);
 pub(crate) const CONTENT: Duration = Duration::from_millis(135);
 pub(crate) const PICKER: Duration = Duration::from_millis(160);
-pub(crate) const GEOMETRY: Duration = Duration::from_millis(180);
+pub(crate) const GEOMETRY: Duration = Duration::from_millis(160);
 
 /// Standard ease-out cubic used by the Lens curvature morph and Dock strip.
 pub(crate) fn ease_out_cubic(t: f32) -> f32 {

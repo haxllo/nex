@@ -27,7 +27,7 @@ The display source survives foreground changes on the same strip. Hovering
 a grouped icon for 140 ms opens the picker. Moving off or pressing the icon
 cancels the pending hover. Explicit right-click remains immediate. An
 in-place resize also morphs the lens shoulder width and optical corner radius
-from the previous sheet's values over about 180 ms instead of snapping. The
+from the previous sheet's values over about 160 ms instead of snapping. The
 optical corner radius stays close to the true contour radius (max(r, 24 DIP))
 and short sheets keep a flat middle, so corners carry one continuous curve
 with no straight seam inside them and no horizontal divide across a short
@@ -57,7 +57,7 @@ Changing display, DPI, consent, capture exclusion or window identity still
 retires the whole show.
 
 Opening or closing an app animates the strip width and its app slots over a
-180 ms ease-out transition, and a closed app's icon fades out where it was —
+160 ms ease-out transition, and a closed app's icon fades out where it was —
 on Solid, clipped Acrylic and live optical Glass alike. The window holds the
 larger pre-transition strip until the transition settles; the clipped Acrylic
 sheet follows the drawn strip on every frame, while live Glass re-clips its

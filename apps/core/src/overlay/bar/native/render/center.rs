@@ -110,21 +110,31 @@ impl Strip {
         sound = sound.tooltip(tooltip(tip, sound_tip));
         left = left.child(sound);
         if m.privacy.camera {
-            left = left.child(glyph("controls-camera.svg", 16., rgb(tones.camera)));
+            left = left.child(
+                self.button("bar-privacy-camera", Hit::PrivacyCamera)
+                    .w(px(26.))
+                    .justify_center()
+                    .child(glyph("controls-camera.svg", 16., rgb(tones.camera)))
+                    .tooltip(tooltip(tip, "Camera in use — open privacy settings")),
+            );
         }
         if m.privacy.microphone {
             let mic = rgb(tones.microphone);
-            left = left
-                .child(glyph("controls-mic.svg", 16., mic))
-                .when(layout.mic_label, |s| {
-                    s.child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(mic)
-                            .child("Mic in use"),
-                    )
-                });
+            left = left.child(
+                self.button("bar-privacy-mic", Hit::PrivacyMic)
+                    .gap(px(6.))
+                    .child(glyph("controls-mic.svg", 16., mic))
+                    .when(layout.mic_label, |s| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(mic)
+                                .child("Mic in use"),
+                        )
+                    })
+                    .tooltip(tooltip(tip, "Microphone in use — open privacy settings")),
+            );
         }
 
         let network = self

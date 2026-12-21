@@ -41,6 +41,8 @@ enum Hit {
     Sound,
     Display,
     Clock,
+    PrivacyCamera,
+    PrivacyMic,
 }
 impl Hit {
     fn native_menu(self) -> bool {
@@ -502,6 +504,10 @@ impl BarWindow {
             }
             if hit == Hit::Search {
                 super::dispatch_bar_action(&self.actions, BarAction::Search)
+            } else if hit == Hit::PrivacyCamera {
+                super::open_system_settings("ms-settings:privacy-webcam", "privacy");
+            } else if hit == Hit::PrivacyMic {
+                super::open_system_settings("ms-settings:privacy-microphone", "privacy");
             }
         }
         Ok(())

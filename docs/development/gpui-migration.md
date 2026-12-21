@@ -197,7 +197,8 @@ the active dropdown; clicking a bar button keeps its own close/reopen path.
 AppBar strip items carry stateful tooltips (search, sound output, network,
 battery via Control Center, clock), the battery is a compact level/charging
 glyph with its percentage in the tooltip, and Launcher footer buttons share
-the pressed state.
+the pressed state. Camera and microphone privacy indicators are buttons that
+open the matching Windows privacy settings page.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

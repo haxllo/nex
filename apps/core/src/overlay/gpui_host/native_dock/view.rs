@@ -670,7 +670,7 @@ impl Dock {
             let actions = [
                 (
                     "dock-minimize-all",
-                    if single { "Minimize window" } else { "Minimize all windows" },
+                    if single { "Minimize" } else { "Minimize all" },
                     DockAction::Minimize,
                 ),
                 (

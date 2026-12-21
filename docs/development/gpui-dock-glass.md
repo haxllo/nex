@@ -68,9 +68,9 @@ transitions honour the Windows "Show animations in Windows" setting and are
 skipped when it is off.
 
 Right-clicking a running app opens the same panel promoted to its action menu:
-the window list gains hover-revealed close buttons, followed by **Minimize
-window/all windows** and **Close window/all windows** actions (singular for a
-single-window app, plural for a group). Hovering a grouped icon keeps the
+the window list gains hover-revealed close buttons, followed by **Minimize**
+and **Close window** for a single-window app, or **Minimize all** and **Close
+all windows** for a group. Hovering a grouped icon keeps the
 lighter window picker; right-click on the already-open hover panel promotes it
 in place and grows the sheet for the action rows.
 

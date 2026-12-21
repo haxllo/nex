@@ -4,8 +4,10 @@
 mod chrome;
 pub(super) use chrome::{changed as edge_changed, panel};
 
+use super::motion;
 use super::owned_geometry::{self as geometry, Rect};
 use crate::config::PanelBackground;
+use std::time::{Duration, Instant};
 use crate::overlay::refraction::launcher;
 use std::cell::Cell;
 use windows_sys::Win32::{
@@ -28,10 +30,28 @@ use windows_sys::Win32::{
 
 const RELAYOUT: u32 = WM_APP + 0x3a1;
 #[derive(Clone, Copy)]
+struct HeightMotion {
+    from: f64,
+    to: f64,
+    started: Instant,
+}
+
+impl HeightMotion {
+    fn sample(self, now: Instant) -> (f64, bool) {
+        let (t, done) = motion::progress(self.started, now, motion::GEOMETRY);
+        (self.from + (self.to - self.from) * f64::from(t), done)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Session {
     hwnd: isize,
     monitor: isize,
+    /// Target client height in DIP requested by the rendered content.
     desired: f64,
+    /// Current animated (or settled) client height in DIP.
+    shown: f64,
+    motion: Option<HeightMotion>,
     applied: Option<Rect>,
     background: Option<PanelBackground>,
 }
@@ -141,6 +161,8 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
         hwnd,
         monitor: monitor as isize,
         desired,
+        shown: desired,
+        motion: None,
         applied: None,
         background: None,
     };
@@ -149,14 +171,55 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
 
 // Called by render only when visible. Post instead of moving an HWND while
 // GPUI is laying out an element. Several updates collapse to the latest size.
+// A height change is tweened over 160 ms ease-out (same curve as the lens
+// curvature morph); retargeting mid-flight starts from the sampled height.
 pub(super) fn request_height(desired: f64) {
-    if let Some(mut s) = ACTIVE.get()
-        && s.desired != desired
-    {
-        s.desired = desired;
-        ACTIVE.set(Some(s));
-        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    let Some(mut s) = ACTIVE.get() else { return };
+    if s.desired == desired {
+        return;
     }
+    let now = Instant::now();
+    let current = match s.motion {
+        Some(m) => {
+            let (h, done) = m.sample(now);
+            if done {
+                s.motion = None;
+                m.to
+            } else {
+                h
+            }
+        }
+        None => s.shown,
+    };
+    s.desired = desired;
+    let animate = crate::overlay::platform::animations_enabled()
+        && s.applied.is_some()
+        && (current - desired).abs() > 0.01;
+    if animate {
+        s.motion = Some(HeightMotion { from: current, to: desired, started: now });
+        s.shown = current;
+    } else {
+        s.motion = None;
+        s.shown = desired;
+    }
+    ACTIVE.set(Some(s));
+    unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+}
+
+/// Advance an in-flight Launcher height transition on the owner thread.
+/// Posts a relayout for the sampled height and returns whether another frame
+/// is needed, so `Render` can request the next animation frame.
+pub(super) fn advance_motion(now: Instant) -> bool {
+    let Some(mut s) = ACTIVE.get() else { return false };
+    let Some(m) = s.motion else { return false };
+    let (h, done) = m.sample(now);
+    s.shown = if done { m.to } else { h };
+    if done {
+        s.motion = None;
+    }
+    ACTIVE.set(Some(s));
+    unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    !done
 }
 
 // Installing a region can synchronously change the non-client insets. Allow
@@ -241,10 +304,23 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // Use the settled window DPI, not the old HWND's or the estimate used
         // to reach the new monitor. GPUI handles WM_DPICHANGED synchronously.
         let dpi = GetDpiForWindow(hwnd);
-        let Some(target) = geometry::placement(work, dpi, s.desired) else {
+        if reveal {
+            // The reveal lands on the content's settled height; never replay a
+            // stale height tween from before the hide.
+            s.motion = None;
+            s.shown = s.desired;
+        } else if let Some(m) = s.motion {
+            let (h, done) = m.sample(Instant::now());
+            s.shown = if done { m.to } else { h };
+            if done {
+                s.motion = None;
+            }
+        }
+        let Some(target) = geometry::placement(work, dpi, s.shown) else {
             return false;
         };
         if !reveal && s.applied == Some(target) {
+            ACTIVE.set(Some(s));
             return true;
         }
         s.applied = None;
@@ -377,6 +453,19 @@ fn measured_rects(hwnd: HWND) -> Option<(Rect, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn height_motion_glides_and_retargets_from_the_sampled_value() {
+        let start = Instant::now();
+        let motion = HeightMotion { from: 60.0, to: 420.0, started: start };
+        let (start_h, done) = motion.sample(start);
+        assert!((start_h - 60.0).abs() < 1e-3 && !done);
+        let (mid, done) = motion.sample(start + motion::GEOMETRY / 2);
+        assert!(mid > 60.0 && mid < 420.0 && !done);
+        assert_eq!(motion.sample(start + motion::GEOMETRY + Duration::from_millis(1)), (420.0, true));
+        let redirected = HeightMotion { from: mid, to: 180.0, started: start + motion::GEOMETRY / 2 };
+        assert_eq!(redirected.sample(start + motion::GEOMETRY / 2).0, mid);
+    }
 
     #[test]
     fn gpui_client_rechecks_insets_after_chrome_but_never_accepts_unstable_bounds() {

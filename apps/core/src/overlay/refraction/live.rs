@@ -702,7 +702,7 @@ fn geometry_change(
 
 /// How long the lens shoulder width and optical corner radius glide from the
 /// previous geometry's values to the new one after an in-place resize.
-const MORPH: Duration = Duration::from_millis(180);
+const MORPH: Duration = Duration::from_millis(160);
 
 /// Curvature morph across a resize: the backdrop is already re-clipped to the
 /// new geometry, and its bend parameters ease over a few frames from the old
@@ -721,6 +721,14 @@ impl Morph {
             from,
             to,
         })
+    }
+
+    /// Redirect an in-flight morph to a newer geometry without restarting its
+    /// clock. Per-frame geometry animation (a Launcher height tween feeding new
+    /// plans) would otherwise restart the 160 ms tween on every frame and make
+    /// the curvature lag behind the bounds until after the bounds settled.
+    fn retarget(&mut self, to: [(f32, f32); 2]) {
+        self.to = to;
     }
 
     /// Interpolated parameters at `now` (ease-out cubic) and whether the
@@ -782,21 +790,35 @@ fn retarget(
     }
     let from = paint.current_lens_parameters();
     let to = paint::lens_parameters(desired.geometry);
+    let continuing = if let Some(active) = morph.as_mut() {
+        active.retarget(to);
+        true
+    } else {
+        false
+    };
     let mut next = paint::Composite::new(&gpu.device, &gpu.context, desired.geometry)?;
     if (nw, nh) != *size {
         presenter.resize(nw, nh)?;
     }
-    *morph = Morph::begin(from, to);
-    if morph.is_some() {
-        // Start the new geometry on the old curvature so it glides instead of
-        // snapping; the shader's explicit overrides need a real sheet.
-        let mut start = from;
-        for i in 0..2 {
-            if start[i].0 <= 0.0 {
-                start[i] = to[i];
-            }
+    if continuing {
+        if let Some(active) = morph.as_ref() {
+            // Continue the existing glide from the currently sampled curvature.
+            let (now_params, _) = active.sample(Instant::now());
+            next.set_lens_parameters(now_params);
         }
-        next.set_lens_parameters(start);
+    } else {
+        *morph = Morph::begin(from, to);
+        if morph.is_some() {
+            // Start the new geometry on the old curvature so it glides instead
+            // of snapping; the shader's explicit overrides need a real sheet.
+            let mut start = from;
+            for i in 0..2 {
+                if start[i].0 <= 0.0 {
+                    start[i] = to[i];
+                }
+            }
+            next.set_lens_parameters(start);
+        }
     }
     *paint = next;
     *size = (nw, nh);
@@ -1016,6 +1038,22 @@ mod in_place_tests {
         assert!(mid[0].0 > from[0].0 && mid[0].0 < to[0].0);
         assert!(mid[0].1 > from[0].1 && mid[0].1 < to[0].1);
         assert!(Morph::begin(from, from).is_none());
+    }
+
+    #[test]
+    fn an_in_flight_morph_redirects_without_restarting_its_clock() {
+        let from = [(20.0, 20.0), (0.0, 0.0)];
+        let first = [(30.0, 30.0), (0.0, 0.0)];
+        let next = [(36.0, 36.0), (0.0, 0.0)];
+        let mut morph = Morph::begin(from, first).unwrap();
+        let started = morph.started;
+        morph.retarget(next);
+        assert_eq!(morph.started, started);
+        let (mid, done) = morph.sample(started + MORPH / 2);
+        assert!(!done && mid[0].0 > from[0].0 && mid[0].0 < next[0].0);
+        let (end, done) = morph.sample(started + MORPH + Duration::from_millis(1));
+        assert!(done);
+        assert_eq!(end, next);
     }
 
     #[test]

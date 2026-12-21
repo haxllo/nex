@@ -31,7 +31,7 @@ pub(super) fn clamped_width(width: f32, work_w: f32) -> f32 {
 }
 
 /// Running-app strip width transition, in seconds.
-pub(super) const MOTION: f32 = 0.18;
+pub(super) const MOTION: f32 = 0.16;
 
 pub(super) fn motion_ease(t: f32) -> f32 {
     let t = t.clamp(0., 1.);

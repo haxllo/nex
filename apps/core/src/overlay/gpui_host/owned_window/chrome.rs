@@ -213,6 +213,8 @@ mod tests {
             hwnd: hwnd as isize,
             monitor: 0, // exercise the nearest-monitor recovery path
             desired: 60.,
+            shown: 60.,
+            motion: None,
             applied: None,
             background: None,
         };

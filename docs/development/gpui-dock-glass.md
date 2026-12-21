@@ -27,7 +27,7 @@ The display source survives foreground changes on the same strip. Hovering
 a grouped icon for 140 ms opens the picker. Moving off or pressing the icon
 cancels the pending hover. Explicit right-click remains immediate. An
 in-place resize also morphs the lens shoulder width and optical corner radius
-from the previous sheet's values over about 180 ms instead of snapping. The
+from the previous sheet's values over about 160 ms instead of snapping. The
 optical corner radius stays close to the true contour radius (max(r, 24 DIP))
 and short sheets keep a flat middle, so corners carry one continuous curve
 with no straight seam inside them and no horizontal divide across a short
@@ -56,15 +56,16 @@ worker starts in the same draw when no Acrylic layer holds the lower target.
 Changing display, DPI, consent, capture exclusion or window identity still
 retires the whole show.
 
-While optical Glass is enabled the strip still snaps to a new width instead of
-animating, because the swappable geometry is verified per frame. With Solid
-or with the capture-free Acrylic fallback (Glass without the display-capture
-setting), opening or closing an app animates the strip width and its app slots
-over an ease-out transition, and a closed app's icon fades out where it was.
-The window holds the larger pre-transition strip until the transition settles,
-and the clipped Acrylic sheet follows the drawn strip on every frame instead
-of dropping to the opaque fallback. The transition honours the Windows
-"Show animations in Windows" setting and is skipped when it is off.
+Opening or closing an app animates the strip width and its app slots over a
+160 ms ease-out transition, and a closed app's icon fades out where it was —
+on Solid, clipped Acrylic and live optical Glass alike. The window holds the
+larger pre-transition strip until the transition settles; the clipped Acrylic
+sheet follows the drawn strip on every frame, while live Glass re-clips its
+sheet in place on each sampled width from the retained backdrop frame so no
+fallback frame appears. The picker content settles over 160 ms ease-out on
+open and group switches, and dock button presses get a short active fade. The
+transitions honour the Windows "Show animations in Windows" setting and are
+skipped when it is off.
 
 ## Verification
 

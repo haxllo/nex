@@ -574,11 +574,24 @@ impl Settings {
             let on = label == "On";
             let track = if !enabled { t.border_strong } else if on { t.focus } else { t.track };
             let thumb = if !enabled { t.bg_opaque } else if on { t.accent_fg } else { rgb(0xffffff) };
+            let thumb = div().size(px(14.)).rounded(px(7.)).bg(thumb);
+            let thumb = if self.motion {
+                let from = if on { -16.0 } else { 16.0 };
+                thumb
+                    .with_animation(
+                        ("settings-toggle", id * 2 + usize::from(on)),
+                        Animation::new(std::time::Duration::from_millis(120)),
+                        move |thumb, t| thumb.relative().left(px(from * (1.0 - t))),
+                    )
+                    .into_any_element()
+            } else {
+                thumb.into_any_element()
+            };
             button = button.w(px(48.))
                 .child(div().w(px(36.)).h(px(20.)).px(px(3.)).flex().items_center()
                     .when(on, |track| track.justify_end())
                     .rounded(px(10.)).bg(track)
-                    .child(div().size(px(14.)).rounded(px(7.)).bg(thumb)));
+                    .child(thumb));
         } else {
             button = button
                 .when(step, |b| b.w(px(32.)).text_size(px(17.)))
@@ -769,7 +782,11 @@ impl Render for Settings {
         let rows = if self.motion {
             rows.with_animation(("settings-page", self.page as usize),
                 Animation::new(std::time::Duration::from_millis(135)),
-                |rows, t| rows.opacity(1. - 0.18 * (1. - t).powi(3))).into_any_element()
+                |rows, t| {
+                    rows.opacity(1. - 0.18 * (1. - t).powi(3))
+                        .relative()
+                        .top(px(5.0 * (1. - t).powi(3)))
+                }).into_any_element()
         } else { rows.into_any_element() };
         let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).child(rows);
 

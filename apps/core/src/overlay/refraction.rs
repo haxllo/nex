@@ -1465,6 +1465,8 @@ struct Presenter {
     /// finished frame, so DirectComposition never shows an uninitialized
     /// swap-chain buffer before the lens has drawn.
     attached: std::cell::Cell<bool>,
+    /// Last opacity committed on the visual; avoids redundant DComp commits.
+    opacity: std::cell::Cell<f32>,
 }
 
 impl Presenter {
@@ -1512,6 +1514,7 @@ impl Presenter {
             target,
             visual,
             attached: std::cell::Cell::new(false),
+            opacity: std::cell::Cell::new(1.0),
         })
     }
 
@@ -1559,6 +1562,25 @@ impl Presenter {
             )
         }
         .map_err(|e| format!("ResizeBuffers failed: {e:?}"))
+    }
+
+    /// Fade the whole lower lens with the foreground during a popup exit.
+    /// Only meaningful once the visual is attached to the window.
+    fn set_opacity(&self, opacity: f32) -> Result<(), String> {
+        let value = opacity.clamp(0.0, 1.0);
+        if !self.attached.get() || (self.opacity.get() - value).abs() < 0.0005 {
+            return Ok(());
+        }
+        unsafe {
+            self.visual
+                .SetOpacity(value)
+                .map_err(|e| format!("composition opacity: {e:?}"))?;
+            self.dcomp
+                .Commit()
+                .map_err(|e| format!("composition opacity commit: {e:?}"))?;
+        }
+        self.opacity.set(value);
+        Ok(())
     }
 
     /// Keep a finished frame registered to the screen while a changed

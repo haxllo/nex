@@ -854,13 +854,13 @@ impl Render for Menu {
         {
             self.entrance = Some(now);
         }
-        let close_t = self
-            .closing
-            .map(|close| motion::linear_progress(close.started, now, motion::CLOSE).0);
-        let (body_opacity, body_slide, animating) = if let Some(t) = close_t {
+        let closing = self.closing.map(|close| {
+            let t = motion::linear_progress(close.started, now, motion::CLOSE).0;
             let eased = motion::ease_out_cubic(t);
-            (1.0 - eased, -3.0 * eased, true)
-        } else if let Some(started) = self.entrance {
+            (1.0 - eased, -3.0 * eased)
+        });
+        let (close_opacity, close_slide) = closing.map_or((None, None), |(a, s)| (Some(a), Some(s)));
+        let (body_opacity, entrance_slide, animating) = if let Some(started) = self.entrance {
             let (t, done) = motion::progress(started, now, motion::ENTRANCE);
             (0.45 + 0.55 * t, -4.0 * (1.0 - t), !done)
         } else if self.presented && !pending {
@@ -871,7 +871,21 @@ impl Render for Menu {
             // a blank panel for one frame.
             (0.45, -4.0, false)
         };
-        if animating {
+        let body_slide = close_slide.unwrap_or(entrance_slide);
+        // Fade the whole popup (background/foreground and the live lower lens)
+        // together; fading only the body left a blank panel/lens visible for
+        // the last frames before withdrawal.
+        let root_opacity = if self.optical_pending {
+            0.0
+        } else {
+            close_opacity.unwrap_or(1.0)
+        };
+        if let Some(alpha) = close_opacity
+            && let Some(optic) = self.optic.as_ref()
+        {
+            optic.set_opacity(alpha);
+        }
+        if animating || close_opacity.is_some() {
             w.request_animation_frame();
         }
         if !self.drawing
@@ -1098,7 +1112,7 @@ impl Render for Menu {
             })
             // Pending live Glass paints nothing: the popup stays transparent
             // until the first verified lens frame and its ink arrive together.
-            .when(self.optical_pending, |s| s.opacity(0.))
+            .opacity(root_opacity)
             .child(body)
     }
 }

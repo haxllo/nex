@@ -272,6 +272,26 @@ impl Optic {
         }
     }
 
+    /// Fade the live lower lens together with the closing foreground.
+    pub(in crate::overlay) fn set_opacity(&self, opacity: f32) {
+        let generation = self.generation;
+        if self.display {
+            DISPLAY.with(|s| {
+                let s = s.borrow();
+                if s.generation == generation {
+                    s.glass.set_opacity(opacity);
+                }
+            });
+        } else {
+            WINDOW.with(|s| {
+                let s = s.borrow();
+                if s.generation == generation {
+                    s.glass.set_opacity(opacity);
+                }
+            });
+        }
+    }
+
     /// Stop this dropdown's lens (and capture) when the popup closes.
     pub(in crate::overlay) fn stop(&self) {
         let generation = self.generation;

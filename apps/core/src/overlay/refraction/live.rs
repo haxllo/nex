@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender, after, bounded, never, tick};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -347,6 +347,9 @@ struct Show {
     /// pulse and wake so a resize or picker change reuses the running capture
     /// instead of tearing the optical surface down and falling back to solid.
     plan: Mutex<Plan>,
+    /// Whole-lens opacity (f32 bits). A closing AppBar dropdown fades its
+    /// foreground and lower lens together instead of exposing a blank lens.
+    opacity: AtomicU32,
     first: Ticket,
     second: Mutex<Option<Ticket>>,
     /// Poked when the owner publishes a new plan, so a re-clip is composed
@@ -358,6 +361,9 @@ struct Show {
 }
 
 impl Show {
+    fn opacity(&self) -> f32 {
+        f32::from_bits(self.opacity.load(Ordering::Acquire))
+    }
     fn plan(&self) -> Plan {
         *self.plan.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -477,6 +483,17 @@ impl Glass {
         }
     }
 
+    /// Fade or restore the whole lower composition without changing the
+    /// geometry or capture. Used while an AppBar dropdown animates closed.
+    pub(crate) fn set_opacity(&self, opacity: f32) {
+        let bits = opacity.clamp(0.0, 1.0).to_bits();
+        if let Some(show) = &self.current
+            && show.opacity.swap(bits, Ordering::AcqRel) != bits
+        {
+            let _ = show.wake.try_send(());
+        }
+    }
+
     pub(crate) fn wants_lens(&self) -> bool {
         self.plan.is_some()
             && !self.unavailable
@@ -558,6 +575,7 @@ impl Glass {
         }
         let show = Arc::new(Show {
             plan: Mutex::new(plan),
+            opacity: AtomicU32::new(1.0f32.to_bits()),
             first: Ticket::new(stamp),
             second: Mutex::new(plan.geometry.planes[1].map(|_| Ticket::new(stamp))),
             wake: self.wake.clone().expect("wake sender exists with the worker"),
@@ -842,6 +860,7 @@ fn render(
     if held {
         presenter.offset(0., 0.)?;
     }
+    presenter.set_opacity(show.opacity())?;
     paint.present(presenter)?;
     let tickets = show.tickets();
     if !tickets.iter().flatten().any(Ticket::pending) {
@@ -935,6 +954,7 @@ fn run(
             recv(source.closed) -> _ => return Err("backdrop capture closed".into()),
             recv(pulse) -> _ => {
                 if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
+                presenter.set_opacity(show.opacity())?;
                 paint.vote(&show.tickets(), wake_ui)?;
                 let reclipped = reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)?;
                 if reclipped {
@@ -948,6 +968,7 @@ fn run(
             }
             recv(wake) -> _ => {
                 if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
+                presenter.set_opacity(show.opacity())?;
                 if reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)? {
                     timeout = never();
                 }
@@ -1071,6 +1092,7 @@ mod in_place_tests {
         let strip_only = plan(2, false);
         let show = Show {
             plan: Mutex::new(strip_only),
+            opacity: AtomicU32::new(1.0f32.to_bits()),
             first: Ticket::new(0),
             second: Mutex::new(None),
             wake: bounded(1).0,

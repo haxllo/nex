@@ -191,7 +191,9 @@ transition is skipped when Windows animations are off or while the window
 picker is open. The Launcher animates its client height on the same curve
 (top anchored, intermediate live-lens plans), Launcher view switches crossfade
 over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
-open over 140 ms and close over 100 ms.
+open over 140 ms and close over 100 ms (fading the popup root and live lens
+together). Clicking empty AppBar strip space dismisses the active dropdown;
+clicking a bar button keeps its own close/reopen path.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

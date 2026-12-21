@@ -666,13 +666,20 @@ impl Dock {
         if self.menu_explicit {
             let targets: Vec<DockTarget> = g.windows.iter().map(|w| w.target).collect();
             let epoch = self.frame.epoch;
-            for (index, (id, label, action)) in [
-                ("dock-minimize-all", "Minimize All Windows", DockAction::Minimize),
-                ("dock-close-all", "Close All Windows", DockAction::Close),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let single = g.windows.len() == 1;
+            let actions = [
+                (
+                    "dock-minimize-all",
+                    if single { "Minimize window" } else { "Minimize all windows" },
+                    DockAction::Minimize,
+                ),
+                (
+                    "dock-close-all",
+                    if single { "Close window" } else { "Close all windows" },
+                    DockAction::Close,
+                ),
+            ];
+            for (index, (id, label, action)) in actions.into_iter().enumerate() {
                 let targets = targets.clone();
                 let mut row = div()
                     .id(id)

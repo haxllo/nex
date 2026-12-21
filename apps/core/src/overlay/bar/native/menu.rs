@@ -1016,7 +1016,7 @@ impl Render for Menu {
                         let knob = if self.motion {
                             knob
                                 .with_animation(
-                                    ("menu-toggle", i, active),
+                                    ("menu-toggle", i * 2 + usize::from(active)),
                                     Animation::new(Duration::from_millis(120)),
                                     |knob, t| {
                                         knob.relative().left(px(if active {

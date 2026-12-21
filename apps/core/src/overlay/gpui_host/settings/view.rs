@@ -578,7 +578,7 @@ impl Settings {
             let thumb = if self.motion {
                 thumb
                     .with_animation(
-                        ("settings-toggle", id, on),
+                        ("settings-toggle", id * 2 + usize::from(on)),
                         Animation::new(std::time::Duration::from_millis(120)),
                         |thumb, t| {
                             thumb.relative().left(px(if on {

@@ -54,12 +54,16 @@ impl Contour {
                 self.y + bottom,
             )
         };
+        // WebView kept its hard native region 2 px outside the panel so it
+        // could never shave the rounded anti-aliasing; a tight contour region
+        // can clip a few corner pixels once the GPU edge curve and the integer
+        // region disagree. Keep that same 2 px slack around the supersampled
+        // Liquid edge support (~0.69 px outside the contour).
+        const SLACK: f32 = 2.0;
         while row < self.height / 2 {
-            // At x+0.5 the exterior ramp has positive alpha while
-            // length(max(radius - centre, 0)) < radius + 0.5.
             let dy = (self.radius - (row as f32 + 0.5)).max(0.);
-            let limit = self.radius + 0.5;
-            let inset = (limit - (limit * limit - dy * dy).sqrt()).floor() as i32;
+            let limit = self.radius + 0.75 + SLACK;
+            let inset = (self.radius + 0.5 - (limit * limit - dy * dy).max(0.).sqrt()).floor() as i32;
             if inset <= 0 {
                 break;
             }
@@ -173,11 +177,16 @@ mod tests {
                     let dy = (radius - y.min(height - 1 - y) as f32 - 0.5).max(0.);
                     for x in 0..(radius.ceil() as i32 + 2).min(width / 2) {
                         let dx = (radius - x as f32 - 0.5).max(0.);
-                        let alpha = (0.5 - (dx.hypot(dy) - radius)).clamp(0., 1.);
-                        assert_eq!(x >= left, alpha > 0., "dpi={dpi} ({x},{y})");
+                        let partial = dx.hypot(dy) < radius + 0.75 + 2.0;
+                        assert_eq!(x >= left, partial, "dpi={dpi} ({x},{y})");
                     }
                 }
-                assert!(bands[0].0 > 0);
+                // The 2 px slack squares off small controls whose radius is
+                // comparable to it; the loop above already proved every
+                // partial pixel is included in that case.
+                if radius > 9.0 {
+                    assert!(bands[0].0 > 0);
+                }
                 assert_eq!(bands[(height / 2) as usize], (0, width));
                 assert!(!mask.bands(|_, _, _, _| false));
             }

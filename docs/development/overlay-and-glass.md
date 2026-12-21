@@ -101,7 +101,10 @@ the selected ink. Changing ink cannot dim the center or lift a dark window.
 A bounded directional footprint derived from the local warp Jacobian
 compensates for changing magnification. It does not blur the outline,
 edge light, or foreground. The 0.58-DIP specular line retains its one
-physical-pixel minimum. At higher DPI the surrounding source pad scales
+physical-pixel minimum and is symmetric in |depth|: pixels whose centres fall
+just outside the contour while still carrying partial coverage are lit rather
+than turning the sheen into an undefined (NaN) colour that would cut the lip
+short around corners. At higher DPI the surrounding source pad scales
 with the lens; it still
 never crosses outputs. The foreground stays transparent except its ink
 and controls, and never paints a second outline over the shader. Apple's [Liquid Glass
@@ -136,7 +139,11 @@ changes brightness with the foreground.
 The Launcher uses the shared live Glass engine (`refraction/live.rs`), the
 same one the Dock uses. It is one full-window sheet sized to the physical
 client rect with the Launcher's 16-DIP corner radius, padded and clamped inside
-the monitor it is on. Every live sheet (Dock strip and picker, Launcher, AppBar
+the monitor it is on. Near the silhouette the Liquid coverage is supersampled
+(8x8 sub-pixel area coverage in the shader) so curved corners carry the same
+smooth anti-aliasing as the WebView/Chromium clip; the GDI contour mask sits
+2 px outside the outline (the WebView region slack) so partial coverage and
+integer region rounding can never shave a corner pixel. Every live sheet (Dock strip and picker, Launcher, AppBar
 dropdown) uses the Liquid look: the backdrop is read slightly magnified
 (`LIQUID_ZOOM`, 1.05) and softened with one subtle uniform blur (`LIQUID_BLUR`,
 2 CSS px sigma) from the crop's 13-tap mip pyramid before the lens

@@ -5,7 +5,6 @@
 use std::time::{Duration, Instant};
 
 pub(crate) const PRESS: Duration = Duration::from_millis(90);
-pub(crate) const CLOSE: Duration = Duration::from_millis(100);
 pub(crate) const ENTRANCE: Duration = Duration::from_millis(140);
 pub(crate) const CONTENT: Duration = Duration::from_millis(135);
 pub(crate) const PICKER: Duration = Duration::from_millis(160);

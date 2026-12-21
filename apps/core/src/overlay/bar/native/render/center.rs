@@ -1,16 +1,17 @@
 //! Search stays centered as privacy, power and audio state change.
 //! Sound and network have their own anchors for direct device access.
 use super::super::policy::{DATE_CAP, OUTPUT_CAP, SIDE_INSET, TIME_CAP, center_layout};
-use super::{Hit, STATUS_FONT, Strip, Tones, alpha, glyph};
+use super::{Hit, Reply, STATUS_FONT, Strip, Tones, alpha, glyph};
 use crate::overlay::gpui_theme::LauncherType;
 use gpui::{prelude::*, *};
+use std::sync::atomic::Ordering;
 
 fn divider(ink: Rgba) -> Div {
     div().flex_none().w(px(1.)).h(px(14.)).bg(alpha(ink, 0.16))
 }
 
 impl Strip {
-    pub(super) fn center_strip(&self, wallpaper: bool) -> Div {
+    pub(super) fn center_strip(&self, wallpaper: bool) -> Stateful<Div> {
         let m = &self.model;
         let ink = rgb(m.ink);
         let tones = if wallpaper { Tones::on_wallpaper(m.light_surface) } else { Tones::new(m.light_surface) };
@@ -173,7 +174,10 @@ impl Strip {
             );
         }
         controls = controls.child(glyph("controls-home.svg", 17., ink));
+        let dismiss_events = self.events.clone();
+        let dismiss_alive = self.alive.clone();
         div()
+            .id("bar-surface")
             .flex()
             .size_full()
             .items_center()
@@ -185,6 +189,11 @@ impl Strip {
             .text_size(px(13.))
             .line_height(px(17.))
             .text_color(ink)
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                if dismiss_alive.load(Ordering::Acquire) {
+                    let _ = dismiss_events.send(Reply::DismissMenu);
+                }
+            })
             .when(wallpaper, |s| s.bg(alpha(rgb(if m.light_surface { 0xffffff } else { 0 }), super::appearance::WALLPAPER_SCRIM)))
             .when(!wallpaper && !self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)

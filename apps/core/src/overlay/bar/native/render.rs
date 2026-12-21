@@ -218,6 +218,9 @@ impl Strip {
             .when(self.model.open == Some(hit), |s| s.bg(alpha(ink, PRESSED)))
             .hover(move |s| s.bg(alpha(ink, HOVER)))
             .active(move |s| s.bg(alpha(ink, PRESSED)))
+            // Keep button clicks from bubbling to the strip surface, which
+            // dismisses an open dropdown on a background click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, _| {
                 if live.load(Ordering::Acquire) {
                     let _ = tx.send(Reply::Hit(

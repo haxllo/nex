@@ -109,6 +109,7 @@ enum Reply {
     LostViewport,
     Frame(isize, Instant),
     Hit(Hit, i32, Option<menu::Foreground>),
+    DismissMenu,
     Pong(Instant),
     MenuReady(usize),
     Navigate(usize, u64, center::Page),
@@ -405,6 +406,11 @@ impl BarWindow {
                 }
                 Reply::Hit(hit, edge, fg) if self.native_live => hits.push((hit, edge, fg)),
                 Reply::Hit(..) => {}
+                Reply::DismissMenu => {
+                    if let Some(menu) = s.menu.take() {
+                        menu.close_from_strip();
+                    }
+                }
             }
         }
         if s.control.is_closed() {

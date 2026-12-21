@@ -1573,7 +1573,7 @@ impl Presenter {
         }
         unsafe {
             self.visual
-                .SetOpacity(value)
+                .SetOpacity2(value)
                 .map_err(|e| format!("composition opacity: {e:?}"))?;
             self.dcomp
                 .Commit()

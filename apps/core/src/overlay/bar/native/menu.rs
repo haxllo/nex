@@ -379,16 +379,9 @@ pub(super) fn request(
     ))
 }
 
-#[derive(Clone, Copy)]
-struct Closing {
-    started: Instant,
-    restore: bool,
-}
-
 struct Menu {
     motion: bool,
     entrance: Option<Instant>,
-    closing: Option<Closing>,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
     optical_pending: bool,
@@ -433,31 +426,16 @@ mod rhythm;
 mod slider;
 impl Menu {
     fn finish(&mut self, choice: Option<Choice>, restore: bool) {
-        if self.done || self.closing.is_some() {
-            return;
-        }
-        // Escape, outside click and focus loss close with a short fade; an
-        // activating choice still answers immediately so the action is not
-        // delayed by the visual exit.
-        if self.motion
-            && self.presented
-            && choice.is_none()
-            && self.lifetime.live.load(Ordering::Acquire)
-        {
-            self.closing = Some(Closing { started: Instant::now(), restore });
-            self.presented = false;
-            return;
-        }
-        self.finish_now(choice, restore);
-    }
-
-    fn finish_now(&mut self, choice: Option<Choice>, restore: bool) {
         if self.done {
             return;
         }
         self.done = true;
         self.entrance = None;
-        self.closing = None;
+        // Closing is immediate on purpose: Solid, clipped Acrylic and live
+        // Glass each own a lower layer, so a fade that leaves that layer up
+        // shows a blank panel/lens, and an optical teardown racing the fade
+        // commits an Acrylic fallback flash. The open transition stays smooth;
+        // the exit just withdraws cleanly.
         if let Some(optic) = self.optic.take() {
             optic.stop();
         }
@@ -845,22 +823,10 @@ impl Render for Menu {
         self.optical_pending = pending;
         self.optical_theme = ink.map(|_| theme);
         let now = Instant::now();
-        if let Some(close) = self.closing
-            && motion::linear_progress(close.started, now, motion::CLOSE).1
-        {
-            self.finish_now(None, close.restore);
-        }
-        if self.presented && !self.done && !pending && self.closing.is_none() && self.entrance.is_none()
-        {
+        if self.presented && !self.done && !pending && self.entrance.is_none() {
             self.entrance = Some(now);
         }
-        let closing = self.closing.map(|close| {
-            let t = motion::linear_progress(close.started, now, motion::CLOSE).0;
-            let eased = motion::ease_out_cubic(t);
-            (1.0 - eased, -3.0 * eased)
-        });
-        let (close_opacity, close_slide) = closing.map_or((None, None), |(a, s)| (Some(a), Some(s)));
-        let (body_opacity, entrance_slide, animating) = if let Some(started) = self.entrance {
+        let (body_opacity, body_slide, animating) = if let Some(started) = self.entrance {
             let (t, done) = motion::progress(started, now, motion::ENTRANCE);
             (0.45 + 0.55 * t, -4.0 * (1.0 - t), !done)
         } else if self.presented && !pending {
@@ -871,21 +837,7 @@ impl Render for Menu {
             // a blank panel for one frame.
             (0.45, -4.0, false)
         };
-        let body_slide = close_slide.unwrap_or(entrance_slide);
-        // Fade the whole popup (background/foreground and the live lower lens)
-        // together; fading only the body left a blank panel/lens visible for
-        // the last frames before withdrawal.
-        let root_opacity = if self.optical_pending {
-            0.0
-        } else {
-            close_opacity.unwrap_or(1.0)
-        };
-        if let Some(alpha) = close_opacity
-            && let Some(optic) = self.optic.as_ref()
-        {
-            optic.set_opacity(alpha);
-        }
-        if animating || close_opacity.is_some() {
+        if animating {
             w.request_animation_frame();
         }
         if !self.drawing
@@ -1112,7 +1064,7 @@ impl Render for Menu {
             })
             // Pending live Glass paints nothing: the popup stays transparent
             // until the first verified lens frame and its ink arrive together.
-            .opacity(root_opacity)
+            .when(self.optical_pending, |s| s.opacity(0.))
             .child(body)
     }
 }
@@ -1150,7 +1102,6 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 Menu {
                     motion: crate::overlay::platform::animations_enabled(),
                     entrance: None,
-                    closing: None,
                     optic: None,
                     optical_attempted: false,
                     optical_pending: false,

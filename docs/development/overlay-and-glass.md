@@ -703,13 +703,12 @@ frame, content crossfading 135 ms), and the Dock animates its strip width,
 slot slide and leaving-icon fade on every face including live Glass, where the
 sheet is re-clipped in place from the retained backdrop on each sampled width.
 The Dock picker settles its content over 160 ms, AppBar dropdowns open over
-140 ms and close over 100 ms, and page/view switches slide-and-fade by a few
-pixels. A closing dropdown fades its whole GPUI root and the lower live
-composition together (DirectComposition visual opacity on the shared
-Presenter), so neither the Solid/Acrylic fill nor the live lens is left blank
-for the final frames. Clicking the AppBar strip background also dismisses an
-open dropdown; button clicks stop propagation so they keep their own
-toggle/switch behaviour. All of this honours Windows "Show animations in Windows"; a new
+140 ms, and page/view switches slide-and-fade by a few pixels. Dropdowns close
+immediately: Solid, clipped Acrylic and live Glass each own a lower layer, so
+a close fade that left that layer up would show a blank panel/lens and an
+optical teardown racing it could commit an Acrylic fallback flash. Clicking
+the AppBar strip background also dismisses an open dropdown; button clicks
+stop propagation so they keep their own toggle/switch behaviour. All of this honours Windows "Show animations in Windows"; a new
 window, display, epoch or policy retires the show.
 
 ## Native GPUI Dock optical preview

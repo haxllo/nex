@@ -1158,6 +1158,29 @@ fn privacy() -> Privacy {
     ///
     /// Bounded: the store has one subkey per app that has ever asked, which runs to
     /// hundreds, and this is read on a ten-second clock.
+    fn stop_is_zero(key: HKEY) -> bool {
+        let mut value_name: Vec<u16> = "LastUsedTimeStop"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut kind = 0u32;
+        let mut data = [0u8; 8];
+        let mut size = data.len() as u32;
+        // SAFETY: buffers and their sizes describe the same arrays.
+        let read = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_mut_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        // REG_QWORD, little endian: zero means the app still holds it.
+        read == 0 && u64::from_le_bytes(data) == 0
+    }
+
     fn any_in_use(capability: &str) -> bool {
         const MAX_APPS: u32 = 512;
 
@@ -1193,7 +1216,8 @@ fn privacy() -> Privacy {
                 break;
             }
             index += 1;
-            let sub: Vec<u16> = name[..name_len as usize]
+            let child_name = name[..name_len as usize].to_vec();
+            let sub: Vec<u16> = child_name
                 .iter()
                 .copied()
                 .chain(std::iter::once(0))
@@ -1203,31 +1227,54 @@ fn privacy() -> Privacy {
             if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut child) } != 0 {
                 continue;
             }
-            let mut value_name: Vec<u16> = "LastUsedTimeStop"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut kind = 0u32;
-            let mut data = [0u8; 8];
-            let mut size = data.len() as u32;
-            // SAFETY: buffers and their sizes describe the same arrays.
-            let read = unsafe {
-                RegQueryValueExW(
-                    child,
-                    value_name.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                    &mut kind,
-                    data.as_mut_ptr(),
-                    &mut size,
-                )
-            };
+            let mut child_in_use = stop_is_zero(child);
+            // Desktop apps are grouped under the `NonPackaged` subkey with one
+            // nested key per executable, not directly under the capability.
+            // Ignoring that level hid Chrome, Discord, OBS and other Win32
+            // privacy users entirely.
+            if !child_in_use
+                && child_name == "NonPackaged".encode_utf16().collect::<Vec<u16>>()
+            {
+                let mut sub_index = 0u32;
+                while !child_in_use && sub_index < MAX_APPS {
+                    let mut grand_name = [0u16; 256];
+                    let mut grand_len = grand_name.len() as u32;
+                    // SAFETY: buffers and sizes describe the same arrays.
+                    let sub_opened = unsafe {
+                        RegEnumKeyExW(
+                            child,
+                            sub_index,
+                            grand_name.as_mut_ptr(),
+                            &mut grand_len,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if sub_opened != 0 {
+                        break;
+                    }
+                    sub_index += 1;
+                    let grand_path: Vec<u16> = grand_name[..grand_len as usize]
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut grand: HKEY = std::ptr::null_mut();
+                    // SAFETY: grand_path is NUL-terminated; grand is closed below.
+                    if unsafe { RegOpenKeyExW(child, grand_path.as_ptr(), 0, KEY_READ, &mut grand) } != 0 {
+                        continue;
+                    }
+                    child_in_use = stop_is_zero(grand);
+                    // SAFETY: grand came from RegOpenKeyExW and is closed once.
+                    unsafe { RegCloseKey(grand) };
+                }
+            }
             // SAFETY: `child` came from `RegOpenKeyExW` and is closed once.
             unsafe { RegCloseKey(child) };
-            if read == 0 {
-                // REG_QWORD, little endian: zero means the app still holds it.
-                if u64::from_le_bytes(data) == 0 {
-                    in_use = true;
-                }
+            if child_in_use {
+                in_use = true;
             }
         }
         // SAFETY: `root` came from `RegOpenKeyExW` and is closed once.
@@ -1239,6 +1286,12 @@ fn privacy() -> Privacy {
         microphone: any_in_use("microphone"),
         camera: any_in_use("webcam"),
     }
+}
+
+/// Read just the camera/microphone use bits for the AppBar's faster privacy
+/// poll without rebuilding the whole status snapshot.
+pub(crate) fn privacy_now() -> Privacy {
+    privacy()
 }
 
 #[cfg(not(windows))]

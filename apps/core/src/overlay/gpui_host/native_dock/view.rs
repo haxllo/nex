@@ -144,10 +144,11 @@ impl Dock {
             leftovers = old.into_iter().collect();
         }
         let count = groups.len();
-        let rows = groups
+        let windows = groups
             .iter()
             .find(|g| Some(&g.path) == self.menu.as_ref())
             .map_or(0, |g| g.windows.len());
+        let rows = windows + if self.menu_explicit && self.menu.is_some() { 2 } else { 0 };
         let new_paths: Vec<String> = groups.iter().map(|g| g.path.clone()).collect();
         let changed = old_paths != new_paths;
         // Every face follows the animated strip: Solid and clipped Acrylic
@@ -473,9 +474,17 @@ impl Dock {
                         if this.menu_explicit && this.menu.as_ref() == Some(&right_path) {
                             this.choose(None, cx);
                         } else {
+                            let already_open = this.menu.as_ref() == Some(&right_path);
                             this.menu_explicit = true;
                             this.pointer_watch = None;
-                            this.choose(Some(right_path.clone()), cx);
+                            if already_open {
+                                // Promote the hover window picker to the action
+                                // menu in place, growing the sheet for its rows.
+                                super::wake_if_open();
+                                cx.notify();
+                            } else {
+                                this.choose(Some(right_path.clone()), cx);
+                            }
                         }
                     }
                     cx.stop_propagation();
@@ -638,6 +647,7 @@ impl Dock {
                 .tooltip(tooltip(t, "Close window"));
             rows = rows.child(
                 div()
+                    .group("dock-choice")
                     .flex()
                     .flex_none()
                     .w_full()
@@ -646,8 +656,51 @@ impl Dock {
                     .items_center()
                     .gap(px(2.))
                     .child(self.button(open, MouseButton::Left, Control::Open(target), cx))
-                    .child(self.button(close, MouseButton::Left, Control::Close(target), cx)),
+                    .child(
+                        self.button(close, MouseButton::Left, Control::Close(target), cx)
+                            .opacity(0.55)
+                            .group_hover("dock-choice", |s| s.opacity(1.0)),
+                    ),
             );
+        }
+        if self.menu_explicit {
+            let targets: Vec<DockTarget> = g.windows.iter().map(|w| w.target).collect();
+            let epoch = self.frame.epoch;
+            for (index, (id, label, action)) in [
+                ("dock-minimize-all", "Minimize All Windows", DockAction::Minimize),
+                ("dock-close-all", "Close All Windows", DockAction::Close),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let targets = targets.clone();
+                let mut row = div()
+                    .id(id)
+                    .flex_none()
+                    .w_full()
+                    .h(px(model::ROW))
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .hover(|s| s.bg(t.hover_strong))
+                    .active(|s| s.bg(t.pressed))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(label);
+                if index == 0 {
+                    row = row.border_t_1().border_color(t.divider);
+                }
+                rows = rows.child(row.on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    if super::granted(epoch) {
+                        for target in &targets {
+                            send(&this.proxy, Event::Action(epoch, *target, action));
+                        }
+                    }
+                    this.choose(None, cx);
+                })));
+            }
         }
         div()
             .flex()

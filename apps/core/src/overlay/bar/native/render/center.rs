@@ -2,7 +2,8 @@
 //! Sound and network have their own anchors for direct device access.
 use super::super::policy::{DATE_CAP, OUTPUT_CAP, SIDE_INSET, TIME_CAP, center_layout};
 use super::{Hit, Reply, STATUS_FONT, Strip, Tones, alpha, glyph};
-use crate::overlay::gpui_theme::LauncherType;
+use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
+use crate::overlay::gpui_widgets::tooltip;
 use gpui::{prelude::*, *};
 use std::sync::atomic::Ordering;
 
@@ -16,6 +17,7 @@ impl Strip {
         let ink = rgb(m.ink);
         let tones = if wallpaper { Tones::on_wallpaper(m.light_surface) } else { Tones::new(m.light_surface) };
         let accent = rgb(if m.light_surface { 0x5659ce } else { 0x9498ff });
+        let tip = Theme::for_mode(if m.light_surface { ThemeMode::Light } else { ThemeMode::Dark });
         let layout = center_layout(self.band.w, self.band.dpi);
         let brand = self
             .button("bar-menu", Hit::Menu)
@@ -29,7 +31,8 @@ impl Strip {
                     .size(px(5.))
                     .rounded_full()
                     .when(m.update.is_some(), |s| s.bg(accent)),
-            );
+            )
+            .tooltip(tooltip(tip, "Nex menu"));
         let search = self
             .button("bar-search", Hit::Search)
             .w(px(if layout.long_search { 208. } else { 92. }))
@@ -44,7 +47,8 @@ impl Strip {
                 "Search apps and files"
             } else {
                 "Search"
-            });
+            })
+            .tooltip(tooltip(tip, "Search apps and files"));
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
         let mut left = lane().child(brand).child(divider(ink));
 
@@ -71,7 +75,8 @@ impl Strip {
                     .max_w(px(TIME_CAP as f32))
                     .truncate()
                     .child(m.clock.time.clone()),
-            );
+            )
+            .tooltip(tooltip(tip, "Calendar and notifications"));
 
         let mut sound = self
             .button("bar-sound", Hit::Sound)
@@ -95,6 +100,14 @@ impl Strip {
                     .child(name.clone()),
             );
         }
+        let sound_tip = if m.muted {
+            "Sound — Muted".to_owned()
+        } else if let Some(name) = m.mic_output.as_ref() {
+            format!("Sound — {name}")
+        } else {
+            "Sound".to_owned()
+        };
+        sound = sound.tooltip(tooltip(tip, sound_tip));
         left = left.child(sound);
         if m.privacy.camera {
             left = left.child(glyph("controls-camera.svg", 16., rgb(tones.camera)));
@@ -114,21 +127,46 @@ impl Strip {
                 });
         }
 
-        let network = self.button("bar-network", Hit::Network).w(px(30.)).child(glyph(
-            if m.wired {
-                "bar-wired.svg"
-            } else {
-                "bar-wifi.svg"
+        let network = self
+            .button("bar-network", Hit::Network)
+            .w(px(30.))
+            .child(glyph(
+                if m.wired {
+                    "bar-wired.svg"
+                } else {
+                    "bar-wifi.svg"
+                },
+                16.,
+                if m.network {
+                    ink
+                } else {
+                    alpha(ink, tones.off)
+                },
+            ))
+            .tooltip(tooltip(
+                tip,
+                if !m.network {
+                    "Network — Offline"
+                } else if m.wired {
+                    "Network — Wired"
+                } else {
+                    "Network — Wi‑Fi"
+                },
+            ));
+        let controls_tip = m.battery.map_or_else(
+            || "Control Center".to_owned(),
+            |b| {
+                format!(
+                    "Control Center — Battery {}%{}",
+                    b.percent.min(100),
+                    if b.charging { " (charging)" } else { "" }
+                )
             },
-            16.,
-            if m.network {
-                ink
-            } else {
-                alpha(ink, tones.off)
-            },
-        ));
-        let mut controls = self.button("bar-controls", Hit::Controls)
-            .px(px(6.)).gap(px(7.));
+        );
+        let mut controls = self
+            .button("bar-controls", Hit::Controls)
+            .px(px(6.))
+            .gap(px(7.));
         if let Some(b) = m.battery {
             let color = tones
                 .battery_warning(b.percent, b.charging)
@@ -161,7 +199,6 @@ impl Strip {
                     .when(b.charging, |s| {
                         s.child(glyph("command-generic.svg", 11., color))
                     })
-                    .child(div().pr(px(5.)).child(format!("{percent}%")))
                     .child(meter)
                     .child(
                         div()
@@ -173,7 +210,9 @@ impl Strip {
                     ),
             );
         }
-        controls = controls.child(glyph("controls-home.svg", 17., ink));
+        controls = controls
+            .child(glyph("controls-home.svg", 17., ink))
+            .tooltip(tooltip(tip, controls_tip));
         let dismiss_events = self.events.clone();
         let dismiss_alive = self.alive.clone();
         div()

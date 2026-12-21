@@ -194,6 +194,10 @@ over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
 open over 140 ms; closes are immediate so the lower lens/Acrylic layer is
 never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
+AppBar strip items carry stateful tooltips (search, sound output, network,
+battery via Control Center, clock), the battery is a compact level/charging
+glyph with its percentage in the tooltip, and Launcher footer buttons share
+the pressed state.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

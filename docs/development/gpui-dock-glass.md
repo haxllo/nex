@@ -67,6 +67,12 @@ open and group switches, and dock button presses get a short active fade. The
 transitions honour the Windows "Show animations in Windows" setting and are
 skipped when it is off.
 
+Right-clicking a running app opens the same panel promoted to its action menu:
+the window list gains hover-revealed close buttons, followed by **Minimize All
+Windows** and **Close All Windows** actions. Hovering a grouped icon keeps the
+lighter window picker; right-click on the already-open hover panel promotes it
+in place and grows the sheet for the action rows.
+
 ## Verification
 
 - Confirm real bend initially over a maximized generated pattern, then with a

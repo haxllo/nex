@@ -1014,17 +1014,12 @@ impl Render for Menu {
                         };
                         let knob = div().size(px(14.)).rounded_full().bg(knob);
                         let knob = if self.motion {
+                            let from = if active { -12.0 } else { 12.0 };
                             knob
                                 .with_animation(
                                     ("menu-toggle", i * 2 + usize::from(active)),
                                     Animation::new(Duration::from_millis(120)),
-                                    |knob, t| {
-                                        knob.relative().left(px(if active {
-                                            -12.0 * (1.0 - t)
-                                        } else {
-                                            12.0 * (1.0 - t)
-                                        }))
-                                    },
+                                    move |knob, t| knob.relative().left(px(from * (1.0 - t))),
                                 )
                                 .into_any_element()
                         } else {

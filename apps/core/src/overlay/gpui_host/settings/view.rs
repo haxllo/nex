@@ -576,17 +576,12 @@ impl Settings {
             let thumb = if !enabled { t.bg_opaque } else if on { t.accent_fg } else { rgb(0xffffff) };
             let thumb = div().size(px(14.)).rounded(px(7.)).bg(thumb);
             let thumb = if self.motion {
+                let from = if on { -16.0 } else { 16.0 };
                 thumb
                     .with_animation(
                         ("settings-toggle", id * 2 + usize::from(on)),
                         Animation::new(std::time::Duration::from_millis(120)),
-                        |thumb, t| {
-                            thumb.relative().left(px(if on {
-                                -16.0 * (1.0 - t)
-                            } else {
-                                16.0 * (1.0 - t)
-                            }))
-                        },
+                        move |thumb, t| thumb.relative().left(px(from * (1.0 - t))),
                     )
                     .into_any_element()
             } else {

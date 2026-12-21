@@ -56,15 +56,16 @@ worker starts in the same draw when no Acrylic layer holds the lower target.
 Changing display, DPI, consent, capture exclusion or window identity still
 retires the whole show.
 
-While optical Glass is enabled the strip still snaps to a new width instead of
-animating, because the swappable geometry is verified per frame. With Solid
-or with the capture-free Acrylic fallback (Glass without the display-capture
-setting), opening or closing an app animates the strip width and its app slots
-over an ease-out transition, and a closed app's icon fades out where it was.
-The window holds the larger pre-transition strip until the transition settles,
-and the clipped Acrylic sheet follows the drawn strip on every frame instead
-of dropping to the opaque fallback. The transition honours the Windows
-"Show animations in Windows" setting and is skipped when it is off.
+Opening or closing an app animates the strip width and its app slots over a
+180 ms ease-out transition, and a closed app's icon fades out where it was —
+on Solid, clipped Acrylic and live optical Glass alike. The window holds the
+larger pre-transition strip until the transition settles; the clipped Acrylic
+sheet follows the drawn strip on every frame, while live Glass re-clips its
+sheet in place on each sampled width from the retained backdrop frame so no
+fallback frame appears. The picker content settles over 160 ms ease-out on
+open and group switches, and dock button presses get a short active fade. The
+transitions honour the Windows "Show animations in Windows" setting and are
+skipped when it is off.
 
 ## Verification
 

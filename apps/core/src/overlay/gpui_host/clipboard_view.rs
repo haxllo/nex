@@ -2,7 +2,7 @@
 //! copying, query changes and dismissals. A full image is read only on request.
 use super::*;
 use crate::{clipboard_history::PreviewSource, overlay::model::TileSize};
-use gpui::{ClickEvent, MouseButton, ObjectFit, RenderImage};
+use gpui::{Animation, AnimationExt, ClickEvent, MouseButton, ObjectFit, RenderImage};
 mod layout;
 mod thumbnail;
 use layout::{COLS, GAP, Layout};
@@ -510,6 +510,26 @@ impl PanelSpike {
                         )),
                 )
                 .into_any_element()
+        };
+        let body = if crate::overlay::platform::animations_enabled() {
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .child(body)
+                .with_animation(
+                    ("clipboard-body", usize::from(preview)),
+                    Animation::new(super::motion::CONTENT),
+                    |body, t| {
+                        body.opacity(1. - 0.15 * (1. - t).powi(3))
+                            .relative()
+                            .top(px(4.0 * (1. - t).powi(3)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            body
         };
         self.panel_root()
             .flex()

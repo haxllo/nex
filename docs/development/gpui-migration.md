@@ -183,11 +183,15 @@ Settings remain the normal opt-in; the non-owning comparison preview stays
 non-owning.
 
 **Clocked Dock transitions.** Opening or closing a running app animates the
-strip width and slides the app slots over an ease-out transition; the closed
-icon fades out. The window keeps the larger pre-transition strip until the
-transition settles, and the clipped Acrylic sheet follows the drawn strip.
-The transition is skipped while optical (display capture) Glass is enabled,
-when Windows animations are off, or while the window picker is open.
+strip width and slides the app slots over a 180 ms ease-out transition; the
+closed icon fades out. The window keeps the larger pre-transition strip until
+the transition settles, and clipped Acrylic follows the drawn strip while live
+optical Glass re-clips its sheet in place from the retained backdrop. The
+transition is skipped when Windows animations are off or while the window
+picker is open. The Launcher animates its client height on the same curve
+(top anchored, intermediate live-lens plans), Launcher view switches crossfade
+over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
+open over 140 ms and close over 100 ms.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

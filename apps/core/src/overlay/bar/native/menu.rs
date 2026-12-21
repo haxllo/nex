@@ -10,7 +10,7 @@ use super::{
     window as win,
 };
 use crate::config::PanelBackground;
-use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_theme::{InkTransition, LauncherType, Theme, ThemeMode}, tray};
+use crate::overlay::{gpui_acrylic::{Client, Layout, Surface}, gpui_host::motion, gpui_theme::{InkTransition, LauncherType, Theme, ThemeMode}, tray};
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -379,8 +379,16 @@ pub(super) fn request(
     ))
 }
 
+#[derive(Clone, Copy)]
+struct Closing {
+    started: Instant,
+    restore: bool,
+}
+
 struct Menu {
     motion: bool,
+    entrance: Option<Instant>,
+    closing: Option<Closing>,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
     optical_pending: bool,
@@ -425,10 +433,31 @@ mod rhythm;
 mod slider;
 impl Menu {
     fn finish(&mut self, choice: Option<Choice>, restore: bool) {
+        if self.done || self.closing.is_some() {
+            return;
+        }
+        // Escape, outside click and focus loss close with a short fade; an
+        // activating choice still answers immediately so the action is not
+        // delayed by the visual exit.
+        if self.motion
+            && self.presented
+            && choice.is_none()
+            && self.lifetime.live.load(Ordering::Acquire)
+        {
+            self.closing = Some(Closing { started: Instant::now(), restore });
+            self.presented = false;
+            return;
+        }
+        self.finish_now(choice, restore);
+    }
+
+    fn finish_now(&mut self, choice: Option<Choice>, restore: bool) {
         if self.done {
             return;
         }
         self.done = true;
+        self.entrance = None;
+        self.closing = None;
         if let Some(optic) = self.optic.take() {
             optic.stop();
         }
@@ -815,6 +844,36 @@ impl Render for Menu {
         self.theme = theme;
         self.optical_pending = pending;
         self.optical_theme = ink.map(|_| theme);
+        let now = Instant::now();
+        if let Some(close) = self.closing
+            && motion::linear_progress(close.started, now, motion::CLOSE).1
+        {
+            self.finish_now(None, close.restore);
+        }
+        if self.presented && !self.done && !pending && self.closing.is_none() && self.entrance.is_none()
+        {
+            self.entrance = Some(now);
+        }
+        let close_t = self
+            .closing
+            .map(|close| motion::linear_progress(close.started, now, motion::CLOSE).0);
+        let (body_opacity, body_slide, animating) = if let Some(t) = close_t {
+            let eased = motion::ease_out_cubic(t);
+            (1.0 - eased, -3.0 * eased, true)
+        } else if let Some(started) = self.entrance {
+            let (t, done) = motion::progress(started, now, motion::ENTRANCE);
+            (0.45 + 0.55 * t, -4.0 * (1.0 - t), !done)
+        } else if self.presented && !pending {
+            (1.0, 0.0, false)
+        } else {
+            // Pre-uncloak frame already carries the settled foreground at the
+            // entrance's start opacity so revealing the window never flashes
+            // a blank panel for one frame.
+            (0.45, -4.0, false)
+        };
+        if animating {
+            w.request_animation_frame();
+        }
         if !self.drawing
             && !self.done
             && win::owned(hwnd, self.lifetime.token)
@@ -831,6 +890,7 @@ impl Render for Menu {
                     // Never open/steal focus *after* the user has switched apps.
                     if Foreground::current() != v.previous {
                         v.finish(None, false);
+                        cx.notify();
                         return;
                     }
                     if !win::owned(hwnd, v.lifetime.token)
@@ -839,6 +899,7 @@ impl Render for Menu {
                         || !win::cloak(hwnd, false)
                     {
                         let _ = v.events.send(Reply::MenuFailed(v.lifetime.token));
+                        cx.notify();
                         return;
                     }
                     w.focus(&v.focus);
@@ -867,6 +928,7 @@ impl Render for Menu {
                         _ => "[nex][bar] native Nex dropdown presented",
                     });
                     let _ = v.events.send(Reply::MenuReady(v.lifetime.token));
+                    v.entrance = Some(Instant::now());
                     cx.notify();
                 });
             });
@@ -987,16 +1049,28 @@ impl Render for Menu {
         let list = if let Some(page) = self.page.filter(|_| self.motion) {
             list.with_animation(("control-page", page as usize),
                 Animation::new(Duration::from_millis(120)),
-                |list, progress| list.opacity(1. - 0.16 * (1. - progress).powi(3)))
+                |list, progress| {
+                    list.opacity(1. - 0.16 * (1. - progress).powi(3))
+                        .relative()
+                        .top(px(5.0 * (1. - progress).powi(3)))
+                })
                 .into_any_element()
         } else {
             list.into_any_element()
         };
-        div()
+        let body = div()
             .size_full()
             .flex()
             .flex_col()
             .p(px(rhythm::FRAME))
+            .relative()
+            .top(px(body_slide))
+            .opacity(body_opacity)
+            .child(self.header(cx))
+            .child(self.divider())
+            .child(list);
+        div()
+            .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -1012,9 +1086,7 @@ impl Render for Menu {
             // Pending live Glass paints nothing: the popup stays transparent
             // until the first verified lens frame and its ink arrive together.
             .when(self.optical_pending, |s| s.opacity(0.))
-            .child(self.header(cx))
-            .child(self.divider())
-            .child(list)
+            .child(body)
     }
 }
 
@@ -1041,14 +1113,17 @@ pub(super) fn open(req: Request, cx: &mut App) {
         },
         |w, cx| {
             cx.new(|cx| {
-                cx.observe_window_activation(w, |v: &mut Menu, w, _| {
+                cx.observe_window_activation(w, |v: &mut Menu, w, cx| {
                     if v.presented && !w.is_window_active() {
-                        v.finish(None, false)
+                        v.finish(None, false);
+                        cx.notify();
                     }
                 })
                 .detach();
                 Menu {
                     motion: crate::overlay::platform::animations_enabled(),
+                    entrance: None,
+                    closing: None,
                     optic: None,
                     optical_attempted: false,
                     optical_pending: false,

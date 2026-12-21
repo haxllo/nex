@@ -5,6 +5,7 @@
 
 pub(super) mod native_dock;
 mod launcher_surface;
+pub(crate) mod motion;
 mod owned_contour;
 mod owned_focus;
 mod owned_geometry;
@@ -34,9 +35,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Entity, Focusable, ImageFormat, ImageSource,
-    IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset, ListState, Modifiers,
-    MouseMoveEvent, Pixels, Point, Render, SharedString,
+    Animation, AnimationExt, AnyElement, App, Application, Bounds, Context, Entity, Focusable,
+    ImageFormat, ImageSource, IntoElement, KeyDownEvent, LineFragment, ListAlignment, ListOffset,
+    ListState, Modifiers, MouseMoveEvent, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, img, list,
     prelude::*, px, size,
@@ -2692,6 +2693,9 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
+        if owned_window::advance_motion(Instant::now()) {
+            window.request_animation_frame();
+        }
         self.sync_material_owner();
         let had_layer = self.surface.has_layer() || self.surface.live();
         self.acrylic_live = self.draw_acrylic(window, cx);
@@ -2732,17 +2736,31 @@ impl Render for PanelSpike {
             if only_mode() {
                 owned_window::request_height(height);
             }
-            return match surface {
+            let (key, view): (usize, AnyElement) = match surface {
                 SecondarySurface::Power(snapshot) => {
                     if !self.power_focus.is_focused(window) {
                         window.focus(&self.power_focus);
                     }
-                    self.render_power(snapshot, cx)
+                    (1, self.render_power(snapshot, cx))
                 }
-                SecondarySurface::Notes => self.render_notes(window, cx),
-                SecondarySurface::Media => self.render_media(cx),
-                SecondarySurface::Clipboard => self.render_clipboard(window, cx),
+                SecondarySurface::Notes => (2, self.render_notes(window, cx)),
+                SecondarySurface::Media => (3, self.render_media(cx)),
+                SecondarySurface::Clipboard => (4, self.render_clipboard(window, cx)),
             };
+            let view = if self.search.read(cx).allows_motion() {
+                div()
+                    .size_full()
+                    .child(view)
+                    .with_animation(
+                        ("launcher-surface", key),
+                        Animation::new(motion::CONTENT),
+                        |view, t| view.opacity(1. - 0.18 * (1. - t).powi(3)),
+                    )
+                    .into_any_element()
+            } else {
+                view
+            };
+            return view;
         }
         if std::mem::take(&mut self.restore_power_focus) {
             window.focus(&self.search.read(cx).focus_handle(cx));
@@ -2817,19 +2835,48 @@ impl Render for PanelSpike {
                     }))
                     .into_any_element()
             })
-            .child(match content {
-                LauncherContent::Status(message) => self.render_notice(message, true),
-                LauncherContent::Filtered => self.render_notice("Nothing in this tab", false),
-                LauncherContent::Results => div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .pb(px(6.0))
-                    .child(self.render_results(visible, window, cx))
-                    .into_any_element(),
-                LauncherContent::Bare | LauncherContent::Waiting => {
-                    div().flex_1().into_any_element()
+            .child({
+                let key = match &content {
+                    LauncherContent::Status(_) => 1,
+                    LauncherContent::Filtered => 2,
+                    LauncherContent::Bare | LauncherContent::Waiting => 3,
+                    LauncherContent::Results => {
+                        let page = self.app_library.map_or(0, |p| p.index + 1);
+                        16 + usize::from(self.grid_view)
+                            + 2 * usize::from(self.app_library.is_some())
+                            + 4 * page
+                    }
+                };
+                let body = match content {
+                    LauncherContent::Status(message) => self.render_notice(message, true),
+                    LauncherContent::Filtered => self.render_notice("Nothing in this tab", false),
+                    LauncherContent::Results => div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .pb(px(6.0))
+                        .child(self.render_results(visible, window, cx))
+                        .into_any_element(),
+                    LauncherContent::Bare | LauncherContent::Waiting => {
+                        div().flex_1().into_any_element()
+                    }
+                };
+                if self.search.read(cx).allows_motion() {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(body)
+                        .with_animation(
+                            ("launcher-content", key),
+                            Animation::new(motion::CONTENT),
+                            |body, t| body.opacity(1. - 0.18 * (1. - t).powi(3)),
+                        )
+                        .into_any_element()
+                } else {
+                    body
                 }
             })
             .child(self.render_footer(cx))

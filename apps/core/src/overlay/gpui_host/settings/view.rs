@@ -769,7 +769,11 @@ impl Render for Settings {
         let rows = if self.motion {
             rows.with_animation(("settings-page", self.page as usize),
                 Animation::new(std::time::Duration::from_millis(135)),
-                |rows, t| rows.opacity(1. - 0.18 * (1. - t).powi(3))).into_any_element()
+                |rows, t| {
+                    rows.opacity(1. - 0.18 * (1. - t).powi(3))
+                        .relative()
+                        .top(px(5.0 * (1. - t).powi(3)))
+                }).into_any_element()
         } else { rows.into_any_element() };
         let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).child(rows);
 

@@ -40,6 +40,8 @@ pub(super) struct Dock {
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
     motion: Option<Motion>,
+    picker_open: Option<std::time::Instant>,
+    picker_close: Option<std::time::Instant>,
 }
 
 /// Running-app strip transition. The window is held at the larger
@@ -77,6 +79,8 @@ impl Dock {
             press: Default::default(),
             announced: None,
             motion: None,
+            picker_open: None,
+            picker_close: None,
         }
     }
     pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, Option<f32>) {
@@ -146,14 +150,11 @@ impl Dock {
             .map_or(0, |g| g.windows.len());
         let new_paths: Vec<String> = groups.iter().map(|g| g.path.clone()).collect();
         let changed = old_paths != new_paths;
-        // The optical path re-verifies a whole sheet for any geometry change,
-        // so it keeps its instant resize. Solid and clipped-Acrylic surfaces
-        // follow the animated strip on every frame.
-        let optical = f.background == Some(PanelBackground::Glass)
-            && crate::overlay::refraction::dock::explicitly_enabled();
+        // Every face follows the animated strip: Solid and clipped Acrylic
+        // redraw it, while live Glass re-clips its sheet in place from the
+        // retained backdrop frame on each sampled width (no fallback frame).
         let can_animate = changed
             && crate::overlay::platform::animations_enabled()
-            && !optical
             && !had_picker
             && rows == 0
             && super::granted(f.epoch)
@@ -254,6 +255,8 @@ impl Dock {
         self.menu = None;
         self.menu_explicit = false;
         self.pointer_watch = None;
+        self.picker_open = None;
+        self.picker_close = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         self.hover_open = None;
@@ -261,8 +264,25 @@ impl Dock {
             return;
         }
         if path.is_none() {
+            if self.picker_close.is_some() {
+                return;
+            }
+            if crate::overlay::platform::animations_enabled()
+                && self.menu.is_some()
+                && super::granted(self.frame.epoch)
+            {
+                self.picker_close = Some(std::time::Instant::now());
+                self.pointer_watch = None;
+                self.press = Default::default();
+                cx.notify();
+                return;
+            }
             self.clear_picker();
         } else {
+            if self.menu != path {
+                self.picker_open = Some(std::time::Instant::now());
+                self.picker_close = None;
+            }
             self.menu = path;
             self.picker_id = super::new_picker();
             if !self.menu_explicit && self.pointer_watch.is_none() {
@@ -309,6 +329,7 @@ impl Dock {
     ) -> Stateful<Div> {
         let epoch = self.frame.epoch;
         let code = if button == MouseButton::Middle { 1 } else { 0 };
+        let node = node.active(|style| style.opacity(0.82));
         node.on_mouse_down(
             button,
             cx.listener(move |this, _, _, cx| {
@@ -800,6 +821,40 @@ impl Render for Dock {
                 window.request_animation_frame();
             }
         }
+        let now = std::time::Instant::now();
+        let mut picker_progress = 1.0f32;
+        let mut picker_slide = 0.0f32;
+        if self.menu.is_some() {
+            if let Some(start) = self.picker_close {
+                let (t, done) = crate::overlay::gpui_host::motion::linear_progress(
+                    start,
+                    now,
+                    crate::overlay::gpui_host::motion::PICKER,
+                );
+                if done {
+                    self.clear_picker();
+                    super::wake_if_open();
+                } else {
+                    let eased = crate::overlay::gpui_host::motion::ease_out_cubic(t);
+                    picker_progress = 1.0 - eased;
+                    picker_slide = 4.0 * eased;
+                    window.request_animation_frame();
+                }
+            } else if let Some(start) = self.picker_open {
+                let (t, done) = crate::overlay::gpui_host::motion::progress(
+                    start,
+                    now,
+                    crate::overlay::gpui_host::motion::PICKER,
+                );
+                picker_progress = 0.25 + 0.75 * t;
+                picker_slide = 4.0 * (1.0 - t).powi(3);
+                if done {
+                    self.picker_open = None;
+                } else {
+                    window.request_animation_frame();
+                }
+            }
+        }
         let [strip_face, picker_face] = self.glass.faces();
         // The pending live sheet paints nothing in the top tree (no scrim, no
         // guessed ink), but icons are images and would otherwise float over
@@ -883,6 +938,17 @@ impl Render for Dock {
                 },
             );
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
+            let chooser = self.chooser(g, picker_theme, cx);
+            let chooser = div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_1()
+                .relative()
+                .top(px(picker_slide))
+                .opacity(picker_progress)
+                .child(chooser)
+                .into_any_element();
             root = root.child(
                 div()
                     .w_full()
@@ -899,7 +965,7 @@ impl Render for Dock {
                     .border_color(picker_theme.border)
                     .text_color(picker_theme.text)
                     .opacity(if picker_hidden { 0. } else { 1. })
-                    .child(self.chooser(g, picker_theme, cx)),
+                    .child(chooser),
             );
         }
         let eased = animated.map(|(_, e)| e);

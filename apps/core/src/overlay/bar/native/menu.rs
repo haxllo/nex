@@ -1012,6 +1012,24 @@ impl Render for Menu {
                         } else {
                             self.theme.bg_raised
                         };
+                        let knob = div().size(px(14.)).rounded_full().bg(knob);
+                        let knob = if self.motion {
+                            knob
+                                .with_animation(
+                                    ("menu-toggle", i, active),
+                                    Animation::new(Duration::from_millis(120)),
+                                    |knob, t| {
+                                        knob.relative().left(px(if active {
+                                            -12.0 * (1.0 - t)
+                                        } else {
+                                            12.0 * (1.0 - t)
+                                        }))
+                                    },
+                                )
+                                .into_any_element()
+                        } else {
+                            knob.into_any_element()
+                        };
                         row.child(
                             div()
                                 .flex_none()
@@ -1023,7 +1041,7 @@ impl Render for Menu {
                                 .rounded_full()
                                 .bg(track)
                                 .when(active, |s| s.justify_end())
-                                .child(div().size(px(14.)).rounded_full().bg(knob)),
+                                .child(knob),
                         )
                     }
                     Choice::Windows(_) => row.child(

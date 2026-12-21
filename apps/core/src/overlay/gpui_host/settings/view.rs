@@ -574,11 +574,29 @@ impl Settings {
             let on = label == "On";
             let track = if !enabled { t.border_strong } else if on { t.focus } else { t.track };
             let thumb = if !enabled { t.bg_opaque } else if on { t.accent_fg } else { rgb(0xffffff) };
+            let thumb = div().size(px(14.)).rounded(px(7.)).bg(thumb);
+            let thumb = if self.motion {
+                thumb
+                    .with_animation(
+                        ("settings-toggle", id, on),
+                        Animation::new(std::time::Duration::from_millis(120)),
+                        |thumb, t| {
+                            thumb.relative().left(px(if on {
+                                -16.0 * (1.0 - t)
+                            } else {
+                                16.0 * (1.0 - t)
+                            }))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                thumb.into_any_element()
+            };
             button = button.w(px(48.))
                 .child(div().w(px(36.)).h(px(20.)).px(px(3.)).flex().items_center()
                     .when(on, |track| track.justify_end())
                     .rounded(px(10.)).bg(track)
-                    .child(div().size(px(14.)).rounded(px(7.)).bg(thumb)));
+                    .child(thumb));
         } else {
             button = button
                 .when(step, |b| b.w(px(32.)).text_size(px(17.)))

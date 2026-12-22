@@ -1,5 +1,6 @@
 //! Logical renderer measurements become physical pixels exactly once, for the
 //! monitor chosen by this show (not the old window's DPI or the primary screen).
+use super::super::model::LauncherEntry;
 use super::super::launcher_metrics::{
     INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, RESULT_ROW_HEIGHT, WINDOW_WIDTH,
 };
@@ -114,6 +115,21 @@ pub(super) fn placement(work: Rect, dpi: u32, desired: f64) -> Option<Rect> {
         width,
         height,
     })
+}
+
+/// Translate a settled client rectangle along the chosen monitor's vertical
+/// centreline. Keeping dimensions fixed avoids a first-open resize, changing
+/// the lens swap chain extent, and DPI-dependent hit-target changes.
+pub(super) fn reveal_placement(work: Rect, target: Rect, entry: LauncherEntry, progress: f32) -> Rect {
+    let bottom = work.top.saturating_add(work.height).saturating_sub(target.height).saturating_sub(2);
+    let start = match entry {
+        LauncherEntry::Direct => target.top,
+        LauncherEntry::DockAllApps => bottom.max(target.top),
+        LauncherEntry::AppBarSearch => work.top.min(target.top),
+    };
+    let p = f64::from(progress.clamp(0.0, 1.0));
+    let top = (f64::from(start) + (f64::from(target.top) - f64::from(start)) * p).round() as i32;
+    Rect { top, ..target }
 }
 
 #[cfg(test)]
@@ -269,4 +285,31 @@ mod tests {
         );
         assert_eq!(placement(work, 0, SEARCH), None);
     }
+    #[test]
+    fn directional_reveal_keeps_client_extent_center_and_work_area_at_all_scales() {
+        use LauncherEntry::*;
+        let work = Rect { left: -1920, top: -160, width: 1920, height: 1040 };
+        for dpi in [96, 120, 144] {
+            for (entry, desired) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
+                let final_rect = placement(work, dpi, desired).unwrap();
+                let initial = reveal_placement(work, final_rect, entry, 0.0);
+                if entry == DockAllApps { assert!(initial.top >= final_rect.top); }
+                else { assert!(initial.top <= final_rect.top); }
+                let mut last = initial.top;
+                for frame in 0..=9 {
+                    let p = frame as f32 / 9.;
+                    let current = reveal_placement(work, final_rect, entry, p);
+                    assert_eq!((current.left, current.width, current.height), (final_rect.left, final_rect.width, final_rect.height));
+                    assert!(current.top >= work.top);
+                    assert!(current.top + current.height <= work.top + work.height);
+                    if entry == DockAllApps { assert!(current.top <= last); }
+                    else { assert!(current.top >= last); }
+                    last = current.top;
+                }
+                assert_eq!(reveal_placement(work, final_rect, entry, 1.0), final_rect);
+                assert_eq!(reveal_placement(work, final_rect, Direct, 0.0), final_rect);
+            }
+        }
+    }
+
 }

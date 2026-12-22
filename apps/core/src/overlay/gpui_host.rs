@@ -56,7 +56,7 @@ use super::gpui_theme::{LauncherType, Theme, ThemeMode, initialize_launcher_typo
 use super::gpui_widgets::{ResultRowLayout, SearchInput, result_row_with_icon, tooltip};
 use super::icons::IconCache;
 use super::model::{
-    OverlayEvent, OverlayRowRole, QuickLaunchItem, RESULT_PIN_SAVE_FAILED, SharedState, ShimState,
+    LauncherEntry, OverlayEvent, OverlayRowRole, QuickLaunchItem, RESULT_PIN_SAVE_FAILED, SharedState, ShimState,
     quick_launch_pin_key,
 };
 
@@ -882,6 +882,13 @@ struct PanelSpike {
 }
 
 impl PanelSpike {
+    fn reveal_face_pending(&self) -> bool {
+        self.background == crate::config::PanelBackground::Glass
+            && self.material_face == launcher_surface::Face::Solid
+            && super::refraction::launcher::wants_lens()
+            && super::refraction::launcher::ink().is_none()
+    }
+
     fn panel_root(&self) -> gpui::Div {
         // A live lens owns the body and its antialiased edge on the lower
         // tree; every other face paints its own fill and 1px stroke.
@@ -889,11 +896,7 @@ impl PanelSpike {
         // While the first live lens frame and its scene-voted ink are still
         // pending, paint nothing: icons are images and would otherwise float
         // over the desktop before the glass sheet arrives.
-        let pending = self.background == crate::config::PanelBackground::Glass
-            && self.material_face == launcher_surface::Face::Solid
-            && super::refraction::launcher::wants_lens()
-            && super::refraction::launcher::ink().is_none();
-        if pending || !owned_window::is_active() {
+        if self.reveal_face_pending() || !owned_window::is_active() {
             root.opacity(0.)
         } else {
             root
@@ -1147,6 +1150,9 @@ impl PanelSpike {
                 "[gpui] first host sync: {} rows",
                 self.rows.len()
             ));
+        }
+        if query != self.query.as_ref() {
+            owned_window::finish_reveal();
         }
         let placeholder = placeholder_hint.unwrap_or_else(|| "Type to search".to_string());
         // Edits are already recorded in the shared snapshot on
@@ -1666,6 +1672,7 @@ impl PanelSpike {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        owned_window::finish_reveal();
         if self.handle_result_menu_key(event, window, cx) { return; }
         if self.search.read(cx).is_composing()
             || self.compact_idle()
@@ -2728,6 +2735,9 @@ impl Render for PanelSpike {
             }
         }
         self.apply_foreground(self.base_mode, cx);
+        if owned_window::advance_reveal(Instant::now(), !self.reveal_face_pending()) {
+            window.request_animation_frame();
+        }
         if self.ink_transition.active() {
             window.request_animation_frame();
         }
@@ -3098,6 +3108,7 @@ pub(crate) fn spawn(
                             }
                             PanelAction::Focus | PanelAction::RetryFocus => {
                                 let retry = action == PanelAction::RetryFocus;
+                                if !retry { owned_window::finish_reveal(); }
                                 let foreground = unsafe { GetForegroundWindow() } == hwnd as _;
                                 let id = host_state.lock().ok().and_then(|s| {
                                     (visibility.accepts_native(s.visible, s.show_id)
@@ -3111,7 +3122,7 @@ pub(crate) fn spawn(
                                     record_native_foreground(&host_state, id, hwnd);
                                 }
                             }
-                            PanelAction::Show(generation) => {
+                            PanelAction::Show(generation, entry) => {
                                 // A reopen can arrive between mirror ticks. Use the
                                 // latest host palette before requesting native reveal.
                                 if only_mode() {
@@ -3142,7 +3153,7 @@ pub(crate) fn spawn(
                                     if host_state.lock().is_ok_and(|s| {
                                         visibility.accepts_native(s.visible, s.show_id)
                                     }) {
-                                        if !owned_window::show(hwnd, height) {
+                                        if !owned_window::show(hwnd, height, entry) {
                                             crate::logging::warn(
                                                 "[gpui] native placement rejected; next open can retry",
                                             );
@@ -3230,8 +3241,8 @@ pub(super) fn hide_ack(ack: super::host::HideAck) {
     }
 }
 
-pub(super) fn show_owned(id: u64) {
-    send_panel_command(PanelCommand::OwnedShow(id));
+pub(super) fn show_owned(id: u64, entry: LauncherEntry) {
+    send_panel_command(PanelCommand::OwnedShow(id, entry));
 }
 
 pub(crate) fn set_visible(visible: bool) {
@@ -3398,7 +3409,7 @@ mod tests {
         let mut owner = PanelVisibility::default();
         assert_eq!(
             owner.apply(std::iter::from_fn(|| rx.try_recv().ok())),
-            PanelAction::Show(1)
+            PanelAction::Show(1, super::LauncherEntry::Direct)
         );
         assert_eq!(owner.apply([PanelCommand::Refocus]), PanelAction::Focus);
     }
@@ -3426,7 +3437,7 @@ mod tests {
         let mut owner = PanelVisibility::default();
         assert_eq!(
             owner.apply([PanelCommand::Visibility(true)]),
-            PanelAction::Show(1)
+            PanelAction::Show(1, super::LauncherEntry::Direct)
         );
         assert_eq!(
             owner.apply([PanelCommand::Visibility(false)]),
@@ -3434,7 +3445,7 @@ mod tests {
         );
         assert_eq!(
             owner.apply([PanelCommand::Visibility(true)]),
-            PanelAction::Show(3)
+            PanelAction::Show(3, super::LauncherEntry::Direct)
         );
         assert_eq!(
             owner.apply([PanelCommand::RetryFocus(1)]),

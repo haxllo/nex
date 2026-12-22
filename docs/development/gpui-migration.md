@@ -194,6 +194,19 @@ over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
 open over 140 ms; closes are immediate so the lower lens/Acrylic layer is
 never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
+Native Dock All apps and the AppBar Search control carry a per-show entry
+source through the normal Launcher runtime, host and GPUI generation. They
+translate the already-settled client rectangle up from the work-area bottom
+or down from the top, on the monitor centreline, over at most 150 ms of
+motion. This first implementation keeps the window dimensions and lens
+swap-chain extent fixed rather than resizing the actual glass face into a
+small travelling tile. The existing live lens retargets its crop in place;
+pending Glass remains transparent and skips motion if it misses the initial
+150 ms readiness budget. Input, changed height or display policy cancels the
+transition; keyboard focus is acquired on the original show path. Hotkey,
+tray and Nex menu entry preserve their existing immediate placement. Windows
+reduced motion skips the new entrances entirely.
+
 The AppBar shows the foreground app's executable name after the Nex menu on
 the left, and groups every status item in one right-hand cluster like the
 macOS menu bar — network, sound, active privacy indicators, Control Center

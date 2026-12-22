@@ -24,7 +24,7 @@ use tao::event_loop::EventLoopProxy;
 
 use crate::overlay::host::{HideAck, UiCommand};
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{AppPage, GpuiRowTarget, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
+use crate::overlay::model::{AppPage, GpuiRowTarget, LauncherEntry, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
 
 /// A safe-to-clone handle to the WebView overlay. Cheap to clone
 /// (`Arc` inside) so callers like `runtime_loop.rs` can hold one
@@ -398,6 +398,10 @@ impl NativeOverlayShell {
     }
 
     pub fn show_and_focus(&self) {
+        self.show_and_focus_from(LauncherEntry::Direct);
+    }
+
+    pub(crate) fn show_and_focus_from(&self, entry: LauncherEntry) {
         self.with_state(|s| {
             s.visible = true;
             // Don't claim has_focus here — the window hasn't been shown
@@ -410,12 +414,12 @@ impl NativeOverlayShell {
             // is actually shown and gains focus.
         });
         crate::overlay::hotkey::set_overlay_visible(true);
-        self.post(UiCommand::Show);
+        self.post(UiCommand::Show(entry));
     }
 
     pub fn focus_input_and_select_all(&self) {
         self.with_state(|s| s.has_focus = true);
-        self.post(UiCommand::Show);
+        self.post(UiCommand::Show(LauncherEntry::Direct));
     }
 
     /// Focus the search input without toggling visibility.
@@ -819,7 +823,7 @@ impl NativeOverlayShell {
         self.post(UiCommand::Quit);
     }
 
-    pub(crate) fn begin_app_library(&self) {
+    pub(crate) fn begin_app_library(&self, entry: LauncherEntry) {
         self.with_state(|s| {
             s.clear_rows();
             s.set_query("");
@@ -833,7 +837,7 @@ impl NativeOverlayShell {
             s.quick_launch_visible = false;
             s.bento_view = false;
         });
-        self.show_and_focus();
+        self.show_and_focus_from(entry);
     }
 
     pub(crate) fn app_library(&self) -> Option<AppPage> {

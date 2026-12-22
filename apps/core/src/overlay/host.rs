@@ -272,7 +272,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{OverlayEvent, OverlayRowRole, SharedState, ShimState, Theme, TileSize};
+use crate::overlay::model::{LauncherEntry, OverlayEvent, OverlayRowRole, SharedState, ShimState, Theme, TileSize};
 
 use super::launcher_metrics::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, WINDOW_WIDTH};
 /// The dock rests at the launcher's compact height; its width is the page's to
@@ -437,7 +437,7 @@ pub(crate) enum UiCommand {
     #[cfg(feature = "gpui-panel")]
     NativeDock(native_dock::Event),
     /// Show + focus the overlay (builds the WebView if not yet created).
-    Show,
+    Show(LauncherEntry),
     /// Focus the search input without showing/reshowing the overlay.
     FocusInput,
     /// Hide the overlay and arm the warm-release timer.
@@ -1394,7 +1394,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
-                UiCommand::Show => {
+                UiCommand::Show(entry) => {
                     let _slow = SlowCmd::new("Show");
                     crate::runtime::log_info(&format!("[nex] host UiCommand::Show received webview_exists={} ready={} show_pending={}", webview.is_some(), ready, show_pending));
                     // The runtime marks its request before posting Show. A queued
@@ -1446,7 +1446,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                         deferred_hide_armed.store(false, Ordering::SeqCst);
                         deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
-                        super::gpui_host::show_owned(id);
+                        super::gpui_host::show_owned(id, entry);
                         return;
                     }
                 }
@@ -1724,7 +1724,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
                                 && state.lock().is_ok_and(|s| !s.visible)
                             {
-                                let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
+                                let _ = event_tx.send(OverlayEvent::OpenAppLibraryFromDock);
                             }
                         }
                         Event::Action(epoch, target, action) => {

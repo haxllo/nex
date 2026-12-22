@@ -7,6 +7,7 @@ pub(super) use chrome::{changed as edge_changed, panel};
 use super::motion;
 use super::owned_geometry::{self as geometry, Rect};
 use crate::config::PanelBackground;
+use super::super::model::LauncherEntry;
 use std::time::{Duration, Instant};
 use crate::overlay::refraction::launcher;
 use std::cell::Cell;
@@ -44,6 +45,19 @@ impl HeightMotion {
 }
 
 #[derive(Clone, Copy)]
+struct RevealMotion {
+    entry: LauncherEntry,
+    requested: Instant,
+    started: Option<Instant>,
+}
+
+impl RevealMotion {
+    fn sample(self, now: Instant) -> (f32, bool) {
+        self.started.map_or((0., false), |start| motion::progress(start, now, motion::LAUNCHER_REVEAL))
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Session {
     hwnd: isize,
     monitor: isize,
@@ -52,6 +66,7 @@ struct Session {
     /// Current animated (or settled) client height in DIP.
     shown: f64,
     motion: Option<HeightMotion>,
+    reveal: Option<RevealMotion>,
     applied: Option<Rect>,
     background: Option<PanelBackground>,
 }
@@ -92,6 +107,9 @@ pub(super) fn request_material(background: PanelBackground, allow_optics: bool) 
         // `apply` publishes or retires the live glass plan for this material.
         // A live lens keeps running until the posted placement decides.
         s.applied = None;
+        if s.reveal.is_some_and(|m| m.started.is_some()) {
+            s.reveal = None;
+        }
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
     }
@@ -127,6 +145,7 @@ unsafe extern "system" fn geometry_proc(
     ) && let Some(mut s) = ACTIVE.get()
     {
         s.applied = None;
+        s.reveal = None;
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(hwnd, RELAYOUT, 0, 0) };
     }
@@ -148,7 +167,7 @@ pub(super) fn is_active() -> bool {
     ACTIVE.get().is_some()
 }
 
-pub(super) fn show(hwnd: isize, desired: f64) -> bool {
+pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry) -> bool {
     let mut cursor = POINT::default();
     let monitor = unsafe {
         if GetCursorPos(&mut cursor) != 0 {
@@ -163,6 +182,8 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
         desired,
         shown: desired,
         motion: None,
+        reveal: (entry != LauncherEntry::Direct && crate::overlay::platform::animations_enabled())
+            .then(|| RevealMotion { entry, requested: Instant::now(), started: None }),
         applied: None,
         background: None,
     };
@@ -178,6 +199,7 @@ pub(super) fn request_height(desired: f64) {
     if s.desired == desired {
         return;
     }
+    s.reveal = None;
     let now = Instant::now();
     let current = match s.motion {
         Some(m) => {
@@ -217,6 +239,39 @@ pub(super) fn advance_motion(now: Instant) -> bool {
     if done {
         s.motion = None;
     }
+    ACTIVE.set(Some(s));
+    unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    !done
+}
+
+/// Key input can interrupt even a still-pending optical reveal. Posting a
+/// relayout keeps the owner HWND out of GPUI's current event/layout stack.
+pub(super) fn finish_reveal() {
+    let Some(mut s) = ACTIVE.get() else { return };
+    if s.reveal.take().is_some() {
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    }
+}
+
+/// Start from the first usable face, not a guessed Glass frame. If material
+/// readiness takes the whole motion budget, skip the flight altogether so a
+/// slow capture never adds a second visible wait.
+pub(super) fn advance_reveal(now: Instant, ready: bool) -> bool {
+    let Some(mut s) = ACTIVE.get() else { return false };
+    let Some(mut m) = s.reveal else { return false };
+    if m.started.is_none() {
+        if now.saturating_duration_since(m.requested) >= motion::LAUNCHER_REVEAL {
+            finish_reveal();
+            return false;
+        }
+        if !ready {
+            return true;
+        }
+        m.started = Some(now);
+    }
+    let (_, done) = m.sample(now);
+    s.reveal = (!done).then_some(m);
     ACTIVE.set(Some(s));
     unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
     !done
@@ -316,20 +371,40 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 s.motion = None;
             }
         }
-        let Some(target) = geometry::placement(work, dpi, s.shown) else {
+        let Some(settled) = geometry::placement(work, dpi, s.shown) else {
             return false;
+        };
+        let target = if let Some(m) = s.reveal {
+            let (p, done) = m.sample(Instant::now());
+            if done { s.reveal = None; }
+            geometry::reveal_placement(work, settled, m.entry, p)
+        } else {
+            settled
         };
         if !reveal && s.applied == Some(target) {
             ACTIVE.set(Some(s));
             return true;
         }
+        let translated = !reveal && s.applied.is_some_and(|previous| {
+            (previous.width, previous.height) == (target.width, target.height)
+                && previous.left == target.left && previous.top != target.top
+        });
         s.applied = None;
         ACTIVE.set(Some(s));
 
         if !settle_client(
             target,
             || measured_rects(hwnd),
-            |outer| position_without_activation(hwnd, outer),
+            |outer| {
+                if translated && measured_rects(hwnd).is_some_and(|(frame, _)| {
+                    (frame.width, frame.height) == (outer.width, outer.height)
+                }) {
+                    SetWindowPos(hwnd, std::ptr::null_mut(), outer.left, outer.top, 0, 0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE) != 0
+                } else {
+                    position_without_activation(hwnd, outer)
+                }
+            },
             |frame, client| chrome::apply(hwnd, frame, client, dpi),
         ) {
             crate::logging::warn(

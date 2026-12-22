@@ -11,11 +11,13 @@ pub(super) fn take_closed_owner<T: PartialEq>(owner: &mut Option<T>, remaining: 
     }
 }
 
+use super::super::model::LauncherEntry;
+
 #[derive(Clone, Copy)]
 pub(super) enum PanelCommand {
     Visibility(bool),
     /// Authoritative host show ID; stale owner work must never refocus a later session.
-    OwnedShow(u64),
+    OwnedShow(u64, LauncherEntry),
     Refocus,
     RetryFocus(u64),
 }
@@ -23,7 +25,7 @@ pub(super) enum PanelCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PanelAction {
     None,
-    Show(u64),
+    Show(u64, LauncherEntry),
     Hide,
     Focus,
     RetryFocus,
@@ -31,7 +33,7 @@ pub(super) enum PanelAction {
 
 impl PanelAction {
     pub(super) fn resets_hover(&self) -> bool {
-        matches!(self, Self::Hide | Self::Show(_))
+        matches!(self, Self::Hide | Self::Show(..))
     }
 }
 
@@ -46,6 +48,7 @@ pub(super) struct PanelVisibility {
     visible: bool,
     generation: u64,
     show_id: Option<u64>,
+    entry: LauncherEntry,
 }
 
 impl PanelVisibility {
@@ -61,14 +64,16 @@ impl PanelVisibility {
         let mut focus = None;
         for command in commands {
             match command {
-                PanelCommand::OwnedShow(id) if self.show_id != Some(id) || !self.visible => {
+                PanelCommand::OwnedShow(id, entry) if self.show_id != Some(id) || !self.visible => {
                     self.visible = true;
                     self.show_id = Some(id);
+                    self.entry = entry;
                     self.generation = self.generation.wrapping_add(1);
                 }
                 PanelCommand::Visibility(visible) if visible != self.visible => {
                     self.visible = visible;
                     self.show_id = None;
+                    self.entry = LauncherEntry::Direct;
                     self.generation = self.generation.wrapping_add(1);
                 }
                 PanelCommand::Refocus if self.visible => focus = Some((self.generation, false)),
@@ -83,7 +88,7 @@ impl PanelVisibility {
             }
         }
         if self.visible && self.generation != previous.generation {
-            PanelAction::Show(self.generation)
+            PanelAction::Show(self.generation, self.entry)
         } else if !self.visible && previous.visible {
             PanelAction::Hide
         } else if self.visible {
@@ -116,9 +121,9 @@ mod tests {
     fn gpui_hover_resets_on_real_and_coalesced_boundaries_not_on_focus_or_refresh() {
         use PanelCommand::*;
         let mut panel = PanelVisibility::default();
-        assert!(panel.apply([OwnedShow(1)]).resets_hover());
+        assert!(panel.apply([OwnedShow(1, LauncherEntry::Direct)]).resets_hover());
         assert!(!panel.apply([Refocus]).resets_hover());
-        assert!(panel.apply([Visibility(false), OwnedShow(2)]).resets_hover());
+        assert!(panel.apply([Visibility(false), OwnedShow(2, LauncherEntry::Direct)]).resets_hover());
         assert!(!panel.apply([RetryFocus(1)]).resets_hover());
         assert!(panel.apply([Visibility(false)]).resets_hover());
 
@@ -135,15 +140,15 @@ mod tests {
     fn gpui_owned_show_is_cancelled_by_hide_or_a_new_host_generation() {
         let mut owner = PanelVisibility::default();
         assert_eq!(
-            owner.apply([PanelCommand::OwnedShow(42)]),
-            PanelAction::Show(1)
+            owner.apply([PanelCommand::OwnedShow(42, LauncherEntry::Direct)]),
+            PanelAction::Show(1, LauncherEntry::Direct)
         );
         assert!(owner.accepts_native(true, 42));
         assert!(!owner.accepts_native(false, 42)); // hide requested while preparing
         assert!(!owner.accepts_native(true, 43)); // reopened before this owner turn
         assert_eq!(
-            owner.apply([PanelCommand::Visibility(false), PanelCommand::OwnedShow(43)]),
-            PanelAction::Show(3)
+            owner.apply([PanelCommand::Visibility(false), PanelCommand::OwnedShow(43, LauncherEntry::Direct)]),
+            PanelAction::Show(3, LauncherEntry::Direct)
         );
         assert_eq!(
             owner.apply([PanelCommand::RetryFocus(1)]),
@@ -151,7 +156,7 @@ mod tests {
         );
         assert!(owner.accepts_native(true, 43));
         assert_eq!(
-            owner.apply([PanelCommand::OwnedShow(43)]),
+            owner.apply([PanelCommand::OwnedShow(43, LauncherEntry::Direct)]),
             PanelAction::None
         );
     }
@@ -160,7 +165,7 @@ mod tests {
         let mut owner = PanelVisibility::default();
         assert_eq!(
             owner.apply([
-                PanelCommand::OwnedShow(1),
+                PanelCommand::OwnedShow(1, LauncherEntry::Direct),
                 PanelCommand::Refocus,
                 PanelCommand::Visibility(false)
             ]),
@@ -172,4 +177,15 @@ mod tests {
             PanelAction::None
         );
     }
+    #[test]
+    fn entry_is_scoped_to_current_owned_show() {
+        let mut owner = PanelVisibility::default();
+        use LauncherEntry::*;
+        use PanelCommand::*;
+        assert_eq!(owner.apply([OwnedShow(1, DockAllApps)]), PanelAction::Show(1, DockAllApps));
+        assert_eq!(owner.apply([OwnedShow(1, AppBarSearch)]), PanelAction::None);
+        assert_eq!(owner.apply([Visibility(false), OwnedShow(2, AppBarSearch)]), PanelAction::Show(3, AppBarSearch));
+        assert_eq!(owner.apply([Visibility(false), OwnedShow(3, Direct)]), PanelAction::Show(5, Direct));
+    }
+
 }

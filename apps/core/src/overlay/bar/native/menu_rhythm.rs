@@ -9,6 +9,10 @@ pub(super) const INSET: f32 = 6.;
 pub(super) const GAP: f32 = 10.;
 pub(super) const SMALL_GAP: f32 = 4.;
 pub(super) const RADIUS: f32 = 8.;
+/// Floating bento card metrics: cards keep the original row footprint while
+/// each tile insets vertically inside it, leaving a 2 DIP gap above and below.
+pub(super) const CARD_GAP: f32 = 4.;
+pub(super) const CARD_RADIUS: f32 = 10.;
 pub(super) const BUTTON: f32 = 34.;
 pub(super) const ROW: f32 = 40.;
 pub(super) const DOUBLE: f32 = ROW * 2.;

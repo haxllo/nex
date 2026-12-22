@@ -76,16 +76,19 @@ impl Menu {
         let accent = self.theme.accent;
         let track = self.theme.track;
         let knob = self.theme.bg_raised;
+        let fill = self.card_fill();
         div()
             .id(("popup-slider", index))
             .flex_none()
             .flex()
             .flex_col()
-            .h(px(rhythm::SLIDER))
+            .h(px(rhythm::SLIDER - rhythm::CARD_GAP))
+            .w_full()
             .border(px(rhythm::STROKE))
             .border_color(transparent_black())
             .px(px(rhythm::TARGET_PAD))
-            .rounded(px(rhythm::RADIUS))
+            .rounded(px(rhythm::CARD_RADIUS))
+            .bg(fill)
             .when(self.selected == Some(index), |s| {
                 s.bg(self.theme.sel).border_color(self.theme.sel_border)
             })

@@ -75,6 +75,8 @@ impl Menu {
             _ => ("controls-output.svg", ""),
         };
         let h = if home { rhythm::DOUBLE } else { rhythm::ROW };
+        let tile_h = (h - rhythm::CARD_GAP).max(16.);
+        let fill = self.card_fill();
         let label = div()
             .min_w_0()
             .flex_1()
@@ -100,7 +102,7 @@ impl Menu {
         let percent = row.detail.strip_suffix('%').and_then(|v| v.parse::<u8>().ok());
         let item = self
             .target(i, cx)
-            .h(px(h))
+            .h(px(tile_h))
             .when(home, |s| s.child(div().w(px(24.)).flex_none().flex().justify_center()
                 .child(glyph(icon, 19., self.accent()))))
             .when(!home, |s| s.child(glyph(icon, 16., ink).flex_none()))
@@ -127,7 +129,18 @@ impl Menu {
             })
             .when(row.checked, |s| {
                 s.child(glyph("controls-check.svg", 16., self.accent()).flex_none())
-            });
-        section.child(item)
+            })
+            .w_full()
+            .rounded(px(rhythm::CARD_RADIUS))
+            .bg(fill);
+        section.child(
+            div()
+                .w_full()
+                .px(px(2.))
+                .h(px(h))
+                .flex()
+                .items_center()
+                .child(item),
+        )
     }
 }

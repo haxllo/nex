@@ -602,6 +602,12 @@ impl Menu {
     fn body_ink(&self) -> Rgba {
         self.theme.text
     }
+    /// Subtle glass tile fill for floating bento cards.
+    fn card_fill(&self) -> Rgba {
+        let mut fill = self.theme.text;
+        fill.a = 0.045;
+        fill
+    }
     fn secondary(&self) -> Rgba {
         self.theme.text_dim
     }
@@ -938,12 +944,26 @@ impl Render for Menu {
             }
             let section = self.section(r.separator);
             if let (Some(Choice::Level(rail)), Some(level)) = (r.choice, r.level) {
-                list = list.child(section.child(self.level_row(i, rail, &r.label, level, cx)));
+                let tile = div()
+                    .w_full()
+                    .px(px(2.))
+                    .h(px(rhythm::SLIDER))
+                    .flex()
+                    .items_center()
+                    .child(self.level_row(i, rail, &r.label, level, cx));
+                list = list.child(section.child(tile));
                 continue;
             }
+            let row_h = rhythm::height(r);
+            let tile_h = if r.heading {
+                row_h
+            } else {
+                (row_h - rhythm::CARD_GAP).max(16.)
+            };
+            let fill = self.card_fill();
             let row = self
                 .target(i, cx)
-                .h(px(rhythm::height(r)))
+                .h(px(tile_h))
                 .when(r.heading, |s| {
                     s.px(px(rhythm::INSET))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1020,8 +1040,25 @@ impl Render for Menu {
                         16.,
                         self.accent(),
                     ))
+                })
+                .when(!r.heading, |s| {
+                    s.w_full()
+                        .rounded(px(rhythm::CARD_RADIUS))
+                        .bg(fill)
                 });
-            list = list.child(section.child(row));
+            if r.heading {
+                list = list.child(section.child(row));
+            } else {
+                list = list.child(section.child(
+                    div()
+                        .w_full()
+                        .px(px(2.))
+                        .h(px(row_h))
+                        .flex()
+                        .items_center()
+                        .child(row),
+                ));
+            }
         }
         // Only animate the content on navigation. The capture surface,
         // scroll targets and click bounds are stationary from frame one.

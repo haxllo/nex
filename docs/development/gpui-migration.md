@@ -196,7 +196,9 @@ never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
 In Glass mode the AppBar strip gets a capture-free frosted Desktop Acrylic
 body and a unified SF-style stroke icon set (search, network, sound, privacy,
-Control Center, chevron). The AppBar shows the foreground app's executable
+Control Center, chevron). Dropdown rows render as inset floating bento tiles
+(10 DIP radius, subtle glass fill, 2 DIP vertical gaps) inside the existing
+popup frame; row footprints, scrolling, and panel heights stay unchanged. The AppBar shows the foreground app's executable
 name after the Nex menu on the left, and groups every status item in one
 right-hand cluster like the
 macOS menu bar — network, sound, active privacy indicators, Control Center

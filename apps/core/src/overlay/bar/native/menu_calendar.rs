@@ -180,8 +180,12 @@ impl Menu {
                     .child(row.detail.clone()),
             );
         }
+        let fill = self.card_fill();
         self.section(true).child(
             div()
+                .mx(px(2.))
+                .rounded(px(rhythm::CARD_RADIUS))
+                .bg(fill)
                 .pl(px(rhythm::INSET))
                 .py(px(rhythm::SMALL_GAP))
                 .flex()

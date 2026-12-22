@@ -1,6 +1,6 @@
 //! Search stays centered as privacy, power and audio state change.
 //! Sound and network have their own anchors for direct device access.
-use super::super::policy::{DATE_CAP, OUTPUT_CAP, SIDE_INSET, TIME_CAP, center_layout};
+use super::super::policy::{DATE_CAP, SIDE_INSET, TIME_CAP, center_layout};
 use super::{Hit, Reply, STATUS_FONT, Strip, Tones, alpha, glyph};
 use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
 use crate::overlay::gpui_widgets::tooltip;
@@ -50,7 +50,10 @@ impl Strip {
             })
             .tooltip(tooltip(tip, "Search apps and files"));
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
-        let mut left = lane().child(brand).child(divider(ink));
+        // Left carries the Nex menu; every status item lives in one consistent
+        // right-hand cluster like the macOS menu bar. No inline labels expand
+        // the strip when privacy or output state changes.
+        let left = lane().child(brand);
 
         let clock = self
             .button("bar-clock", Hit::Clock)
@@ -78,10 +81,17 @@ impl Strip {
             )
             .tooltip(tooltip(tip, "Calendar and notifications"));
 
-        let mut sound = self
+        let sound_tip = if m.muted {
+            "Sound — Muted".to_owned()
+        } else if let Some(name) = m.mic_output.as_ref() {
+            format!("Sound — {name}")
+        } else {
+            "Sound".to_owned()
+        };
+        let sound = self
             .button("bar-sound", Hit::Sound)
-            .px(px(8.))
-            .gap(px(11.))
+            .w(px(30.))
+            .justify_center()
             .child(glyph(
                 if m.muted {
                     "bar-muted.svg"
@@ -90,52 +100,8 @@ impl Strip {
                 },
                 16.,
                 ink,
-            ));
-        if let Some(name) = m.mic_output.as_ref().filter(|_| layout.output_label) {
-            sound = sound.child(
-                div()
-                    .max_w(px(OUTPUT_CAP as f32))
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(name.clone()),
-            );
-        }
-        let sound_tip = if m.muted {
-            "Sound — Muted".to_owned()
-        } else if let Some(name) = m.mic_output.as_ref() {
-            format!("Sound — {name}")
-        } else {
-            "Sound".to_owned()
-        };
-        sound = sound.tooltip(tooltip(tip, sound_tip));
-        left = left.child(sound);
-        if m.privacy.camera {
-            left = left.child(
-                self.button("bar-privacy-camera", Hit::PrivacyCamera)
-                    .w(px(26.))
-                    .justify_center()
-                    .child(glyph("controls-camera.svg", 16., rgb(tones.camera)))
-                    .tooltip(tooltip(tip, "Camera in use — open privacy settings")),
-            );
-        }
-        if m.privacy.microphone {
-            let mic = rgb(tones.microphone);
-            left = left.child(
-                self.button("bar-privacy-mic", Hit::PrivacyMic)
-                    .gap(px(6.))
-                    .child(glyph("controls-mic.svg", 16., mic))
-                    .when(layout.mic_label, |s| {
-                        s.child(
-                            div()
-                                .flex_none()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(mic)
-                                .child("Mic in use"),
-                        )
-                    })
-                    .tooltip(tooltip(tip, "Microphone in use — open privacy settings")),
-            );
-        }
+            ))
+            .tooltip(tooltip(tip, sound_tip));
 
         let network = self
             .button("bar-network", Hit::Network)
@@ -247,7 +213,36 @@ impl Strip {
             .when(!wallpaper && !self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)
             .child(search)
-            .child(lane().justify_end().gap(px(2.)).font(STATUS_FONT.clone())
-                .text_size(px(12.)).child(network).child(controls).child(divider(ink)).child(clock))
+            .child({
+                let mut right = lane()
+                    .justify_end()
+                    .gap(px(2.))
+                    .font(STATUS_FONT.clone())
+                    .text_size(px(12.))
+                    .child(network)
+                    .child(sound);
+                if m.privacy.camera {
+                    right = right.child(
+                        self.button("bar-privacy-camera", Hit::PrivacyCamera)
+                            .w(px(26.))
+                            .justify_center()
+                            .child(glyph("controls-camera.svg", 16., rgb(tones.camera)))
+                            .tooltip(tooltip(tip, "Camera in use — open privacy settings")),
+                    );
+                }
+                if m.privacy.microphone {
+                    right = right.child(
+                        self.button("bar-privacy-mic", Hit::PrivacyMic)
+                            .w(px(26.))
+                            .justify_center()
+                            .child(glyph("controls-mic.svg", 16., rgb(tones.microphone)))
+                            .tooltip(tooltip(
+                                tip,
+                                "Microphone in use — open privacy settings",
+                            )),
+                    );
+                }
+                right.child(controls).child(divider(ink)).child(clock)
+            })
     }
 }

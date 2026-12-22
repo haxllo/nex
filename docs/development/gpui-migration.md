@@ -194,10 +194,14 @@ over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
 open over 140 ms; closes are immediate so the lower lens/Acrylic layer is
 never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
-AppBar strip items carry stateful tooltips (search, sound output, network,
-battery via Control Center, clock), the battery is a compact level/charging
-glyph with its percentage in the tooltip, and Launcher footer buttons share
-the pressed state. Camera and microphone privacy indicators are buttons that
+The AppBar now groups every status item in one right-hand cluster like the
+macOS menu bar — network, sound, active privacy indicators, Control Center
+with the compact battery glyph, divider, clock — while the left holds the Nex
+menu and the search pill stays centered. Sound and privacy items are icon-only
+with stateful tooltips (device name on Sound, exact battery percentage on
+Control Center); inline "Mic in use" and output-device labels were removed
+so activating privacy never shifts or stretches the strip. Launcher footer
+buttons share the pressed state. Camera and microphone privacy indicators are buttons that
 open the matching Windows privacy settings page. Their state comes from live
 Core Audio capture sessions (microphone) and the Media Foundation sensor
 activity monitor (camera) on a dedicated privacy worker, with the

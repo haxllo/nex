@@ -208,10 +208,13 @@ reverses from its current applied sheet toward the same centered source.
 The validated native foreground-departure route uses the same visual exit
 as the outside-click hook, preserving the clicked application's foreground
 regardless of which event owns dismissal. Native input is disabled immediately;
-the owner verifies enabled state, keyboard focus, mouse capture and hit-test
-readback before starting the visual clock. The foreground HWND can temporarily
-still identify the disabled launcher while Windows dispatches the outside
-click; it is diagnostic only, not a reason to skip the animation. The owner
+the owner verifies enabled state, keyboard focus and mouse capture readback
+before starting the visual clock. `WindowFromPoint` is diagnostic only: on
+Windows 11 it can still return a disabled HWND owned by the calling thread even
+though Windows no longer routes user input to it, so it must not veto the
+reverse. The foreground HWND can likewise temporarily still identify the
+disabled launcher while Windows dispatches the outside click; it is also
+diagnostic only. The owner
 timer bounds the visual exit independently of render cadence; forced/sync hides, a direct session,
 lost material/policy, or a failed input handoff hide at once. An interrupted
 same-source/same-monitor/same-size reopen may reuse measured geometry only,

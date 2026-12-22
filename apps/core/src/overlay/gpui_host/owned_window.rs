@@ -366,7 +366,11 @@ pub(super) fn reopen_seed(entry: LauncherEntry) -> Option<ReopenSeed> {
 /// The foreground HWND is an asynchronous activation record, not a proof
 /// of keyboard focus. Mouse-down hooks can dispatch dismissal before
 /// Windows has finished activating the clicked window. Disabling an HWND
-/// removes its input; require actual focus/capture/hit-test readback instead.
+/// removes its input; require actual focus/capture readback instead.
+///
+/// `hit_owner` is diagnostic only: on Windows 11, `WindowFromPoint` can
+/// return a disabled HWND owned by the calling thread even though Windows
+/// no longer routes user input to it, so it is not a valid refusal gate.
 #[derive(Clone, Copy, Debug)]
 struct ExitInput {
     visible: bool,
@@ -383,7 +387,6 @@ impl ExitInput {
         else if self.enabled { Some("owner still enabled") }
         else if self.owns_focus { Some("keyboard focus still owned") }
         else if self.owns_capture { Some("mouse capture still owned") }
-        else if self.hit_owner { Some("owner still hit-testable") }
         else { None }
     }
 }
@@ -965,12 +968,15 @@ mod tests {
         // outside mouse-down. This no longer vetoes an input-disabled exit.
         assert_eq!(released.refusal(), None);
         assert_eq!(ExitInput { foreground: false, ..released }.refusal(), None);
+        // WindowFromPoint may still name a disabled same-thread HWND on
+        // Windows 11; input is already disabled, so this must not veto the
+        // reverse animation.
+        assert_eq!(ExitInput { hit_owner: true, ..released }.refusal(), None);
         for (state, reason) in [
             (ExitInput { visible: false, ..released }, "owner hidden"),
             (ExitInput { enabled: true, ..released }, "owner still enabled"),
             (ExitInput { owns_focus: true, ..released }, "keyboard focus still owned"),
             (ExitInput { owns_capture: true, ..released }, "mouse capture still owned"),
-            (ExitInput { hit_owner: true, ..released }, "owner still hit-testable"),
         ] {
             assert_eq!(state.refusal(), Some(reason));
         }

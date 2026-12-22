@@ -208,6 +208,50 @@ pub fn foreground_is_fullscreen() -> bool {
     window_is_fullscreen(window)
 }
 
+/// The executable name of the foreground application (the last foreign
+/// foreground while one of Nex's own windows is active).
+pub fn foreground_app_name() -> Option<String> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let mut hwnd = foreground;
+        let mut pid = 0u32;
+        if !hwnd.0.is_null() {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() {
+            let remembered = LAST_FOREIGN_FOREGROUND.load(Ordering::Relaxed);
+            if remembered == 0 {
+                return None;
+            }
+            hwnd = HWND(remembered as *mut _);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                LAST_FOREIGN_FOREGROUND.store(0, Ordering::Relaxed);
+                return None;
+            }
+        } else {
+            let mut class = [0u16; 128];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let class = String::from_utf16_lossy(&class[..len]);
+            if shell_class(&class) {
+                LAST_FOREIGN_FOREGROUND.store(0, Ordering::Relaxed);
+                return None;
+            }
+            LAST_FOREIGN_FOREGROUND.store(hwnd.0 as isize, Ordering::Relaxed);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let path = process_path(pid)?;
+        let stem = std::path::Path::new(&path)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .filter(|stem| !stem.is_empty())?;
+        Some(stem)
+    }
+}
+
 /// A custom title bar can retain a maximized window's caption and sizing
 /// frame but omit WS_SYSMENU (so it lacks the full WS_OVERLAPPEDWINDOW mask).
 /// During a tray restore it may momentarily cover even the reserved edge.

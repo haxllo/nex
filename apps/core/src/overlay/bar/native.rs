@@ -82,9 +82,29 @@ struct Model {
     battery: Option<crate::status::Battery>,
     privacy: crate::status::Privacy,
     mic_output: Option<String>,
+    app: Option<String>,
 }
 impl Model {
     fn capture(config: &BarConfig, machine: &crate::status::Status, clock: Clock) -> Self {
+        fn foreground_app() -> Option<String> {
+            use std::cell::RefCell;
+            use std::time::{Duration, Instant};
+            thread_local! {
+                static CACHE: RefCell<Option<(Instant, Option<String>)>> = RefCell::new(None);
+            }
+            CACHE.with(|cell| {
+                let now = Instant::now();
+                let mut slot = cell.borrow_mut();
+                if let Some((at, value)) = slot.as_ref()
+                    && now.saturating_duration_since(*at) < Duration::from_secs(1)
+                {
+                    return value.clone();
+                }
+                let value = crate::window_list::foreground_app_name();
+                *slot = Some((now, value.clone()));
+                value
+            })
+        }
         let colour = super::bar_colour(config);
         let light_surface = super::surface_is_light(colour);
         Self {
@@ -104,6 +124,7 @@ impl Model {
             battery: machine.battery,
             privacy: machine.privacy,
             mic_output: center::mic_output(machine),
+            app: foreground_app(),
         }
     }
 }

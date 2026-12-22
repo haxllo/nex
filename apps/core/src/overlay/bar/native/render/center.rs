@@ -15,7 +15,12 @@ impl Strip {
     pub(super) fn center_strip(&self, wallpaper: bool) -> Stateful<Div> {
         let m = &self.model;
         let ink = rgb(m.ink);
-        let tones = if wallpaper { Tones::on_wallpaper(m.light_surface) } else { Tones::new(m.light_surface) };
+        let glass_strip = matches!(self.model.material, super::super::acrylic::Material::Glass { .. });
+        let tones = if wallpaper || glass_strip {
+            Tones::on_wallpaper(m.light_surface)
+        } else {
+            Tones::new(m.light_surface)
+        };
         let accent = rgb(if m.light_surface { 0x5659ce } else { 0x9498ff });
         let tip = Theme::for_mode(if m.light_surface { ThemeMode::Light } else { ThemeMode::Dark });
         let layout = center_layout(self.band.w, self.band.dpi);

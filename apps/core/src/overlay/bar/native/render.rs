@@ -257,7 +257,15 @@ impl Client for Strip {
     const ROLE: &'static str = "AppBar";
 
     fn surface(&mut self) -> &mut Surface { &mut self.surface }
-    fn style(&self) -> (PanelBackground, ThemeMode) { self.model.material.style(self.model.light_surface) }
+    fn style(&self) -> (PanelBackground, ThemeMode) {
+        let mode = if self.model.light_surface { ThemeMode::Light } else { ThemeMode::Dark };
+        match self.model.material {
+            // Glass strip gets a real frosted Desktop Acrylic body, capture-free;
+            // the popups still use the live lens or their own Acrylic fallback.
+            Material::Glass { .. } => (PanelBackground::Acrylic, mode),
+            material => material.style(self.model.light_surface),
+        }
+    }
     fn material_policy(&self) -> usize { super::acrylic::revision() }
     fn layout(&self, window: &Window, raw: isize) -> Layout {
         if raw != self.hwnd || !self.alive.load(Ordering::Acquire) || !win::owned(raw, self.token)
@@ -323,7 +331,7 @@ impl Render for Strip {
             }
             self.glass_policy.is_some_and(|(_, _, allowed)| allowed)
         } else { false };
-        let wallpaper = wallpaper && !self.surface.has_layer();
+        let wallpaper = wallpaper && !self.surface.live() && !self.surface.has_layer();
         if wallpaper != self.wallpaper_active {
             // A premultiplied top-tree swapchain alone is not proof that the
             // top-level window beneath it is transparent. Activate only the

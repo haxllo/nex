@@ -1669,7 +1669,12 @@ mod gpui_controls_lease_tests {
         lease.refresh(false, false, &machine, 1).unwrap();
         assert_eq!(lease.token(), 17);
         assert_eq!(lease.page, Some(Page::Home));
-        assert!(rx.try_recv().unwrap().bindings_changed);
+        let home = rx.try_recv().unwrap();
+        assert_eq!((home.revision, home.page), (2, Some(Page::Home)));
+        // This empty fixture has the same audio binding and no physical
+        // radio/brightness/media receipts on either page. The page change
+        // still resets the view even when hardware bindings are identical.
+        assert!(!home.bindings_changed);
         lease.navigate(2, Page::Display);
         lease.refresh(false, false, &machine, 1).unwrap();
         assert_eq!(lease.page, Some(Page::Display));

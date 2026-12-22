@@ -17,12 +17,6 @@ pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// Smooth 0..1 opacity curve used alongside the directional Launcher morph.
-pub(crate) fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Normalized eased progress for a transition that started at `started`.
 /// Returns `(progress, finished)` where `progress` is 1.0 when finished.
 pub(crate) fn progress(started: Instant, now: Instant, duration: Duration) -> (f32, bool) {

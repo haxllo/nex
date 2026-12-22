@@ -253,6 +253,11 @@ pub(crate) fn busy() -> bool {
     GLASS.with(|cell| cell.borrow().busy())
 }
 
+/// Bounded wait for the latest published launcher lens plan to be presented.
+pub(crate) fn wait_frame(timeout: std::time::Duration) {
+    GLASS.with(|cell| cell.borrow().wait_frame(timeout));
+}
+
 pub(crate) fn startable() -> Option<Plan> {
     GLASS.with(|cell| cell.borrow().startable())
 }

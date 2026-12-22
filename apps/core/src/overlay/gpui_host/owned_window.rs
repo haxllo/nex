@@ -67,12 +67,11 @@ impl RevealMotion {
         self.started.map_or((0., false), |start| motion::progress(start, now, motion::LAUNCHER_REVEAL))
     }
 
-    /// Whole-surface fade along the opening morph: starts fully transparent
-    /// after the first verified lens frame and reaches full opacity at settle.
+    /// Whole-surface fade follows the same eased geometry progress as the
+    /// sheet morph, so the panel consolidates as it grows instead of lagging
+    /// behind on an independent opacity clock.
     fn fade(self, now: Instant) -> f32 {
-        let Some(start) = self.started else { return 0.0 };
-        let (t, _) = motion::linear_progress(start, now, motion::LAUNCHER_REVEAL);
-        motion::smoothstep(t)
+        self.sample(now).0
     }
 }
 
@@ -117,7 +116,7 @@ impl CloseMotion {
 
     fn fade(self, now: Instant) -> f32 {
         let (t, _) = motion::linear_progress(self.started, now, self.duration);
-        self.from_fade * (1.0 - motion::smoothstep(t))
+        self.from_fade * (1.0 - t.powi(3))
     }
 }
 
@@ -220,19 +219,10 @@ pub(super) fn sheet() -> Option<Rect> {
 }
 
 /// Whole-surface opacity for the GPUI layer alongside the optical sheet's
-/// shader fade. Settled surfaces return 1.0; directional reveal/reverse ease
-/// from 0 → 1 and 1 → 0 along the same clock as the geometry morph.
+/// shader fade. Read the fade published with the applied geometry so both
+/// layers share one sample instead of recomputing separate clocks.
 pub(super) fn reveal_ink_opacity() -> f32 {
-    ACTIVE.get().map_or(1., |s| {
-        let now = Instant::now();
-        if let Some(close) = s.close {
-            close.fade(now)
-        } else if let Some(reveal) = s.reveal {
-            reveal.fade(now)
-        } else {
-            1.0
-        }
-    })
+    ACTIVE.get().map_or(1., |s| s.fade.clamp(0.0, 1.0))
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {
@@ -571,6 +561,7 @@ fn advance_close(now: Instant) {
         hide();
         return;
     }
+    sync_lens_frame();
     unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
 }
 
@@ -746,6 +737,7 @@ fn advance_reveal_tick(now: Instant) {
         if !apply(s, false) {
             launcher::stop();
         }
+        sync_lens_frame();
         unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
         return;
     }
@@ -755,11 +747,19 @@ fn advance_reveal_tick(now: Instant) {
     if !apply(s, false) {
         launcher::stop();
     }
+    sync_lens_frame();
     unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
 }
 
 // Installing a region can synchronously change the non-client insets. Allow
 // one pass using those new measurements before declaring real placement loss.
+
+/// Keep the GPUI content frame behind the lower Glass frame it belongs to.
+/// Bounded so a slow/refused worker cannot stall the owner; non-optical
+/// surfaces have no active show and return immediately.
+fn sync_lens_frame() {
+    crate::overlay::refraction::launcher::wait_frame(Duration::from_millis(12));
+}
 // Both the initial reveal and a visible relayout use this same bounded path.
 fn settle_client(
     target: Rect,

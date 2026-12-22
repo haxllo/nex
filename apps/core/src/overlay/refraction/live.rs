@@ -356,6 +356,10 @@ struct Show {
     /// pulse and wake so a resize or picker change reuses the running capture
     /// instead of tearing the optical surface down and falling back to solid.
     plan: Mutex<Plan>,
+    /// Monotonic plan revision, incremented under the plan lock on each
+    /// `update`, and the revision already presented by the worker.
+    revision: std::sync::atomic::AtomicU64,
+    presented: std::sync::atomic::AtomicU64,
     first: Ticket,
     second: Mutex<Option<Ticket>>,
     /// Poked when the owner publishes a new plan, so a re-clip is composed
@@ -397,11 +401,27 @@ impl Show {
             ticket.retire();
         }
     }
+    fn mark_presented(&self, applied: &Plan) {
+        let plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+        if *plan == *applied {
+            let revision = self.revision.load(Ordering::Acquire);
+            self.presented.store(revision, Ordering::Release);
+        }
+    }
+
+    fn frame_presented(&self) -> bool {
+        let _plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+        self.presented.load(Ordering::Acquire) == self.revision.load(Ordering::Acquire)
+    }
+
     /// Publish a new geometry for the same surface. A second sheet that
     /// appears gets its own receipt; an already-live first receipt stays live
     /// throughout.
     fn update(&self, next: Plan) {
-        *self.plan.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        let mut plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+        *plan = next;
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        drop(plan);
         let mut second = self.second.lock().unwrap_or_else(|p| p.into_inner());
         if next.geometry.planes[1].is_none() {
             *second = None;
@@ -502,6 +522,24 @@ impl Glass {
                 .is_some_and(|r| r.pending_teardown.load(Ordering::Acquire))
     }
 
+    /// Wait, bounded, until the worker has presented the latest published
+    /// plan. The directional Launcher uses this to keep GPUI content and the
+    /// native region from running ahead of the lower Glass sheet.
+    pub(crate) fn wait_frame(&self, timeout: std::time::Duration) {
+        let Some(show) = self.current.as_ref() else { return };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if show.failed() || show.frame_presented() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            std::thread::sleep((deadline - now).min(std::time::Duration::from_micros(250)));
+        }
+    }
+
     /// The last show failed (source, compositor or policy refused it).
     pub(crate) fn failed(&self) -> bool {
         self.current.as_ref().is_some_and(|r| r.failed())
@@ -567,6 +605,8 @@ impl Glass {
         }
         let show = Arc::new(Show {
             plan: Mutex::new(plan),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            presented: std::sync::atomic::AtomicU64::new(u64::MAX),
             first: Ticket::new(stamp),
             second: Mutex::new(plan.geometry.planes[1].map(|_| Ticket::new(stamp))),
             wake: self.wake.clone().expect("wake sender exists with the worker"),
@@ -859,6 +899,7 @@ fn render(
     }
     paint.present(presenter)?;
     if !tickets.iter().flatten().any(Ticket::pending) {
+        show.mark_presented(applied);
         return Ok(false);
     }
     unsafe { presenter.dcomp.WaitForCommitCompletion() }
@@ -870,6 +911,7 @@ fn render(
         return Ok(false);
     }
     paint.acknowledge(&tickets)?;
+    show.mark_presented(applied);
     let [first, second] = [tickets[0].as_ref().and_then(Ticket::ink), tickets[1].as_ref().and_then(Ticket::ink)];
     crate::logging::info(&format!(
         "[gpui] {} live Glass ink={first:?} second={second:?}",
@@ -1115,6 +1157,8 @@ mod in_place_tests {
         glass.plan = Some(old);
         glass.current = Some(Arc::new(Show {
             plan: Mutex::new(old),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            presented: std::sync::atomic::AtomicU64::new(u64::MAX),
             first: prior.clone(),
             second: Mutex::new(None),
             wake: bounded(1).0,
@@ -1146,6 +1190,8 @@ mod in_place_tests {
         let strip_only = plan(2, false);
         let show = Show {
             plan: Mutex::new(strip_only),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            presented: std::sync::atomic::AtomicU64::new(u64::MAX),
             first: Ticket::new(0),
             second: Mutex::new(None),
             wake: bounded(1).0,

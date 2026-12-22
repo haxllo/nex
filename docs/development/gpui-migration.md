@@ -196,16 +196,14 @@ never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
 Native Dock All apps and the AppBar Search control carry a per-show entry
 source through the normal Launcher runtime, host and GPUI generation. They
-translate the already-settled client rectangle up from the work-area bottom
-or down from the top, on the monitor centreline, over at most 150 ms of
-motion. This first implementation keeps the window dimensions and lens
-swap-chain extent fixed rather than resizing the actual glass face into a
-small travelling tile. The existing live lens retargets its crop in place;
-pending Glass remains transparent and skips motion if it misses the initial
-150 ms readiness budget. Input, changed height or display policy cancels the
-transition; keyboard focus is acquired on the original show path. Hotkey,
-tray and Nex menu entry preserve their existing immediate placement. Windows
-reduced motion skips the new entrances entirely.
+morph a small rounded sheet into the full client along the monitor centreline
+from the bottom or top, over 150 ms. The settled client and lens swap-chain
+extent stay fixed while the shape, crop, input contour and origin change.
+The existing live lens retargets in place; pending Glass remains transparent
+and skips motion if it misses the 300 ms qualification budget. Input, changed
+height or display policy cancels the transition; keyboard focus is acquired
+on the original show path. Hotkey, tray and Nex menu entry preserve their
+existing immediate placement. Windows reduced motion skips the morph entirely.
 
 The AppBar shows the foreground app's executable name after the Nex menu on
 the left, and groups every status item in one right-hand cluster like the
@@ -753,6 +751,25 @@ inline-only results, and pre-dispatch input aren't included. This trace
 does not timestamp the visible frame. The trace contains timing and numeric
 generation only, not query text, paths, or result names. Leave the flag
 unset for normal use and for visual latency measurements.
+
+### Directional launcher morph and repeat-open material handoff
+
+Dock All apps grows from a small bottom-centered rounded sheet and AppBar
+Search grows from a small top-centered sheet. The client viewport keeps its
+settled layout and swap chain dimensions; the local sheet grows and the
+owner travels vertically, with the native input contour following it.
+Glass refracts the measured sheet, not a scaled screenshot. Text is never
+scaled; it fades into the normal layout as the sheet opens. Key input,
+content-height changes and reduced motion retain the existing instant path.
+
+Each authoritative open retires the previous optical show, including when
+a hide/reopen was coalesced. First receipt qualification uses a fresh capture
+frame and the exact current plan; retained texture re-clips never run before
+the first accepted frame. Short transient placement failures can retry
+within 300 ms; consent, capture exclusions and safe Acrylic fallback
+remain unchanged. Check rapid AppBar open/hide/reopen in Glass and compare
+each successful open with the live material log. Test the directional shapes
+at 100%, 125%, and 150% and confirm the hotkey does not animate.
 
 ### Native Power motion
 

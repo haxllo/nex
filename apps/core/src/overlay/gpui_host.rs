@@ -885,7 +885,7 @@ impl PanelSpike {
     fn reveal_face_pending(&self) -> bool {
         self.background == crate::config::PanelBackground::Glass
             && self.material_face == launcher_surface::Face::Solid
-            && super::refraction::launcher::wants_lens()
+            && owned_window::waiting_for_optics()
             && super::refraction::launcher::ink().is_none()
     }
 
@@ -899,7 +899,12 @@ impl PanelSpike {
         if self.reveal_face_pending() || !owned_window::is_active() {
             root.opacity(0.)
         } else {
-            root
+            // Optical/Acrylic body is on the lower tree. Solid has no
+            // lower body, so let its rounded GPUI face remain visible.
+            let alpha = owned_window::reveal_ink_opacity();
+            root.opacity(if self.material_face == launcher_surface::Face::Solid {
+                0.45 + 0.55 * alpha
+            } else { alpha })
         }
     }
 
@@ -1251,7 +1256,7 @@ impl PanelSpike {
         let ink = super::refraction::launcher::face().live;
         let optical_pending = ink.is_none()
             && self.background == crate::config::PanelBackground::Glass
-            && super::refraction::launcher::wants_lens();
+            && owned_window::waiting_for_optics();
         let mut next = launcher_surface::optical_appearance(
             launcher_surface::appearance(
                 Theme::for_mode(mode), self.acrylic_live, optical_pending,
@@ -2676,7 +2681,13 @@ impl Client for PanelSpike {
 
     fn layout(&self, window: &Window, raw: isize) -> Layout {
         if owned_window::custom_edge() {
-            Layout::single(window, raw, 16)
+            if let (Some((w, h, dpi)), Some(s)) = (Layout::measured(window, raw), owned_window::sheet()) {
+                Layout::sheets(w, h, dpi, super::gpui_acrylic::Sheet {
+                    x: s.left, y: s.top, w: s.width, h: s.height, radius_dip: 16,
+                }, None)
+            } else {
+                Layout::single(window, raw, 16)
+            }
         } else {
             Layout::Waiting
         }
@@ -2686,8 +2697,8 @@ impl Client for PanelSpike {
         // A selected, permitted lens keeps the lower target free for its plan
         // to be published (and started from the next draw); a refused plan or
         // a failed one leaves the window on its clipped Acrylic fallback.
-        let wants = owned_window::optics_selected()
-            && !super::refraction::launcher::declined();
+        let wants = owned_window::waiting_for_optics()
+            || (owned_window::optics_selected() && !owned_window::is_active());
         let background = launcher_surface::acrylic_background(
             self.background,
             wants,
@@ -2705,6 +2716,9 @@ impl Render for PanelSpike {
             window.request_animation_frame();
         }
         self.sync_material_owner();
+        if owned_window::retry_optics(Instant::now()) {
+            window.request_animation_frame();
+        }
         let had_layer = self.surface.has_layer() || self.surface.live();
         self.acrylic_live = self.draw_acrylic(window, cx);
         // Start the lower optical lens only after any clipped Acrylic layer
@@ -3126,6 +3140,12 @@ pub(crate) fn spawn(
                                 // A reopen can arrive between mirror ticks. Use the
                                 // latest host palette before requesting native reveal.
                                 if only_mode() {
+                                    // Coalescing an intervening Hide does not
+                                    // authorize reusing the previous frame.
+                                    if owned_window::is_active() {
+                                        owned_window::hide();
+                                        unsafe { ShowWindow(hwnd as _, SW_HIDE) };
+                                    }
                                     let show = window.update(cx, |panel, window, cx| {
                                         let id = {
                                             let s = panel.state.lock().ok()?;

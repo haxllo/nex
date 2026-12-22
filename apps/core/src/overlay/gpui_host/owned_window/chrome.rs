@@ -72,7 +72,11 @@ pub(in crate::overlay::gpui_host) fn panel(t: Theme, revealed: bool) -> Div {
                     // Use the entire viewport, not the canvas's padded layout
                     // bounds: media and power have different content insets.
                     let scale = window.scale_factor();
-                    let bounds = Bounds::new(Default::default(), window.viewport_size());
+                    let bounds = super::sheet().map_or_else(
+                        || Bounds::new(Default::default(), window.viewport_size()),
+                        |s| Bounds::new(gpui::point(px(s.left as f32 / scale), px(s.top as f32 / scale)),
+                            gpui::size(px(s.width as f32 / scale), px(s.height as f32 / scale))),
+                    );
                     window.paint_quad(gpui::quad(
                         bounds,
                         px(shape.radius / scale),
@@ -88,6 +92,8 @@ pub(in crate::overlay::gpui_host) fn panel(t: Theme, revealed: bool) -> Div {
         ),
     }
 }
+
+pub(super) fn can_morph(hwnd: HWND) -> bool { can_compose(hwnd) }
 
 fn can_compose(hwnd: HWND) -> bool {
     // GPUI 0.2.2 creates a premultiplied composition swap chain only on
@@ -217,6 +223,10 @@ mod tests {
             motion: None,
             reveal: None,
             applied: None,
+            sheet: None,
+            shown_at: std::time::Instant::now(),
+            retried_at: std::time::Instant::now(),
+            retried_failure: false,
             background: None,
         };
         owner::set_capture_excluded(false);

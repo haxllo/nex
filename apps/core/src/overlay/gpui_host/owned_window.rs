@@ -24,7 +24,7 @@ use windows_sys::Win32::{
             GetClientRect, GetCursorPos, GetWindowRect, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
             WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE,
-            WM_THEMECHANGED,
+            WM_THEMECHANGED, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN,
         },
     },
 };
@@ -68,6 +68,10 @@ struct Session {
     motion: Option<HeightMotion>,
     reveal: Option<RevealMotion>,
     applied: Option<Rect>,
+    sheet: Option<Rect>,
+    shown_at: Instant,
+    retried_at: Instant,
+    retried_failure: bool,
     background: Option<PanelBackground>,
 }
 thread_local! {
@@ -81,14 +85,79 @@ pub(super) fn custom_edge() -> bool { chrome::custom() }
 
 /// The first GPUI draw can precede installation of the custom contour.
 /// Reserve the slot now, but bind only after apply() verifies the contour.
-pub(super) fn optics_requested() -> bool {
+fn optics_policy() -> bool {
     launcher::requested(PanelBackground::Glass, EXCLUDED.get())
-        && !launcher::failed()
         && super::owner_hwnd().is_some_and(crate::overlay::bar::native::acrylic_allowed)
+}
+
+pub(super) fn optics_requested() -> bool {
+    optics_policy() && !launcher::failed()
 }
 
 pub(super) fn optics_selected() -> bool {
     chrome::custom() && optics_requested()
+}
+
+/// A transient plan rejection during opening is not a user selection of
+/// Acrylic. Keep the capture slot unbound for a short, bounded qualification
+/// grace; permanent opt-outs and actual worker failures still fail closed.
+const QUALIFY: Duration = Duration::from_millis(300);
+
+fn qualifying(now: Instant) -> bool {
+    chrome::custom() && optics_policy() && ACTIVE.get().is_some_and(|s|
+        now.saturating_duration_since(s.shown_at) < QUALIFY
+            && (!launcher::failed() || !s.retried_failure))
+}
+
+pub(super) fn waiting_for_optics() -> bool {
+    launcher::wants_lens() || qualifying(Instant::now())
+}
+
+pub(super) fn retry_optics(now: Instant) -> bool {
+    let Some(mut s) = ACTIVE.get() else { return false };
+    if STYLE.get() != PanelBackground::Glass || !qualifying(now) {
+        return false;
+    }
+    // A very early worker rejection may be an AppBar close/retire race.
+    // Allow at most one fresh receipt, only after the previous lower tree
+    // has fully torn down. Every retry revalidates consent and exclusion.
+    if launcher::failed() {
+        if launcher::busy() { return true; }
+        launcher::begin_show();
+        s.retried_failure = true;
+        s.applied = None;
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+        return true;
+    }
+    if !OPTICAL_PERMIT.get() || launcher::busy()
+        || (launcher::wants_lens() && !launcher::declined())
+    {
+        return false;
+    }
+    if now.saturating_duration_since(s.retried_at) >= Duration::from_millis(32) {
+        s.retried_at = now;
+        s.applied = None;
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    }
+    true
+}
+
+pub(super) fn sheet() -> Option<Rect> {
+    ACTIVE.get().and_then(|s| s.sheet)
+}
+
+/// Keep real text and icons unscaled; they fade in as the rounded sheet
+/// becomes large enough to hold their normal, settled layout.
+pub(super) fn reveal_ink_opacity() -> f32 {
+    ACTIVE.get().and_then(|s| Some((s.applied?, s.sheet?)))
+        .map_or(1., |(view, sheet)| {
+            if view.width == sheet.width && view.height == sheet.height { return 1.; }
+            let p = (sheet.width as f32 / view.width as f32)
+                .min(sheet.height as f32 / view.height as f32);
+            ((p - 0.62) / 0.38).clamp(0., 1.)
+        })
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {
@@ -123,6 +192,16 @@ unsafe extern "system" fn geometry_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    // An opacity-faded child still owns GPUI hit targets. Do not activate
+    // a partly revealed control using coordinates from the travelling HWND.
+    // First pointer press settles the sheet; subsequent presses use the
+    // normal final coordinates. Keyboard events remain immediate.
+    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
+        && ACTIVE.get().is_some_and(|s| s.hwnd == hwnd as isize && s.reveal.is_some())
+    {
+        finish_reveal();
+        return 0;
+    }
     if msg == RELAYOUT {
         if let Some(s) = ACTIVE.get().filter(|s| s.hwnd == hwnd as isize) {
             if !apply(s, false) {
@@ -168,6 +247,12 @@ pub(super) fn is_active() -> bool {
 }
 
 pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry) -> bool {
+    // A coalesced Hide -> Show can skip the owner's Hide action. A new
+    // authoritative show still needs a fresh generation and capture receipt;
+    // the old lower tree must retire behind its teardown fence.
+    launcher::begin_show();
+    OPTICAL_PERMIT.set(false);
+    let now = Instant::now();
     let mut cursor = POINT::default();
     let monitor = unsafe {
         if GetCursorPos(&mut cursor) != 0 {
@@ -182,9 +267,14 @@ pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry) -> bool {
         desired,
         shown: desired,
         motion: None,
-        reveal: (entry != LauncherEntry::Direct && crate::overlay::platform::animations_enabled())
-            .then(|| RevealMotion { entry, requested: Instant::now(), started: None }),
+        reveal: (entry != LauncherEntry::Direct && chrome::can_morph(hwnd as _)
+            && crate::overlay::platform::animations_enabled())
+            .then(|| RevealMotion { entry, requested: now, started: None }),
         applied: None,
+        sheet: None,
+        shown_at: now,
+        retried_at: now,
+        retried_failure: false,
         background: None,
     };
     apply(session, true)
@@ -255,13 +345,13 @@ pub(super) fn finish_reveal() {
 }
 
 /// Start from the first usable face, not a guessed Glass frame. If material
-/// readiness takes the whole motion budget, skip the flight altogether so a
+/// readiness takes the bounded qualification budget, skip the morph so a
 /// slow capture never adds a second visible wait.
 pub(super) fn advance_reveal(now: Instant, ready: bool) -> bool {
     let Some(mut s) = ACTIVE.get() else { return false };
     let Some(mut m) = s.reveal else { return false };
     if m.started.is_none() {
-        if now.saturating_duration_since(m.requested) >= motion::LAUNCHER_REVEAL {
+        if now.saturating_duration_since(m.requested) >= QUALIFY {
             finish_reveal();
             return false;
         }
@@ -374,14 +464,15 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         let Some(settled) = geometry::placement(work, dpi, s.shown) else {
             return false;
         };
-        let target = if let Some(m) = s.reveal {
+        let (target, sheet) = if let Some(m) = s.reveal {
             let (p, done) = m.sample(Instant::now());
             if done { s.reveal = None; }
-            geometry::reveal_placement(work, settled, m.entry, p)
+            (geometry::reveal_placement(work, settled, m.entry, p),
+             geometry::reveal_sheet(settled, dpi, m.entry, p))
         } else {
-            settled
+            (settled, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.))
         };
-        if !reveal && s.applied == Some(target) {
+        if !reveal && s.applied == Some(target) && s.sheet == Some(sheet) {
             ACTIVE.set(Some(s));
             return true;
         }
@@ -392,7 +483,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         s.applied = None;
         ACTIVE.set(Some(s));
 
-        if !settle_client(
+        let settled_client = settle_client(
             target,
             || measured_rects(hwnd),
             |outer| {
@@ -405,8 +496,21 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                     position_without_activation(hwnd, outer)
                 }
             },
-            |frame, client| chrome::apply(hwnd, frame, client, dpi),
-        ) {
+            |frame, client| chrome::apply(hwnd, frame, Rect {
+                left: client.left + sheet.left,
+                top: client.top + sheet.top,
+                width: sheet.width,
+                height: sheet.height,
+            }, dpi),
+        );
+        // If the custom region or DWM attributes fail, snap to the exact
+        // normal placement instead of leaving a partial native input mask
+        // or asking the lens to follow a contour Windows did not install.
+        if (!settled_client || !chrome::custom()) && s.reveal.take().is_some() {
+            s.applied = None;
+            return apply(s, reveal);
+        }
+        if !settled_client {
             crate::logging::warn(
                 "[gpui] native client bounds did not settle after frame adjustment",
             );
@@ -465,6 +569,8 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 s.monitor,
                 info.rcMonitor,
                 (target.left, target.top, target.width, target.height),
+                (sheet.left, sheet.top, sheet.width, sheet.height),
+                s.reveal.map(|_| (w.left, w.top, w.right, w.bottom)),
                 dpi,
                 background,
             );
@@ -476,6 +582,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         }
         s.background = Some(background);
         s.applied = Some(target);
+        s.sheet = Some(sheet);
         ACTIVE.set(Some(s));
         true
     }

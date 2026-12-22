@@ -137,6 +137,7 @@ thread_local! {
     /// the plan; GPUI render reads the face and starts the lens once the
     /// clipped Acrylic target is released. Both run on the owner thread.
     static GLASS: RefCell<Glass> = RefCell::new(new_glass());
+    static EPOCH: Cell<u32> = const { Cell::new(0) };
     static LAST: Cell<(Option<InkTone>, bool, bool, bool, bool, bool)> =
         const { Cell::new((None, false, false, false, false, false)) };
 }
@@ -163,6 +164,8 @@ fn measure(
     monitor: isize,
     (left, top, right, bottom): (i32, i32, i32, i32),
     (x, y, w, h): (i32, i32, i32, i32),
+    (sx, sy, sw, sh): (i32, i32, i32, i32),
+    clip: Option<(i32, i32, i32, i32)>,
     dpi: u32,
 ) -> Option<Plan> {
     if !requested(PanelBackground::Glass, capture_excluded(hwnd)) || !owner_visible(hwnd) {
@@ -173,20 +176,30 @@ fn measure(
     }
     let w = u32::try_from(w).ok().filter(|w| *w > 0)?;
     let h = u32::try_from(h).ok().filter(|h| *h > 0)?;
-    let sheet = Sheet { x: 0, y: 0, w, h, radius_dip: RADIUS_DIP };
+    let sheet = Sheet {
+        x: u32::try_from(sx).ok()?, y: u32::try_from(sy).ok()?,
+        w: u32::try_from(sw).ok()?, h: u32::try_from(sh).ok()?,
+        radius_dip: RADIUS_DIP,
+    };
     let display = source::Display {
         monitor,
         rect: Rect { l: left, t: top, r: right, b: bottom },
     };
-    let plan = Plan::measure(
-        hwnd,
-        0,
-        (w, h),
-        dpi,
-        [Some(sheet), None],
-        (x, y),
-        Backdrop::Display(display),
-    )?;
+    // During a directional reveal the sheet approaches the reserved
+    // AppBar/Dock edges. Keep the padded sample within the work area rather
+    // than asking to sample an overlapping, potentially non-excluded shell
+    // surface. Normal settled Launcher optics keep their original bounds.
+    let plan = if let Some((l, t, r, b)) = clip {
+        Plan::measure_within(
+            hwnd, EPOCH.get(), (w, h), dpi, [Some(sheet), None], (x, y),
+            Backdrop::Display(display), Rect { l, t, r, b },
+        )
+    } else {
+        Plan::measure(
+            hwnd, EPOCH.get(), (w, h), dpi, [Some(sheet), None], (x, y),
+            Backdrop::Display(display),
+        )
+    }?;
     super::external::own_windows_excluded(&plan.areas(), Some(hwnd)).then_some(plan)
 }
 
@@ -195,6 +208,8 @@ pub(crate) fn present(
     monitor: isize,
     bounds: windows_sys::Win32::Foundation::RECT,
     client: (i32, i32, i32, i32),
+    sheet: (i32, i32, i32, i32),
+    clip: Option<(i32, i32, i32, i32)>,
     dpi: u32,
     background: PanelBackground,
 ) {
@@ -207,12 +222,17 @@ pub(crate) fn present(
         bounds.right,
         bounds.bottom,
     );
-    let plan = measure(hwnd, monitor, bid, client, dpi);
+    let plan = measure(hwnd, monitor, bid, client, sheet, clip, dpi);
     GLASS.with(|cell| {
         let mut glass = cell.borrow_mut();
         glass.retry();
         glass.select(plan);
     });
+}
+
+pub(crate) fn begin_show() {
+    stop();
+    EPOCH.set(EPOCH.get().wrapping_add(1));
 }
 
 pub(crate) fn stop() {

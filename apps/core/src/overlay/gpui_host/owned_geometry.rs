@@ -132,6 +132,29 @@ pub(super) fn reveal_placement(work: Rect, target: Rect, entry: LauncherEntry, p
     Rect { top, ..target }
 }
 
+/// Reveal a real rounded sheet inside an already-settled client viewport.
+/// The owner may travel vertically, but its swap chain and content layout are
+/// fixed. All coordinates here are local physical pixels, not screen pixels.
+pub(super) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progress: f32) -> Rect {
+    let p = f64::from(progress.clamp(0., 1.));
+    let px = |dip: f64| (dip * f64::from(dpi) / 96.).round() as i32;
+    let grow = |start: i32, end: i32| {
+        let start = start.clamp(1, end);
+        (f64::from(start) + f64::from(end - start) * p).round() as i32
+    };
+    let (width, height) = if entry == LauncherEntry::Direct {
+        (target.width, target.height)
+    } else {
+        (grow(px(160.), target.width), grow(px(32.), target.height))
+    };
+    Rect {
+        left: (target.width - width) / 2,
+        top: if entry == LauncherEntry::DockAllApps { target.height - height } else { 0 },
+        width,
+        height,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +319,8 @@ mod tests {
                 if entry == DockAllApps { assert!(initial.top >= final_rect.top); }
                 else { assert!(initial.top <= final_rect.top); }
                 let mut last = initial.top;
+                let mut previous = reveal_sheet(final_rect, dpi, entry, 0.);
+                assert!(previous.width < final_rect.width && previous.height < final_rect.height);
                 for frame in 0..=9 {
                     let p = frame as f32 / 9.;
                     let current = reveal_placement(work, final_rect, entry, p);
@@ -305,9 +330,22 @@ mod tests {
                     if entry == DockAllApps { assert!(current.top <= last); }
                     else { assert!(current.top >= last); }
                     last = current.top;
+                    let sheet = reveal_sheet(current, dpi, entry, p);
+                    assert!(sheet.width >= previous.width && sheet.height >= previous.height);
+                    assert!((2 * sheet.left + sheet.width - current.width).abs() <= 1);
+                    assert!(sheet.top >= 0 && sheet.top + sheet.height <= current.height);
+                    if entry == DockAllApps {
+                        assert_eq!(sheet.top + sheet.height, current.height);
+                    } else {
+                        assert_eq!(sheet.top, 0);
+                    }
+                    previous = sheet;
                 }
                 assert_eq!(reveal_placement(work, final_rect, entry, 1.0), final_rect);
                 assert_eq!(reveal_placement(work, final_rect, Direct, 0.0), final_rect);
+                let full = Rect { left: 0, top: 0, width: final_rect.width, height: final_rect.height };
+                assert_eq!(reveal_sheet(final_rect, dpi, entry, 1.), full);
+                assert_eq!(reveal_sheet(final_rect, dpi, Direct, 0.), full);
             }
         }
     }

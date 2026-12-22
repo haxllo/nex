@@ -171,6 +171,7 @@ fn with_shared<R>(display: bool, f: impl FnOnce(&Shared) -> R, default: R) -> R 
 pub(in crate::overlay) struct Optic {
     generation: u64,
     display: bool,
+    count: usize,
 }
 
 impl Optic {
@@ -179,7 +180,7 @@ impl Optic {
         scope: Scope,
         physical: (i32, i32, i32, i32),
         dpi: u32,
-        tiles: Option<[(u32, u32, u32, u32); 5]>,
+        tiles: Option<[Sheet; MAX_SHEETS]>,
         current: impl Fn() -> bool + Send + Sync + 'static,
         wake: async_channel::Sender<()>,
     ) -> Option<Self> {
@@ -187,6 +188,7 @@ impl Optic {
             return None;
         }
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
+        let count = if tiles.is_some() { MAX_SHEETS } else { 1 };
         let plan = plan(owner, scope, physical, dpi, tiles)?;
         let display = scope == Scope::Display;
         // Retire any previous popup's lens on the other scope worker too.
@@ -219,20 +221,23 @@ impl Optic {
             s.glass.select(Some(plan));
             generation
         });
-        Some(Self { generation, display })
+        Some(Self { generation, display, count })
     }
 
     pub(in crate::overlay) fn ink(&self) -> Option<glass_ps::InkTone> {
-        let generation = self.generation;
-        with_shared(
-            self.display,
-            |s| {
-                (s.generation == generation)
-                    .then(|| s.glass.faces().iter().find_map(|face| face.live))
-                    .flatten()
-            },
-            None,
-        )
+        self.ink_at(0)
+    }
+
+    /// All tiles must own a presented receipt before any Home ink appears.
+    /// Local backdrop luminance can differ across the same captured display.
+    pub(in crate::overlay) fn ink_at(&self, index: usize) -> Option<glass_ps::InkTone> {
+        let (generation,count) = (self.generation,self.count);
+        with_shared(self.display, |s| {
+            if s.generation != generation || index >= count { return None; }
+            let faces = s.glass.faces();
+            if faces[..count].iter().any(|face| face.live.is_none()) { return None; }
+            faces[index].live
+        }, None)
     }
 
     pub(in crate::overlay) fn live(&self) -> bool {
@@ -244,7 +249,7 @@ impl Optic {
         let generation = self.generation;
         with_shared(
             self.display,
-            |s| s.generation == generation && s.glass.wants_lens(),
+            |s| s.generation == generation && (s.glass.wants_lens() || s.glass.busy()),
             false,
         )
     }
@@ -302,7 +307,7 @@ fn plan(
     scope: Scope,
     physical: (i32, i32, i32, i32),
     dpi: u32,
-    tiles: Option<[(u32, u32, u32, u32); 5]>,
+    tiles: Option<[Sheet; MAX_SHEETS]>,
 ) -> Option<Plan> {
     if !(96..=768).contains(&dpi) {
         return None;
@@ -312,14 +317,8 @@ fn plan(
     let h = u32::try_from(h).ok().filter(|h| *h > 0)?;
     let mut sheets = [None; MAX_SHEETS];
     if let Some(tiles) = tiles {
-        for (slot, (tx, ty, tw, th)) in sheets.iter_mut().zip(tiles) {
-            *slot = Some(Sheet {
-                x: tx,
-                y: ty,
-                w: tw,
-                h: th,
-                radius_dip: DROPDOWN_RADIUS_DIP,
-            });
+        for (slot, sheet) in sheets.iter_mut().zip(tiles) {
+            *slot = Some(sheet);
         }
     } else {
         sheets[0] = Some(Sheet {

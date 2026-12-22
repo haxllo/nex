@@ -1,12 +1,17 @@
 //! A single popup with pinned navigation. The compact controls in its header
 //! are links, not live switches. Use the same revision-bound press as the list.
-use super::{Choice, Menu, Page, menu_model::Row, rhythm};
+use super::{Choice, Menu, Page, Rail, menu_model::Row, rhythm};
+use super::super::center::{self, HomeRow, Tile, TILE_COUNT};
+use crate::overlay::{gpui_theme::Theme, gpui_widgets::tooltip};
 use crate::overlay::gpui_chrome::glyph;
 use gpui::{prelude::*, *};
 
 impl Menu {
     pub(super) fn center_header(&self, mut header: Div, page: Page, cx: &mut Context<Self>) -> Div {
         let narrow = self.band.w as i64 * 96 < self.band.dpi as i64 * 298;
+        if page == Page::Home {
+            return header.px(px(rhythm::INSET)).child("Control Center");
+        }
         if page.overview() {
             // Peer routes share the full header rail. Keep both names
             // available at ordinary widths and the icons at narrow widths.
@@ -145,193 +150,168 @@ impl Menu {
     }
 }
 
+
 impl Menu {
-    fn bento_tile(
-        &self,
-        index: usize,
-        icon: &'static str,
-        label: String,
-        detail: String,
-        meta: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let ink = self.body_ink();
-        let accent = self.accent();
-        let secondary = self.secondary();
-        let focus = self.focus_ink();
-        let hover = self.theme.hover_strong;
-        let pressed = self.theme.pressed;
-        let selected = self.theme.sel;
-        let live = self.optic.as_ref().and_then(|optic| optic.ink()).is_some();
-        let (fill, edge) = if live {
-            let mut edge = ink;
-            edge.a = 0.075;
-            (self.card_fill(), edge)
-        } else {
-            (self.theme.panel_surface, self.theme.border)
-        };
-        let media = {
-            let mut c = ink;
-            c.a = 0.08;
-            c
-        };
-        let percent = detail
-            .strip_suffix('%')
-            .and_then(|value| value.parse::<u8>().ok());
-        let mut tile = div()
-            .id(("popup-tile", index))
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(4.))
-            .p(px(10.))
-            .rounded(px(16.))
-            .border_1()
-            .border_color(edge)
-            .bg(fill)
-            .when(self.selected == Some(index), |s| {
-                s.bg(selected).border_color(focus)
-            })
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(pressed));
-        if let Some(choice) = self.panel.rows.get(index).and_then(|row| row.choice) {
-            let revision = self.revision;
-            tile = tile
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |v, _, _, _| {
-                        v.pressed =
-                            (v.presented && v.revision == revision).then_some((revision, choice));
-                    }),
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    if v.presented
-                        && v.revision == revision
-                        && v.pressed.take() == Some((revision, choice))
-                    {
-                        v.activate(choice, cx);
-                    }
-                }));
-        }
-        let mut copy = div()
-            .min_w_0()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .child(
-                div()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(13.))
-                    .child(label),
-            )
-            .when(!detail.is_empty(), |s| {
-                s.child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(secondary)
-                        .child(detail),
-                )
-            });
-        if let Some(meta) = meta.filter(|m| !m.is_empty()) {
-            copy = copy.child(
-                div()
-                    .truncate()
-                    .text_size(px(10.5))
-                    .text_color(secondary)
-                    .child(meta),
-            );
-        }
-        let content = div()
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .child(
-                div()
-                    .size(px(30.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(media)
-                    .child(glyph(icon, 16., ink)),
-            )
-            .child(copy);
-        tile = tile.child(content);
-        if let Some(value) = percent {
-            tile = tile.child(
-                div()
-                    .w_full()
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(self.theme.track)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(f32::from(value.min(100)) / 100.))
-                            .rounded_full()
-                            .bg(accent),
-                    ),
-            );
-        }
-        tile
+    pub(super) fn bento(&self) -> Option<[Tile; TILE_COUNT]> {
+        (self.page == Some(Page::Home)).then(|| center::home_tiles(self.band.w,self.band.h,self.band.dpi)).flatten()
     }
 
-    pub(super) fn home_bento(&self, cx: &mut Context<Self>) -> Div {
-        let row = |i: usize| self.panel.rows.get(i);
-        let label = |i: usize| row(i).map(|r| r.label.clone()).unwrap_or_default();
-        let detail = |i: usize| row(i).map(|r| r.detail.clone()).unwrap_or_default();
-        let meta = |i: usize| row(i).and_then(|r| r.meta.clone());
-        let sound_icon = if detail(2) == "Muted" {
-            "bar-muted.svg"
+    fn home_theme(&self, tile: usize) -> Theme {
+        self.optic.as_ref().and_then(|o|o.ink_at(tile))
+            .map(|tone| Theme::for_mode(tone.mode()).optical_glass()).unwrap_or(self.theme)
+    }
+
+    /// The base face is either a verified lens, clipped Acrylic, or a real
+    /// solid tile. Don't paint an opaque wash over optical Glass.
+    fn shell(&self, t: Tile, theme: Theme) -> Div {
+        let scale=self.band.dpi as f32/96.;
+        let optical=self.optic.as_ref().and_then(|o|o.ink()).is_some();
+        div().absolute().left(px(t.x as f32/scale)).top(px(t.y as f32/scale))
+            .w(px(t.w as f32/scale)).h(px(t.h as f32/scale))
+            .rounded(px(f32::from(t.radius))).overflow_hidden()
+            .text_color(theme.text)
+            .when(!optical,|d|d.bg(theme.panel_surface)
+                .border(px(1./scale)).border_color(theme.border))
+    }
+
+    /// Same revision-bound pointer contract as a normal menu row. A disabled
+    /// control still exists visually but cannot emit an action.
+    fn home_button(&self, row: HomeRow, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let i=row.index();
+        let r=&self.panel.rows[i];
+        let choice=r.choice;
+        let hover=theme.hover_strong;
+        let pressed=theme.pressed;
+        let tooltip_text=if r.detail.is_empty() { r.label.clone() } else { format!("{} — {}",r.label,r.detail) };
+        let content=div().id(("center-control",i)).flex().items_center().justify_center()
+            .rounded_full().border_1().border_color(transparent_black())
+            .when(self.selected==Some(i),|d| d.border_color(theme.focus).bg(theme.sel))
+            .tooltip(tooltip(theme,tooltip_text));
+        let Some(choice)=choice else { return content.opacity(0.44) };
+        let revision=self.revision;
+        content.cursor_pointer().hover(move|d| d.bg(hover)).active(move|d|d.bg(pressed))
+            .on_mouse_down(MouseButton::Left,cx.listener(move|v,_,_,_|{
+                v.pressed=(v.presented && v.revision==revision).then_some((revision,choice));
+            }))
+            .on_click(cx.listener(move|v,_,_,cx|{
+                if v.presented && v.revision==revision && v.pressed.take()==Some((revision,choice)) {
+                    v.selected=Some(i);
+                    v.activate(choice,cx);
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn connectivity(&self,t:Tile,slot:usize,toggle:HomeRow,route:HomeRow,icon:&'static str,cx:&mut Context<Self>)->Div {
+        let theme=self.home_theme(slot);
+        let state=&self.panel.rows[toggle.index()];
+        let dest=&self.panel.rows[route.index()];
+        let mut quiet=theme.text; quiet.a=0.10;
+        let enabled=state.checked && state.choice.is_some();
+        self.shell(t,theme).flex().items_center().px(px(9.)).gap(px(7.))
+            .child(self.home_button(toggle,theme,cx).size(px(34.)).flex_none()
+                .bg(if enabled {theme.accent} else {quiet})
+                .child(glyph(icon,19.,if enabled {theme.accent_fg} else {theme.text})))
+            .child(self.home_button(route,theme,cx).flex_1().min_w_0().h_full().rounded(px(12.))
+                .gap(px(3.)).justify_start()
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(dest.label.clone()))
+                    .child(div().truncate().text_color(theme.text_dim).text_size(px(11.)).child(dest.detail.clone())))
+                .child(glyph("controls-next.svg",13.,theme.text_dim).flex_none()))
+    }
+
+    fn now_playing(&self,t:Tile,cx:&mut Context<Self>)->Div {
+        let theme=self.home_theme(2);
+        let song=&self.panel.rows[HomeRow::PlayPause.index()];
+        let mut soft=theme.text;soft.a=0.10;
+        let playing=song.detail=="Playing";
+        self.shell(t,theme).flex().flex_col().justify_between().p(px(10.))
+            .child(div().flex().items_center().gap(px(7.))
+                .child(div().size(px(32.)).rounded(px(10.)).bg(soft).flex().items_center().justify_center()
+                    .child(glyph("controls-music.svg",19.,theme.text)))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+                    .child(div().truncate().text_size(px(11.)).font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_dim).child("Now playing"))
+                    .child(div().truncate().text_size(px(12.)).child(song.detail.clone()))))
+            .child(div().w_full().truncate().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+                .child(song.meta.clone().unwrap_or_else(||"No media session".into())))
+            .child(div().flex().items_center().justify_between().gap(px(3.))
+                .children([(HomeRow::Previous,"media-prev.svg"),(HomeRow::PlayPause,if playing{"media-pause.svg"}else{"media-play.svg"}),(HomeRow::Next,"media-next.svg")]
+                    .into_iter().map(|(row,icon)| self.home_button(row,theme,cx)
+                        .size(px(31.)).child(glyph(icon,18.,theme.text)))))
+    }
+
+    fn home_slider(&self,t:Tile,slot:usize,value_row:HomeRow,rail:Rail,
+        icon:&'static str,action:HomeRow,action_icon:&'static str,detail:Option<HomeRow>,cx:&mut Context<Self>)->Div {
+        let theme=self.home_theme(slot);
+        let row=&self.panel.rows[value_row.index()];
+        let text=row.level.map(|n|format!("{}%",self.visual_level(rail,n))).unwrap_or_else(||"Unavailable".into());
+        let header=div().h(px(20.)).flex().items_center().gap(px(5.));
+        let header=if rail==Rail::Output {
+            header.child(self.home_button(action,theme,cx).size(px(23.)).flex_none()
+                .child(glyph(action_icon,17.,theme.text)))
+        }else{header.child(glyph(icon,16.,theme.text).flex_none())};
+        let header=header
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child(row.label.clone()))
+            .child(div().text_size(px(11.)).text_color(theme.text_dim).child(text))
+            .child(div().flex_1())
+            .when_some(detail,|d,i| {
+                let label=self.panel.rows[i.index()].detail.clone();
+                d.child(self.home_button(i,theme,cx).min_w_0().max_w(px(145.)).h(px(24.)).px(px(5.))
+                    .gap(px(5.)).child(div().truncate().text_size(px(11.)).child(label))
+                    .child(glyph("controls-next.svg",12.,theme.text_dim).flex_none()))
+            })
+            .when(rail!=Rail::Output,|d|d.child(self.home_button(action,theme,cx).size(px(24.)).flex_none()
+                .child(glyph(action_icon,16.,theme.text))));
+        let shell=self.shell(t,theme).flex().flex_col().justify_center().px(px(12.)).py(px(3.))
+            .child(header);
+        if let Some(level)=row.level {
+            let i=value_row.index();
+            shell.child(div().rounded(px(8.)).border_1().border_color(if self.selected==Some(i) {theme.focus}else{transparent_black()})
+                .child(self.level_track(i,rail,level,theme,cx)))
         } else {
-            "bar-sound.svg"
-        };
-        let mixer_detail = meta(3).unwrap_or_else(|| "App volume and input".into());
-        let scale = self.band.dpi as f32 / 96.;
-        let tiles = rhythm::home_tiles(self.band.w, self.band.h, self.band.dpi);
-        let place = |tile: Stateful<Div>, r: (u32, u32, u32, u32)| {
-            tile.absolute()
-                .left(px(r.0 as f32 / scale))
-                .top(px(r.1 as f32 / scale))
-                .w(px(r.2 as f32 / scale))
-                .h(px(r.3 as f32 / scale))
-        };
-        div()
-            .size_full()
-            .relative()
-            .child(place(
-                self.bento_tile(0, "bar-wifi.svg", label(0), detail(0), None, cx),
-                tiles[0],
-            ))
-            .child(place(
-                self.bento_tile(1, "bar-bluetooth.svg", label(1), detail(1), None, cx),
-                tiles[1],
-            ))
-            .child(place(
-                self.bento_tile(2, sound_icon, label(2), detail(2), meta(2), cx),
-                tiles[2],
-            ))
-            .child(place(
-                self.bento_tile(
-                    3,
-                    "controls-mixer.svg",
-                    "Mixer".into(),
-                    mixer_detail,
-                    None,
-                    cx,
-                ),
-                tiles[3],
-            ))
-            .child(place(
-                self.bento_tile(4, "controls-sun.svg", label(4), detail(4), None, cx),
-                tiles[4],
-            ))
+            let mut muted=theme.track;muted.a*=0.5;
+            shell.child(div().h(px(24.)).flex().items_center()
+                .child(div().w_full().h(px(4.)).rounded_full().bg(muted)))
+        }
+    }
+
+    fn utility(&self,t:Tile,slot:usize,row:HomeRow,label:&'static str,icon:&'static str,cx:&mut Context<Self>)->Div {
+        let theme=self.home_theme(slot);
+        let r=&self.panel.rows[row.index()];
+        let show_label=t.h as f32*96./self.band.dpi as f32>=60.;
+        let active=r.checked && r.choice.is_some();
+        let ink=if active{theme.accent}else{theme.text};
+        self.shell(t,theme).child(self.home_button(row,theme,cx).size_full().flex_col().gap(px(3.))
+            .child(glyph(icon,22.,ink))
+            .when(show_label,|d| d.child(div().text_size(px(9.5)).text_color(theme.text_dim)
+                .font_weight(FontWeight::MEDIUM).child(label))))
+    }
+
+    pub(super) fn home_bento(&self,cx:&mut Context<Self>)->Div {
+        let Some(t)=self.bento() else {return div()};
+        let muted=self.panel.rows[HomeRow::VolumeMute.index()].checked;
+        let microphone_muted=self.panel.rows[HomeRow::Mic.index()].checked;
+        let mut body=div().size_full().relative()
+            .child(self.connectivity(t[0],0,HomeRow::WifiToggle,HomeRow::Wifi,"bar-wifi.svg",cx))
+            .child(self.connectivity(t[1],1,HomeRow::BluetoothToggle,HomeRow::Bluetooth,"bar-bluetooth.svg",cx))
+            .child(self.now_playing(t[2],cx))
+            .child(self.home_slider(t[3],3,HomeRow::Volume,Rail::Output,"bar-sound.svg",HomeRow::VolumeMute,
+                if muted{"bar-muted.svg"}else{"bar-sound.svg"},Some(HomeRow::Outputs),cx))
+            .child(self.home_slider(t[4],4,HomeRow::Brightness,Rail::Brightness,"controls-sun.svg",HomeRow::Display,
+                "settings.svg",None,cx));
+        for (i,(row,label,icon)) in [
+            (HomeRow::Mic,"Mic",if microphone_muted{"controls-mic-off.svg"}else{"controls-mic.svg"}),
+            (HomeRow::Mixer,"Mixer","controls-mixer.svg"),
+            (HomeRow::Focus,"Focus","controls-moon.svg"),
+            (HomeRow::Cast,"Cast","controls-cast.svg"),
+            (HomeRow::NightLight,"Night light","controls-night.svg"),
+            (HomeRow::TaskView,"Task View","controls-task-view.svg"),
+            (HomeRow::Dock,"Dock","controls-dock.svg"),
+            (HomeRow::Settings,"Settings","settings.svg"),
+        ].into_iter().enumerate() {
+            body=body.child(self.utility(t[5+i],5+i,row,label,icon,cx));
+        }
+        body
     }
 }

@@ -273,10 +273,12 @@ impl Halo {
         let dx = b.left - self.origin.0;
         let dy = b.top - self.origin.1;
         let pad = (PAD_DIP * scale).ceil() as i32;
+        let dock_pair = if self.geometry.sheets().count() == 2 {
+            self.geometry.sheets[0].zip(self.geometry.sheets[1])
+        } else { None };
         for (j, row) in pixels.chunks_exact_mut(b.width as usize).enumerate() {
             let y = dy + j as i32;
-            let [strip, picker] = self.geometry.sheets;
-            if let Some((strip, picker)) = strip.zip(picker) {
+            if let Some((strip, picker)) = dock_pair {
                 // The 8-DIP bridge is only desktop: no rectangular dark gap,
                 // not even when the picker and strip shadows overlap.
                 if y >= picker.y + picker.h && y < strip.y { continue; }

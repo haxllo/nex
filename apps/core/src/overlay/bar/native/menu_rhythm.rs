@@ -45,32 +45,6 @@ pub(super) fn natural_height(rows: &[Row]) -> i32 {
 }
 
 
-/// Physical-pixel rectangles of the five Control Center Home bento tiles,
-/// relative to the popup client. Shared by GPUI painting and the live Glass
-/// plan so every tile sits exactly on its own rounded optical sheet.
-pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> [(u32, u32, u32, u32); 5] {
-    let px = |dip: f32| ((dip * dpi as f32 / 96.).round() as i32).max(0);
-    let w = w.max(0) as u32;
-    let h = h.max(0) as u32;
-    let frame = px(FRAME) as u32;
-    let gap = px(8.) as u32;
-    let inner_w = w.saturating_sub(frame * 2);
-    let inner_h = h.saturating_sub(frame * 2);
-    let row_h = inner_h.saturating_sub(gap * 2) / 3;
-    let col_w = inner_w.saturating_sub(gap) / 2;
-    let x1 = frame + col_w + gap;
-    let right_w = inner_w.saturating_sub(col_w + gap);
-    let y1 = frame + row_h + gap;
-    let y2 = y1 + row_h + gap;
-    [
-        (frame, frame, col_w, row_h),
-        (x1, frame, right_w, row_h),
-        (frame, y1, inner_w, row_h),
-        (frame, y2, col_w, row_h),
-        (x1, y2, right_w, row_h),
-    ]
-}
-
 #[cfg(test)]
 mod gpui_popup_rhythm_tests {
     use super::*;
@@ -104,30 +78,29 @@ mod gpui_popup_rhythm_tests {
         let outputs = &expanded.rows[Page::Outputs.header_len()..];
         assert_eq!(outputs.len(), 6);
         assert_eq!(natural_height(outputs), CONTROLS_HEIGHT);
-        let summary = Page::Home.panel(&machine, false);
-        let controls = &summary.rows[Page::Home.header_len()..];
-        assert!(controls.iter().all(|row| row.meta.is_some()));
-        let rules = controls.iter().filter(|row| row.separator).count();
-        assert_eq!(
-            CHROME + controls.len() as f32 * DOUBLE + rules as f32 * SEPARATOR,
-            CONTROLS_HEIGHT as f32
-        );
+        assert!(natural_height(outputs) <= super::super::super::center::HOME_HEIGHT);
     }
     #[test]
-    fn home_tiles_cover_the_window_as_five_disjoint_cards() {
-        for (w, h, dpi) in [(308, 312, 96), (385, 390, 120), (462, 468, 144)] {
-            let tiles = home_tiles(w, h, dpi);
-            assert!(tiles.iter().all(|t| t.2 > 0 && t.3 > 0));
-            for (i, a) in tiles.iter().enumerate() {
-                assert!(a.0 + a.2 <= w as u32 && a.1 + a.3 <= h as u32);
-                for b in tiles.iter().skip(i + 1) {
-                    let overlap = a.0 < b.0 + b.2
-                        && b.0 < a.0 + a.2
-                        && a.1 < b.1 + b.3
-                        && b.1 < a.1 + a.3;
-                    assert!(!overlap, "{a:?} overlaps {b:?} at {dpi}");
+    fn home_tiles_cover_each_control_without_overlap_at_supported_scales() {
+        use super::super::super::center::{home_tiles, HOME_WIDTH, HOME_HEIGHT, TILE_COUNT};
+        for dpi in [96, 120, 144, 192] {
+            let px = |n| (n * dpi as i32 + 48) / 96;
+            for height in [HOME_HEIGHT, 372] {
+                let (w,h)=(px(HOME_WIDTH),px(height));
+                let tiles=home_tiles(w,h,dpi).expect("supported bento");
+                assert_eq!(tiles.len(), TILE_COUNT);
+                for (i,a) in tiles.iter().enumerate() {
+                    assert!(a.w > 0 && a.h > 0 && a.x+a.w <= w as u32 && a.y+a.h <= h as u32);
+                    for b in tiles.iter().skip(i+1) {
+                        assert!(a.x+a.w < b.x || b.x+b.w < a.x || a.y+a.h < b.y || b.y+b.h < a.y);
+                    }
                 }
+                assert_eq!(tiles[0].x,tiles[3].x);
+                assert_eq!(tiles[1].y+tiles[1].h,tiles[2].y+tiles[2].h);
+                assert!(tiles[5..].iter().all(|t| t.w==t.h));
             }
+            assert!(home_tiles(px(290),px(HOME_HEIGHT),dpi).is_none());
+            assert!(home_tiles(px(HOME_WIDTH),px(320),dpi).is_none());
         }
     }
 

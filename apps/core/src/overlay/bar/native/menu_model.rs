@@ -17,6 +17,8 @@ pub(super) enum Rail {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     Navigate(Page),
+    Media(super::center::MediaButton),
+    Quick(super::center::QuickAction),
     Nex(&'static str),
     DockAutoHide(bool),
     AudioMute {

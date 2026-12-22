@@ -47,7 +47,7 @@ const WAIT: Duration = Duration::from_secs(2);
 
 /// Maximum independent rounded sheets composited into one surface. The Dock
 /// uses two (strip + picker), Control Center Home uses one per bento tile.
-pub(crate) const MAX_SHEETS: usize = 5;
+pub(crate) const MAX_SHEETS: usize = 13;
 
 /// One optical sheet inside the owner window, in physical pixels. `radius_dip`
 /// is the sheet's visual corner radius (16 for the Dock and Launcher, 12 for
@@ -1081,8 +1081,12 @@ mod in_place_tests {
 
     #[test]
     fn a_resize_morphs_curvature_between_sheet_parameters_and_settles() {
-        let from = [(28.8, 28.8), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
-        let to = [(36.0, 36.0), (30.0, 30.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let mut from = [(0.0, 0.0); MAX_SHEETS];
+        from[0] = (28.8, 28.8);
+        from[1] = (0.0, 0.0);
+        let mut to = [(0.0, 0.0); MAX_SHEETS];
+        to[0] = (36.0, 36.0);
+        to[1] = (30.0, 30.0);
         let morph = Morph::begin(from, to).expect("changed sheet parameters morph");
         let (start, done) = morph.sample(morph.started);
         assert!(!done);
@@ -1100,9 +1104,15 @@ mod in_place_tests {
 
     #[test]
     fn an_in_flight_morph_redirects_without_restarting_its_clock() {
-        let from = [(20.0, 20.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
-        let first = [(30.0, 30.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
-        let next = [(36.0, 36.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let mut from = [(0.0, 0.0); MAX_SHEETS];
+        from[0] = (20.0, 20.0);
+        from[1] = (0.0, 0.0);
+        let mut first = [(0.0, 0.0); MAX_SHEETS];
+        first[0] = (30.0, 30.0);
+        first[1] = (0.0, 0.0);
+        let mut next = [(0.0, 0.0); MAX_SHEETS];
+        next[0] = (36.0, 36.0);
+        next[1] = (0.0, 0.0);
         let mut morph = Morph::begin(from, first).unwrap();
         let started = morph.started;
         morph.retarget(next);
@@ -1130,7 +1140,7 @@ mod in_place_tests {
         let show = Show {
             plan: Mutex::new(strip_only),
             first: Ticket::new(0),
-            rest: Mutex::new([None, None, None, None]),
+            rest: Mutex::new(std::array::from_fn(|_| None)),
             wake: bounded(1).0,
             policy: Policy {
                 valid: Arc::new(|_: &Plan| true),

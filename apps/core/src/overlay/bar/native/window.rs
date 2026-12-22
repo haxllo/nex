@@ -21,6 +21,57 @@ pub(super) struct Band {
     pub dpi: u32,
 }
 
+const MENU_REGION: u32 = WM_APP + 0x3bb;
+
+/// The owner window is shared across Home and details. Apply the disjoint
+/// input contour outside GPUI's render/update borrow; native hit testing then
+/// treats the spaces between floating controls as desktop, not blank buttons.
+pub(super) fn post_menu_region(hwnd: isize, home: bool) {
+    if hwnd != 0 { unsafe { PostMessageW(hwnd as _,MENU_REGION,usize::from(home),0); } }
+}
+
+fn apply_menu_region(hwnd: HWND, home: bool) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn,CreateRectRgn,DeleteObject,RGN_ERROR,RGN_OR,SetRectRgn,SetWindowRgn};
+    let Some(band)=client_band(hwnd) else {return false;};
+    let tiles=home.then(||super::center::home_tiles(band.w,band.h,band.dpi)).flatten();
+    unsafe {
+        let Some(tiles)=tiles else {return SetWindowRgn(hwnd,std::ptr::null_mut(),1)!=0;};
+        let mut frame=RECT::default();
+        if GetWindowRect(hwnd,&mut frame)==0 {return false;}
+        let (dx,dy)=(band.x-frame.left,band.y-frame.top);
+        let region=CreateRectRgn(0,0,0,0);
+        if region.is_null(){return false;}
+        let segment=CreateRectRgn(0,0,0,0);
+        let mut success=!segment.is_null();
+        if success {
+            for t in tiles {
+                let (x,y,w,h)=(dx+t.x as i32,dy+t.y as i32,t.w as i32,t.h as i32);
+                let radius=(f32::from(t.radius)*band.dpi as f32/96.).min(w.min(h) as f32/2.);
+                let push=|l,top,r,bottom| SetRectRgn(segment,l,top,r,bottom)!=0
+                    && CombineRgn(region,region,segment,RGN_OR)!=RGN_ERROR;
+                // Same conservative pixel-centre bands as Launcher/Dock.
+                // Keep fractional edge coverage; the optical shader, not the
+                // integer region, draws the smooth visible corner.
+                let mut row=0;
+                while row<h/2 {
+                    let d=(radius-row as f32-0.5).max(0.);
+                    let limit=radius+0.75+2.;
+                    let inset=(radius+0.5-(limit*limit-d*d).max(0.).sqrt()).floor() as i32;
+                    if inset<=0 {break;}
+                    if !push(x+inset,y+row,x+w-inset,y+row+1)
+                        || !push(x+inset,y+h-row-1,x+w-inset,y+h-row){success=false;break;}
+                    row+=1;
+                }
+                if !success || !push(x,y+row,x+w,y+h-row) {success=false;break;}
+            }
+            DeleteObject(segment);
+        }
+        if success && SetWindowRgn(hwnd,region,1)!=0 {return true;}
+        DeleteObject(region);
+        false
+    }
+}
+
 const PROP: &[u16] = &[78, 101, 120, 66, 97, 114, 71, 101, 110, 0]; // NexBarGen
 unsafe extern "system" fn no_activate(
     hwnd: HWND,
@@ -30,6 +81,14 @@ unsafe extern "system" fn no_activate(
     _: usize,
     interactive: usize,
 ) -> LRESULT {
+    if interactive != 0 && msg == MENU_REGION {
+        if !apply_menu_region(hwnd,w!=0) {
+            crate::logging::warn("[gpui] Control Center input contour unavailable");
+            // Never leave a stale Home mask on the detail page.
+            unsafe { windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd,std::ptr::null_mut(),1); }
+        }
+        return 0;
+    }
     // Listen only on the permanent strip, not again for every popup.
     // SPI_SETWORKAREA includes our own shell reservation; it is not a
     // material switch. Never call DWM or read the registry inside this proc.

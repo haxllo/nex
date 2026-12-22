@@ -139,6 +139,7 @@ enum Reply {
     SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
     AudioAction(usize, u64, menu_model::Choice),
+    HomeAction(usize, u64, menu_model::Choice),
     NotificationAction(usize, u64, menu_model::Choice),
     MenuFailed(usize),
 }
@@ -288,7 +289,7 @@ impl BarWindow {
                 Reply::SetLevel(token, revision, menu_model::Rail::Brightness, value) => {
                     if let Some(menu) = s.menu.as_ref().filter(|m| {
                         m.token() == token
-                            && m.hit == Hit::Display
+                            && (m.hit == Hit::Display || m.is_home())
                             && m.offers(
                                 revision,
                                 menu_model::Choice::Level(menu_model::Rail::Brightness),
@@ -302,7 +303,7 @@ impl BarWindow {
                 }
                 Reply::SetLevel(t, revision, rail, value) => {
                     if let Some(lease) = s.menu.as_ref().filter(|m| {
-                        m.hit == Hit::Sound
+                        (m.hit == Hit::Sound || m.is_home())
                             && m.token() == t
                             && m.offers(revision, menu_model::Choice::Level(rail))
                     }) && let Some(action) = lease.sound.as_ref().and_then(|b| {
@@ -331,7 +332,7 @@ impl BarWindow {
                         .menu
                         .as_ref()
                         .filter(|m| {
-                            m.hit == Hit::Sound && m.token() == t && m.offers(revision, choice)
+                            (m.hit == Hit::Sound || m.is_home()) && m.token() == t && m.offers(revision, choice)
                         })
                         .and_then(|m| m.sound.as_ref())
                     {
@@ -351,6 +352,34 @@ impl BarWindow {
                         }
                     }
                 }
+                Reply::HomeAction(t, revision, choice) => {
+                    if let Some(lease) = s.menu.as_ref().filter(|m| {
+                        m.is_home() && m.token() == t && m.offers(revision, choice)
+                    }) {
+                        match choice {
+                            menu_model::Choice::Radio { panel, on } => {
+                                if let Some(r) = menu_model::radio_action(panel,panel,on,lease.radio_receipt(panel),&self.machine) {
+                                    crate::status::set_checked_radio(r,on);
+                                }
+                            }
+                            menu_model::Choice::DockAutoHide(on) if on != config.dock_auto_hide => {
+                                super::dispatch_bar_action(&self.actions,BarAction::DockAutoHide(on));
+                            }
+                            menu_model::Choice::Media(button) => {
+                                if let Some(key)=lease.media_key() {
+                                    use crate::media::Transport;
+                                    let intent=match button {
+                                        center::MediaButton::Previous=>Transport::Previous,
+                                        center::MediaButton::PlayPause=>Transport::Toggle,
+                                        center::MediaButton::Next=>Transport::Next,
+                                    };
+                                    let _ = self.actions.send(crate::overlay::model::OverlayEvent::MediaTransportFor(key.to_owned(),intent));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Reply::MenuDone(t, revision, choice) => {
                     if s.menu.as_ref().is_some_and(|m| m.token() == t) {
                         let Some(lease) = s.menu.take() else { continue };
@@ -367,6 +396,16 @@ impl BarWindow {
                             continue;
                         }
                         match choice {
+                            Some(menu_model::Choice::Quick(action)) if lease.is_home() => {
+                                use center::QuickAction;
+                                match action {
+                                    QuickAction::Settings=>super::dispatch_bar_action(&self.actions,BarAction::Settings),
+                                    QuickAction::Focus=>super::open_system_settings("ms-settings:quiethours","focus"),
+                                    QuickAction::NightLight=>super::open_system_settings("ms-settings:nightlight","night light"),
+                                    QuickAction::Cast=>center::open_shell_shortcut(b'K' as u16,"ms-settings:display","cast"),
+                                    QuickAction::TaskView=>center::open_shell_shortcut(0x09,"ms-settings:multitasking","task view"),
+                                }
+                            }
                             Some(menu_model::Choice::Nex(id))
                                 if lease.hit == Hit::Menu
                                     && menu::allowed(id, config.game_mode) =>
@@ -533,6 +572,12 @@ impl BarWindow {
         }
         Ok(())
     }
+}
+#[cfg(test)]
+pub(in crate::overlay) fn test_home_sheets(w:i32,h:i32,dpi:u32)->Option<[crate::overlay::refraction::live::Sheet;crate::overlay::refraction::live::MAX_SHEETS]> {
+    center::home_tiles(w,h,dpi).map(|tiles|tiles.map(|t|crate::overlay::refraction::live::Sheet {
+        x:t.x,y:t.y,w:t.w,h:t.h,radius_dip:t.radius,
+    }))
 }
 #[cfg(test)]
 mod gpui_native_bar_tests {

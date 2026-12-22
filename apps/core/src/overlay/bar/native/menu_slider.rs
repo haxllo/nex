@@ -55,61 +55,43 @@ impl Menu {
             cx.notify();
         }
     }
+
+    /// Show the measured drag or just-committed value while waiting for the
+    /// checked hardware binding to publish a fresh authoritative sample.
+    pub(super) fn visual_level(&self, rail: Rail, level: u8) -> u8 {
+        self.drag.filter(|(r,rev,_)| *r==rail && *rev==self.revision)
+            .map(|(_,_,v)|v)
+            .or_else(|| self.last_set.filter(|(r,_,t)| *r==rail && t.elapsed()<std::time::Duration::from_millis(650)).map(|(_,v,_)|v))
+            .unwrap_or(level)
+    }
     pub(super) fn level_row(
-        &self,
-        index: usize,
-        rail: Rail,
-        label: &str,
-        level: u8,
-        cx: &mut Context<Self>,
+        &self, index: usize, rail: Rail, label: &str, level: u8, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let bounds = Rc::new(Cell::<Option<Bounds<Pixels>>>::new(None));
-        let measured = bounds.clone();
-        let down = bounds.clone();
-        let moved = bounds.clone();
-        let up = bounds.clone();
-        let revision = self.revision;
-        let value = self
-            .drag
-            .filter(|(r, rev, _)| *r == rail && *rev == revision)
-            .map_or(level, |(_, _, v)| v);
-        let accent = self.theme.accent;
-        let track = self.theme.track;
-        let knob = self.theme.bg_raised;
-        let fill = self.card_fill();
+        let value=self.visual_level(rail,level);
+        div().id(("popup-slider",index)).flex_none().flex().flex_col()
+            .h(px(rhythm::SLIDER-rhythm::CARD_GAP)).w_full()
+            .border(px(rhythm::STROKE)).border_color(transparent_black())
+            .px(px(rhythm::TARGET_PAD)).rounded(px(rhythm::CARD_RADIUS))
+            .bg(self.card_fill())
+            .when(self.selected==Some(index),|s| s.bg(self.theme.sel).border_color(self.theme.sel_border))
+            .child(div().flex().h(px(26.-rhythm::STROKE)).items_center().gap(px(rhythm::GAP))
+                .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
+                .child(div().flex_none().text_size(px(12.)).text_color(self.secondary()).child(format!("{value}%"))))
+            .child(self.level_track(index,rail,level,self.theme,cx))
+    }
+
+    pub(super) fn level_track(&self,index:usize,rail:Rail,level:u8,theme:crate::overlay::gpui_theme::Theme,cx:&mut Context<Self>) -> impl IntoElement {
+        let bounds=Rc::new(Cell::<Option<Bounds<Pixels>>>::new(None));
+        let measured=bounds.clone();
+        let down=bounds.clone();
+        let moved=bounds.clone();
+        let up=bounds.clone();
+        let revision=self.revision;
+        let value=self.visual_level(rail,level);
+        let accent=theme.text;
+        let track=theme.track;
+        let knob=theme.text;
         div()
-            .id(("popup-slider", index))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .h(px(rhythm::SLIDER - rhythm::CARD_GAP))
-            .w_full()
-            .border(px(rhythm::STROKE))
-            .border_color(transparent_black())
-            .px(px(rhythm::TARGET_PAD))
-            .rounded(px(rhythm::CARD_RADIUS))
-            .bg(fill)
-            .when(self.selected == Some(index), |s| {
-                s.bg(self.theme.sel).border_color(self.theme.sel_border)
-            })
-            .child(
-                div()
-                    .flex()
-                    // Keep the rail's measured position unchanged under the stroke.
-                    .h(px(26. - rhythm::STROKE))
-                    .items_center()
-                    .gap(px(rhythm::GAP))
-                    .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(self.secondary())
-                            .child(format!("{value}%")),
-                    ),
-            )
-            .child(
-                div()
                     .id(("popup-slider-track", index))
                     .relative()
                     .flex()
@@ -194,7 +176,6 @@ impl Menu {
                         cx.listener(move |v, e: &MouseUpEvent, _, cx| {
                             v.release(rail, bounds.get(), e.position.x, cx)
                         }),
-                    ),
-            )
+                    )
     }
 }

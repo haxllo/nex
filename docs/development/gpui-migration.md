@@ -196,21 +196,35 @@ never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
 In Glass mode the AppBar strip gets a capture-free frosted Desktop Acrylic
 body and a unified SF-style stroke icon set (search, network, sound, privacy,
-Control Center, chevron). Dropdown rows render as inset floating bento tiles
-(10 DIP radius, subtle glass fill, 2 DIP vertical gaps) inside the existing
-popup frame; row footprints, scrolling, and panel heights stay unchanged.
-Control Center's Home page is a dedicated floating bento grid: two
-connectivity tiles on top, a full-width Sound tile with output and level
-meter, and Mixer + Display tiles below, all using 16 DIP rounded tiles,
-circular icon badges, state values and shared press/keyboard selection. The
-outer dropdown panel is removed on Home: the window itself is transparent and
-the shared live Glass engine now composites up to five independent rounded
-sheets (one per tile, copied at the exact GPUI tile rectangles from
-`menu_rhythm::home_tiles`), so each tile is its own glass card with transparent
-gaps showing the desktop. The solid fallback paints each tile independently
-instead of falling back to a full-window panel or clipped Acrylic. Other
-dropdown pages keep the single full-window sheet. Network/Bluetooth Home
-details now show Online/Offline and On/Off/Unavailable. The AppBar shows the foreground app's executable
+Control Center, chevron). Control Center is a 356×426 DIP floating composition, without changing the
+strip's established status layout: separate Wi-Fi/Bluetooth capsules, a larger
+Now Playing tile, directly adjustable Sound and Brightness rails, and two rows
+of four circular utility controls. The radio icons toggle only uniquely bound
+controllable radios, while their label opens the complete details. Output mute,
+output selection, microphone mute, app mixer and dock auto-hide use existing
+checked device/configuration receipts. Media transport uses the presented
+session identity; the Home-only sample worker never blocks the AppBar heartbeat.
+Focus and Night Light open Windows' documented settings pages, Cast and Task
+View invoke documented Windows shortcuts (settings fallback when injection is
+refused), and the Nex settings control opens the existing native dashboard.
+No fake active state or toggle is shown for these routes. Unsupported radios,
+outputs, brightness, microphone and media retain their positions with inactive
+controls or explicit unavailable states; settings/details remain available.
+
+Home uses one popup HWND and one consented capture source, with thirteen
+independent rounded sheets and per-sheet ink votes. The physical tile geometry
+is shared by GPUI, native antialias-conservative input contour, optical capture
+and clipped Acrylic. Gaps are actual transparent desktop, not a hidden hit
+surface; the fallback clips Acrylic to the same tiles (or paints solid tile
+faces if unavailable). The ordinary single-sheet details retain their established
+grouped list rhythm, direct sliders, scroll and keyboard navigation. Moving
+between Home and details retires and replans the lower optical target rather
+than leaving Home's old tiles underneath a detail page. A short/narrow monitor
+gets the full scrolling list instead of clipping or silently dropping controls.
+Check all four material selections at 100/125/150%, radio and endpoint changes,
+disabled hardware, media session changes, Home→detail→Home, click-through gaps,
+repeat opening and reduced motion. The strip remains capture-free.
+The AppBar shows the foreground app's executable
 name after the Nex menu on the left, and groups every status item in one
 right-hand cluster like the
 macOS menu bar — network, sound, active privacy indicators, Control Center

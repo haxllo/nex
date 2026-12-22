@@ -4,7 +4,7 @@
 use super::{
     Band, Events, Hit, Reply,
     acrylic::Material,
-    center::Page,
+    center::{self, Page},
     menu_model::{self, Choice, Panel, Rail},
     menu_policy::{self, Rect},
     window as win,
@@ -86,6 +86,8 @@ pub(super) struct Lease {
     pub(super) revision: u64,
     sample_revision: u64,
     pub(super) radio_id: Option<String>,
+    home_radios: [Option<String>; 2],
+    home_media: center::HomeMedia,
     pub(super) brightness_token: u64,
     pub(super) sound: Option<super::sound::Binding>,
     pub(super) calendar: Option<super::calendar::Subscription>,
@@ -102,6 +104,20 @@ impl Lease {
         } else {
             self.hit
         }
+    }
+
+    pub(super) fn is_home(&self) -> bool { self.page == Some(Page::Home) }
+    pub(super) fn radio_receipt(&self, hit: Hit) -> Option<&str> {
+        if self.is_home() {
+            match hit {
+                Hit::Network => self.home_radios[0].as_deref(),
+                Hit::Bluetooth => self.home_radios[1].as_deref(),
+                _ => None,
+            }
+        } else if self.hit == hit { self.radio_id.as_deref() } else { None }
+    }
+    pub(super) fn media_key(&self) -> Option<&str> {
+        (self.is_home() && !self.home_media.key.is_empty()).then_some(self.home_media.key.as_str())
     }
 
     pub(super) fn offers(&self, revision: u64, choice: Choice) -> bool {
@@ -151,10 +167,14 @@ impl Lease {
             }
             return Ok(());
         }
+        let next_page = self.pending.or(self.page);
+        let home = next_page == Some(Page::Home);
+        let media = if home { center::media() } else { center::HomeMedia::default() };
         if self.hit == Hit::Menu
             || (self.pending.is_none()
                 && self.sample_revision == revision
-                && (self.hit != Hit::Display || self.last_dock_auto_hide == dock_auto_hide))
+                && media == self.home_media
+                && ((!home && self.hit != Hit::Display) || self.last_dock_auto_hide == dock_auto_hide))
         {
             return Ok(());
         }
@@ -163,19 +183,23 @@ impl Lease {
         let page = self.pending.or(self.page);
         let hit = page.map_or(self.hit, Page::source);
         let panel = match page {
+            Some(Page::Home) => center::home_panel(machine, dock_auto_hide, &media),
             Some(p) => p.panel(machine, dock_auto_hide),
             None => menu_model::capture_with_settings(hit, game, machine, dock_auto_hide),
         };
         let radio_id = menu_model::unique_radio(machine, hit).map(|r| r.device_id.clone());
-        let brightness_token = if hit == Hit::Display {
+        let home_radios = [Hit::Network, Hit::Bluetooth].map(|h|
+            home.then(|| menu_model::unique_radio(machine,h).map(|r| r.device_id.clone())).flatten());
+        let brightness_token = if hit == Hit::Display || home {
             machine.brightness_generation
         } else {
             0
         };
-        let sound = (hit == Hit::Sound).then(|| super::sound::Binding::new(machine));
+        let sound = (hit == Hit::Sound || home).then(|| super::sound::Binding::new(machine));
         let bindings_changed = sound != self.sound
             || radio_id != self.radio_id
-            || self.brightness_token != brightness_token;
+            || self.brightness_token != brightness_token
+            || self.home_radios != home_radios || self.home_media.key != media.key;
         if page != self.page || panel != self.projected || bindings_changed {
             let next = self.revision.wrapping_add(1);
             match self.close.try_send(View {
@@ -191,6 +215,8 @@ impl Lease {
                     self.revision = next;
                     self.projected = panel;
                     self.radio_id = radio_id;
+                    self.home_radios = home_radios;
+                    self.home_media = media;
                     self.sound = sound;
                     self.brightness_token = brightness_token;
                 }
@@ -279,7 +305,9 @@ pub(super) fn request(
     }
     let work = info.rcWork;
     let page = (hit == Hit::Controls).then_some(Page::Home);
-    let mut panel = menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide);
+    let home_media = if page == Some(Page::Home) { center::media() } else { center::HomeMedia::default() };
+    let mut panel = if page == Some(Page::Home) { center::home_panel(machine,dock_auto_hide,&home_media) }
+        else { menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide) };
     if hit == Hit::Menu
         && model.update.is_some()
         && let Some(row) = panel
@@ -307,7 +335,7 @@ pub(super) fn request(
         edge,
         strip.dpi,
         if hit == Hit::Controls {
-            rhythm::CONTROLS_HEIGHT
+            center::HOME_HEIGHT
         } else if hit == Hit::Clock {
             430
         } else if hit == Hit::Menu {
@@ -323,7 +351,7 @@ pub(super) fn request(
         match hit {
             Hit::Menu => 244,
             Hit::Clock => 350,
-            Hit::Controls => 308,
+            Hit::Controls => center::HOME_WIDTH,
             _ => 306,
         },
     )?;
@@ -342,15 +370,18 @@ pub(super) fn request(
             hit,
             sample_revision: revision,
             calendar: (hit == Hit::Clock).then(Default::default),
-            sound: (hit == Hit::Sound).then(|| super::sound::Binding::new(machine)),
+            sound: matches!(hit, Hit::Sound | Hit::Controls).then(|| super::sound::Binding::new(machine)),
             last_dock_auto_hide: dock_auto_hide,
-            brightness_token: if hit == Hit::Display {
+            brightness_token: if matches!(hit, Hit::Display | Hit::Controls) {
                 machine.brightness_generation
             } else {
                 0
             },
             revision: 0,
             radio_id: menu_model::unique_radio(machine, hit).map(|r| r.device_id.clone()),
+            home_radios: [Hit::Network,Hit::Bluetooth].map(|h|
+                (hit==Hit::Controls).then(|| menu_model::unique_radio(machine,h).map(|r| r.device_id.clone())).flatten()),
+            home_media,
             projected: panel.clone(),
             due: Some(now + Duration::from_secs(3)),
             previous,
@@ -480,6 +511,8 @@ impl Menu {
                 choice,
             ));
             cx.notify();
+        } else if self.page == Some(Page::Home) && matches!(choice, Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Media(_)) {
+            let _ = self.events.send(Reply::HomeAction(self.lifetime.token,self.revision,choice));
         } else if matches!(choice, Choice::AudioMute { .. } | Choice::Device { .. }) {
             let _ = self.events.send(Reply::AudioAction(
                 self.lifetime.token,
@@ -507,6 +540,7 @@ impl Menu {
             if let Some(value) = super::level_policy::adjust(start, e.keystroke.key.as_str()) {
                 self.send_level(rail, value);
                 cx.stop_propagation();
+                cx.notify();
                 return;
             }
         }
@@ -567,6 +601,7 @@ impl Menu {
         if let Some(i) = self
             .selected
             .and_then(|index| index.checked_sub(self.page.map_or(0, Page::header_len)))
+            .filter(|_| self.bento().is_none())
         {
             self.scroll
                 .scroll_to_item(i + usize::from(self.calendar.is_some()))
@@ -729,9 +764,7 @@ impl Client for Menu {
                 )
                 .is_some()
         };
-        let home = self.page == Some(Page::Home);
         let fallback = glass
-            && !home
             && (!planned
                 || (self.optical_attempted && self.optic.as_ref().is_none_or(|o| o.fallback())));
         self.material.popup_style(self.light, fallback)
@@ -744,7 +777,12 @@ impl Client for Menu {
         {
             return Layout::Waiting;
         }
-        Layout::single(window, raw, 16)
+        if let Some(tiles) = self.bento() {
+            let Some((w,h,dpi)) = Layout::measured(window,raw) else { return Layout::Waiting; };
+            Layout::many(w,h,dpi,tiles.map(|t| Some(crate::overlay::gpui_acrylic::Sheet {
+                x:t.x as i32,y:t.y as i32,w:t.w as i32,h:t.h as i32,radius_dip:t.radius,
+            })))
+        } else { Layout::single(window, raw, 16) }
     }
 }
 
@@ -779,8 +817,9 @@ impl Render for Menu {
                     }
                     let life = self.lifetime.clone();
                     let band = self.band;
-                    let tiles = (self.page == Some(Page::Home))
-                        .then(|| rhythm::home_tiles(band.w, band.h, band.dpi));
+                    let tiles = self.bento().map(|tiles| tiles.map(|t| crate::overlay::refraction::live::Sheet {
+                        x:t.x,y:t.y,w:t.w,h:t.h,radius_dip:t.radius,
+                    }));
                     self.optic = crate::overlay::refraction::popover::Optic::start(
                         hwnd, scope, (band.x, band.y, band.w, band.h), band.dpi, tiles,
                         move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
@@ -937,8 +976,9 @@ impl Render for Menu {
             .iter()
             .enumerate()
             .skip(self.page.map_or(0, Page::header_len))
+            .filter(|_| self.bento().is_none())
         {
-            if let Some(page) = self.page.filter(|page| page.overview()) {
+            if let Some(page) = self.page.filter(|page| *page == Page::Outputs) {
                 list = list.child(self.center_row(page, i, r, cx));
                 continue;
             }
@@ -958,16 +998,11 @@ impl Render for Menu {
                 list = list.child(section.child(tile));
                 continue;
             }
-            let row_h = rhythm::height(r);
-            let tile_h = if r.heading {
-                row_h
-            } else {
-                (row_h - rhythm::CARD_GAP).max(16.)
-            };
-            let fill = self.card_fill();
+            // Detail lists keep their established compact rhythm. Only
+            // meaningful sections get a divider, not a bordered card per row.
             let row = self
                 .target(i, cx)
-                .h(px(tile_h))
+                .h(px(rhythm::height(r)))
                 .when(r.heading, |s| {
                     s.px(px(rhythm::INSET))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1029,7 +1064,7 @@ impl Render for Menu {
                                 .child(knob),
                         )
                     }
-                    Choice::Windows(_) => row.child(
+                    Choice::Windows(_) | Choice::Quick(_) => row.child(
                         div()
                             .flex_none()
                             .text_size(px(12.))
@@ -1038,31 +1073,15 @@ impl Render for Menu {
                     ),
                     _ => row,
                 })
-                .when(r.checked, |s| {
+                .when(r.checked && !matches!(r.choice, Some(Choice::Radio { .. } | Choice::DockAutoHide(_))), |s| {
                     s.child(crate::overlay::gpui_chrome::glyph(
                         "controls-check.svg",
                         16.,
                         self.accent(),
                     ))
                 })
-                .when(!r.heading, |s| {
-                    s.w_full()
-                        .rounded(px(rhythm::CARD_RADIUS))
-                        .bg(fill)
-                });
-            if r.heading {
-                list = list.child(section.child(row));
-            } else {
-                list = list.child(section.child(
-                    div()
-                        .w_full()
-                        .px(px(2.))
-                        .h(px(row_h))
-                        .flex()
-                        .items_center()
-                        .child(row),
-                ));
-            }
+                .w_full();
+            list = list.child(section.child(row));
         }
         // Only animate the content on navigation. The capture surface,
         // scroll targets and click bounds are stationary from frame one.
@@ -1078,12 +1097,13 @@ impl Render for Menu {
         } else {
             list.into_any_element()
         };
-        let home_bento = self.page == Some(Page::Home);
+        let home_bento = self.bento().is_some();
         let body = if home_bento {
             div()
                 .size_full()
                 .relative()
-                .top(px(body_slide))
+                // The native/optical contours are stationary; do not move ink
+                // outside its own sheet while the lower tree fades in.
                 .opacity(body_opacity)
                 .child(self.home_bento(cx))
         } else {
@@ -1204,6 +1224,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 _ => return None,
             };
             win::prepare_popup(hwnd, v.lifetime.token, r).ok()?;
+            if v.bento().is_some() { win::post_menu_region(hwnd, true); }
             v.lifetime.hwnd.store(hwnd, Ordering::Release);
             if !v.lifetime.live.load(Ordering::Acquire) {
                 win::withdraw(hwnd, v.lifetime.token);
@@ -1274,7 +1295,18 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         bindings_changed || v.page != page,
                     );
                     if v.page != page {
+                        let was_home = v.bento().is_some();
                         v.scroll = ScrollHandle::new();
+                        let becomes_home = page == Some(Page::Home)
+                            && center::home_tiles(v.band.w,v.band.h,v.band.dpi).is_some();
+                        if was_home != becomes_home {
+                            if let Some(old) = v.optic.take() { old.stop(); }
+                            v.optical_attempted = false;
+                            v.reveal_wait = None;
+                            v.entrance = None;
+                            v.ink_transition = Default::default();
+                            win::post_menu_region(v.lifetime.hwnd.load(Ordering::Acquire), becomes_home);
+                        }
                     }
                     v.page = page;
                     v.panel = panel;
@@ -1363,7 +1395,7 @@ mod gpui_native_menu_tests {
 
 #[cfg(test)]
 mod gpui_controls_lease_tests {
-    use super::{Arc, AtomicBool, AtomicIsize, Choice, Hit, Instant, Lease, Lifetime, Page, Rail};
+    use super::{Arc, AtomicBool, AtomicIsize, Choice, Hit, Instant, Lease, Lifetime, Page, Rail, center, menu_model};
 
     fn fixture(machine: &crate::status::Status) -> (Lease, async_channel::Receiver<super::View>) {
         let (tx, rx) = async_channel::bounded(1);
@@ -1380,8 +1412,10 @@ mod gpui_controls_lease_tests {
             revision: 0,
             sample_revision: 1,
             radio_id: None,
-            brightness_token: 0,
-            sound: None,
+            home_radios: [Hit::Network,Hit::Bluetooth].map(|h| menu_model::unique_radio(machine,h).map(|r|r.device_id.clone())),
+            home_media: center::HomeMedia::default(),
+            brightness_token: machine.brightness_generation,
+            sound: Some(super::super::sound::Binding::new(machine)),
             calendar: None,
             last_dock_auto_hide: false,
             projected: Page::Home.panel(machine, false),
@@ -1490,6 +1524,35 @@ mod gpui_controls_lease_tests {
         );
     }
 
+    #[test]
+    fn home_receipts_allow_only_current_bound_controls() {
+        use crate::{audio_mixer::AudioDevice,status::{Status,Audio,RadioSwitch}};
+        let mut machine=Status {
+            audio:Some(Audio{percent:64,muted:false}),
+            output_devices:vec![AudioDevice{id:"speaker".into(),name:"Speakers".into(),active:true}],
+            brightness:Some(60),brightness_generation:7,
+            radios:vec![RadioSwitch{kind:"wifi",on:true,name:"Wi-Fi".into(),device_id:"wifi-1".into(),controllable:true}],
+            ..Default::default()
+        };
+        let (mut lease,rx)=fixture(&machine);
+        lease.due=None;
+        let radio=Choice::Radio{panel:Hit::Network,on:false};
+        assert!(lease.offers(0,radio));
+        assert!(lease.offers(0,Choice::Level(Rail::Output)));
+        assert!(lease.offers(0,Choice::Level(Rail::Brightness)));
+        assert_eq!(lease.radio_receipt(Hit::Network),Some("wifi-1"));
+        assert!(lease.radio_receipt(Hit::Bluetooth).is_none());
+        machine.radios[0].device_id="replacement".into();
+        machine.output_devices.clear();
+        machine.brightness_generation=0;
+        assert!(menu_model::radio_action(Hit::Network,Hit::Network,false,lease.radio_receipt(Hit::Network),&machine).is_none());
+        lease.refresh(false,false,&machine,2).unwrap();
+        let next=rx.try_recv().unwrap();
+        assert!(next.bindings_changed);
+        assert!(!lease.offers(0,radio));
+        assert!(!lease.offers(next.revision,Choice::Level(Rail::Output)));
+        assert!(!lease.offers(next.revision,Choice::Level(Rail::Brightness)));
+    }
     #[test]
     fn navigation_requires_a_live_offered_route_and_rebinds_one_lease_atomically() {
         let machine = crate::status::Status::default();

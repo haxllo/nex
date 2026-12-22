@@ -67,11 +67,14 @@ impl RevealMotion {
         self.started.map_or((0., false), |start| motion::progress(start, now, motion::LAUNCHER_REVEAL))
     }
 
-    /// Whole-surface fade follows the same eased geometry progress as the
-    /// sheet morph, so the panel consolidates as it grows instead of lagging
-    /// behind on an independent opacity clock.
+    /// Whole-surface fade starts from zero on a smooth curve over the same
+    /// duration. It deliberately does not reuse ease-out cubic geometry
+    /// progress, whose first 16 ms step is already ~29% and reads as a pop on
+    /// the first visible frame.
     fn fade(self, now: Instant) -> f32 {
-        self.sample(now).0
+        let Some(start) = self.started else { return 0.0 };
+        let (t, _) = motion::linear_progress(start, now, motion::LAUNCHER_REVEAL);
+        motion::smoothstep(t)
     }
 }
 
@@ -116,7 +119,7 @@ impl CloseMotion {
 
     fn fade(self, now: Instant) -> f32 {
         let (t, _) = motion::linear_progress(self.started, now, self.duration);
-        self.from_fade * (1.0 - t.powi(3))
+        self.from_fade * (1.0 - motion::smoothstep(t))
     }
 }
 
@@ -1159,6 +1162,8 @@ mod tests {
         };
         assert_eq!(reveal.fade(now), 0.0);
         let started = RevealMotion { started: Some(now), ..reveal };
+        let first = started.fade(now + Duration::from_millis(16));
+        assert!(first > 0.0 && first < 0.06, "first visible fade is gentle: {first}");
         let half = started.fade(now + motion::LAUNCHER_REVEAL / 2);
         assert!(half > 0.0 && half < 1.0);
         assert_eq!(started.fade(now + motion::LAUNCHER_REVEAL), 1.0);

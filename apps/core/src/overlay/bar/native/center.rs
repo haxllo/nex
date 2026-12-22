@@ -262,7 +262,9 @@ mod gpui_control_center_tests {
             ..Default::default()
         };
         let p = Page::Home.panel(&s, false);
-        assert!(p.rows.iter().all(|r| r.detail.is_empty()));
+        assert_eq!(p.rows[0].detail, "Offline");
+        assert_eq!(p.rows[1].detail, "Unavailable");
+        assert!(p.rows[2..].iter().all(|r| r.detail.is_empty()));
         assert!(
             Page::Outputs
                 .panel(&s, false)

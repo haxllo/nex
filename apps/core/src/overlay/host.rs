@@ -444,7 +444,8 @@ pub(crate) enum UiCommand {
     Hide,
     /// A forced shutdown, lock, or failure must never retain a visible exit.
     HideNow,
-    /// Native app switch ended this session; keep the new foreground app.
+    /// Native foreground departure ended this session; keep the new app.
+    /// This is also a click-outside fallback when the mouse hook loses the race.
     HideAfterAppSwitch,
     /// Hide and signal completion (used for synchronous hide-before-launch).
     HideSync(HideAck),
@@ -497,6 +498,13 @@ pub(crate) enum UiCommand {
     /// Delayed close after the completed state; ignored if a newer pass
     /// reopened the window since (generation mismatch).
     CloseIndexingProgress(u64),
+}
+
+/// Both the mouse-hook dismissal and its validated foreground-loss fallback
+/// are ordinary visual exits. The GPUI owner still decides whether a given
+/// directional session can safely animate; sync/forced paths remain hard hides.
+fn visual_dismissal(native: bool, command: &UiCommand) -> bool {
+    native && matches!(command, UiCommand::Hide | UiCommand::HideAfterAppSwitch)
 }
 
 /// Everything [`run`] needs. Built by the runtime before it hands the
@@ -1497,7 +1505,14 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     // foreground first. Its owner can then disable input and
                     // run a bounded visual exit without stealing the clicked
                     // app's foreground or delaying synchronous launch paths.
-                    let visual_dismiss = native_owner() && matches!(hide, UiCommand::Hide);
+                    let visual_dismiss = visual_dismissal(native_owner(), &hide);
+                    if visual_dismiss {
+                        crate::logging::info(if matches!(hide, UiCommand::HideAfterAppSwitch) {
+                            "[gpui] launcher dismissal route=foreground-departure"
+                        } else {
+                            "[gpui] launcher dismissal route=ordinary"
+                        });
+                    }
                     #[cfg(feature = "gpui-panel")]
                     if !visual_dismiss { crate::overlay::gpui_host::set_visible(false); }
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
@@ -4433,5 +4448,19 @@ mod launcher_height_tests {
         assert_eq!(launcher_height_budget(-40, -800, 1.25), 586.0);
         assert_eq!(launcher_height_budget(450, 450, 2.0), INITIAL_HEIGHT);
         assert_eq!(launcher_height_budget(450, 250, f64::NAN), MAX_HEIGHT);
+    }
+}
+
+#[cfg(test)]
+mod launcher_dismissal_route_tests {
+    use super::{visual_dismissal, UiCommand};
+
+    #[test]
+    fn native_foreground_loss_racing_an_outside_click_keeps_visual_dismissal() {
+        assert!(visual_dismissal(true, &UiCommand::Hide));
+        assert!(visual_dismissal(true, &UiCommand::HideAfterAppSwitch));
+        assert!(!visual_dismissal(true, &UiCommand::HideNow));
+        assert!(!visual_dismissal(false, &UiCommand::Hide));
+        assert!(!visual_dismissal(false, &UiCommand::HideAfterAppSwitch));
     }
 }

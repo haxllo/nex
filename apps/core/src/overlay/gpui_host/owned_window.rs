@@ -366,20 +366,34 @@ pub(super) fn reopen_seed(entry: LauncherEntry) -> Option<ReopenSeed> {
 /// Release native input before animating a deliberate dismissal. A sync
 /// hide, direct hotkey session, unavailable/transitioning material, or
 /// failed native input handoff instead uses the original immediate hide.
+fn close_skipped(reason: &str) -> bool {
+    crate::logging::info(&format!("[gpui] launcher reverse skipped: {reason}"));
+    false
+}
+
 pub(super) fn begin_close(face: Face) -> bool {
     let Some(mut s) = ACTIVE.get() else { return false; };
     let hwnd = s.hwnd as HWND;
-    if s.entry == LauncherEntry::Direct || s.close.is_some() || !chrome::custom()
-        || unsafe { IsWindowVisible(hwnd) == 0 }
-        || !crate::overlay::platform::animations_enabled()
-        || (STYLE.get() == PanelBackground::Glass && face != Face::Lens && waiting_for_optics())
-        || (face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
-            || launcher::ink().is_none()))
-        || (face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd))
-    {
-        return false;
+    if s.entry == LauncherEntry::Direct || s.close.is_some() { return false; }
+    if !chrome::custom() || unsafe { IsWindowVisible(hwnd) == 0 } {
+        return close_skipped("native contour unavailable or owner hidden");
     }
-    let (Some(from_client), Some(from_sheet)) = (s.applied, s.sheet) else { return false; };
+    if !crate::overlay::platform::animations_enabled() {
+        return close_skipped("Windows reduced motion");
+    }
+    if STYLE.get() == PanelBackground::Glass && face != Face::Lens && waiting_for_optics() {
+        return close_skipped("optical frame still pending");
+    }
+    if face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
+        || launcher::ink().is_none()) {
+        return close_skipped("optical policy/affinity/frame unavailable");
+    }
+    if face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd) {
+        return close_skipped("Acrylic policy unavailable");
+    }
+    let (Some(from_client), Some(from_sheet)) = (s.applied, s.sheet) else {
+        return close_skipped("no applied geometry");
+    };
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as _, ..Default::default() };
     if unsafe { GetMonitorInfoW(s.monitor as _, &mut info) } == 0 { return false; }
     let w = info.rcWork;
@@ -417,10 +431,13 @@ pub(super) fn begin_close(face: Face) -> bool {
             || SetTimer(hwnd, CLOSE_TIMER, 16, None) == 0
         {
             hide();
-            return false;
+            return close_skipped("could not establish noninteractive exit");
         }
         PostMessageW(hwnd, 0x0400 + 5, 0, 0);
     }
+    crate::logging::info(&format!(
+        "[gpui] launcher reverse started material={} duration_ms={}", face.name(), duration.as_millis()
+    ));
     true
 }
 
@@ -429,7 +446,12 @@ fn advance_close(now: Instant) {
     let Some(close) = s.close else { return; };
     let hwnd = s.hwnd as HWND;
     let (_, _, done) = close.sample(now);
-    if done || !crate::overlay::platform::animations_enabled()
+    if done {
+        crate::logging::info("[gpui] launcher reverse completed");
+        hide();
+        return;
+    }
+    if !crate::overlay::platform::animations_enabled()
         || close.policy_revision != crate::overlay::gpui_acrylic::revision()
         || unsafe { IsWindowVisible(hwnd) == 0 || IsWindowEnabled(hwnd) != 0 || GetForegroundWindow() == hwnd }
         || (close.face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
@@ -437,6 +459,7 @@ fn advance_close(now: Instant) {
         || (close.face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd))
         || !apply(s, false)
     {
+        crate::logging::info("[gpui] launcher reverse cancelled: input, policy, material or placement changed");
         hide();
         return;
     }

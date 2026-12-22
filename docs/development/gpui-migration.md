@@ -205,7 +205,9 @@ height or display policy cancels the transition; keyboard focus is acquired
 on the original show path. Hotkey, tray and Nex menu entry preserve their
 existing immediate placement. Ordinary dismissal of a directional session
 reverses from its current applied sheet toward the same centered source.
-Native input is disabled immediately and the owner timer bounds the visual
+The validated native foreground-departure route uses the same visual exit
+as the outside-click hook, preserving the clicked application's foreground
+regardless of which event owns dismissal. Native input is disabled immediately and the owner timer bounds the visual
 exit independently of render cadence; forced/sync hides, a direct session,
 lost material/policy, or a failed input handoff hide at once. An interrupted
 same-source/same-monitor/same-size reopen may reuse measured geometry only,
@@ -776,7 +778,8 @@ within 300 ms; consent, capture exclusions and safe Acrylic fallback
 remain unchanged. Check rapid AppBar open/hide/reopen in Glass and compare
 each successful open with the live material log. Test the directional shapes
 at 100%, 125%, and 150% and confirm the hotkey does not animate. Dismiss with
-Escape or outside click, verify the sheet contracts toward its own source,
+Escape or outside click (including native foreground departure when the
+mouse hook does not emit), verify the sheet contracts toward its own source,
 and immediately click another app or reopen during the contraction. The
 reverse must not keep focus, delay app launch/sync hide, replay old results,
 or alter a later unrelated hotkey entry. Test toggling Windows reduced

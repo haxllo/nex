@@ -196,8 +196,10 @@ never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
 Native Dock All apps and the AppBar Search control carry a per-show entry
 source through the normal Launcher runtime, host and GPUI generation. They
-morph a small rounded sheet into the full client along the monitor centreline
-from the bottom or top, over 150 ms. A private 16 ms owner timer drives every
+morph a small rounded sheet into the full client from the bottom or top, over
+150 ms, with a short 16-DIP directional lift/drop instead of a long slide
+across the work area; the sheet itself still grows from its bottom or top
+anchor. A private 16 ms owner timer drives every
 reveal geometry and fade frame (as it already does for reverse dismissal), so
 unrelated GPUI renders cannot over-publish intermediate geometry or lens
 plans. The settled client and lens swap-chain extent stay fixed while the

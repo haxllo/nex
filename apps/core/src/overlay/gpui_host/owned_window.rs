@@ -488,7 +488,7 @@ pub(super) fn begin_close(face: Face) -> bool {
     let work = Rect { left: w.left, top: w.top, width: w.right - w.left, height: w.bottom - w.top };
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { return false; }
-    let to_client = geometry::reveal_placement(work, from_client, s.entry, 0.);
+    let to_client = geometry::reveal_placement(work, from_client, s.entry, dpi, 0.);
     let to_sheet = geometry::reveal_sheet(from_client, dpi, s.entry, 0.);
     let distance = |a: i32, b: i32, full: i32| {
         ((a - b).unsigned_abs() as f32 / (full - b).unsigned_abs().max(1) as f32).min(1.)
@@ -871,7 +871,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                  geometry::mix_rect(seed.sheet, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), p),
                  fade)
             } else {
-                (geometry::reveal_placement(work, settled, m.entry, p),
+                (geometry::reveal_placement(work, settled, m.entry, dpi, p),
                  geometry::reveal_sheet(settled, dpi, m.entry, p), fade)
             }
         } else {

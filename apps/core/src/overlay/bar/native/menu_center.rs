@@ -267,7 +267,8 @@ impl Menu {
             .child(header);
         if let Some(level)=row.level {
             let i=value_row.index();
-            shell.child(div().rounded(px(8.)).border_1().border_color(if self.selected==Some(i) {theme.focus}else{transparent_black()})
+            shell.child(div().rounded(px(8.)).border_1().border_color(transparent_black())
+                .when(self.selected==Some(i),|d|d.border_color(theme.focus))
                 .child(self.level_track(i,rail,level,theme,cx)))
         } else {
             let mut muted=theme.track;muted.a*=0.5;

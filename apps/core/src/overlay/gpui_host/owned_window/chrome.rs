@@ -215,6 +215,7 @@ mod tests {
             desired: 60.,
             shown: 60.,
             motion: None,
+            reveal: None,
             applied: None,
             background: None,
         };

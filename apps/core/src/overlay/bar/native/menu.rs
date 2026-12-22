@@ -414,6 +414,7 @@ pub(super) fn request(
 struct Menu {
     motion: bool,
     entrance: Option<Instant>,
+    transition: Option<(Instant, Page, bool)>,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
     optical_pending: bool,
@@ -573,7 +574,15 @@ impl Menu {
             }
         }
         match key {
-            "backspace" if self.page.is_some_and(|page| page != Page::Home) => {
+            "right" if self.selected.and_then(|i| self.panel.rows.get(i))
+                .is_some_and(|r| matches!(r.choice, Some(Choice::Navigate(p)) if p != Page::Home)) => {
+                if let Some(choice) = self.selected.and_then(|i| self.panel.rows.get(i)?.choice) {
+                    self.keyboard_focus = true;
+                    self.activate(choice, cx);
+                }
+            }
+            "backspace" | "left" if self.page.is_some_and(|page| page != Page::Home) => {
+                self.keyboard_focus = true;
                 self.activate(Choice::Navigate(Page::Home), cx);
             }
             "up" | "down" | "tab" => {
@@ -644,12 +653,6 @@ impl Menu {
 
     fn body_ink(&self) -> Rgba {
         self.theme.text
-    }
-    /// Subtle glass tile fill for floating bento cards.
-    fn card_fill(&self) -> Rgba {
-        let mut fill = self.theme.text;
-        fill.a = 0.045;
-        fill
     }
     fn secondary(&self) -> Rgba {
         self.theme.text_dim
@@ -740,6 +743,7 @@ impl Menu {
         use crate::audio_mixer::checked::Flow;
         match row.choice {
             Some(Choice::Navigate(Page::Outputs)) => Some("bar-sound.svg"),
+            Some(Choice::Navigate(Page::Tools)) => Some("controls-tools.svg"),
             Some(Choice::Navigate(Page::Mixer)) => Some("controls-mixer.svg"),
             Some(Choice::Navigate(Page::Display)) => Some("controls-sun.svg"),
             Some(Choice::Navigate(Page::Network)) => Some("bar-wifi.svg"),
@@ -764,9 +768,28 @@ impl Menu {
                 "quit" => Some("power-button.svg"),
                 _ => None,
             },
+            Some(Choice::Quick(action)) => {
+                use center::QuickAction::*;
+                Some(match action {
+                    Calculator => "controls-calculator.svg",
+                    Clock => "controls-clock.svg",
+                    Snip => "controls-snip.svg",
+                    Focus => "controls-moon.svg",
+                    Cast => "controls-cast.svg",
+                    NightLight => "controls-night.svg",
+                    TaskView => "controls-task-view.svg",
+                    VolumeMixer => "controls-mixer.svg",
+                    AvailableNetworks => "bar-wifi.svg",
+                    MicrophonePrivacy => "controls-mic.svg",
+                    AdvancedDisplay => "controls-sun.svg",
+                    Settings => "settings.svg",
+                    Power => "power-button.svg",
+                })
+            }
             Some(Choice::Windows(_) | Choice::NotificationAccess | Choice::DateTimeSettings | Choice::WifiSettings) => Some("settings.svg"),
             _ if row.checked && self.page == Some(Page::Outputs) => Some("controls-output.svg"),
             _ if row.checked && self.page == Some(Page::Mixer) => Some("controls-mic.svg"),
+            _ if row.meta.as_deref() == Some("Wired") => Some("bar-wired.svg"),
             _ if row.meta.as_deref() == Some("Wi-Fi") => Some("bar-wifi.svg"),
             _ => None,
         }
@@ -928,7 +951,9 @@ impl Render for Menu {
         if self.presented && !self.done && !pending && self.entrance.is_none() {
             self.entrance = Some(now);
         }
-        let (body_opacity, body_slide, animating) = if let Some(started) = self.entrance {
+        let (body_opacity, body_slide, animating) = if !self.motion {
+            (1., 0., false)
+        } else if let Some(started) = self.entrance {
             let (t, done) = motion::progress(started, now, motion::ENTRANCE);
             (0.45 + 0.55 * t, -4.0 * (1.0 - t), !done)
         } else if self.presented && !pending {
@@ -1058,17 +1083,18 @@ impl Render for Menu {
                         .text_size(px(11.))
                         .text_color(self.secondary())
                 })
-                .when(!r.heading, |s| s.text_size(px(14.)).line_height(px(20.)))
+                .when(!r.heading, |s| s.text_size(px(13.)).line_height(px(18.)))
                 .when_some(self.row_icon(r), |s, icon| {
-                    s.child(div().size(px(26.)).flex_none().rounded(px(7.))
-                        .flex().items_center().justify_center().bg(self.card_fill())
+                    s.child(div().size(px(18.)).flex_none()
+                        .flex().items_center().justify_center()
                         .child(crate::overlay::gpui_chrome::glyph(icon, 16., self.body_ink())))
                 })
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
                     .child(div().truncate().child(r.label.clone()))
                     .when_some(r.meta.as_ref(), |s, meta| s.child(div().truncate()
                         .text_size(px(11.)).line_height(px(14.)).text_color(self.secondary()).child(meta.clone()))))
-                .when(!r.detail.is_empty(), |s| {
+                .when(!r.detail.is_empty() && !matches!(r.choice,
+                    Some(Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Quick(_))), |s| {
                     s.child(
                         div()
                             .max_w(px(118.))
@@ -1095,18 +1121,6 @@ impl Render for Menu {
                             self.theme.bg_raised
                         };
                         let knob = div().size(px(14.)).rounded_full().bg(knob);
-                        let knob = if self.motion {
-                            let from = if active { -12.0 } else { 12.0 };
-                            knob
-                                .with_animation(
-                                    ("menu-toggle", i * 2 + usize::from(active)),
-                                    Animation::new(Duration::from_millis(120)),
-                                    move |knob, t| knob.relative().left(px(from * (1.0 - t))),
-                                )
-                                .into_any_element()
-                        } else {
-                            knob.into_any_element()
-                        };
                         row.child(
                             div()
                                 .flex_none()
@@ -1143,20 +1157,22 @@ impl Render for Menu {
                 .w_full();
             list = list.child(section.child(row));
         }
-        // Only animate the content on navigation. The capture surface,
-        // scroll targets and click bounds are stationary from frame one.
-        let list = if let Some(page) = self.page.filter(|_| self.motion) {
-            list.with_animation(("control-page", page as usize),
-                Animation::new(Duration::from_millis(120)),
-                |list, progress| {
-                    list.opacity(1. - 0.16 * (1. - progress).powi(3))
-                        .relative()
-                        .top(px(5.0 * (1. - progress).powi(3)))
-                })
-                .into_any_element()
-        } else {
-            list.into_any_element()
-        };
+        // Paint the morph behind stationary hit targets, including during
+        // rapid reversal. Only contour changes require a new optical plan.
+        let mut wash = None;
+        let mut opacity = body_opacity;
+        if let Some((start, detail, back)) = self.transition {
+            let (t, done) = motion::progress(start, now, motion::CONTENT);
+            if pending {
+                self.transition = Some((now, detail, back));
+            } else if done || !self.motion {
+                self.transition = None;
+            } else {
+                opacity *= 0.78 + 0.22 * t;
+                wash = self.route_wash(detail, back, t);
+                w.request_animation_frame();
+            }
+        }
         let home_bento = self.bento().is_some();
         let body = if home_bento {
             div()
@@ -1164,7 +1180,7 @@ impl Render for Menu {
                 .relative()
                 // The native/optical contours are stationary; do not move ink
                 // outside its own sheet while the lower tree fades in.
-                .opacity(body_opacity)
+                .opacity(opacity)
                 .child(self.home_bento(cx))
         } else {
             div()
@@ -1174,7 +1190,7 @@ impl Render for Menu {
                 .p(px(rhythm::FRAME))
                 .relative()
                 .top(px(body_slide))
-                .opacity(body_opacity)
+                .opacity(opacity)
                 .child(self.header(cx))
                 .child(self.divider())
                 .child(list)
@@ -1198,6 +1214,7 @@ impl Render for Menu {
             // Pending live Glass paints nothing: the popup stays transparent
             // until the first verified lens frame and its ink arrive together.
             .when(self.optical_pending, |s| s.opacity(0.))
+            .when_some(wash, |s, layer| s.child(layer))
             .child(body)
     }
 }
@@ -1235,6 +1252,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 Menu {
                     motion: crate::overlay::platform::animations_enabled(),
                     entrance: None,
+                    transition: None,
                     optic: None,
                     optical_attempted: false,
                     optical_pending: false,
@@ -1286,12 +1304,13 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 _ => return None,
             };
             win::prepare_popup(hwnd, v.lifetime.token, r).ok()?;
-            if v.bento().is_some() { win::post_menu_region(hwnd, true); }
+
             v.lifetime.hwnd.store(hwnd, Ordering::Release);
             if !v.lifetime.live.load(Ordering::Acquire) {
                 win::withdraw(hwnd, v.lifetime.token);
                 return None;
             }
+            if v.bento().is_some() { win::post_menu_region(hwnd, true); }
             // The GPUI root, clipped Acrylic layer and optical lens each draw
             // the same 16-DIP rounded contour. Turn off DWM's own rounding and
             // border so the system does not add a second, smaller stale corner
@@ -1349,6 +1368,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         .and_then(|r| r.choice);
                     v.pressed = None;
                     v.confirming = false;
+                    let keyboard = v.keyboard_focus;
                     let reset = bindings_changed || v.page != page;
                     if reset {
                         v.drag = None;
@@ -1370,17 +1390,32 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         bindings_changed || v.page != page,
                     );
                     if v.page != page {
-                        let was_home = v.bento().is_some();
                         v.scroll = ScrollHandle::new();
                         let becomes_home = page == Some(Page::Home)
                             && center::home_tiles(v.band.w,v.band.h,v.band.dpi).is_some();
-                        if was_home != becomes_home {
+                        if v.bento().is_some() != becomes_home {
                             if let Some(old) = v.optic.take() { old.stop(); }
                             v.optical_attempted = false;
                             v.reveal_wait = None;
-                            v.entrance = None;
                             v.ink_transition = Default::default();
                             win::post_menu_region(v.lifetime.hwnd.load(Ordering::Acquire), becomes_home);
+                        }
+                        if let (Some(from), Some(to)) = (v.page, page) {
+                            let back = to == Page::Home;
+                            let detail = if back { from } else { to };
+                            v.transition = v.motion.then(|| (Instant::now(), detail, back));
+                            if keyboard {
+                                v.keyboard_focus = true;
+                                v.selected = if back {
+                                    panel.rows.iter().position(|r| r.choice == Some(Choice::Navigate(from)))
+                                } else {
+                                    Some(0)
+                                };
+                                if back && center::home_tiles(v.band.w, v.band.h, v.band.dpi).is_none()
+                                    && let Some(i) = v.selected {
+                                    v.scroll.scroll_to_item(i);
+                                }
+                            }
                         }
                     }
                     v.page = page;

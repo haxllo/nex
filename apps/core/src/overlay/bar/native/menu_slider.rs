@@ -82,7 +82,7 @@ impl Menu {
             .h(px(rhythm::SLIDER-rhythm::CARD_GAP)).w_full()
             .border(px(rhythm::STROKE)).border_color(transparent_black())
             .px(px(rhythm::TARGET_PAD)).rounded(px(rhythm::CARD_RADIUS))
-            .bg(self.card_fill())
+            .font_weight(FontWeight::MEDIUM).text_size(px(13.))
             .when(self.keyboard_focus && self.selected==Some(index),|s| s.bg(self.theme.sel).border_color(self.theme.sel_border))
             .child(div().flex().h(px(26.-rhythm::STROKE)).items_center().gap(px(rhythm::GAP))
                 .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
@@ -98,9 +98,9 @@ impl Menu {
         let up=bounds.clone();
         let revision=self.revision;
         let value=self.visual_level(rail,level);
-        let accent=theme.text;
+        let accent=theme.accent;
         let track=theme.track;
-        let knob=theme.text;
+        let knob=theme.accent_fg;
         let mut hover = theme.text; hover.a = 0.06;
         div()
                     .id(("popup-slider-track", index))
@@ -115,7 +115,7 @@ impl Menu {
                     .child(
                         div()
                             .w_full()
-                            .h(px(4.))
+                            .h(px(8.))
                             .rounded_full()
                             .bg(track)
                             .child(
@@ -131,11 +131,11 @@ impl Menu {
                                     .child(
                                         div()
                                             .absolute()
-                                            .right(px(-4.))
+                                            .right(px(-7.))
                                             .size(px(14.))
                                             .rounded_full()
                                             .bg(knob)
-                                            .border_1()
+                                            .border(px(2.))
                                             .border_color(accent),
                                     ),
                             ),

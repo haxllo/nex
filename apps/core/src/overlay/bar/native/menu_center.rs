@@ -1,6 +1,6 @@
 //! A single popup with pinned navigation. The compact controls in its header
 //! are links, not live switches. Use the same revision-bound press as the list.
-use super::{Choice, Menu, Page, Rail, rhythm};
+use super::{ Menu, Page, Rail, rhythm};
 use super::super::center::{self, HomeRow, Tile, TILE_COUNT};
 use crate::overlay::{gpui_theme::Theme, gpui_widgets::tooltip};
 use crate::overlay::gpui_chrome::glyph;
@@ -62,6 +62,35 @@ impl Menu {
                 .border(px(1./scale)).border_color(theme.border))
     }
 
+    pub(super) fn route_wash(&self, page: Page, back: bool, progress: f32) -> Option<Div> {
+        let tiles = center::home_tiles(self.band.w, self.band.h, self.band.dpi)?;
+        let source = tiles[match page {
+            Page::Home => return None,
+            Page::Network => 0,
+            Page::Bluetooth => 1,
+            Page::Outputs => 3,
+            Page::Display => 4,
+            Page::Mixer => 7,
+            Page::Tools => 12,
+        }];
+        let t = if back { 1. - progress } else { progress };
+        let dip = |from: u32, to: i32| {
+            px((from as f32 * (1. - t) + to as f32 * t) * 96. / self.band.dpi as f32)
+        };
+        let mut color = self.theme.accent;
+        color.a = 0.14 * (1. - progress);
+        Some(
+            div()
+                .absolute()
+                .left(dip(source.x, 0))
+                .top(dip(source.y, 0))
+                .w(dip(source.w, self.band.w))
+                .h(dip(source.h, self.band.h))
+                .rounded(px(12. + 4. * t))
+                .bg(color),
+        )
+    }
+
     /// Same revision-bound pointer contract as a normal menu row. A disabled
     /// control still exists visually but cannot emit an action.
     fn home_button(&self, row: HomeRow, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -118,8 +147,8 @@ impl Menu {
             .child(self.home_button(route,theme,cx).flex_1().min_w_0().h(px(40.)).rounded(px(12.))
                 .gap(px(3.)).justify_start()
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
-                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(dest.label.clone()))
-                    .child(div().truncate().text_color(theme.text_dim).text_size(px(11.)).child(dest.detail.clone())))
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).line_height(px(16.)).child(dest.label.clone()))
+                    .child(div().truncate().text_color(theme.text_dim).text_size(px(11.)).line_height(px(14.)).child(dest.detail.clone())))
                 .child(glyph("controls-next.svg",13.,theme.text_dim).flex_none()))
     }
 
@@ -128,6 +157,11 @@ impl Menu {
         let song=&self.panel.rows[HomeRow::PlayPause.index()];
         let mut soft=theme.text;soft.a=0.10;
         let playing=song.detail=="Playing";
+        if song.meta.is_none() {
+            return self.shell(t,theme).flex().flex_col().justify_center().items_center().gap(px(5.))
+                .text_color(theme.text_dim).text_size(px(12.))
+                .child(glyph("controls-music.svg", 24., theme.text_dim)).child("Not playing");
+        }
         self.shell(t,theme).flex().flex_col().justify_between().p(px(8.))
             .child(div().flex().items_center().gap(px(7.))
                 .child(div().size(px(32.)).rounded(px(10.)).bg(soft).flex().items_center().justify_center()
@@ -160,7 +194,7 @@ impl Menu {
             .child(div().flex_1())
             .when_some(detail,|d,i| {
                 let label=self.panel.rows[i.index()].detail.clone();
-                d.child(self.home_button(i,theme,cx).min_w_0().max_w(px(124.)).h(px(24.)).px(px(5.))
+                d.child(self.home_button(i,theme,cx).min_w_0().max_w(px(114.)).h(px(24.)).px(px(5.))
                     .gap(px(5.)).child(div().truncate().text_size(px(11.)).child(label))
                     .child(glyph("controls-next.svg",12.,theme.text_dim).flex_none()))
             })
@@ -183,13 +217,19 @@ impl Menu {
     fn utility(&self,t:Tile,slot:usize,row:HomeRow,label:&'static str,icon:&'static str,cx:&mut Context<Self>)->Div {
         let theme=self.home_theme(slot);
         let r=&self.panel.rows[row.index()];
-        let show_label=t.h as f32*96./self.band.dpi as f32>=58.;
+        let wide = t.w > t.h;
         let active=r.checked && r.choice.is_some();
         let ink=if active{theme.accent}else{theme.text};
-        self.shell(t,theme).child(self.home_button(row,theme,cx).size_full().flex_col().gap(px(3.))
-            .child(glyph(icon,22.,ink))
-            .when(show_label,|d| d.child(div().text_size(px(9.)).text_color(theme.text_dim)
-                .font_weight(FontWeight::MEDIUM).child(label))))
+        let mut tint = theme.text;
+        tint.a = 0.11;
+        let button = self.home_button(row,theme,cx).size_full();
+        self.shell(t,theme).child(if wide {
+            button.gap(px(7.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+                .child(glyph(icon,17.,ink)).child(label)
+                .when(matches!(row,HomeRow::Tools), |d| d.child(glyph("controls-next.svg",12.,theme.text_dim)))
+        } else {
+            button.when(active, |d| d.bg(tint)).child(glyph(icon,22.,ink))
+        })
     }
 
     pub(super) fn home_bento(&self,cx:&mut Context<Self>)->Div {
@@ -205,14 +245,14 @@ impl Menu {
             .child(self.home_slider(t[4],4,HomeRow::Brightness,Rail::Brightness,"controls-sun.svg",HomeRow::Display,
                 "settings.svg",None,cx));
         for (i,(row,label,icon)) in [
+            (HomeRow::Focus,"Focus","controls-moon.svg"),
             (HomeRow::Mic,"Mic",if microphone_muted{"controls-mic-off.svg"}else{"controls-mic.svg"}),
             (HomeRow::Mixer,"Mixer","controls-mixer.svg"),
-            (HomeRow::Focus,"Focus","controls-moon.svg"),
             (HomeRow::Cast,"Cast","controls-cast.svg"),
-            (HomeRow::NightLight,"Night light","controls-night.svg"),
             (HomeRow::TaskView,"Task View","controls-task-view.svg"),
             (HomeRow::Dock,"Dock","controls-dock.svg"),
             (HomeRow::Settings,"Settings","settings.svg"),
+            (HomeRow::Tools,"More controls","controls-tools.svg"),
         ].into_iter().enumerate() {
             body=body.child(self.utility(t[5+i],5+i,row,label,icon,cx));
         }

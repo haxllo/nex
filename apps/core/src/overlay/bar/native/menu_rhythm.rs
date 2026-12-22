@@ -2,11 +2,10 @@
 //! row and divider meets the same content rail, even under keyboard focus.
 use super::menu_model::Row;
 
-// Match the Launcher's airy rhythm: the content rail stays at 16 DIP, rows
-// are 40 DIP with the Launcher's 8 DIP radius, and the frame breathes more.
+// Maintain a 16 DIP text rail across the compact command and status lists.
 pub(super) const FRAME: f32 = 10.;
 pub(super) const INSET: f32 = 6.;
-pub(super) const GAP: f32 = 10.;
+pub(super) const GAP: f32 = 8.;
 pub(super) const SMALL_GAP: f32 = 4.;
 pub(super) const RADIUS: f32 = 8.;
 /// Floating bento card metrics: cards keep the original row footprint while
@@ -14,7 +13,7 @@ pub(super) const RADIUS: f32 = 8.;
 pub(super) const CARD_GAP: f32 = 4.;
 pub(super) const CARD_RADIUS: f32 = 10.;
 pub(super) const BUTTON: f32 = 34.;
-pub(super) const ROW: f32 = 40.;
+pub(super) const ROW: f32 = 34.;
 pub(super) const SLIDER: f32 = 58.;
 pub(super) const HEADING: f32 = 26.;
 // Reserve an invisible stroke when not selected. Label, slider and focus
@@ -30,7 +29,7 @@ pub(super) fn height(row: &Row) -> f32 {
     } else if row.heading {
         HEADING
     } else {
-        ROW
+        if row.meta.is_some() { 42. } else { ROW }
     }
 }
 
@@ -90,7 +89,7 @@ mod gpui_popup_rhythm_tests {
                 }
                 assert_eq!(tiles[0].x,tiles[3].x);
                 assert_eq!(tiles[1].y+tiles[1].h,tiles[2].y+tiles[2].h);
-                assert!(tiles[5..].iter().all(|t| t.w==t.h));
+                assert!(tiles[6..12].iter().all(|t| t.w==t.h));
             }
             assert!(home_tiles(px(290),px(HOME_HEIGHT),dpi).is_none());
             assert!(home_tiles(px(HOME_WIDTH),px(320),dpi).is_none());
@@ -110,6 +109,6 @@ mod gpui_popup_rhythm_tests {
                 ..Row::new("Settings", "", None)
             },
         ];
-        assert_eq!(natural_height(&rows), 63 + 26 + 58 + 9 + 40);
+        assert_eq!(natural_height(&rows), 63 + 26 + 58 + 9 + 34);
     }
 }

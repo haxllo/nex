@@ -399,6 +399,12 @@ impl BarWindow {
                                 use center::QuickAction;
                                 match action {
                                     QuickAction::Settings=>super::dispatch_bar_action(&self.actions,BarAction::Settings),
+                                    QuickAction::AvailableNetworks => super::open_system_settings("ms-availablenetworks:", "available networks"),
+                                    QuickAction::MicrophonePrivacy => super::open_system_settings("ms-settings:privacy-microphone", "microphone privacy"),
+                                    QuickAction::AdvancedDisplay => super::open_system_settings("ms-settings:display-advanced", "advanced display"),
+                                    QuickAction::Snip => super::open_system_settings("ms-screenclip:", "screen snip"),
+                                    QuickAction::Calculator => super::open_system_settings("calculator:", "calculator"),
+                                    QuickAction::Clock => super::open_system_settings("ms-clock:", "clock"),
                                     QuickAction::Focus=>super::open_system_settings("ms-settings:quiethours","focus"),
                                     QuickAction::NightLight=>super::open_system_settings("ms-settings:nightlight","night light"),
                                     QuickAction::Cast=>center::open_shell_shortcut(b'K' as u16,"ms-settings:display","cast"),

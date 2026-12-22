@@ -222,10 +222,13 @@ never the prior capture receipt. Windows reduced motion skips both directions.
 
 In Glass mode the AppBar strip gets a capture-free frosted Desktop Acrylic
 body and a unified SF-style stroke icon set (search, network, sound, privacy,
-Control Center, chevron). Control Center is a 320×416 DIP floating composition, without changing the
+Control Center, chevron). Control Center is a 308×416 DIP floating composition, without changing the
 strip's established status layout: separate Wi-Fi/Bluetooth capsules, a larger
-Now Playing tile, directly adjustable Sound and Brightness rails, and two rows
-of four circular utility controls. The radio icons toggle only uniquely bound
+Now Playing tile, directly adjustable Sound and Brightness rails, a Focus capsule, six
+circular utilities and a More controls footer. The footer opens Screen snip,
+Calculator, Clock and timers, and Night light through Windows protocols.
+Night light is also in Display. Media collapses to a quiet idle state when
+there is no current session. The radio icons toggle only uniquely bound
 controllable radios, while their label opens the complete details. Output mute,
 output selection, microphone mute, app mixer and dock auto-hide use existing
 checked device/configuration receipts. Media transport uses the presented
@@ -257,7 +260,11 @@ dismissal, and expose real date/time, system notifications and privacy settings.
 Hover is transient; the focus outline appears only during keyboard navigation.
 The same device-bound slider gesture survives status-only refreshes, not a changed
 hardware receipt. Moving
-between Home and details retires and replans the lower optical target rather
+between Home and details keeps the strip anchor and keyboard return route.
+A short accent wash expands from the selected control behind stable targets.
+Reduced motion skips the wash and entry slide. Backspace and Left return to
+Home (slider arrows adjust the value). Escape dismisses the popup.
+Changing the contour retires and replans the lower optical target rather
 than leaving Home's old tiles underneath a detail page. A short/narrow monitor
 gets the full scrolling list instead of clipping or silently dropping controls.
 Check all four material selections at 100/125/150%, radio and endpoint changes,

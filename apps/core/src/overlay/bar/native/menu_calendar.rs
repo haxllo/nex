@@ -110,7 +110,7 @@ impl Menu {
         let mut grid = div()
             .mx(px(2.))
             .rounded(px(rhythm::CARD_RADIUS))
-            .bg(self.card_fill())
+
             .px(px(rhythm::SMALL_GAP))
             .pb(px(6.))
             .child(header);
@@ -235,13 +235,13 @@ impl Menu {
                     .child(row.detail.clone()),
             );
         }
-        let fill = self.card_fill();
+
         self.section(row.separator).child(
             div()
                 .mx(px(2.))
                 .my(px(2.))
                 .rounded(px(rhythm::CARD_RADIUS))
-                .bg(fill)
+                .border_t_1().border_color(self.theme.divider)
                 .pl(px(rhythm::INSET + 2.))
                 .pr(px(2.))
                 .py(px(rhythm::SMALL_GAP + 2.))

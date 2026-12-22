@@ -12,6 +12,7 @@ pub(super) enum Page {
     Home,
     Outputs,
     Mixer,
+    Tools,
     Display,
     Network,
     Bluetooth,
@@ -34,7 +35,7 @@ pub(super) fn mic_output(machine: &Status) -> Option<String> {
 impl Page {
     pub(super) fn source(self) -> Hit {
         match self {
-            Self::Home => Hit::Controls,
+            Self::Home | Self::Tools => Hit::Controls,
             Self::Outputs | Self::Mixer => Hit::Sound,
             Self::Network => Hit::Network,
             Self::Bluetooth => Hit::Bluetooth,
@@ -62,6 +63,16 @@ impl Page {
     pub(super) fn panel(self, machine: &Status, dock_auto_hide: bool) -> Panel {
         let mut detail = match self {
             Self::Home => return home_panel(machine, dock_auto_hide, &HomeMedia::default()),
+            Self::Tools => Panel {
+                title: "More controls",
+                badge: "",
+                rows: [
+                    ("Screen snip", QuickAction::Snip),
+                    ("Calculator", QuickAction::Calculator),
+                    ("Clock and timers", QuickAction::Clock),
+                    ("Night light settings", QuickAction::NightLight),
+                ].into_iter().map(|(label, action)| Row::new(label, "", Some(Choice::Quick(action)))).collect(),
+            },
             Self::Outputs => {
                 let mut p = sound::output_panel(machine);
                 p.rows.push(Row { separator: true, ..route("Mixer and microphone", "", Self::Mixer) });
@@ -69,12 +80,15 @@ impl Page {
             }
             Self::Mixer => {
                 let mut p = sound::mixer_panel(machine);
+                p.rows.push(Row::new("Microphone privacy", "", Some(Choice::Quick(QuickAction::MicrophonePrivacy))));
                 p.rows.push(Row { separator: true, ..route("Playback devices", "", Self::Outputs) });
                 p
             }
             Self::Display => {
                 let mut p = menu_model::capture_with_settings(self.source(), false, machine, dock_auto_hide);
-                p.rows.push(Row::heading("Power & battery"));
+                p.rows.push(Row::new("Advanced display", "", Some(Choice::Quick(QuickAction::AdvancedDisplay))));
+                p.rows.push(Row::new("Night light", "", Some(Choice::Quick(QuickAction::NightLight))));
+                p.rows.push(Row::heading(if machine.battery.is_some() { "Power & battery" } else { "Power" }));
                 if let Some(b) = machine.battery {
                     p.rows.push(Row::new("Battery", format!("{}% · {}", b.percent.min(100),
                         if b.charging { "Plugged in" } else { "On battery" }), None));
@@ -97,7 +111,7 @@ impl Page {
 pub(super) enum HomeRow {
     WifiToggle, Wifi, BluetoothToggle, Bluetooth,
     Previous, PlayPause, Next, VolumeMute, Volume, Outputs,
-    Brightness, Display, Mic, Mixer, Focus, Cast, NightLight, TaskView, Dock, Settings,
+    Brightness, Display, Focus, Mic, Mixer, Cast, TaskView, Dock, Settings, Tools,
 }
 
 impl HomeRow {
@@ -108,7 +122,7 @@ impl HomeRow {
 pub(super) enum MediaButton { Previous, PlayPause, Next }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum QuickAction { Focus, Cast, NightLight, TaskView, Settings, VolumeMixer, Power }
+pub(super) enum QuickAction { Focus, Cast, NightLight, TaskView, Settings, VolumeMixer, Power, AvailableNetworks, MicrophonePrivacy, AdvancedDisplay, Calculator, Clock, Snip }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct HomeMedia {
@@ -176,7 +190,12 @@ pub(super) fn home_panel(machine: &Status, dock_auto_hide: bool, media: &HomeMed
         };
         let mut toggle = Row::new(label, detail, r.map(|r| Choice::Radio { panel: hit, on: !r.on }));
         toggle.checked = r.is_some_and(|r| r.on);
-        (toggle, route(label, detail, if hit == Hit::Network { Page::Network } else { Page::Bluetooth }))
+        let summary = if hit == Hit::Network && r.is_some_and(|r| r.on && !machine.radio_change_failed(r)) {
+            machine.networks.iter().filter(|a| a.kind == "wifi" && (a.connected || a.link_up))
+                .filter_map(|a| a.ssid.as_deref()).map(menu_model::shown)
+                .find(|s| !s.trim().is_empty()).unwrap_or_else(|| detail.into())
+        } else { detail.into() };
+        (toggle, route(label, summary, if hit == Hit::Network { Page::Network } else { Page::Bluetooth }))
     };
     let (wifi_toggle, wifi) = radio(Hit::Network, "Wi-Fi");
     let (bt_toggle, bt) = radio(Hit::Bluetooth, "Bluetooth");
@@ -216,16 +235,17 @@ pub(super) fn home_panel(machine: &Status, dock_auto_hide: bool, media: &HomeMed
         media_button("Previous track", MediaButton::Previous), play, media_button("Next track", MediaButton::Next),
         mute(Rail::Output, output, if output.is_some_and(|a|a.muted){"Unmute sound"}else{"Mute sound"}), volume, outputs,
         display_level, route("Display settings", "", Page::Display),
+        shortcut("Focus settings", QuickAction::Focus),
         mute(Rail::Input, input, "Microphone"), route("Mixer", "", Page::Mixer),
-        shortcut("Focus settings", QuickAction::Focus), shortcut("Cast", QuickAction::Cast),
-        shortcut("Night light settings", QuickAction::NightLight), shortcut("Task View", QuickAction::TaskView),
+        shortcut("Cast", QuickAction::Cast), shortcut("Task View", QuickAction::TaskView),
         dock, shortcut("Nex settings", QuickAction::Settings),
+        route("More controls", "", Page::Tools),
     ];
     // Small-monitor fallback is an ordinary accessible scrolling list.
-    for i in [HomeRow::Previous, HomeRow::VolumeMute, HomeRow::Brightness, HomeRow::Mic] {
+    for i in [HomeRow::Previous, HomeRow::VolumeMute, HomeRow::Brightness, HomeRow::Focus] {
         rows[i.index()].separator = true;
     }
-    debug_assert_eq!(rows.len(), HomeRow::Settings.index() + 1);
+    debug_assert_eq!(rows.len(), HomeRow::Tools.index() + 1);
     Panel { title: "Controls", badge: "", rows }
 }
 
@@ -261,15 +281,15 @@ pub(super) fn open_shell_shortcut(key: u16, fallback: &'static str, what: &'stat
     }
 }
 
-pub(super) const HOME_WIDTH: i32 = 320;
+pub(super) const HOME_WIDTH: i32 = 308;
 pub(super) const HOME_HEIGHT: i32 = 416;
 pub(super) const TILE_COUNT: usize = 13;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tile {
     pub x: u32, pub y: u32, pub w: u32, pub h: u32, pub radius: u16,
 }
-/// One authoritative physical layout for GPUI, Acrylic, Glass and input.
-/// Order: Wi-Fi, Bluetooth, media, sound, display, eight utility circles.
+/// Physical slots shared by input, GPUI, Acrylic and optical Glass.
+/// Radios and media, two rails, Focus and six utilities, More controls.
 /// On a short/narrow monitor, use the complete scrollable detail-style list.
 pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> Option<[Tile; TILE_COUNT]> {
     if dpi == 0 || w <= 0 || h <= 0 { return None; }
@@ -277,10 +297,12 @@ pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> Option<[Tile; TILE_COUNT]>
     let px = |dip| px(dip) as u32;
     let (w,h) = (w as u32,h as u32);
     if w < px(304) || h < px(356) { return None; }
-    let (r, slider, circle) = if h >= px(408) { (56,58,60) } else { (52,52,50) };
-    let (pad,gap,r,slider,circle) = (px(8),px(8),px(r),px(slider),px(circle));
-    let height = 2*r + 2*slider + 2*circle + 5*gap;
-    if height + 2*pad > h { return None; }
+    let (r, slider, circle, footer, gap) = if h >= px(408) {
+        (54, 56, 58, 32, 6)
+    } else { (50, 50, 48, 28, 3) };
+    let (pad,gap,r,slider,circle) = (px(8),px(gap),px(r),px(slider),px(circle));
+    let height = 2*r + 2*slider + 2*circle + 6*gap + px(footer);
+    if height > h { return None; }
     let y = (h-height)/2;
     let inner = w-2*pad;
     let left = (inner-gap)/2;
@@ -297,14 +319,15 @@ pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> Option<[Tile; TILE_COUNT]>
     tiles[3]=tile(pad,sound_y,inner,slider,24);
     tiles[4]=tile(pad,display_y,inner,slider,24);
     if inner < 4*circle+3*gap { return None; }
-    // Align the four circle centres across the same content rail without
-    // accumulating a DPI-rounding error at the last item.
-    for i in 0..8 {
-        let col = (i%4) as u32;
-        let row = (i/4) as u32;
-        let x = pad + col * (inner-circle) / 3;
-        tiles[5+i]=tile(x,utilities_y+row*(circle+gap),circle,circle,64);
+    // Derive each column independently to avoid cumulative rounding.
+    let column = |col: u32| pad + col * (inner-circle) / 3;
+    tiles[5] = tile(pad, utilities_y, column(1) + circle - pad, circle, 32);
+    for i in 0..6 {
+        let col = (i as u32 + 2) % 4;
+        let row = (i as u32 + 2) / 4;
+        tiles[6+i] = tile(column(col), utilities_y + row*(circle+gap), circle,circle,64);
     }
+    tiles[12] = tile((w-px(144))/2, utilities_y+2*(circle+gap), px(144), px(footer), 20);
     Some(tiles)
 }
 
@@ -355,12 +378,12 @@ mod gpui_control_center_tests {
     fn home_has_stable_slots_and_details_have_back_routes() {
         let s = sample();
         let p = Page::Home.panel(&s, false);
-        assert_eq!(p.rows.len(), HomeRow::Settings.index()+1);
+        assert_eq!(p.rows.len(), HomeRow::Tools.index()+1);
         assert_eq!(p.rows[HomeRow::Volume.index()].level, Some(64));
         assert_eq!(p.rows[HomeRow::Volume.index()].choice, Some(Choice::Level(Rail::Output)));
         assert_eq!(p.rows[HomeRow::Outputs.index()].meta.as_deref(), Some("Speakers"));
         for (row, dest) in [(HomeRow::Wifi,Page::Network), (HomeRow::Bluetooth,Page::Bluetooth),
-            (HomeRow::Outputs,Page::Outputs), (HomeRow::Mixer,Page::Mixer), (HomeRow::Display,Page::Display)] {
+            (HomeRow::Tools,Page::Tools), (HomeRow::Outputs,Page::Outputs), (HomeRow::Mixer,Page::Mixer), (HomeRow::Display,Page::Display)] {
             assert_eq!(p.rows[row.index()].choice, Some(Choice::Navigate(dest)));
             let page = dest.panel(&s, false);
             assert!(page.rows.iter().any(|r| r.choice == Some(Choice::Navigate(Page::Home))));
@@ -452,7 +475,7 @@ mod gpui_control_center_tests {
             ..Default::default()
         };
         let p = Page::Home.panel(&s, false);
-        assert_eq!(p.rows.len(), HomeRow::Settings.index()+1);
+        assert_eq!(p.rows.len(), HomeRow::Tools.index()+1);
         for row in [HomeRow::WifiToggle, HomeRow::BluetoothToggle, HomeRow::Volume,
             HomeRow::Brightness, HomeRow::Mic, HomeRow::PlayPause] {
             assert_eq!(p.rows[row.index()].choice, None);

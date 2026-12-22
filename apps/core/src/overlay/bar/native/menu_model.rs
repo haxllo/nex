@@ -151,7 +151,7 @@ pub(super) fn capture_with_settings(
             )
         });
         rows.push(Row::new(
-            "Open display settings",
+            "Display settings",
             "",
             Some(Choice::Windows(hit)),
         ));
@@ -282,8 +282,9 @@ pub(super) fn capture_with_settings(
         if count > 0 || machine.networks.iter().any(|a| a.kind == "wifi") {
             rows.push(Row {
                 separator: true,
-                ..Row::new("Manage Wi-Fi in Windows", "", Some(Choice::WifiSettings))
+                ..Row::new("Available networks", "", Some(Choice::Quick(super::center::QuickAction::AvailableNetworks)))
             });
+            rows.push(Row::new("Wi-Fi settings", "", Some(Choice::WifiSettings)));
         }
     } else {
         rows.push(Row::heading("Reported devices"));
@@ -323,9 +324,9 @@ pub(super) fn capture_with_settings(
         separator: true,
         ..Row::new(
             if network {
-                "Open network settings"
+                "Network settings"
             } else {
-                "Manage all Bluetooth devices"
+                "Bluetooth settings"
             },
             "",
             Some(Choice::Windows(hit)),
@@ -340,7 +341,13 @@ pub(super) fn next_focus(rows: &[Row], selected: Option<Choice>, reset: bool) ->
     if reset || matches!(choice, Choice::Dismiss(_) | Choice::ClearShown) {
         return None;
     }
-    rows.iter().position(|r| r.choice == Some(choice))
+    rows.iter().position(|r| match (choice, r.choice) {
+        // A confirmed toggle changes its next intent, not its identity.
+        (Choice::Radio { panel, .. }, Some(Choice::Radio { panel: new, .. })) => panel == new,
+        (Choice::AudioMute { rail, .. }, Some(Choice::AudioMute { rail: new, .. })) => rail == new,
+        (Choice::DockAutoHide(_), Some(Choice::DockAutoHide(_))) => true,
+        _ => r.choice == Some(choice),
+    })
 }
 
 pub(super) fn selectable(rows: &[Row], current: Option<usize>, forward: bool) -> Option<usize> {
@@ -432,6 +439,16 @@ mod gpui_native_connectivity_tests {
         assert!(radio_action(Hit::Bluetooth, Hit::Network, false, Some("old"), &s).is_none());
         assert!(!serde_json::to_string(&s.radios).unwrap().contains("old"));
         assert!(!format!("{:?}", s.radios).contains("old"));
+    }
+    #[test]
+    fn a_confirmed_toggle_retains_focus_only_for_the_same_binding() {
+        let before = Choice::Radio { panel: Hit::Network, on: true };
+        let rows = [
+            Row::new("Bluetooth", "", Some(Choice::Radio { panel: Hit::Bluetooth, on: false })),
+            Row::new("Wi-Fi", "", Some(Choice::Radio { panel: Hit::Network, on: false })),
+        ];
+        assert_eq!(next_focus(&rows, Some(before), false), Some(1));
+        assert_eq!(next_focus(&rows, Some(before), true), None);
     }
     #[test]
     fn read_only_rows_are_not_clickable_and_keyboard_skips_them() {

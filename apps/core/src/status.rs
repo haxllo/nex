@@ -1355,24 +1355,26 @@ impl IMFSensorActivitiesReportCallback_Impl for SensorActivity_Impl {
         &self,
         sensoractivitiesreport: windows::core::Ref<'_, IMFSensorActivitiesReport>,
     ) -> windows::core::Result<()> {
-        let streaming = (|| -> windows::core::Result<bool> {
-            let Some(report) = sensoractivitiesreport.as_ref() else {
-                return Ok(false);
-            };
-            for index in 0..report.GetCount()? {
-                let activity = report.GetActivityReport(index)?;
-                for process in 0..activity.GetProcessCount()? {
-                    if activity
-                        .GetProcessActivity(process)?
-                        .GetStreamingState()?
-                        .as_bool()
-                    {
-                        return Ok(true);
+        let streaming = unsafe {
+            (|| -> windows::core::Result<bool> {
+                let Some(report) = sensoractivitiesreport.as_ref() else {
+                    return Ok(false);
+                };
+                for index in 0..report.GetCount()? {
+                    let activity = report.GetActivityReport(index)?;
+                    for process in 0..activity.GetProcessCount()? {
+                        if activity
+                            .GetProcessActivity(process)?
+                            .GetStreamingState()?
+                            .as_bool()
+                        {
+                            return Ok(true);
+                        }
                     }
                 }
-            }
-            Ok(false)
-        })()
+                Ok(false)
+            })()
+        }
         .unwrap_or(false);
         CAMERA_MONITOR_ACTIVE.store(streaming, std::sync::atomic::Ordering::Release);
         Ok(())

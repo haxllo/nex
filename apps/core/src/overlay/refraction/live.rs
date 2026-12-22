@@ -31,7 +31,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Graphics::{
-    Direct3D11::{D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D},
+    Direct3D11::{
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device,
+        ID3D11Texture2D,
+    },
     Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
     Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
 };
@@ -934,6 +938,96 @@ fn retained_frame_ready(ticket: &Ticket, accepted: i64) -> bool {
     accepted != 0 && ticket.accepts(accepted)
 }
 
+/// True when every pixel in the cropped region is pure black. WGC can hand
+/// back such an empty placeholder frame right after a session starts (often
+/// when the desktop is static); presenting it paints a black Glass sheet until
+/// some later desktop change supplies a real frame.
+fn crop_is_blank(data: &[u8], pitch: usize, w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let row_bytes = (w as usize).saturating_mul(4);
+    if pitch < row_bytes || data.len() < pitch.saturating_mul(h as usize) {
+        return false;
+    }
+    for y in 0..h as usize {
+        let row = &data[y * pitch..y * pitch + row_bytes];
+        for px in row.chunks_exact(4) {
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn first_frame_blank(
+    gpu: &Gpu,
+    texture: &ID3D11Texture2D,
+    geometry: Geometry,
+) -> Result<bool, String> {
+    let mut checked = false;
+    for plane in geometry.planes.iter().flatten() {
+        let crop = plane.crop;
+        let (w, h) = crop.size();
+        if w == 0 || h == 0 {
+            continue;
+        }
+        checked = true;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+            .map_err(|e| format!("capture check texture: {e}"))?;
+        let staging = staging.ok_or("capture check texture came back empty")?;
+        let area = D3D11_BOX {
+            left: crop.left,
+            top: crop.top,
+            right: crop.left + w,
+            bottom: crop.top + h,
+            front: 0,
+            back: 1,
+        };
+        unsafe {
+            gpu.context.CopySubresourceRegion(
+                &staging,
+                0,
+                0,
+                0,
+                0,
+                texture,
+                0,
+                Some(std::ptr::from_ref(&area)),
+            );
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("capture check map: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let bytes = (w as usize)
+                .checked_mul(4)
+                .and_then(|row| row.checked_mul(h as usize))
+                .ok_or("capture check size overflow")?;
+            let data = std::slice::from_raw_parts(mapped.pData as *const u8, bytes);
+            let blank = crop_is_blank(data, pitch, w, h);
+            gpu.context.Unmap(&staging, 0);
+            if !blank {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(checked)
+}
+
 fn run(
     commands: &Receiver<Option<Work>>,
     wake: &Receiver<()>,
@@ -950,13 +1044,6 @@ fn run(
         .rect()
         .size()
         .ok_or("glass backdrop is empty")?;
-    // Start display capture first: the pool and session are ready while the
-    // crop pyramid and composition target are built, so the first captured
-    // frame is not queued behind that preparation on every reveal.
-    let source = applied
-        .backdrop
-        .capture(gpu, eligible)
-        .map_err(|e| format!("capture could not start: {e}"))?;
     let retained = desktop_texture(&gpu.device, backdrop)?;
     let mut paint = paint::Composite::new(&gpu.device, &gpu.context, applied.geometry)?;
     paint.set_fade(applied.fade);
@@ -965,7 +1052,6 @@ fn run(
         return Err("owner or source changed before binding".into());
     }
     let presenter = Presenter::bind(&gpu.device, HWND(applied.hwnd as _), size.0, size.1, false)?;
-    let mut timeout = after(WAIT);
     // 16 ms also paces the curvature morph after an in-place resize.
     let pulse = tick(Duration::from_millis(16));
     let mut accepted = 0;
@@ -990,7 +1076,17 @@ fn run(
         render(&presenter, show, paint, applied, *size, held)
     };
     let wake_ui: &(dyn Fn() + Send + Sync) = &*show.policy.wake;
-    loop {
+    let mut capture_attempts = 0u8;
+    'capture: loop {
+        // Start display capture first: the pool and session are ready while the
+        // crop pyramid and composition target are built, so the first captured
+        // frame is not queued behind that preparation on every reveal.
+        let source = applied
+            .backdrop
+            .capture(gpu, eligible)
+            .map_err(|e| format!("capture could not start: {e}"))?;
+        let mut timeout = after(WAIT);
+        loop {
         crossbeam_channel::select_biased! {
             // Only a Stop can be sent while this lower tree owns its slot.
             // Do not consume a new Work here.
@@ -1035,6 +1131,19 @@ fn run(
                     continue;
                 }
                 let texture = source.texture(&frame).map_err(|e| e.to_string())?;
+                if accepted == 0
+                    && capture_attempts < 2
+                    && first_frame_blank(gpu, &texture, applied.geometry)?
+                {
+                    let _ = frame.Close();
+                    capture_attempts = capture_attempts.saturating_add(1);
+                    crate::logging::info(&format!(
+                        "[gpui] {} capture first frame blank; refreshing source attempt={capture_attempts}",
+                        show.policy.role
+                    ));
+                    std::thread::sleep(Duration::from_millis(32));
+                    continue 'capture;
+                }
                 unsafe {
                     gpu.context.CopySubresourceRegion(&retained, 0, 0, 0, 0, &texture, 0, None)
                 };
@@ -1068,6 +1177,7 @@ fn run(
                 accepted = stamp;
             }
         }
+        }
     }
 }
 
@@ -1091,6 +1201,23 @@ mod in_place_tests {
             Backdrop::Display(display),
         )
         .expect("valid glass geometry")
+    }
+
+    #[test]
+    fn blank_capture_check_ignores_only_fully_black_crops() {
+        let w = 4u32;
+        let h = 2u32;
+        let black = vec![0u8; (w * h * 4) as usize];
+        assert!(crop_is_blank(&black, (w * 4) as usize, w, h));
+        let mut one = black.clone();
+        one[(w + 2) as usize * 4 + 1] = 1;
+        assert!(!crop_is_blank(&one, (w * 4) as usize, w, h));
+        let mut opaque_black = black;
+        for px in opaque_black.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        assert!(crop_is_blank(&opaque_black, (w * 4) as usize, w, h));
+        assert!(!crop_is_blank(&[], 0, w, h));
     }
 
     #[test]

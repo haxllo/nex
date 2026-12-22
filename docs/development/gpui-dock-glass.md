@@ -5,8 +5,11 @@ Select **Liquid Glass**, then open **Settings → Appearance** and enable
 is off by default; it is separate from selecting the material and is not
 granted by any old Dock environment variable.
 
-While the Glass Dock is visible, Windows Graphics Capture samples the
-display on which the Dock is placed. Nex asks Windows for borderless capture,
+Before the first accepted frame of a show is presented, its crop is checked
+on the GPU; an all-black placeholder frame from a freshly started capture is
+discarded and the source refreshed (up to twice) instead of painting a black
+Glass sheet until the desktop next changes. While the Glass Dock is visible,
+Windows Graphics Capture samples the display on which the Dock is placed. Nex asks Windows for borderless capture,
 disables cursor capture, processes padded Dock/picker crops on the local GPU,
 and does not record or send frames. The Dock excludes itself from capture,
 and the worker declines overlapping Nex windows unless Windows confirms

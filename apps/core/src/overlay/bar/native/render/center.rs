@@ -50,10 +50,24 @@ impl Strip {
             })
             .tooltip(tooltip(tip, "Search apps and files"));
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
-        // Left carries the Nex menu; every status item lives in one consistent
-        // right-hand cluster like the macOS menu bar. No inline labels expand
-        // the strip when privacy or output state changes.
-        let left = lane().child(brand);
+        // Left carries the Nex menu followed by the foreground app name, like
+        // the macOS menu bar; every status item lives in one consistent
+        // right-hand cluster. No inline labels expand the strip when privacy or
+        // output state changes.
+        let mut left = lane().child(brand);
+        if let Some(app) = m.app.as_ref() {
+            left = left.child(divider(ink)).child(
+                div()
+                    .id("bar-app")
+                    .min_w_0()
+                    .max_w(px(190.))
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(alpha(ink, 0.88))
+                    .child(app.clone())
+                    .tooltip(tooltip(tip, format!("Foreground app — {app}"))),
+            );
+        }
 
         let clock = self
             .button("bar-clock", Hit::Clock)

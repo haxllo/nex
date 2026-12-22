@@ -198,7 +198,11 @@ AppBar strip items carry stateful tooltips (search, sound output, network,
 battery via Control Center, clock), the battery is a compact level/charging
 glyph with its percentage in the tooltip, and Launcher footer buttons share
 the pressed state. Camera and microphone privacy indicators are buttons that
-open the matching Windows privacy settings page.
+open the matching Windows privacy settings page. Their state comes from live
+Core Audio capture sessions (microphone) and the Media Foundation sensor
+activity monitor (camera) on a dedicated privacy worker, with the
+CapabilityAccessManager registry as fallback; this keeps them working on
+Windows 11 26200+, where the registry usage times are no longer updated.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

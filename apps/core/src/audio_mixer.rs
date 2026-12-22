@@ -13,9 +13,9 @@ pub(crate) mod intent;
 
 use windows::core::Interface;
 use windows::Win32::Media::Audio::{
-    IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IAudioSessionControl2,
-    IAudioSessionEnumerator, IAudioSessionManager2, ISimpleAudioVolume, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE, EDataFlow, eCapture, eConsole, eRender,
+    AudioSessionStateActive, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
+    IAudioSessionManager2, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, ISimpleAudioVolume,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE, EDataFlow, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -169,6 +169,67 @@ pub fn sessions() -> Vec<AppVolume> {
         out.dedup_by(|left, right| left.id == right.id);
         out
     }
+}
+
+/// Whether any application holds an active capture session on an active
+/// microphone endpoint.
+///
+/// Newer Windows 11 builds (26200+) stopped writing the microphone's
+/// CapabilityAccessManager usage times, so the registry no longer reflects a
+/// live capture. The Core Audio session list is the same live signal Windows
+/// uses to draw the taskbar microphone indicator. Inactive sessions kept by
+/// idle apps are ignored; only `AudioSessionStateActive` counts.
+pub fn microphone_in_use() -> bool {
+    crate::media::ensure_com();
+    // SAFETY: COM is initialized above; every interface is live for this call.
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(devices) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+            return false;
+        };
+        let Ok(device_count) = devices.GetCount() else {
+            return false;
+        };
+        for device_index in 0..device_count {
+            let Ok(device) = devices.Item(device_index) else {
+                continue;
+            };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(list) = manager.GetSessionEnumerator() else {
+                continue;
+            };
+            let Ok(session_count) = list.GetCount() else {
+                continue;
+            };
+            for session_index in 0..session_count {
+                let Ok(control) = list.GetSession(session_index) else {
+                    continue;
+                };
+                let Ok(control) = control.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if control.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
+                    continue;
+                }
+                let Ok(base) = control.cast::<IAudioSessionControl>() else {
+                    continue;
+                };
+                if base
+                    .GetState()
+                    .is_ok_and(|state| state == AudioSessionStateActive)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Set one session's level, 0-100, matching by instance identifier.

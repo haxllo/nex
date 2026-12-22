@@ -174,20 +174,53 @@ fn device_rows(
     }
 }
 
-pub(super) fn output_rows(rows: &mut Vec<Row>, machine: &Status) {
-    let devices = &machine.output_devices;
-    if devices.is_empty() {
-        rows.push(Row::new("No playback devices available", "", None));
-        return;
+fn endpoint_rows(rows: &mut Vec<Row>, s: &Status, b: &Binding, flow: Flow) {
+    let (rail, capability, devices, bindings, level_label, heading, empty) = match flow {
+        Flow::Output => (Rail::Output, s.audio, &s.output_devices, &b.outs, "Master volume", "Playback devices", "No playback devices available"),
+        Flow::Input => (Rail::Input, s.microphone, &s.input_devices, &b.ins, "Microphone level", "Input devices", "No input devices available"),
+    };
+    let has_default = b.selected(flow).is_some();
+    if let Some(a) = capability.filter(|_| has_default) {
+        levels(rows, rail, level_label, a.percent, a.muted);
+    } else {
+        rows.push(Row::new("Level control unavailable", "", None));
     }
-    let bindings = ids(devices.iter().map(|d| d.id.as_str()));
-    device_rows(
-        rows,
-        devices,
-        Flow::Output,
-        active(devices).is_some(),
-        &bindings,
-    );
+    rows.push(Row::heading(heading));
+    if devices.is_empty() {
+        rows.push(Row::new(empty, "", None));
+    } else {
+        device_rows(rows, devices, flow, has_default, bindings);
+    }
+}
+
+pub(super) fn output_panel(s: &Status) -> Panel {
+    let mut rows = Vec::new();
+    endpoint_rows(&mut rows, s, &Binding::new(s), Flow::Output);
+    rows.push(Row { separator: true, ..Row::new("Sound settings", "", Some(Choice::Windows(Hit::Sound))) });
+    Panel { title: "Sound", badge: "", rows }
+}
+
+pub(super) fn mixer_panel(s: &Status) -> Panel {
+    let b = Binding::new(s);
+    let mut rows = Vec::new();
+    rows.push(Row::heading("Microphone"));
+    endpoint_rows(&mut rows, s, &b, Flow::Input);
+    rows.push(Row::heading("App volume"));
+    if s.app_volumes.is_empty() {
+        rows.push(Row::new("No active app sessions", "", None));
+    }
+    for (i, a) in s.app_volumes.iter().take(MAX).enumerate() {
+        if b.render.is_some() && b.sessions.get(i).is_some_and(Option::is_some) {
+            levels(&mut rows, Rail::Session(i as u8), &a.name, a.percent, a.muted);
+        } else {
+            rows.push(Row::new(shown(&a.name), "Unavailable", None));
+        }
+    }
+    if s.app_volumes.len() > MAX {
+        rows.push(Row::new(format!("{} more sessions in Windows Volume Mixer", s.app_volumes.len()-MAX), "", None));
+    }
+    rows.push(Row { separator: true, ..Row::new("Windows Volume Mixer", "", Some(Choice::Quick(super::center::QuickAction::VolumeMixer))) });
+    Panel { title: "Mixer", badge: "", rows }
 }
 
 pub(super) fn panel(s: &Status) -> Panel {
@@ -361,4 +394,27 @@ mod gpui_sound_route_tests {
         );
         assert!(!format!("{rendered:?}").contains("session-a"));
     }
+    #[test]
+    fn sound_and_mixer_offer_only_their_own_routes() {
+        let mut s = source();
+        s.input_devices = vec![device("mic1", true), device("mic2", false)];
+        s.microphone = Some(Audio { percent: 40, muted: false });
+        let output = output_panel(&s);
+        let mixer = mixer_panel(&s);
+        let has = |p: &Panel, c: Choice| p.rows.iter().any(|r| r.choice == Some(c));
+        assert!(has(&output, Choice::Level(Rail::Output)));
+        assert!(has(&output, Choice::Device { flow: Flow::Output, slot: 1 }));
+        assert!(!has(&output, Choice::Level(Rail::Input)));
+        assert!(!has(&output, Choice::Level(Rail::Session(0))));
+        assert!(has(&mixer, Choice::Level(Rail::Input)));
+        assert!(has(&mixer, Choice::Device { flow: Flow::Input, slot: 1 }));
+        assert!(has(&mixer, Choice::Level(Rail::Session(0))));
+        assert!(!has(&mixer, Choice::Level(Rail::Output)));
+        assert!(has(&mixer, Choice::Quick(super::super::center::QuickAction::VolumeMixer)));
+        let absent = Status::default();
+        for page in [output_panel(&absent), mixer_panel(&absent)] {
+            assert!(page.rows.iter().all(|r| r.level.is_none()));
+        }
+    }
+
 }

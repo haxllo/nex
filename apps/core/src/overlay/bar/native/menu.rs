@@ -83,6 +83,7 @@ pub(super) struct Lease {
     page: Option<Page>,
     pending: Option<Page>,
     pub(super) hit: Hit,
+    anchor: Hit,
     pub(super) revision: u64,
     sample_revision: u64,
     pub(super) radio_id: Option<String>,
@@ -99,11 +100,7 @@ pub(super) struct Lease {
 }
 impl Lease {
     pub(super) fn root(&self) -> Hit {
-        if self.page.is_some() {
-            Hit::Controls
-        } else {
-            self.hit
-        }
+        self.anchor
     }
 
     pub(super) fn is_home(&self) -> bool { self.page == Some(Page::Home) }
@@ -304,10 +301,13 @@ pub(super) fn request(
         }
     }
     let work = info.rcWork;
-    let page = (hit == Hit::Controls).then_some(Page::Home);
+    let page = Page::from_hit(hit);
     let home_media = if page == Some(Page::Home) { center::media() } else { center::HomeMedia::default() };
-    let mut panel = if page == Some(Page::Home) { center::home_panel(machine,dock_auto_hide,&home_media) }
-        else { menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide) };
+    let mut panel = match page {
+        Some(Page::Home) => center::home_panel(machine, dock_auto_hide, &home_media),
+        Some(p) => p.panel(machine, dock_auto_hide),
+        None => menu_model::capture_with_settings(hit, game_mode, machine, dock_auto_hide),
+    };
     if hit == Hit::Menu
         && model.update.is_some()
         && let Some(row) = panel
@@ -334,10 +334,10 @@ pub(super) fn request(
         },
         edge,
         strip.dpi,
-        if hit == Hit::Controls {
+        if page.is_some() {
             center::HOME_HEIGHT
         } else if hit == Hit::Clock {
-            430
+            492
         } else if hit == Hit::Menu {
             height
         } else {
@@ -350,8 +350,8 @@ pub(super) fn request(
         },
         match hit {
             Hit::Menu => 244,
-            Hit::Clock => 350,
-            Hit::Controls => center::HOME_WIDTH,
+            Hit::Clock => 316,
+            _ if page.is_some() => center::HOME_WIDTH,
             _ => 306,
         },
     )?;
@@ -368,6 +368,7 @@ pub(super) fn request(
             page,
             pending: None,
             hit,
+            anchor: hit,
             sample_revision: revision,
             calendar: (hit == Hit::Clock).then(Default::default),
             sound: matches!(hit, Hit::Sound | Hit::Controls).then(|| super::sound::Binding::new(machine)),
@@ -434,9 +435,11 @@ struct Menu {
     panel: Panel,
     revision: u64,
     selected: Option<usize>,
+    keyboard_focus: bool,
     pressed: Option<(u64, Choice)>,
     drag: Option<(Rail, u64, u8)>,
     last_set: Option<(Rail, u8, Instant)>,
+    level_feedback: Option<Task<()>>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     surface: u32,
@@ -511,7 +514,7 @@ impl Menu {
                 choice,
             ));
             cx.notify();
-        } else if self.page == Some(Page::Home) && matches!(choice, Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Media(_)) {
+        } else if self.page.is_some() && matches!(choice, Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Media(_)) {
             let _ = self.events.send(Reply::HomeAction(self.lifetime.token,self.revision,choice));
         } else if matches!(choice, Choice::AudioMute { .. } | Choice::Device { .. }) {
             let _ = self.events.send(Reply::AudioAction(
@@ -538,7 +541,8 @@ impl Menu {
                 .filter(|(r, _, t)| *r == rail && t.elapsed() < Duration::from_millis(650))
                 .map_or(level, |(_, v, _)| v);
             if let Some(value) = super::level_policy::adjust(start, e.keystroke.key.as_str()) {
-                self.send_level(rail, value);
+                self.keyboard_focus = true;
+                self.send_level(rail, value, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -546,8 +550,10 @@ impl Menu {
         }
         if self.calendar.is_some() {
             let delta = match key {
-                "left" | "pageup" => Some(-1),
-                "right" | "pagedown" => Some(1),
+                "left" => Some(if self.calendar_labels.as_ref().is_some_and(|l| l.rtl) { 1 } else { -1 }),
+                "right" => Some(if self.calendar_labels.as_ref().is_some_and(|l| l.rtl) { -1 } else { 1 }),
+                "pageup" => Some(-1),
+                "pagedown" => Some(1),
                 "t" => Some(0),
                 _ => None,
             };
@@ -571,6 +577,7 @@ impl Menu {
                 self.activate(Choice::Navigate(Page::Home), cx);
             }
             "up" | "down" | "tab" => {
+                self.keyboard_focus = true;
                 self.selected = menu_model::selectable(
                     &self.panel.rows,
                     self.selected,
@@ -581,6 +588,7 @@ impl Menu {
                 }
             }
             "home" | "end" => {
+                self.keyboard_focus = true;
                 self.selected =
                     menu_model::selectable(&self.panel.rows, None, e.keystroke.key == "home")
             }
@@ -652,7 +660,9 @@ impl Menu {
     }
 
     fn hover_fill(&self) -> Rgba {
-        self.theme.hover
+        let mut ink = self.theme.text;
+        ink.a = 0.10;
+        ink
     }
 
     fn focus_ink(&self) -> Rgba {
@@ -692,12 +702,13 @@ impl Menu {
         };
         let revision = self.revision;
         let hover = self.hover_fill();
-        let pressed = self.theme.pressed;
+        let mut pressed = self.theme.text;
+        pressed.a = 0.17;
         let selected = self.theme.sel;
         let focus = self.focus_ink();
         button
             .cursor_pointer()
-            .when(self.selected == Some(i), |s| {
+            .when(self.keyboard_focus && self.selected == Some(i), |s| {
                 s.bg(selected).border_color(focus)
             })
             .hover(move |s| s.bg(hover))
@@ -705,6 +716,7 @@ impl Menu {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, _, _| {
+                    v.keyboard_focus = false;
                     v.pressed =
                         (v.presented && v.revision == revision).then_some((revision, choice));
                 }),
@@ -714,9 +726,50 @@ impl Menu {
                     && v.revision == revision
                     && v.pressed.take() == Some((revision, choice))
                 {
+                    v.selected = Some(i);
                     v.activate(choice, cx);
+                    cx.notify();
                 }
             }))
+    }
+
+    /// Shared visual vocabulary for native dropdowns. Static rows remain
+    /// labels; only actual actions receive an icon/hover affordance.
+    fn row_icon(&self, row: &menu_model::Row) -> Option<&'static str> {
+        if row.heading { return None; }
+        use crate::audio_mixer::checked::Flow;
+        match row.choice {
+            Some(Choice::Navigate(Page::Outputs)) => Some("bar-sound.svg"),
+            Some(Choice::Navigate(Page::Mixer)) => Some("controls-mixer.svg"),
+            Some(Choice::Navigate(Page::Display)) => Some("controls-sun.svg"),
+            Some(Choice::Navigate(Page::Network)) => Some("bar-wifi.svg"),
+            Some(Choice::Navigate(Page::Bluetooth)) => Some("bar-bluetooth.svg"),
+            Some(Choice::Radio { panel: Hit::Network, .. }) => Some("bar-wifi.svg"),
+            Some(Choice::Radio { panel: Hit::Bluetooth, .. }) => Some("bar-bluetooth.svg"),
+            Some(Choice::AudioMute { rail: Rail::Input, was }) => Some(if was {"controls-mic-off.svg"}else{"controls-mic.svg"}),
+            Some(Choice::AudioMute { was, .. }) => Some(if was {"bar-muted.svg"}else{"bar-sound.svg"}),
+            Some(Choice::Device { flow: Flow::Input, .. }) => Some("controls-mic.svg"),
+            Some(Choice::Device { flow: Flow::Output, .. }) => Some("controls-output.svg"),
+            Some(Choice::DockAutoHide(_)) => Some("controls-dock.svg"),
+            Some(Choice::Nex(id)) => match id {
+                "all-apps" => Some("show-apps.svg"),
+                "settings" => Some("settings.svg"),
+                "updates" => Some("command-update.svg"),
+                "game-mode" => Some("controls-moon.svg"),
+                "lock" => Some("power-lock.svg"),
+                "sleep" => Some("power-sleep.svg"),
+                "shutdown" => Some("power-shutdown.svg"),
+                "restart" => Some("power-restart.svg"),
+                "sign-out" => Some("power-signout.svg"),
+                "quit" => Some("power-button.svg"),
+                _ => None,
+            },
+            Some(Choice::Windows(_) | Choice::NotificationAccess | Choice::DateTimeSettings | Choice::WifiSettings) => Some("settings.svg"),
+            _ if row.checked && self.page == Some(Page::Outputs) => Some("controls-output.svg"),
+            _ if row.checked && self.page == Some(Page::Mixer) => Some("controls-mic.svg"),
+            _ if row.meta.as_deref() == Some("Wi-Fi") => Some("bar-wifi.svg"),
+            _ => None,
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
@@ -978,10 +1031,6 @@ impl Render for Menu {
             .skip(self.page.map_or(0, Page::header_len))
             .filter(|_| self.bento().is_none())
         {
-            if let Some(page) = self.page.filter(|page| *page == Page::Outputs) {
-                list = list.child(self.center_row(page, i, r, cx));
-                continue;
-            }
             if let Some(choice @ (Choice::Dismiss(_) | Choice::ClearShown)) = r.choice {
                 list = list.child(self.notification_row(i, r, choice, cx));
                 continue;
@@ -1010,7 +1059,15 @@ impl Render for Menu {
                         .text_color(self.secondary())
                 })
                 .when(!r.heading, |s| s.text_size(px(14.)).line_height(px(20.)))
-                .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
+                .when_some(self.row_icon(r), |s, icon| {
+                    s.child(div().size(px(26.)).flex_none().rounded(px(7.))
+                        .flex().items_center().justify_center().bg(self.card_fill())
+                        .child(crate::overlay::gpui_chrome::glyph(icon, 16., self.body_ink())))
+                })
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+                    .child(div().truncate().child(r.label.clone()))
+                    .when_some(r.meta.as_ref(), |s, meta| s.child(div().truncate()
+                        .text_size(px(11.)).line_height(px(14.)).text_color(self.secondary()).child(meta.clone()))))
                 .when(!r.detail.is_empty(), |s| {
                     s.child(
                         div()
@@ -1064,7 +1121,10 @@ impl Render for Menu {
                                 .child(knob),
                         )
                     }
-                    Choice::Windows(_) | Choice::Quick(_) => row.child(
+                    Choice::Navigate(_) => row.child(
+                        crate::overlay::gpui_chrome::glyph("controls-next.svg", 13., self.secondary()).flex_none()
+                    ),
+                    Choice::Windows(_) | Choice::Quick(_) | Choice::NotificationAccess | Choice::DateTimeSettings | Choice::WifiSettings => row.child(
                         div()
                             .flex_none()
                             .text_size(px(12.))
@@ -1196,9 +1256,11 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     panel: req.panel,
                     revision: 0,
                     selected: None,
+                    keyboard_focus: false,
                     pressed: None,
                     drag: None,
                     last_set: None,
+                    level_feedback: None,
                     focus: cx.focus_handle(),
                     scroll: ScrollHandle::new(),
                     backdrop: Surface::default(),
@@ -1287,8 +1349,21 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         .and_then(|r| r.choice);
                     v.pressed = None;
                     v.confirming = false;
-                    v.drag = None;
-                    v.last_set = None;
+                    let reset = bindings_changed || v.page != page;
+                    if reset {
+                        v.drag = None;
+                        v.last_set = None;
+                        v.level_feedback = None;
+                        v.keyboard_focus = false;
+                    } else {
+                        v.drag = v.drag.and_then(|(rail, _, value)| panel.rows.iter()
+                            .any(|r| r.choice == Some(Choice::Level(rail)) && r.level.is_some())
+                            .then_some((rail, revision, value)));
+                        v.last_set = v.last_set.filter(|(rail, value, since)|
+                            since.elapsed() < Duration::from_millis(650) &&
+                            panel.rows.iter().any(|r| r.choice == Some(Choice::Level(*rail)) &&
+                                r.level.is_some_and(|level| level != *value)));
+                    }
                     v.selected = menu_model::next_focus(
                         &panel.rows,
                         selected,
@@ -1407,6 +1482,7 @@ mod gpui_controls_lease_tests {
             }),
             close: tx,
             hit: Hit::Controls,
+            anchor: Hit::Controls,
             page: Some(Page::Home),
             pending: None,
             revision: 0,
@@ -1424,6 +1500,20 @@ mod gpui_controls_lease_tests {
             palette: (0, false, super::Material::Solid),
         };
         (lease, rx)
+    }
+    #[test]
+    fn standalone_sound_popup_keeps_its_strip_anchor_when_returning_home() {
+        let machine = crate::status::Status::default();
+        let (mut lease, rx) = fixture(&machine);
+        lease.anchor = Hit::Sound;
+        lease.hit = Hit::Sound;
+        lease.page = Some(Page::Outputs);
+        lease.projected = Page::Outputs.panel(&machine, false);
+        lease.due = None;
+        lease.navigate(0, Page::Home);
+        lease.refresh(false, false, &machine, 1).unwrap();
+        assert_eq!((lease.root(), lease.hit), (Hit::Sound, Hit::Controls));
+        assert_eq!(rx.try_recv().unwrap().page, Some(Page::Home));
     }
     #[test]
     fn switching_acrylic_and_glass_invalidates_the_popup_even_when_rgb_is_identical() {
@@ -1570,7 +1660,7 @@ mod gpui_controls_lease_tests {
         assert!(lease.sound.is_some());
         assert!(!lease.offers(1, Choice::Level(Rail::Output)));
         // A full render queue cannot install new bindings behind old pixels.
-        lease.navigate(1, Page::Display);
+        lease.navigate(1, Page::Home);
         lease.refresh(false, false, &machine, 1).unwrap();
         assert_eq!(lease.page, Some(Page::Outputs));
         assert!(lease.sound.is_some());
@@ -1578,13 +1668,17 @@ mod gpui_controls_lease_tests {
         assert_eq!((view.revision, view.page), (1, Some(Page::Outputs)));
         lease.refresh(false, false, &machine, 1).unwrap();
         assert_eq!(lease.token(), 17);
+        assert_eq!(lease.page, Some(Page::Home));
+        assert!(rx.try_recv().unwrap().bindings_changed);
+        lease.navigate(2, Page::Display);
+        lease.refresh(false, false, &machine, 1).unwrap();
         assert_eq!(lease.page, Some(Page::Display));
         assert!(lease.sound.is_none());
         assert!(rx.try_recv().unwrap().bindings_changed);
         lease.navigate(1, Page::Mixer);
-        lease.navigate(2, Page::Network);
+        lease.navigate(3, Page::Network);
         assert_eq!(lease.pending, None);
-        assert!(!lease.offers(1, Choice::DockAutoHide(true)));
-        assert!(lease.offers(2, Choice::DockAutoHide(true)));
+        assert!(!lease.offers(2, Choice::DockAutoHide(true)));
+        assert!(lease.offers(3, Choice::DockAutoHide(true)));
     }
 }

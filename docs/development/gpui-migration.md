@@ -196,7 +196,7 @@ never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
 In Glass mode the AppBar strip gets a capture-free frosted Desktop Acrylic
 body and a unified SF-style stroke icon set (search, network, sound, privacy,
-Control Center, chevron). Control Center is a 356×426 DIP floating composition, without changing the
+Control Center, chevron). Control Center is a 320×416 DIP floating composition, without changing the
 strip's established status layout: separate Wi-Fi/Bluetooth capsules, a larger
 Now Playing tile, directly adjustable Sound and Brightness rails, and two rows
 of four circular utility controls. The radio icons toggle only uniquely bound
@@ -216,8 +216,21 @@ independent rounded sheets and per-sheet ink votes. The physical tile geometry
 is shared by GPUI, native antialias-conservative input contour, optical capture
 and clipped Acrylic. Gaps are actual transparent desktop, not a hidden hit
 surface; the fallback clips Acrylic to the same tiles (or paints solid tile
-faces if unavailable). The ordinary single-sheet details retain their established
-grouped list rhythm, direct sliders, scroll and keyboard navigation. Moving
+faces if unavailable). The ordinary single-sheet details share the same typography, icon vocabulary,
+hover/press feedback and one Back route. The strip Sound and Network shortcuts
+enter the same detail pages and can return Home without opening another HWND.
+Sound separates playback outputs and master volume from Mixer (microphone,
+input endpoints and per-app sessions); display has physical-monitor brightness,
+Dock auto-hide, actual battery status when present, and Windows power settings.
+Only actual Wi-Fi/Bluetooth links are labeled connected. Radio failures keep
+observed On/Off and display bounded feedback rather than silently flipping state. Pairing/joining networks,
+Focus and Night Light use their explicit Windows management routes; Nex does not
+invent capability or request extra location permissions on popup open.
+Calendar/notifications share the quiet visual treatment, retain scoped exact-row
+dismissal, and expose real date/time, system notifications and privacy settings.
+Hover is transient; the focus outline appears only during keyboard navigation.
+The same device-bound slider gesture survives status-only refreshes, not a changed
+hardware receipt. Moving
 between Home and details retires and replans the lower optical target rather
 than leaving Home's old tiles underneath a detail page. A short/narrow monitor
 gets the full scrolling list instead of clipping or silently dropping controls.

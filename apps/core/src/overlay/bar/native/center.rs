@@ -42,98 +42,50 @@ impl Page {
         }
     }
 
-    pub(super) fn overview(self) -> bool {
-        matches!(self, Self::Home | Self::Outputs)
+    /// All entry points use the same pages. Returning Home never creates a
+    /// second popup or changes the native anchor.
+    pub(super) fn from_hit(hit: Hit) -> Option<Self> {
+        match hit {
+            Hit::Controls => Some(Self::Home),
+            Hit::Sound => Some(Self::Outputs),
+            Hit::Network => Some(Self::Network),
+            Hit::Bluetooth => Some(Self::Bluetooth),
+            Hit::Display => Some(Self::Display),
+            _ => None,
+        }
     }
 
-    // Keyboard order includes the fixed header: two connection shortcuts
-    // on the overview, one Back action inside each detail.
     pub(super) fn header_len(self) -> usize {
-        match self { Self::Home => 0, Self::Outputs => 2, _ => 1 }
+        usize::from(self != Self::Home)
     }
 
     pub(super) fn panel(self, machine: &Status, dock_auto_hide: bool) -> Panel {
-        if self == Self::Home {
-            return home_panel(machine, dock_auto_hide, &HomeMedia::default());
-        }
-        if !self.overview() {
-            let mut detail =
-                menu_model::capture_with_settings(self.source(), false, machine, dock_auto_hide);
-            detail.rows.insert(0, route("Controls", "", Self::Home));
-            return detail;
-        }
-
-        let expanded = self == Self::Outputs;
-        let mut network = route("Network", "", Self::Network);
-        network.detail = if machine.network {
-            "Online".into()
-        } else if machine.networks.iter().any(|a| a.connected) {
-            "Local".into()
-        } else {
-            "Offline".into()
-        };
-        let mut bluetooth = route("Bluetooth", "", Self::Bluetooth);
-        bluetooth.detail = match menu_model::unique_radio(machine, Hit::Bluetooth) {
-            Some(radio) if radio.on => "On".into(),
-            Some(_) => "Off".into(),
-            None => "Unavailable".into(),
-        };
-        let mut rows = vec![network, bluetooth];
-        let volume = match machine.audio {
-            Some(a) if a.muted => "Muted".to_string(),
-            Some(a) => format!("{}%", a.percent.min(100)),
-            None => String::new(),
-        };
-        let mut output = route(
-            "Sound",
-            volume,
-            if expanded { Self::Home } else { Self::Outputs },
-        );
-        if !expanded {
-            output.meta = Some(
-                sound::default_name(&machine.output_devices)
-                    .unwrap_or_else(|| "No default output".into()),
-            );
-        }
-        rows.push(output);
-        if expanded {
-            sound::output_rows(&mut rows, machine);
-        }
-        let mut mixer = route("Mixer and microphone", "", Self::Mixer);
-        mixer.separator = true;
-        if !expanded {
-            mixer.meta = Some(
-                sound::default_name(&machine.input_devices)
-                    .unwrap_or_else(|| "App volume and input".into()),
-            );
-        }
-        rows.push(mixer);
-        let brightness = machine
-            .brightness
-            .filter(|_| machine.brightness_generation != 0);
-        let mut display = route(
-            "Display",
-            brightness
-                .map(|n| format!("{}%", n.min(100)))
-                .unwrap_or_default(),
-            Self::Display,
-        );
-        if !expanded {
-            display.meta = Some(
-                if brightness.is_some() {
-                    "Brightness and dock"
-                } else {
-                    "Dock and display settings"
+        let mut detail = match self {
+            Self::Home => return home_panel(machine, dock_auto_hide, &HomeMedia::default()),
+            Self::Outputs => {
+                let mut p = sound::output_panel(machine);
+                p.rows.push(Row { separator: true, ..route("Mixer and microphone", "", Self::Mixer) });
+                p
+            }
+            Self::Mixer => {
+                let mut p = sound::mixer_panel(machine);
+                p.rows.push(Row { separator: true, ..route("Playback devices", "", Self::Outputs) });
+                p
+            }
+            Self::Display => {
+                let mut p = menu_model::capture_with_settings(self.source(), false, machine, dock_auto_hide);
+                p.rows.push(Row::heading("Power & battery"));
+                if let Some(b) = machine.battery {
+                    p.rows.push(Row::new("Battery", format!("{}% · {}", b.percent.min(100),
+                        if b.charging { "Plugged in" } else { "On battery" }), None));
                 }
-                .into(),
-            );
-        }
-        rows.push(display);
-        Panel {
-            title: "Controls",
-            badge: "",
-            rows,
-        }
+                p.rows.push(Row::new("Power settings", "", Some(Choice::Quick(QuickAction::Power))));
+                p
+            }
+            _ => menu_model::capture_with_settings(self.source(), false, machine, dock_auto_hide),
+        };
+        detail.rows.insert(0, route("Controls", "", Self::Home));
+        detail
     }
 }
 
@@ -156,7 +108,7 @@ impl HomeRow {
 pub(super) enum MediaButton { Previous, PlayPause, Next }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum QuickAction { Focus, Cast, NightLight, TaskView, Settings }
+pub(super) enum QuickAction { Focus, Cast, NightLight, TaskView, Settings, VolumeMixer, Power }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct HomeMedia {
@@ -216,8 +168,9 @@ pub(super) fn home_panel(machine: &Status, dock_auto_hide: bool, media: &HomeMed
     let radio = |hit, label: &str| {
         let r = menu_model::unique_radio(machine, hit);
         let detail = match r {
+            Some(r) if machine.radio_change_failed(r) => "Change failed",
             Some(r) if !r.on => "Off",
-            Some(_) if hit == Hit::Network && machine.networks.iter().any(|a| a.connected && a.kind == "wifi") => "Connected",
+            Some(_) if hit == Hit::Network && machine.networks.iter().any(|a| a.kind == "wifi" && (a.connected || a.link_up || a.ssid.as_ref().is_some_and(|s| !s.is_empty()))) => "Connected",
             Some(_) => "On",
             None => "Unavailable",
         };
@@ -308,8 +261,8 @@ pub(super) fn open_shell_shortcut(key: u16, fallback: &'static str, what: &'stat
     }
 }
 
-pub(super) const HOME_WIDTH: i32 = 356;
-pub(super) const HOME_HEIGHT: i32 = 426;
+pub(super) const HOME_WIDTH: i32 = 320;
+pub(super) const HOME_HEIGHT: i32 = 416;
 pub(super) const TILE_COUNT: usize = 13;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tile {
@@ -324,7 +277,7 @@ pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> Option<[Tile; TILE_COUNT]>
     let px = |dip| px(dip) as u32;
     let (w,h) = (w as u32,h as u32);
     if w < px(304) || h < px(356) { return None; }
-    let (r, slider, circle) = if h >= px(420) { (58,60,64) } else { (52,52,50) };
+    let (r, slider, circle) = if h >= px(408) { (56,58,60) } else { (52,52,50) };
     let (pad,gap,r,slider,circle) = (px(8),px(8),px(r),px(slider),px(circle));
     let height = 2*r + 2*slider + 2*circle + 5*gap;
     if height + 2*pad > h { return None; }
@@ -385,6 +338,20 @@ mod gpui_control_center_tests {
         }
     }
     #[test]
+    fn strip_shortcuts_enter_the_same_control_center_pages() {
+        for (hit, expected) in [
+            (Hit::Controls, Page::Home), (Hit::Sound, Page::Outputs),
+            (Hit::Network, Page::Network), (Hit::Bluetooth, Page::Bluetooth),
+            (Hit::Display, Page::Display),
+        ] {
+            assert_eq!(Page::from_hit(hit), Some(expected));
+            assert_eq!(expected.source(), hit);
+        }
+        for hit in [Hit::Menu, Hit::Clock, Hit::Search, Hit::PrivacyMic, Hit::PrivacyCamera] {
+            assert_eq!(Page::from_hit(hit), None);
+        }
+    }
+    #[test]
     fn home_has_stable_slots_and_details_have_back_routes() {
         let s = sample();
         let p = Page::Home.panel(&s, false);
@@ -397,10 +364,9 @@ mod gpui_control_center_tests {
             assert_eq!(p.rows[row.index()].choice, Some(Choice::Navigate(dest)));
             let page = dest.panel(&s, false);
             assert!(page.rows.iter().any(|r| r.choice == Some(Choice::Navigate(Page::Home))));
-            if !dest.overview() {
-                let source = menu_model::capture_with_settings(dest.source(), false, &s, false);
-                assert!(page.rows[dest.header_len()..] == source.rows);
-            }
+            assert_eq!(page.rows[0].choice, Some(Choice::Navigate(Page::Home)));
+            assert_eq!(dest.header_len(), 1);
+            assert!(page.rows[1..].iter().any(|r| r.choice.is_some()));
         }
     }
 
@@ -423,7 +389,7 @@ mod gpui_control_center_tests {
             p.rows
                 .iter()
                 .filter_map(|r| r.choice)
-                .filter(|c| !matches!(c, Choice::Navigate(_)))
+                .filter(|c| matches!(c, Choice::Device { .. }))
                 .collect::<Vec<_>>()
         };
         assert_eq!(

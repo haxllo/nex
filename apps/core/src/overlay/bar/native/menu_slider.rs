@@ -13,7 +13,7 @@ fn position(bounds: Bounds<Pixels>, x: Pixels) -> Option<u8> {
     )
 }
 impl Menu {
-    pub(super) fn send_level(&mut self, rail: Rail, value: u8) {
+    pub(super) fn send_level(&mut self, rail: Rail, value: u8, cx: &mut Context<Self>) {
         if self.done
             || !self.presented
             || !self
@@ -33,7 +33,17 @@ impl Menu {
             ))
             .is_ok()
         {
-            self.last_set = Some((rail, value, Instant::now()));
+            let stamp = Instant::now();
+            self.last_set = Some((rail, value, stamp));
+            self.level_feedback = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(650)).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.last_set.is_some_and(|(_, _, since)| since == stamp) {
+                        v.last_set = None;
+                        cx.notify();
+                    }
+                });
+            }));
         }
     }
     fn release(
@@ -50,7 +60,7 @@ impl Menu {
             if rev == self.revision
                 && let Some(value) = b.and_then(|b| position(b, x))
             {
-                self.send_level(rail, value);
+                self.send_level(rail, value, cx);
             }
             cx.notify();
         }
@@ -73,7 +83,7 @@ impl Menu {
             .border(px(rhythm::STROKE)).border_color(transparent_black())
             .px(px(rhythm::TARGET_PAD)).rounded(px(rhythm::CARD_RADIUS))
             .bg(self.card_fill())
-            .when(self.selected==Some(index),|s| s.bg(self.theme.sel).border_color(self.theme.sel_border))
+            .when(self.keyboard_focus && self.selected==Some(index),|s| s.bg(self.theme.sel).border_color(self.theme.sel_border))
             .child(div().flex().h(px(26.-rhythm::STROKE)).items_center().gap(px(rhythm::GAP))
                 .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
                 .child(div().flex_none().text_size(px(12.)).text_color(self.secondary()).child(format!("{value}%"))))
@@ -91,6 +101,7 @@ impl Menu {
         let accent=theme.text;
         let track=theme.track;
         let knob=theme.text;
+        let mut hover = theme.text; hover.a = 0.06;
         div()
                     .id(("popup-slider-track", index))
                     .relative()
@@ -99,6 +110,8 @@ impl Menu {
                     .h(px(24.))
                     .w_full()
                     .cursor_pointer()
+                    .rounded(px(8.))
+                    .hover(move |s| s.bg(hover))
                     .child(
                         div()
                             .w_full()
@@ -146,6 +159,7 @@ impl Menu {
                                     down.get().and_then(|b| position(b, e.position.x))
                             {
                                 v.selected = Some(index);
+                                v.keyboard_focus = false;
                                 v.drag = Some((rail, revision, value));
                                 w.prevent_default();
                                 cx.stop_propagation();

@@ -409,7 +409,7 @@ fn gpui_control_center_classic_warp_has_thirteen_independent_faces_and_clear_gap
     let (dev,ctx)=warp();
     for dpi in [96u32,144] {
         let px=|dip:u32|(dip*dpi+48)/96;
-        let size=(px(356),px(426));
+        let size=(px(320),px(416));
         let sheets=crate::overlay::bar::native::test_home_sheets(size.0 as i32,size.1 as i32,dpi).unwrap();
         let source_size=(px(800),px(700));
         let bounds=Rect{l:-1000,t:-50,r:-1000+source_size.0 as i32,b:-50+source_size.1 as i32};

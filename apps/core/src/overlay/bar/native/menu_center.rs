@@ -1,6 +1,6 @@
 //! A single popup with pinned navigation. The compact controls in its header
 //! are links, not live switches. Use the same revision-bound press as the list.
-use super::{Choice, Menu, Page, Rail, menu_model::Row, rhythm};
+use super::{Choice, Menu, Page, Rail, rhythm};
 use super::super::center::{self, HomeRow, Tile, TILE_COUNT};
 use crate::overlay::{gpui_theme::Theme, gpui_widgets::tooltip};
 use crate::overlay::gpui_chrome::glyph;
@@ -12,142 +12,30 @@ impl Menu {
         if page == Page::Home {
             return header.px(px(rhythm::INSET)).child("Control Center");
         }
-        if page.overview() {
-            // Peer routes share the full header rail. Keep both names
-            // available at ordinary widths and the icons at narrow widths.
-            for (index, icon) in ["bar-wifi.svg", "bar-bluetooth.svg"]
-                .into_iter()
-                .enumerate()
-            {
-                header = header.child(
-                    self.target(index, cx)
-                        .h(px(rhythm::BUTTON))
-                        .gap(px(rhythm::SMALL_GAP))
-                        .flex_1()
-                        .min_w_0()
-                        .justify_center()
-                        .text_size(px(12.))
+        header = header
+            .child(
+                self.target(0, cx)
+                    .h(px(rhythm::BUTTON))
+                    .gap(px(4.))
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(12.))
+                    .child(glyph("power-back.svg", 15., self.accent()))
+                    .when(!narrow, |s| s.child("Controls")),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(self.panel.title))
+            .when(!self.panel.badge.is_empty(), |s| {
+                s.child(
+                    div().pr(px(4.)).text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(glyph(icon, 16., self.accent()))
-                        .when(!narrow, |s| s.child(self.panel.rows[index].label.clone())),
-                );
-            }
-        } else {
-            header = header
-                .child(
-                    self.target(0, cx)
-                        .h(px(rhythm::BUTTON))
-                        .gap(px(rhythm::SMALL_GAP))
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(12.))
-                        .text_color(self.accent())
-                        .child(glyph("power-back.svg", 15., self.accent()))
-                        .when(!narrow, |s| s.child("Controls")),
+                        .text_color(self.secondary())
+                        .max_w(px(80.)).truncate().child(self.panel.badge),
                 )
-                .child(div().min_w_0().flex_1().truncate().child(self.panel.title))
-                .when(!self.panel.badge.is_empty(), |s| {
-                    s.child(
-                        div()
-                            .pr(px(rhythm::INSET))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(self.secondary())
-                            .max_w(px(100.))
-                            .truncate()
-                            .child(self.panel.badge),
-                    )
-                });
-        }
+            });
         header
     }
 
-    pub(super) fn center_row(
-        &self,
-        page: Page,
-        i: usize,
-        row: &Row,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let ink = self.body_ink();
-        let home = page == Page::Home;
-        let section = self.section(row.separator);
-        let (icon, chevron) = match row.choice {
-            Some(Choice::Navigate(Page::Outputs)) => ("bar-sound.svg", "bar-chevron.svg"),
-            Some(Choice::Navigate(Page::Home)) => ("bar-sound.svg", "controls-up.svg"),
-            Some(Choice::Navigate(Page::Mixer)) => ("controls-mixer.svg", "controls-next.svg"),
-            Some(Choice::Navigate(Page::Display)) => ("controls-sun.svg", "controls-next.svg"),
-            _ => ("controls-output.svg", ""),
-        };
-        let h = if home { rhythm::DOUBLE } else { rhythm::ROW };
-        let tile_h = (h - rhythm::CARD_GAP).max(16.);
-        let fill = self.card_fill();
-        let label = div()
-            .min_w_0()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(row.label.clone()),
-            )
-            .when_some(row.meta.as_ref(), |s, meta| {
-                s.child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(self.secondary())
-                        .child(meta.clone()),
-                )
-            });
-        // Keep the numeric value available even when the meter is empty.
-        let percent = row.detail.strip_suffix('%').and_then(|v| v.parse::<u8>().ok());
-        let item = self
-            .target(i, cx)
-            .h(px(tile_h))
-            .when(home, |s| s.child(div().w(px(24.)).flex_none().flex().justify_center()
-                .child(glyph(icon, 19., self.accent()))))
-            .when(!home, |s| s.child(glyph(icon, 16., ink).flex_none()))
-            .child(label)
-            .when_some(percent.filter(|_| home && self.band.w * 96 >= self.band.dpi as i32 * 298), |s, n| {
-                s.child(div().flex_none().w(px(38.)).h(px(3.)).rounded_full()
-                    .bg(self.theme.track)
-                    .child(div().h_full().w(px(0.38 * f32::from(n.min(100))))
-                        .rounded_full().bg(self.accent())))
-            })
-            .when(!row.detail.is_empty() && !row.checked, |s| {
-                s.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(self.secondary())
-                        .child(row.detail.clone()),
-                )
-            })
-            .when(!chevron.is_empty(), |s| {
-                s.child(glyph(chevron, 13., self.secondary()).flex_none())
-            })
-            .when(row.checked, |s| {
-                s.child(glyph("controls-check.svg", 16., self.accent()).flex_none())
-            })
-            .w_full()
-            .rounded(px(rhythm::CARD_RADIUS))
-            .bg(fill);
-        section.child(
-            div()
-                .w_full()
-                .px(px(2.))
-                .h(px(h))
-                .flex()
-                .items_center()
-                .child(item),
-        )
-    }
+
 }
 
 
@@ -180,17 +68,32 @@ impl Menu {
         let i=row.index();
         let r=&self.panel.rows[i];
         let choice=r.choice;
-        let hover=theme.hover_strong;
-        let pressed=theme.pressed;
+        // Hover is distinct from the persistent, checked control face.
+        // For a colored radio icon preserve its readable foreground.
+        let checked_radio = matches!(row, HomeRow::WifiToggle | HomeRow::BluetoothToggle) && r.checked && choice.is_some();
+        let shade = |amount: f32| {
+            if checked_radio {
+                let mix = |c: f32, ink: f32| c + (ink-c)*amount;
+                Rgba { r: mix(theme.accent.r, theme.accent_fg.r), g: mix(theme.accent.g, theme.accent_fg.g),
+                    b: mix(theme.accent.b, theme.accent_fg.b), a: theme.accent.a }
+            } else {
+                let mut ink = theme.text;
+                ink.a = amount;
+                ink
+            }
+        };
+        let hover=shade(0.13);
+        let pressed=shade(0.22);
         let tooltip_text=if r.detail.is_empty() { r.label.clone() } else { format!("{} — {}",r.label,r.detail) };
         let content=div().id(("center-control",i)).flex().items_center().justify_center()
             .rounded_full().border_1().border_color(transparent_black())
-            .when(self.selected==Some(i),|d| d.border_color(theme.focus).bg(theme.sel))
+            .when(self.keyboard_focus && self.selected==Some(i),|d| d.border_color(theme.focus))
             .tooltip(tooltip(theme,tooltip_text));
         let Some(choice)=choice else { return content.opacity(0.44) };
         let revision=self.revision;
         content.cursor_pointer().hover(move|d| d.bg(hover)).active(move|d|d.bg(pressed))
             .on_mouse_down(MouseButton::Left,cx.listener(move|v,_,_,_|{
+                v.keyboard_focus=false;
                 v.pressed=(v.presented && v.revision==revision).then_some((revision,choice));
             }))
             .on_click(cx.listener(move|v,_,_,cx|{
@@ -208,11 +111,11 @@ impl Menu {
         let dest=&self.panel.rows[route.index()];
         let mut quiet=theme.text; quiet.a=0.10;
         let enabled=state.checked && state.choice.is_some();
-        self.shell(t,theme).flex().items_center().px(px(9.)).gap(px(7.))
-            .child(self.home_button(toggle,theme,cx).size(px(34.)).flex_none()
+        self.shell(t,theme).flex().items_center().px(px(7.)).gap(px(5.))
+            .child(self.home_button(toggle,theme,cx).size(px(32.)).flex_none()
                 .bg(if enabled {theme.accent} else {quiet})
                 .child(glyph(icon,19.,if enabled {theme.accent_fg} else {theme.text})))
-            .child(self.home_button(route,theme,cx).flex_1().min_w_0().h_full().rounded(px(12.))
+            .child(self.home_button(route,theme,cx).flex_1().min_w_0().h(px(40.)).rounded(px(12.))
                 .gap(px(3.)).justify_start()
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
                     .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(dest.label.clone()))
@@ -225,7 +128,7 @@ impl Menu {
         let song=&self.panel.rows[HomeRow::PlayPause.index()];
         let mut soft=theme.text;soft.a=0.10;
         let playing=song.detail=="Playing";
-        self.shell(t,theme).flex().flex_col().justify_between().p(px(10.))
+        self.shell(t,theme).flex().flex_col().justify_between().p(px(8.))
             .child(div().flex().items_center().gap(px(7.))
                 .child(div().size(px(32.)).rounded(px(10.)).bg(soft).flex().items_center().justify_center()
                     .child(glyph("controls-music.svg",19.,theme.text)))
@@ -257,7 +160,7 @@ impl Menu {
             .child(div().flex_1())
             .when_some(detail,|d,i| {
                 let label=self.panel.rows[i.index()].detail.clone();
-                d.child(self.home_button(i,theme,cx).min_w_0().max_w(px(145.)).h(px(24.)).px(px(5.))
+                d.child(self.home_button(i,theme,cx).min_w_0().max_w(px(124.)).h(px(24.)).px(px(5.))
                     .gap(px(5.)).child(div().truncate().text_size(px(11.)).child(label))
                     .child(glyph("controls-next.svg",12.,theme.text_dim).flex_none()))
             })
@@ -268,7 +171,7 @@ impl Menu {
         if let Some(level)=row.level {
             let i=value_row.index();
             shell.child(div().rounded(px(8.)).border_1().border_color(transparent_black())
-                .when(self.selected==Some(i),|d|d.border_color(theme.focus))
+                .when(self.keyboard_focus && self.selected==Some(i),|d|d.border_color(theme.focus))
                 .child(self.level_track(i,rail,level,theme,cx)))
         } else {
             let mut muted=theme.track;muted.a*=0.5;
@@ -280,12 +183,12 @@ impl Menu {
     fn utility(&self,t:Tile,slot:usize,row:HomeRow,label:&'static str,icon:&'static str,cx:&mut Context<Self>)->Div {
         let theme=self.home_theme(slot);
         let r=&self.panel.rows[row.index()];
-        let show_label=t.h as f32*96./self.band.dpi as f32>=60.;
+        let show_label=t.h as f32*96./self.band.dpi as f32>=58.;
         let active=r.checked && r.choice.is_some();
         let ink=if active{theme.accent}else{theme.text};
         self.shell(t,theme).child(self.home_button(row,theme,cx).size_full().flex_col().gap(px(3.))
             .child(glyph(icon,22.,ink))
-            .when(show_label,|d| d.child(div().text_size(px(9.5)).text_color(theme.text_dim)
+            .when(show_label,|d| d.child(div().text_size(px(9.)).text_color(theme.text_dim)
                 .font_weight(FontWeight::MEDIUM).child(label))))
     }
 

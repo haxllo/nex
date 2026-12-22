@@ -15,7 +15,6 @@ pub(super) const CARD_GAP: f32 = 4.;
 pub(super) const CARD_RADIUS: f32 = 10.;
 pub(super) const BUTTON: f32 = 34.;
 pub(super) const ROW: f32 = 40.;
-pub(super) const DOUBLE: f32 = ROW * 2.;
 pub(super) const SLIDER: f32 = 58.;
 pub(super) const HEADING: f32 = 26.;
 // Reserve an invisible stroke when not selected. Label, slider and focus
@@ -24,7 +23,6 @@ pub(super) const STROKE: f32 = 1.;
 pub(super) const TARGET_PAD: f32 = INSET - STROKE;
 pub(super) const SEPARATOR: f32 = SMALL_GAP * 2. + STROKE;
 const CHROME: f32 = FRAME * 2. + BUTTON + SEPARATOR;
-pub(super) const CONTROLS_HEIGHT: i32 = (CHROME + 3. * DOUBLE + SEPARATOR) as i32;
 
 pub(super) fn height(row: &Row) -> f32 {
     if row.level.is_some() {
@@ -60,25 +58,20 @@ mod gpui_popup_rhythm_tests {
         }
     }
     #[test]
-    fn three_outputs_fit_in_the_same_window_as_the_overview() {
-        use super::super::Page;
+    fn direct_outputs_and_mixer_have_one_consistent_back_route() {
+        use super::super::{Choice, Page};
         use crate::{audio_mixer::AudioDevice, status::Status};
         let machine = Status {
-            output_devices: (0..3)
-                .map(|index| AudioDevice {
-                    id: index.to_string(),
-                    name: "Fixture".into(),
-                    active: index == 0,
-                })
-                .collect(),
+            output_devices: (0..3).map(|index| AudioDevice {
+                id: index.to_string(), name: "Fixture".into(), active: index == 0,
+            }).collect(),
             ..Default::default()
         };
-        assert_eq!(CONTROLS_HEIGHT, 312);
         let expanded = Page::Outputs.panel(&machine, false);
-        let outputs = &expanded.rows[Page::Outputs.header_len()..];
-        assert_eq!(outputs.len(), 6);
-        assert_eq!(natural_height(outputs), CONTROLS_HEIGHT);
-        assert!(natural_height(outputs) <= super::super::super::center::HOME_HEIGHT);
+        assert_eq!(expanded.rows[0].choice, Some(Choice::Navigate(Page::Home)));
+        assert_eq!(expanded.rows.iter().filter(|r| r.checked).count(), 1);
+        assert!(expanded.rows.iter().any(|r| r.choice == Some(Choice::Navigate(Page::Mixer))));
+        assert!(Page::Mixer.panel(&machine,false).rows.iter().any(|r| r.choice == Some(Choice::Navigate(Page::Outputs))));
     }
     #[test]
     fn home_tiles_cover_each_control_without_overlap_at_supported_scales() {

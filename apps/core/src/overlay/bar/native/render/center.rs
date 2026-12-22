@@ -154,7 +154,7 @@ impl Strip {
                 format!(
                     "Control Center — Battery {}%{}",
                     b.percent.min(100),
-                    if b.charging { " (charging)" } else { "" }
+                    if b.charging { " (plugged in)" } else { "" }
                 )
             },
         );

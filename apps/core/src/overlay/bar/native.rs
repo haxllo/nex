@@ -354,7 +354,7 @@ impl BarWindow {
                 }
                 Reply::HomeAction(t, revision, choice) => {
                     if let Some(lease) = s.menu.as_ref().filter(|m| {
-                        m.is_home() && m.token() == t && m.offers(revision, choice)
+                        m.token() == t && m.offers(revision, choice)
                     }) {
                         match choice {
                             menu_model::Choice::Radio { panel, on } => {
@@ -362,10 +362,10 @@ impl BarWindow {
                                     crate::status::set_checked_radio(r,on);
                                 }
                             }
-                            menu_model::Choice::DockAutoHide(on) if on != config.dock_auto_hide => {
+                            menu_model::Choice::DockAutoHide(on) if (lease.is_home() || lease.hit == Hit::Display) && on != config.dock_auto_hide => {
                                 super::dispatch_bar_action(&self.actions,BarAction::DockAutoHide(on));
                             }
-                            menu_model::Choice::Media(button) => {
+                            menu_model::Choice::Media(button) if lease.is_home() => {
                                 if let Some(key)=lease.media_key() {
                                     use crate::media::Transport;
                                     let intent=match button {
@@ -385,10 +385,9 @@ impl BarWindow {
                         let Some(lease) = s.menu.take() else { continue };
                         // A Calendar refresh cannot redirect this fixed Settings
                         // URI; it should not swallow a click while access loads.
-                        let settings = lease.hit == Hit::Clock
-                            && choice == Some(menu_model::Choice::Windows(Hit::Clock));
-                        if lease.root() == Hit::Controls
-                            && choice.is_some_and(|c| !lease.offers(revision, c))
+                        let settings = lease.hit == Hit::Clock && matches!(choice,
+                            Some(menu_model::Choice::Windows(Hit::Clock) | menu_model::Choice::NotificationAccess | menu_model::Choice::DateTimeSettings));
+                        if !settings && choice.is_some_and(|c| !lease.offers(revision, c))
                         {
                             continue;
                         }
@@ -396,7 +395,7 @@ impl BarWindow {
                             continue;
                         }
                         match choice {
-                            Some(menu_model::Choice::Quick(action)) if lease.is_home() => {
+                            Some(menu_model::Choice::Quick(action)) => {
                                 use center::QuickAction;
                                 match action {
                                     QuickAction::Settings=>super::dispatch_bar_action(&self.actions,BarAction::Settings),
@@ -404,6 +403,8 @@ impl BarWindow {
                                     QuickAction::NightLight=>super::open_system_settings("ms-settings:nightlight","night light"),
                                     QuickAction::Cast=>center::open_shell_shortcut(b'K' as u16,"ms-settings:display","cast"),
                                     QuickAction::TaskView=>center::open_shell_shortcut(0x09,"ms-settings:multitasking","task view"),
+                                    QuickAction::VolumeMixer=>super::open_system_settings("ms-settings:apps-volume","volume mixer"),
+                                    QuickAction::Power=>super::open_system_settings("ms-settings:powersleep","power"),
                                 }
                             }
                             Some(menu_model::Choice::Nex(id))
@@ -423,6 +424,15 @@ impl BarWindow {
                                     BarAction::DockAutoHide(on),
                                 )
                             }
+                            Some(menu_model::Choice::NotificationAccess) if lease.hit == Hit::Clock => {
+                                super::open_system_settings("ms-settings:privacy-notifications", "notification privacy");
+                            }
+                            Some(menu_model::Choice::DateTimeSettings) if lease.hit == Hit::Clock => {
+                                super::open_system_settings("ms-settings:dateandtime", "date and time");
+                            }
+                            Some(menu_model::Choice::WifiSettings) if lease.hit == Hit::Network => {
+                                super::open_system_settings("ms-settings:network-wifi", "Wi-Fi");
+                            }
                             Some(menu_model::Choice::Windows(hit)) if lease.hit == hit => match hit
                             {
                                 Hit::Clock => super::open_system_settings(
@@ -436,10 +446,7 @@ impl BarWindow {
                                 Hit::Display => {
                                     super::open_system_settings("ms-settings:display", "display")
                                 }
-                                Hit::Network => super::dispatch_bar_action(
-                                    &self.actions,
-                                    BarAction::SystemNetwork,
-                                ),
+                                Hit::Network => super::open_system_settings("ms-settings:network-status", "network"),
                                 Hit::Bluetooth => super::open_system_settings(
                                     "ms-settings:bluetooth",
                                     "Bluetooth",

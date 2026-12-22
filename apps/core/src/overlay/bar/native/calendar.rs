@@ -153,24 +153,31 @@ impl Subscription {
 }
 pub(super) fn panel(view: &View) -> Panel {
     let mut rows = vec![Row::new(
-        "Open notification settings",
-        "Do not disturb",
-        Some(Choice::Windows(Hit::Clock)),
+        "Date & time settings",
+        "",
+        Some(Choice::DateTimeSettings),
     )];
+    rows.push(Row::new(
+        "Notification settings",
+        "",
+        Some(Choice::Windows(Hit::Clock)),
+    ));
     if let View::Ready(items) = view
         && !items.is_empty()
     {
-        rows.push(Row::new(
-            format!("Notifications ({})", items.len()),
-            "",
-            Some(Choice::ClearShown),
-        ));
+        rows.push(Row {
+            separator: true,
+            ..Row::new(format!("Notifications ({})", items.len()), "", Some(Choice::ClearShown))
+        });
     } else {
-        rows.push(Row::heading("Notifications"));
+        rows.push(Row { separator: true, ..Row::heading("Notifications") });
     }
     match view {
         View::Checking => rows.push(Row::new("Checking access…", "", None)),
-        View::Unavailable => rows.push(Row::new("Notifications unavailable", "", None)),
+        View::Unavailable => {
+            rows.push(Row::new("Notifications unavailable", "", None));
+            rows.push(Row::new("Check notification access", "", Some(Choice::NotificationAccess)));
+        }
         View::Ready(items) if items.is_empty() => rows.push(Row::new("No notifications", "", None)),
         View::Ready(items) => {
             let day = today();
@@ -211,14 +218,18 @@ pub(super) fn panel(view: &View) -> Panel {
 mod gpui_native_calendar_tests {
     use super::*;
     #[test]
-    fn windows_labels_are_complete_and_settings_is_the_only_empty_action() {
+    fn windows_labels_and_fixed_settings_routes_work_without_notifications() {
         let labels = labels(Calendar::new(today()));
         assert!(labels.first < 7 && !labels.title.is_empty());
         assert!(labels.weekdays.iter().all(|name| !name.is_empty()));
         for view in [View::Checking, View::Unavailable, View::Ready(Vec::new())] {
             let state = panel(&view);
             let choices: Vec<_> = state.rows.iter().filter_map(|r| r.choice).collect();
-            assert_eq!(choices, [Choice::Windows(Hit::Clock)]);
+            let mut expected = vec![Choice::DateTimeSettings, Choice::Windows(Hit::Clock)];
+            if matches!(view, View::Unavailable) {
+                expected.push(Choice::NotificationAccess);
+            }
+            assert_eq!(choices, expected);
         }
     }
     #[test]
@@ -236,7 +247,7 @@ mod gpui_native_calendar_tests {
         let row = state.rows.last().unwrap();
         assert_eq!(row.choice, Some(Choice::Dismiss(0)));
         assert_eq!(row.detail.len(), 180);
-        assert_eq!(state.rows[1].choice, Some(Choice::ClearShown));
+        assert_eq!(state.rows[2].choice, Some(Choice::ClearShown));
         assert!(!format!("{state:?}").contains("private notification"));
         for row in &state.rows {
             for s in [

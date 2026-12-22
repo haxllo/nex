@@ -113,7 +113,6 @@ fn run(shared: Arc<Mutex<State>>, rx: mpsc::Receiver<()>) {
     let mut bound = None;
     let mut device: Option<Physical> = None;
     let mut ticket = 0u64;
-    let mut refused = false;
     while rx.recv().is_ok() {
         let (target, epoch, write, sample) = {
             let Ok(mut s) = shared.lock() else { break };
@@ -130,13 +129,12 @@ fn run(shared: Arc<Mutex<State>>, rx: mpsc::Receiver<()>) {
         if bound != Some(epoch) {
             device = None;
             bound = Some(epoch);
-            refused = false;
         }
         let Some(target) = target else { continue };
         if !target.valid() {
             device = None;
         }
-        if sample && device.is_none() && !refused {
+        if sample && device.is_none() {
             device = Physical::open(target);
             if device.is_some() {
                 ticket = ticket.wrapping_add(1).max(1);
@@ -150,8 +148,9 @@ fn run(shared: Arc<Mutex<State>>, rx: mpsc::Receiver<()>) {
                 .is_ok_and(|s| !s.stop && s.epoch == epoch && s.read.token == token);
             (token == ticket && still && target.valid()).then_some(value)
         });
-        let (level, rejected) = super::brightness_io::cycle(&mut device, commit);
-        refused |= rejected;
+        // A failed write drops the handle and revokes its receipt. The next
+        // scheduled sample may reopen this same monitor with a new ticket.
+        let (level, _) = super::brightness_io::cycle(&mut device, commit);
         let reading = Reading {
             token: if level.is_some() { ticket } else { 0 },
             level,

@@ -1080,7 +1080,9 @@ pub(crate) fn control_center_snapshot() -> Option<ControlCenterMedia> {
     let key=if id.is_empty(){ if title.is_empty(){return None;} media_fallback_key(&title) }else{id};
     let allowed=info.Controls().ok().map(|c|[
         c.IsPreviousEnabled().unwrap_or(false),
-        c.IsPlayPauseToggleEnabled().unwrap_or(false),
+        c.IsPlayPauseToggleEnabled().unwrap_or(false)
+            || (status == "playing" && c.IsPauseEnabled().unwrap_or(false))
+            || (status == "paused" && c.IsPlayEnabled().unwrap_or(false)),
         c.IsNextEnabled().unwrap_or(false),
     ]).unwrap_or([false;3]);
     Some(ControlCenterMedia{key,title,artist,playing:status=="playing",allowed})
@@ -1283,11 +1285,21 @@ fn control_session(session: Session, action: MediaAction) -> Result<bool, String
         return Err("media session is gone".to_string());
     }
     match action {
-        MediaAction::Toggle => session
-            .TryTogglePlayPauseAsync()
-            .map_err(|e| format!("media control failed: {e}"))?
-            .get()
-            .map_err(|e| format!("media control failed: {e}")),
+        MediaAction::Toggle => {
+            let info = session.GetPlaybackInfo().map_err(|e| format!("media control failed: {e}"))?;
+            let controls = info.Controls().map_err(|e| format!("media control failed: {e}"))?;
+            let status = status_name(info.PlaybackStatus().map_err(|e| format!("media control failed: {e}"))?);
+            let request = if controls.IsPlayPauseToggleEnabled().unwrap_or(false) {
+                session.TryTogglePlayPauseAsync()
+            } else if status == "playing" && controls.IsPauseEnabled().unwrap_or(false) {
+                session.TryPauseAsync()
+            } else if status == "paused" && controls.IsPlayEnabled().unwrap_or(false) {
+                session.TryPlayAsync()
+            } else {
+                return Ok(false);
+            };
+            request.map_err(|e| format!("media control failed: {e}"))?.get().map_err(|e| format!("media control failed: {e}"))
+        }
         MediaAction::Next => session
             .TrySkipNextAsync()
             .map_err(|e| format!("media control failed: {e}"))?

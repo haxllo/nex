@@ -241,7 +241,7 @@ impl Backdrop {
 /// One measured placement of a live surface. Identity (`hwnd`, `epoch`,
 /// `backdrop`) decides whether a change reuses the running capture or retires
 /// it; origin, size and the sheet crops may change in place.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Plan {
     pub(crate) hwnd: isize,
     pub(crate) epoch: u32,

@@ -133,10 +133,14 @@ impl Dock {
             let mut old = std::mem::take(&mut self.icons);
             for group in groups {
                 if let Some(bytes) = &group.artwork {
-                    let icon = if old.get(&group.path).is_some_and(|i| i.matches(bytes)) {
+                    let light = group.artwork_light.as_ref();
+                    let icon = if old
+                        .get(&group.path)
+                        .is_some_and(|i| i.matches(bytes, light))
+                    {
                         old.remove(&group.path).unwrap()
                     } else {
-                        CachedIcon::new(bytes)
+                        CachedIcon::new(bytes, light)
                     };
                     self.icons.insert(group.path.clone(), icon);
                 }
@@ -501,7 +505,9 @@ impl Dock {
         slot = self.button(slot, MouseButton::Left, Control::Group(target), cx);
         slot = self.button(slot, MouseButton::Middle, Control::Group(target), cx);
         if let Some(icon) = self.icons.get(&g.path) {
-            slot = slot.child(img(icon.image.clone()).size(px(model::ART)));
+            slot = slot.child(
+                img(icon.image_for(t.mode).image.clone()).size(px(model::ART)),
+            );
         } else {
             slot = slot.child(
                 div().text_size(px(13.)).child(
@@ -559,7 +565,7 @@ impl Dock {
     }
     /// A group that just closed keeps its artwork for the length of the
     /// transition so it can fade out where it was instead of vanishing.
-    fn leaving_slot(&self, leaving: &Leaving, eased: f32) -> AnyElement {
+    fn leaving_slot(&self, leaving: &Leaving, eased: f32, mode: ThemeMode) -> AnyElement {
         let mut node = div()
             .absolute()
             .top(px(0.))
@@ -570,7 +576,9 @@ impl Dock {
             .justify_center()
             .opacity((1. - eased).clamp(0., 1.));
         if let Some(icon) = &leaving.icon {
-            node = node.child(img(icon.image.clone()).size(px(model::ART)));
+            node = node.child(
+                img(icon.image_for(mode).image.clone()).size(px(model::ART)),
+            );
         } else {
             node = node.child(
                 div().text_size(px(13.)).child(
@@ -1045,7 +1053,7 @@ impl Render for Dock {
             motion
                 .leaving
                 .iter()
-                .map(|leaving| self.leaving_slot(leaving, eased.unwrap_or(1.)))
+                .map(|leaving| self.leaving_slot(leaving, eased.unwrap_or(1.), t.mode))
                 .collect::<Vec<_>>()
         });
         let items = div()

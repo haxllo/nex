@@ -144,3 +144,200 @@ impl Menu {
         )
     }
 }
+
+impl Menu {
+    fn bento_tile(
+        &self,
+        index: usize,
+        icon: &'static str,
+        label: String,
+        detail: String,
+        meta: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ink = self.body_ink();
+        let accent = self.accent();
+        let secondary = self.secondary();
+        let focus = self.focus_ink();
+        let hover = self.theme.hover_strong;
+        let pressed = self.theme.pressed;
+        let selected = self.theme.sel;
+        let edge = {
+            let mut c = ink;
+            c.a = 0.075;
+            c
+        };
+        let fill = self.card_fill();
+        let media = {
+            let mut c = ink;
+            c.a = 0.08;
+            c
+        };
+        let percent = detail
+            .strip_suffix('%')
+            .and_then(|value| value.parse::<u8>().ok());
+        let mut tile = div()
+            .id(("popup-tile", index))
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.))
+            .p(px(10.))
+            .rounded(px(16.))
+            .border_1()
+            .border_color(edge)
+            .bg(fill)
+            .when(self.selected == Some(index), |s| {
+                s.bg(selected).border_color(focus)
+            })
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(pressed));
+        if let Some(choice) = self.panel.rows.get(index).and_then(|row| row.choice) {
+            let revision = self.revision;
+            tile = tile
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _, _, _| {
+                        v.pressed =
+                            (v.presented && v.revision == revision).then_some((revision, choice));
+                    }),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if v.presented
+                        && v.revision == revision
+                        && v.pressed.take() == Some((revision, choice))
+                    {
+                        v.activate(choice, cx);
+                    }
+                }));
+        }
+        let mut copy = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
+                    .child(label),
+            )
+            .when(!detail.is_empty(), |s| {
+                s.child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(secondary)
+                        .child(detail),
+                )
+            });
+        if let Some(meta) = meta.filter(|m| !m.is_empty()) {
+            copy = copy.child(
+                div()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(secondary)
+                    .child(meta),
+            );
+        }
+        let content = div()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(
+                div()
+                    .size(px(30.))
+                    .flex_none()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(media)
+                    .child(glyph(icon, 16., ink)),
+            )
+            .child(copy);
+        tile = tile.child(content);
+        if let Some(value) = percent {
+            tile = tile.child(
+                div()
+                    .w_full()
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(self.theme.track)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(f32::from(value.min(100)) / 100.))
+                            .rounded_full()
+                            .bg(accent),
+                    ),
+            );
+        }
+        tile
+    }
+
+    pub(super) fn home_bento(&self, cx: &mut Context<Self>) -> Div {
+        let row = |i: usize| self.panel.rows.get(i);
+        let label = |i: usize| row(i).map(|r| r.label.clone()).unwrap_or_default();
+        let detail = |i: usize| row(i).map(|r| r.detail.clone()).unwrap_or_default();
+        let meta = |i: usize| row(i).and_then(|r| r.meta.clone());
+        let sound_icon = if detail(2) == "Muted" {
+            "bar-muted.svg"
+        } else {
+            "bar-sound.svg"
+        };
+        let mixer_detail = meta(3).unwrap_or_else(|| "App volume and input".into());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(8.))
+                    .child(
+                        self.bento_tile(0, "bar-wifi.svg", label(0), detail(0), None, cx)
+                            .flex_1(),
+                    )
+                    .child(
+                        self.bento_tile(1, "bar-bluetooth.svg", label(1), detail(1), None, cx)
+                            .flex_1(),
+                    ),
+            )
+            .child(
+                self.bento_tile(2, sound_icon, label(2), detail(2), meta(2), cx)
+                    .flex_1(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(8.))
+                    .child(
+                        self.bento_tile(
+                            3,
+                            "controls-mixer.svg",
+                            "Mixer".into(),
+                            mixer_detail,
+                            None,
+                            cx,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        self.bento_tile(4, "controls-sun.svg", label(4), detail(4), None, cx)
+                            .flex_1(),
+                    ),
+            )
+    }
+}

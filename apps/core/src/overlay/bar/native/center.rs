@@ -61,10 +61,21 @@ impl Page {
         }
 
         let expanded = self == Self::Outputs;
-        let mut rows = vec![
-            route("Network", "", Self::Network),
-            route("Bluetooth", "", Self::Bluetooth),
-        ];
+        let mut network = route("Network", "", Self::Network);
+        network.detail = if machine.network {
+            "Online".into()
+        } else if machine.networks.iter().any(|a| a.connected) {
+            "Local".into()
+        } else {
+            "Offline".into()
+        };
+        let mut bluetooth = route("Bluetooth", "", Self::Bluetooth);
+        bluetooth.detail = match menu_model::unique_radio(machine, Hit::Bluetooth) {
+            Some(radio) if radio.on => "On".into(),
+            Some(_) => "Off".into(),
+            None => "Unavailable".into(),
+        };
+        let mut rows = vec![network, bluetooth];
         let volume = match machine.audio {
             Some(a) if a.muted => "Muted".to_string(),
             Some(a) => format!("{}%", a.percent.min(100)),

@@ -3143,8 +3143,12 @@ pub(crate) fn spawn(
                                     // The owner timer will hide regardless of
                                     // animation frame delivery.
                                     mirror_wake.set_visible(false);
+                                    // Outside a view paint there is no current_view;
+                                    // request_animation_frame() would unwrap None inside
+                                    // GPUI's dispatcher. Mark both view and window dirty;
+                                    // begin_close() already posted WM_GPUI_FORCE_UPDATE.
                                     let _ = window.update(cx, |_, window, cx| {
-                                        window.request_animation_frame();
+                                        window.refresh();
                                         cx.notify();
                                     });
                                     continue;

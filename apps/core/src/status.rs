@@ -9,6 +9,13 @@
 //! Nothing in this module decides what a status *looks* like. It reports the
 //! machine; the page turns that into ink, the same division the palette uses.
 
+#[cfg(windows)]
+use windows::core::implement;
+#[cfg(windows)]
+use windows::Win32::Media::MediaFoundation::{
+    IMFSensorActivitiesReport, IMFSensorActivitiesReportCallback,
+    IMFSensorActivitiesReportCallback_Impl, IMFSensorActivityMonitor,
+};
 pub(crate) mod display;
 pub(crate) mod notifications;
 mod radio_policy;
@@ -533,7 +540,7 @@ pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status
         bluetooth_devices: bluetooth_devices(),
         audio: audio(),
         microphone: microphone(),
-        privacy: privacy(),
+        privacy: privacy_now(),
         radios: radios(),
         brightness: level,
         brightness_generation: generation,
@@ -1158,6 +1165,29 @@ fn privacy() -> Privacy {
     ///
     /// Bounded: the store has one subkey per app that has ever asked, which runs to
     /// hundreds, and this is read on a ten-second clock.
+    fn stop_is_zero(key: HKEY) -> bool {
+        let mut value_name: Vec<u16> = "LastUsedTimeStop"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut kind = 0u32;
+        let mut data = [0u8; 8];
+        let mut size = data.len() as u32;
+        // SAFETY: buffers and their sizes describe the same arrays.
+        let read = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_mut_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        // REG_QWORD, little endian: zero means the app still holds it.
+        read == 0 && u64::from_le_bytes(data) == 0
+    }
+
     fn any_in_use(capability: &str) -> bool {
         const MAX_APPS: u32 = 512;
 
@@ -1193,7 +1223,8 @@ fn privacy() -> Privacy {
                 break;
             }
             index += 1;
-            let sub: Vec<u16> = name[..name_len as usize]
+            let child_name = name[..name_len as usize].to_vec();
+            let sub: Vec<u16> = child_name
                 .iter()
                 .copied()
                 .chain(std::iter::once(0))
@@ -1203,31 +1234,54 @@ fn privacy() -> Privacy {
             if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut child) } != 0 {
                 continue;
             }
-            let mut value_name: Vec<u16> = "LastUsedTimeStop"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut kind = 0u32;
-            let mut data = [0u8; 8];
-            let mut size = data.len() as u32;
-            // SAFETY: buffers and their sizes describe the same arrays.
-            let read = unsafe {
-                RegQueryValueExW(
-                    child,
-                    value_name.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                    &mut kind,
-                    data.as_mut_ptr(),
-                    &mut size,
-                )
-            };
+            let mut child_in_use = stop_is_zero(child);
+            // Desktop apps are grouped under the `NonPackaged` subkey with one
+            // nested key per executable, not directly under the capability.
+            // Ignoring that level hid Chrome, Discord, OBS and other Win32
+            // privacy users entirely.
+            if !child_in_use
+                && child_name == "NonPackaged".encode_utf16().collect::<Vec<u16>>()
+            {
+                let mut sub_index = 0u32;
+                while !child_in_use && sub_index < MAX_APPS {
+                    let mut grand_name = [0u16; 256];
+                    let mut grand_len = grand_name.len() as u32;
+                    // SAFETY: buffers and sizes describe the same arrays.
+                    let sub_opened = unsafe {
+                        RegEnumKeyExW(
+                            child,
+                            sub_index,
+                            grand_name.as_mut_ptr(),
+                            &mut grand_len,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if sub_opened != 0 {
+                        break;
+                    }
+                    sub_index += 1;
+                    let grand_path: Vec<u16> = grand_name[..grand_len as usize]
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut grand: HKEY = std::ptr::null_mut();
+                    // SAFETY: grand_path is NUL-terminated; grand is closed below.
+                    if unsafe { RegOpenKeyExW(child, grand_path.as_ptr(), 0, KEY_READ, &mut grand) } != 0 {
+                        continue;
+                    }
+                    child_in_use = stop_is_zero(grand);
+                    // SAFETY: grand came from RegOpenKeyExW and is closed once.
+                    unsafe { RegCloseKey(grand) };
+                }
+            }
             // SAFETY: `child` came from `RegOpenKeyExW` and is closed once.
             unsafe { RegCloseKey(child) };
-            if read == 0 {
-                // REG_QWORD, little endian: zero means the app still holds it.
-                if u64::from_le_bytes(data) == 0 {
-                    in_use = true;
-                }
+            if child_in_use {
+                in_use = true;
             }
         }
         // SAFETY: `root` came from `RegOpenKeyExW` and is closed once.
@@ -1238,6 +1292,118 @@ fn privacy() -> Privacy {
     Privacy {
         microphone: any_in_use("microphone"),
         camera: any_in_use("webcam"),
+    }
+}
+
+static PRIVACY_MIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRIVACY_CAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CAMERA_MONITOR_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Read the camera/microphone use bits for the AppBar's faster privacy poll.
+///
+/// Live detection runs on its own COM apartment thread: Core Audio capture
+/// sessions for the microphone and the Media Foundation sensor activity
+/// monitor for the camera. Windows 11 26200+ stopped updating the
+/// CapabilityAccessManager usage times, so the registry is only a fallback.
+pub(crate) fn privacy_now() -> Privacy {
+    privacy_worker();
+    Privacy {
+        microphone: PRIVACY_MIC.load(std::sync::atomic::Ordering::Acquire),
+        camera: PRIVACY_CAM.load(std::sync::atomic::Ordering::Acquire),
+    }
+}
+
+fn privacy_worker() {
+    static START: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    START.get_or_init(|| {
+        let worker = std::thread::Builder::new()
+            .name("nex-privacy-status".into())
+            .spawn(|| {
+                crate::media::ensure_com();
+                #[cfg(windows)]
+                let _camera_monitor = start_camera_monitor();
+                loop {
+                    let registry = privacy();
+                    let microphone =
+                        crate::audio_mixer::microphone_in_use() || registry.microphone;
+                    #[cfg(windows)]
+                    let camera = CAMERA_MONITOR_ACTIVE
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || registry.camera;
+                    #[cfg(not(windows))]
+                    let camera = registry.camera;
+                    PRIVACY_MIC.store(microphone, std::sync::atomic::Ordering::Release);
+                    PRIVACY_CAM.store(camera, std::sync::atomic::Ordering::Release);
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            });
+        if let Err(error) = worker {
+            crate::logging::warn(&format!("[nex][status] privacy thread: {error}"));
+        }
+    });
+}
+
+#[cfg(windows)]
+#[implement(IMFSensorActivitiesReportCallback)]
+struct SensorActivity;
+
+#[cfg(windows)]
+impl IMFSensorActivitiesReportCallback_Impl for SensorActivity_Impl {
+    fn OnActivitiesReport(
+        &self,
+        sensoractivitiesreport: windows::core::Ref<'_, IMFSensorActivitiesReport>,
+    ) -> windows::core::Result<()> {
+        let streaming = unsafe {
+            (|| -> windows::core::Result<bool> {
+                let Some(report) = sensoractivitiesreport.as_ref() else {
+                    return Ok(false);
+                };
+                for index in 0..report.GetCount()? {
+                    let activity = report.GetActivityReport(index)?;
+                    for process in 0..activity.GetProcessCount()? {
+                        if activity
+                            .GetProcessActivity(process)?
+                            .GetStreamingState()?
+                            .as_bool()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })()
+        }
+        .unwrap_or(false);
+        CAMERA_MONITOR_ACTIVE.store(streaming, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct CameraMonitor {
+    _callback: IMFSensorActivitiesReportCallback,
+    _monitor: IMFSensorActivityMonitor,
+}
+
+#[cfg(windows)]
+fn start_camera_monitor() -> Option<CameraMonitor> {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFSensorActivitiesReportCallback, IMFSensorActivityMonitor, MFCreateSensorActivityMonitor,
+        MFStartup, MFSTARTUP_LITE, MF_VERSION,
+    };
+    crate::media::ensure_com();
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE).ok()?;
+        let callback: IMFSensorActivitiesReportCallback = SensorActivity.into();
+        let monitor: IMFSensorActivityMonitor =
+            MFCreateSensorActivityMonitor(&callback).ok()?;
+        monitor.Start().ok()?;
+        Some(CameraMonitor {
+            _callback: callback,
+            _monitor: monitor,
+        })
     }
 }
 

@@ -2092,6 +2092,7 @@ impl PanelSpike {
                             .rounded(theme.r_sm)
                             .cursor_pointer()
                             .hover(move |button| button.bg(theme.hover_strong))
+                            .active(move |button| button.bg(theme.pressed))
                             .child(glyph(icon, 15.0, theme.text_faint))
                             .tooltip(tooltip(theme, label))
                             .on_click(cx.listener(

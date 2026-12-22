@@ -194,6 +194,19 @@ over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
 open over 140 ms; closes are immediate so the lower lens/Acrylic layer is
 never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
+The AppBar now groups every status item in one right-hand cluster like the
+macOS menu bar — network, sound, active privacy indicators, Control Center
+with the compact battery glyph, divider, clock — while the left holds the Nex
+menu and the search pill stays centered. Sound and privacy items are icon-only
+with stateful tooltips (device name on Sound, exact battery percentage on
+Control Center); inline "Mic in use" and output-device labels were removed
+so activating privacy never shifts or stretches the strip. Launcher footer
+buttons share the pressed state. Camera and microphone privacy indicators are buttons that
+open the matching Windows privacy settings page. Their state comes from live
+Core Audio capture sessions (microphone) and the Media Foundation sensor
+activity monitor (camera) on a dedicated privacy worker, with the
+CapabilityAccessManager registry as fallback; this keeps them working on
+Windows 11 26200+, where the registry usage times are no longer updated.
 
 **Material-independent Dock.** Check the current-run line
 `native dock shown after current frame`, not just the Settings choice.

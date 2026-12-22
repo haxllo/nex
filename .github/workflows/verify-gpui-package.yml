@@ -21,7 +21,7 @@ on:
       - 'apps/core/src/overlay/gpui_acrylic.rs'
       - 'apps/core/src/overlay/gpui_acrylic/**'
       - 'apps/core/src/overlay/gpui_host/native_dock/**'
-      - 'apps/core/src/overlay/bar/native/acrylic/**'
+      - 'apps/core/src/overlay/bar/native/**'
       - 'apps/core/src/overlay/refraction/dock.rs'
       - 'apps/core/src/overlay/refraction/dock/**'
       - 'apps/core/src/overlay/refraction/external.rs'

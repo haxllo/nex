@@ -24,6 +24,7 @@ struct Owner {
     settings_revision: usize,
     actions: crossbeam_channel::Sender<OverlayEvent>,
     window: Option<BarWindow>,
+    privacy_at: Option<Instant>,
 }
 
 fn unavailable() {
@@ -94,8 +95,20 @@ impl Desktop for Owner {
         }
         let brightness = w.brightness.update(w.hwnd.0 as _, w.native_live, dirty);
         let radios = crate::status::take_radio_update();
+        let now = Instant::now();
+        let privacy_due = self
+            .privacy_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
+        if privacy_due {
+            self.privacy_at = Some(now);
+            let privacy = crate::status::privacy_now();
+            if privacy != w.machine.privacy {
+                w.machine.privacy = privacy;
+                w.machine_revision = w.machine_revision.wrapping_add(1);
+            }
+        }
         if w.refresh.next(
-            Instant::now(),
+            now,
             true,
             false,
             brightness || radios,
@@ -241,6 +254,7 @@ pub(in crate::overlay::bar) fn run(
         settings_revision: super::acrylic::revision(),
         actions,
         window: None,
+        privacy_at: None,
     };
     let mut state = Lifetime::default();
     loop {

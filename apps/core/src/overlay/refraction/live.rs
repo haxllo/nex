@@ -249,6 +249,9 @@ pub(crate) struct Plan {
     pub(crate) geometry: Geometry,
     pub(super) backdrop: Backdrop,
     pub(super) areas: [Option<Rect>; 2],
+    /// Whole-surface opacity applied by the lens shader during directional
+    /// reveal and reverse. Settled surfaces publish 1.0.
+    pub(crate) fade: f32,
 }
 
 impl Plan {
@@ -288,7 +291,13 @@ impl Plan {
             geometry,
             backdrop,
             areas,
+            fade: 1.0,
         })
+    }
+
+    pub(crate) fn with_fade(mut self, fade: f32) -> Self {
+        self.fade = fade.clamp(0.0, 1.0);
+        self
     }
 
     pub(super) fn areas(self) -> Vec<Rect> {
@@ -795,7 +804,7 @@ fn retarget(
     } else {
         false
     };
-    paint.retarget(desired.geometry)?;
+    paint.retarget(desired.geometry, desired.fade)?;
     if (nw, nh) != *size {
         presenter.resize(nw, nh)?;
     }
@@ -908,6 +917,7 @@ fn run(
         .map_err(|e| format!("capture could not start: {e}"))?;
     let retained = desktop_texture(&gpu.device, backdrop)?;
     let mut paint = paint::Composite::new(&gpu.device, &gpu.context, applied.geometry)?;
+    paint.set_fade(applied.fade);
     let mut size = applied.geometry.size;
     if !(show.first.current() && show.plan().valid(&show.policy)) {
         return Err("owner or source changed before binding".into());

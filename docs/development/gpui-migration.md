@@ -197,8 +197,17 @@ the active dropdown; clicking a bar button keeps its own close/reopen path.
 Native Dock All apps and the AppBar Search control carry a per-show entry
 source through the normal Launcher runtime, host and GPUI generation. They
 morph a small rounded sheet into the full client along the monitor centreline
-from the bottom or top, over 150 ms. The settled client and lens swap-chain
-extent stay fixed while the shape, crop, input contour and origin change.
+from the bottom or top, over 150 ms. A private 16 ms owner timer drives every
+reveal geometry and fade frame (as it already does for reverse dismissal), so
+unrelated GPUI renders cannot over-publish intermediate geometry or lens
+plans. The settled client and lens swap-chain extent stay fixed while the
+shape, crop, input contour and origin change. The whole surface fades with the
+morph: open uses smoothstep(0 → 1), reverse uses the matching smoothstep(1 → 0),
+applied both to GPUI content and to the live lens output in the shader.
+During directional frames the live Glass renderer keeps one compiled lens
+shader, ink classifier and palette watch per show, rounds its render-target
+capacity up so the morph does not allocate D3D textures every frame, and keeps
+the ink tone instead of compiling a shader + blocking GPU readback per frame.
 The existing live lens retargets in place; pending Glass remains transparent
 and skips motion if it misses the 300 ms qualification budget. Input, changed
 height or display policy cancels the transition; keyboard focus is acquired

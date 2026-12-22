@@ -212,6 +212,7 @@ pub(crate) fn present(
     clip: Option<(i32, i32, i32, i32)>,
     dpi: u32,
     background: PanelBackground,
+    fade: f32,
 ) {
     if background != PanelBackground::Glass {
         return stop();
@@ -222,7 +223,8 @@ pub(crate) fn present(
         bounds.right,
         bounds.bottom,
     );
-    let plan = measure(hwnd, monitor, bid, client, sheet, clip, dpi);
+    let plan = measure(hwnd, monitor, bid, client, sheet, clip, dpi)
+        .map(|plan| plan.with_fade(fade));
     GLASS.with(|cell| {
         let mut glass = cell.borrow_mut();
         glass.retry();

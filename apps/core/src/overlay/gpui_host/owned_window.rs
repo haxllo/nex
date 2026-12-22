@@ -19,11 +19,11 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
-        Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
+        Input::KeyboardAndMouse::{EnableWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture, SetFocus},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
             GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, HWND_TOPMOST,
-            HTTRANSPARENT, IsWindowVisible, KillTimer, MA_NOACTIVATE, PostMessageW,
+            HTTRANSPARENT, IsChild, IsWindowVisible, KillTimer, MA_NOACTIVATE, PostMessageW,
             SW_HIDE, SetTimer, ShowWindow, WindowFromPoint, SWP_NOACTIVATE,
             SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
             WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE,
@@ -363,6 +363,64 @@ pub(super) fn reopen_seed(entry: LauncherEntry) -> Option<ReopenSeed> {
     })
 }
 
+/// The foreground HWND is an asynchronous activation record, not a proof
+/// of keyboard focus. Mouse-down hooks can dispatch dismissal before
+/// Windows has finished activating the clicked window. Disabling an HWND
+/// removes its input; require actual focus/capture/hit-test readback instead.
+#[derive(Clone, Copy, Debug)]
+struct ExitInput {
+    visible: bool,
+    enabled: bool,
+    owns_focus: bool,
+    owns_capture: bool,
+    hit_owner: bool,
+    foreground: bool,
+}
+
+impl ExitInput {
+    fn refusal(self) -> Option<&'static str> {
+        if !self.visible { Some("owner hidden") }
+        else if self.enabled { Some("owner still enabled") }
+        else if self.owns_focus { Some("keyboard focus still owned") }
+        else if self.owns_capture { Some("mouse capture still owned") }
+        else if self.hit_owner { Some("owner still hit-testable") }
+        else { None }
+    }
+}
+
+fn belongs_to_owner(hwnd: HWND, candidate: HWND) -> bool {
+    !candidate.is_null() && (candidate == hwnd || unsafe { IsChild(hwnd, candidate) != 0 })
+}
+
+/// Called on the owning UI thread, so GetFocus/GetCapture measure our input
+/// queue rather than another application's. No foreground request is made.
+fn exit_input(hwnd: HWND, client: Rect, sheet: Rect) -> ExitInput {
+    let point = POINT {
+        x: client.left + sheet.left + sheet.width / 2,
+        y: client.top + sheet.top + sheet.height / 2,
+    };
+    unsafe {
+        ExitInput {
+            visible: IsWindowVisible(hwnd) != 0,
+            enabled: IsWindowEnabled(hwnd) != 0,
+            owns_focus: belongs_to_owner(hwnd, GetFocus()),
+            owns_capture: belongs_to_owner(hwnd, GetCapture()),
+            hit_owner: belongs_to_owner(hwnd, WindowFromPoint(point)),
+            foreground: GetForegroundWindow() == hwnd,
+        }
+    }
+}
+
+fn release_exit_input(hwnd: HWND) {
+    unsafe {
+        EnableWindow(hwnd, 0);
+        // WM_CANCELMODE normally releases capture and EnableWindow normally
+        // removes focus. Explicitly release either if GPUI still owns it.
+        if belongs_to_owner(hwnd, GetCapture()) { ReleaseCapture(); }
+        if belongs_to_owner(hwnd, GetFocus()) { SetFocus(std::ptr::null_mut()); }
+    }
+}
+
 /// Release native input before animating a deliberate dismissal. A sync
 /// hide, direct hotkey session, unavailable/transitioning material, or
 /// failed native input handoff instead uses the original immediate hide.
@@ -417,26 +475,35 @@ pub(super) fn begin_close(face: Face) -> bool {
         face, policy_revision: crate::overlay::gpui_acrylic::revision(),
     });
     ACTIVE.set(Some(s));
-    unsafe {
-        // EnableWindow(FALSE) drops keyboard focus and prevents any user
-        // keyboard/mouse input. Don't use transparency style alone (which
-        // doesn't guarantee cross-thread click-through for composition HWNDs).
-        EnableWindow(hwnd, 0);
-        let point = POINT {
-            x: from_client.left + from_sheet.left + from_sheet.width / 2,
-            y: from_client.top + from_sheet.top + from_sheet.height / 2,
-        };
-        if !is_closing() || IsWindowEnabled(hwnd) != 0 || GetForegroundWindow() == hwnd
-            || WindowFromPoint(point) == hwnd
-            || SetTimer(hwnd, CLOSE_TIMER, 16, None) == 0
-        {
-            hide();
-            return close_skipped("could not establish noninteractive exit");
-        }
-        PostMessageW(hwnd, 0x0400 + 5, 0, 0);
+    release_exit_input(hwnd);
+    // EnableWindow sends synchronous messages to GPUI. A cancellation
+    // during that call must not re-arm an obsolete session.
+    if !ACTIVE.get().and_then(|s| s.close).is_some_and(|close| close.id == id) {
+        hide();
+        return close_skipped("close cancelled during input release");
     }
+    let input = exit_input(hwnd, from_client, from_sheet);
+    if let Some(reason) = input.refusal() {
+        hide();
+        return close_skipped(&format!("noninteractive exit: {reason}; {input:?}"));
+    }
+    if unsafe { SetTimer(hwnd, CLOSE_TIMER, 16, None) } == 0 {
+        hide();
+        return close_skipped("owner close timer unavailable");
+    }
+    // Start the visual clock only once input release and the deadline timer
+    // have been established, so the handoff cannot consume the animation.
+    if let Some(mut current) = ACTIVE.get() {
+        if let Some(mut close) = current.close {
+            close.started = Instant::now();
+            current.close = Some(close);
+            ACTIVE.set(Some(current));
+        }
+    }
+    unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
     crate::logging::info(&format!(
-        "[gpui] launcher reverse started material={} duration_ms={}", face.name(), duration.as_millis()
+        "[gpui] launcher reverse started material={} duration_ms={} foreground_pending={} input={input:?}",
+        face.name(), duration.as_millis(), input.foreground
     ));
     true
 }
@@ -451,15 +518,19 @@ fn advance_close(now: Instant) {
         hide();
         return;
     }
-    if !crate::overlay::platform::animations_enabled()
-        || close.policy_revision != crate::overlay::gpui_acrylic::revision()
-        || unsafe { IsWindowVisible(hwnd) == 0 || IsWindowEnabled(hwnd) != 0 || GetForegroundWindow() == hwnd }
-        || (close.face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
-            || launcher::ink().is_none()))
-        || (close.face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd))
-        || !apply(s, false)
-    {
-        crate::logging::info("[gpui] launcher reverse cancelled: input, policy, material or placement changed");
+    let input = exit_input(hwnd, s.applied.unwrap_or(close.from_client), s.sheet.unwrap_or(close.from_sheet));
+    let reason = if let Some(reason) = input.refusal() { Some(reason) }
+        else if !crate::overlay::platform::animations_enabled() { Some("reduced motion") }
+        else if close.policy_revision != crate::overlay::gpui_acrylic::revision() { Some("policy changed") }
+        else if close.face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
+            || launcher::ink().is_none()) { Some("optical policy/affinity/frame unavailable") }
+        else if close.face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd) {
+            Some("Acrylic policy unavailable")
+        }
+        else if !apply(s, false) { Some("placement rejected") }
+        else { None };
+    if let Some(reason) = reason {
+        crate::logging::info(&format!("[gpui] launcher reverse cancelled: {reason}; {input:?}"));
         hide();
         return;
     }
@@ -883,6 +954,27 @@ fn measured_rects(hwnd: HWND) -> Option<(Rect, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_handoff_accepts_pending_foreground_but_never_actual_input() {
+        let released = ExitInput {
+            visible: true, enabled: false, owns_focus: false,
+            owns_capture: false, hit_owner: false, foreground: true,
+        };
+        // Windows may still report our foreground HWND while processing the
+        // outside mouse-down. This no longer vetoes an input-disabled exit.
+        assert_eq!(released.refusal(), None);
+        assert_eq!(ExitInput { foreground: false, ..released }.refusal(), None);
+        for (state, reason) in [
+            (ExitInput { visible: false, ..released }, "owner hidden"),
+            (ExitInput { enabled: true, ..released }, "owner still enabled"),
+            (ExitInput { owns_focus: true, ..released }, "keyboard focus still owned"),
+            (ExitInput { owns_capture: true, ..released }, "mouse capture still owned"),
+            (ExitInput { hit_owner: true, ..released }, "owner still hit-testable"),
+        ] {
+            assert_eq!(state.refusal(), Some(reason));
+        }
+    }
 
     #[test]
     fn close_clock_and_seed_are_scoped_to_current_source_dimensions() {

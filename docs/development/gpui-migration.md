@@ -207,8 +207,12 @@ existing immediate placement. Ordinary dismissal of a directional session
 reverses from its current applied sheet toward the same centered source.
 The validated native foreground-departure route uses the same visual exit
 as the outside-click hook, preserving the clicked application's foreground
-regardless of which event owns dismissal. Native input is disabled immediately and the owner timer bounds the visual
-exit independently of render cadence; forced/sync hides, a direct session,
+regardless of which event owns dismissal. Native input is disabled immediately;
+the owner verifies enabled state, keyboard focus, mouse capture and hit-test
+readback before starting the visual clock. The foreground HWND can temporarily
+still identify the disabled launcher while Windows dispatches the outside
+click; it is diagnostic only, not a reason to skip the animation. The owner
+timer bounds the visual exit independently of render cadence; forced/sync hides, a direct session,
 lost material/policy, or a failed input handoff hide at once. An interrupted
 same-source/same-monitor/same-size reopen may reuse measured geometry only,
 never the prior capture receipt. Windows reduced motion skips both directions.
@@ -780,8 +784,10 @@ each successful open with the live material log. Test the directional shapes
 at 100%, 125%, and 150% and confirm the hotkey does not animate. Dismiss with
 Escape or outside click (including native foreground departure when the
 mouse hook does not emit), verify the sheet contracts toward its own source,
-and immediately click another app or reopen during the contraction. The
-reverse must not keep focus, delay app launch/sync hide, replay old results,
+and immediately click another app or reopen during the contraction. Test
+clicking desktop wallpaper as well as a normal app; a pending foreground
+handoff must not skip the disabled exit. The reverse must not keep focus,
+delay app launch/sync hide, replay old results,
 or alter a later unrelated hotkey entry. Test toggling Windows reduced
 motion and capture consent during the exit: stop capture and hard-hide.
 

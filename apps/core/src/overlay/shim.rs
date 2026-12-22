@@ -469,7 +469,7 @@ impl NativeOverlayShell {
             s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
-        self.post(UiCommand::Hide);
+        self.post(UiCommand::HideNow);
     }
 
     pub fn hide_sync(&self) {

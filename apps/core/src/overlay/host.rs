@@ -442,6 +442,8 @@ pub(crate) enum UiCommand {
     FocusInput,
     /// Hide the overlay and arm the warm-release timer.
     Hide,
+    /// A forced shutdown, lock, or failure must never retain a visible exit.
+    HideNow,
     /// Native app switch ended this session; keep the new foreground app.
     HideAfterAppSwitch,
     /// Hide and signal completion (used for synchronous hide-before-launch).
@@ -768,7 +770,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if native_owner() && show_pending && state.lock().is_ok_and(|mut s| cancel_native_show(&mut s, id)) => {
                         show_cmd_at = None;
                         super::hotkey::set_overlay_visible(false);
-                        Event::UserEvent(UiCommand::Hide)
+                        Event::UserEvent(UiCommand::HideNow)
                     }
                 Event::UserEvent(UiCommand::NativeShowRejected(_)) => return,
                 Event::UserEvent(UiCommand::NativeFailed) => {
@@ -788,7 +790,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     show_cmd_at = None;
                     crate::logging::warn("[gpui] native launcher unavailable; no WebView recovery");
                     if had_request || launcher_active || show_pending {
-                        Event::UserEvent(UiCommand::Hide)
+                        Event::UserEvent(UiCommand::HideNow)
                     } else {
                         return;
                     }
@@ -1476,7 +1478,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         });
                     }
                 }
-                hide @ (UiCommand::Hide | UiCommand::HideAfterAppSwitch) => {
+                hide @ (UiCommand::Hide | UiCommand::HideNow | UiCommand::HideAfterAppSwitch) => {
                     launcher_active = false;
                     let _slow = SlowCmd::new("Hide");
                     // Re-inject the menu-mask key (0xE8) and spin-wait for the
@@ -1491,15 +1493,26 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if !native_owner() || dock_mode {
                         hide_overlay_window(hwnd, &window, &glass_layer, &state);
                     }
+                    // An ordinary native dismissal releases/restores
+                    // foreground first. Its owner can then disable input and
+                    // run a bounded visual exit without stealing the clicked
+                    // app's foreground or delaying synchronous launch paths.
+                    let visual_dismiss = native_owner() && matches!(hide, UiCommand::Hide);
                     #[cfg(feature = "gpui-panel")]
-                    crate::overlay::gpui_host::set_visible(false);
+                    if !visual_dismiss { crate::overlay::gpui_host::set_visible(false); }
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    if matches!(hide, UiCommand::HideAfterAppSwitch) {
+                    let current = unsafe { GetForegroundWindow() };
+                    if matches!(hide, UiCommand::HideAfterAppSwitch)
+                        || (visual_dismiss && !current.is_null() && current != launcher_hwnd(hwnd)
+                            && !is_shell_surface(current))
+                    {
                         fg_stack.clear();
                     } else {
                         restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
                     }
+                    #[cfg(feature = "gpui-panel")]
+                    if visual_dismiss { crate::overlay::gpui_host::dismiss_visible(); }
                     // Cloak fallback: if focus is still ours the invisible
                     // window owns the foreground and typing would land in
                     // the void — real-hide instead so the OS moves on.

@@ -221,7 +221,9 @@ mod tests {
             desired: 60.,
             shown: 60.,
             motion: None,
+            entry: crate::overlay::model::LauncherEntry::Direct,
             reveal: None,
+            close: None,
             applied: None,
             sheet: None,
             shown_at: std::time::Instant::now(),
@@ -246,6 +248,40 @@ mod tests {
         }
         owner::hide();
         unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn forced_hide_restores_a_disabled_close_owner_only_while_hidden() {
+        use crate::overlay::gpui_host::{owned_window as owner, launcher_surface::Face};
+        use crate::overlay::model::LauncherEntry;
+        use windows_sys::Win32::UI::{
+            Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
+            WindowsAndMessaging::IsWindowVisible,
+        };
+        let hwnd = hidden_window();
+        let rect = Rect { left: 0, top: 0, width: 760, height: 60 };
+        let now = std::time::Instant::now();
+        unsafe { EnableWindow(hwnd, 0); }
+        assert_eq!(unsafe { IsWindowEnabled(hwnd) }, 0);
+        owner::ACTIVE.set(Some(owner::Session {
+            hwnd: hwnd as isize, monitor: 0, desired: 60., shown: 60.,
+            motion: None, entry: LauncherEntry::AppBarSearch, reveal: None,
+            close: Some(owner::CloseMotion {
+                id: 7, from_client: rect, to_client: rect, from_sheet: rect, to_sheet: rect,
+                started: now, duration: std::time::Duration::from_millis(150),
+                face: Face::Solid, policy_revision: 0,
+            }),
+            applied: Some(rect), sheet: Some(rect), shown_at: now, retried_at: now,
+            retried_failure: false, background: Some(crate::config::PanelBackground::Black),
+        }));
+        owner::hide();
+        assert!(!owner::is_active());
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowEnabled(hwnd) }, 0);
+        // A late timer/paint cannot resurrect the retired session.
+        owner::advance_close(now + std::time::Duration::from_millis(200));
+        assert!(!owner::is_active());
+        unsafe { DestroyWindow(hwnd); }
     }
 
     #[test]

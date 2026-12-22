@@ -155,6 +155,18 @@ pub(super) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progres
     }
 }
 
+/// Interpolate physical rectangles without accumulating frame rounding.
+pub(super) fn mix_rect(from: Rect, to: Rect, progress: f32) -> Rect {
+    let p = f64::from(progress.clamp(0., 1.));
+    let mix = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * p).round() as i32;
+    Rect {
+        left: mix(from.left, to.left),
+        top: mix(from.top, to.top),
+        width: mix(from.width, to.width),
+        height: mix(from.height, to.height),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +320,48 @@ mod tests {
         );
         assert_eq!(placement(work, 0, SEARCH), None);
     }
+    #[test]
+    fn a_close_and_same_geometry_reopen_continue_from_the_sampled_shape() {
+        use LauncherEntry::*;
+        let work = Rect { left: -1920, top: -160, width: 1920, height: 1040 };
+        for dpi in [96, 120, 144] {
+            for (entry, desired) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
+                let final_client = placement(work, dpi, desired).unwrap();
+                let source_client = reveal_placement(work, final_client, entry, 0.);
+                let source_sheet = reveal_sheet(final_client, dpi, entry, 0.);
+                let full = reveal_sheet(final_client, dpi, Direct, 1.);
+                for start in [0.2, 0.55, 1.] {
+                    let from_client = reveal_placement(work, final_client, entry, start);
+                    let from_sheet = reveal_sheet(final_client, dpi, entry, start);
+                    assert_eq!(mix_rect(from_client, source_client, 0.), from_client);
+                    assert_eq!(mix_rect(from_sheet, source_sheet, 0.), from_sheet);
+                    let mut prior = from_sheet;
+                    for frame in 0..=10 {
+                        let p = (frame as f32 / 10.).powi(3);
+                        let client = mix_rect(from_client, source_client, p);
+                        let sheet = mix_rect(from_sheet, source_sheet, p);
+                        assert_eq!((client.width, client.height), (final_client.width, final_client.height));
+                        assert!(client.top >= work.top && client.top + client.height <= work.top + work.height);
+                        assert!(sheet.width <= prior.width && sheet.height <= prior.height);
+                        // Interpolating independently rounded left/width can differ
+                        // by one physical pixel; stay centered exactly at endpoints.
+                        assert!((2 * sheet.left + sheet.width - client.width).abs() <= 2);
+                        if entry == DockAllApps {
+                            assert!((sheet.top + sheet.height - client.height).abs() <= 1);
+                        } else { assert_eq!(sheet.top, 0); }
+                        // A reopen may start from this exact applied sample.
+                        assert_eq!(mix_rect(client, final_client, 0.), client);
+                        assert_eq!(mix_rect(sheet, full, 0.), sheet);
+                        assert_eq!(mix_rect(client, final_client, 1.), final_client);
+                        assert_eq!(mix_rect(sheet, full, 1.), full);
+                        prior = sheet;
+                    }
+                    assert_eq!(prior, source_sheet);
+                }
+            }
+        }
+    }
+
     #[test]
     fn directional_reveal_keeps_client_extent_center_and_work_area_at_all_scales() {
         use LauncherEntry::*;

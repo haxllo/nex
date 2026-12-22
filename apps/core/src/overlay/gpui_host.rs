@@ -933,7 +933,9 @@ impl PanelSpike {
                 .await
             {
                 if this.update(cx, |this, cx| {
-                    if step.needs_state(&changes) {
+                    if step.needs_state(&changes)
+                        || (only_mode() && this.host_visible && !owned_window::is_active())
+                    {
                         this.sync_host(cx);
                     }
                     this.maintain_frame(cx);
@@ -1008,6 +1010,21 @@ impl PanelSpike {
     }
 
     fn sync_host(&mut self, cx: &mut Context<Self>) {
+        // The runtime clears text/rows as soon as logical dismissal begins.
+        // Keep the last rendered view during a short, noninteractive exit,
+        // never read an unrelated successor's data into that old geometry.
+        if only_mode() && owned_window::is_active() {
+            let (hidden_or_new, material_changed) = self.state.lock().map(|s| (
+                !s.visible || s.show_id != self.pin_show_id,
+                s.panel_background != self.background
+                    || ThemeMode::for_panel(s.panel_background, s.theme, self.comparison_theme) != self.base_mode,
+            )).unwrap_or((true, true));
+            if owned_window::is_closing() {
+                if material_changed { owned_window::cancel_close(); }
+                return;
+            }
+            if hidden_or_new { return; }
+        }
         let (
             notes_change,
             power_snapshot,
@@ -1208,6 +1225,7 @@ impl PanelSpike {
     // These sources can change without any ShimState write. Preserve their
     // original cadence without polling/cloning host text, pins or rows.
     fn maintain_frame(&mut self, cx: &mut Context<Self>) {
+        if owned_window::is_closing() { return; }
         if !self.pending_pins.is_empty() {
             let old_len = self.pending_pins.len();
             let now = Instant::now();
@@ -2712,21 +2730,33 @@ impl Render for PanelSpike {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
-        if owned_window::advance_motion(Instant::now()) {
+        let closing = owned_window::is_closing();
+        if closing {
             window.request_animation_frame();
-        }
-        self.sync_material_owner();
-        if owned_window::retry_optics(Instant::now()) {
-            window.request_animation_frame();
+        } else {
+            if owned_window::advance_motion(Instant::now()) {
+                window.request_animation_frame();
+            }
+            self.sync_material_owner();
+            if owned_window::retry_optics(Instant::now()) {
+                window.request_animation_frame();
+            }
         }
         let had_layer = self.surface.has_layer() || self.surface.live();
         self.acrylic_live = self.draw_acrylic(window, cx);
+        if closing && owned_window::closing_face() == Some(launcher_surface::Face::Frost)
+            && !self.acrylic_live
+        {
+            // A missing clip cannot be replaced by a new material during
+            // the noninteractive exit. Retire the actual HWND instead.
+            owned_window::cancel_close();
+        }
         // Start the lower optical lens only after any clipped Acrylic layer
         // has released the same DirectComposition target. The plan itself was
         // published by the posted placement (`owned_window::apply`). With no
         // layer to release the worker starts in this frame instead of waiting
         // for the next draw, shortening the pending reveal.
-        if !self.surface.has_layer() && !self.surface.live()
+        if !closing && !self.surface.has_layer() && !self.surface.live()
             && let Some(plan) = super::refraction::launcher::startable()
         {
             if !had_layer {
@@ -2737,7 +2767,7 @@ impl Render for PanelSpike {
                 let weak = cx.weak_entity();
                 window.on_next_frame(move |_, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        if view.surface.has_layer() || view.surface.live() {
+                        if owned_window::is_closing() || view.surface.has_layer() || view.surface.live() {
                             return;
                         }
                         if super::refraction::launcher::start(plan) {
@@ -2748,9 +2778,11 @@ impl Render for PanelSpike {
                 window.request_animation_frame();
             }
         }
-        self.apply_foreground(self.base_mode, cx);
-        if owned_window::advance_reveal(Instant::now(), !self.reveal_face_pending()) {
-            window.request_animation_frame();
+        if !closing {
+            self.apply_foreground(self.base_mode, cx);
+            if owned_window::advance_reveal(Instant::now(), !self.reveal_face_pending()) {
+                window.request_animation_frame();
+            }
         }
         if self.ink_transition.active() {
             window.request_animation_frame();
@@ -2763,7 +2795,7 @@ impl Render for PanelSpike {
             }
             let (key, view): (usize, AnyElement) = match surface {
                 SecondarySurface::Power(snapshot) => {
-                    if !self.power_focus.is_focused(window) {
+                    if !closing && !self.power_focus.is_focused(window) {
                         window.focus(&self.power_focus);
                     }
                     (1, self.render_power(snapshot, cx))
@@ -2787,7 +2819,7 @@ impl Render for PanelSpike {
             };
             return view;
         }
-        if std::mem::take(&mut self.restore_power_focus) {
+        if !closing && std::mem::take(&mut self.restore_power_focus) {
             window.focus(&self.search.read(cx).focus_handle(cx));
         }
         let visible = self.visible_indices();
@@ -3102,7 +3134,21 @@ pub(crate) fn spawn(
                         }
                         match action {
                             PanelAction::None => {}
-                            PanelAction::Hide => {
+                            PanelAction::Hide | PanelAction::Dismiss => {
+                                let animate = action == PanelAction::Dismiss && only_mode()
+                                    && window.update(cx, |panel, _, _| panel.material_face).ok()
+                                        .is_some_and(owned_window::begin_close);
+                                if animate {
+                                    // Runtime visibility/focus is already false.
+                                    // The owner timer will hide regardless of
+                                    // animation frame delivery.
+                                    mirror_wake.set_visible(false);
+                                    let _ = window.update(cx, |_, window, cx| {
+                                        window.request_animation_frame();
+                                        cx.notify();
+                                    });
+                                    continue;
+                                }
                                 owned_window::hide();
                                 unsafe { ShowWindow(hwnd as _, SW_HIDE) };
                                 mirror_wake.set_visible(false);
@@ -3140,6 +3186,10 @@ pub(crate) fn spawn(
                                 // A reopen can arrive between mirror ticks. Use the
                                 // latest host palette before requesting native reveal.
                                 if only_mode() {
+                                    // Geometry can resume a same-source reverse
+                                    // interruption. Never reuse its pixels or
+                                    // optical receipt across the new generation.
+                                    let seed = owned_window::reopen_seed(entry);
                                     // Coalescing an intervening Hide does not
                                     // authorize reusing the previous frame.
                                     if owned_window::is_active() {
@@ -3173,7 +3223,7 @@ pub(crate) fn spawn(
                                     if host_state.lock().is_ok_and(|s| {
                                         visibility.accepts_native(s.visible, s.show_id)
                                     }) {
-                                        if !owned_window::show(hwnd, height, entry) {
+                                        if !owned_window::show(hwnd, height, entry, seed) {
                                             crate::logging::warn(
                                                 "[gpui] native placement rejected; next open can retry",
                                             );
@@ -3255,7 +3305,7 @@ fn send_panel_command(command: PanelCommand) {
 pub(super) fn hide_ack(ack: super::host::HideAck) {
     if let Some(tx) = PANEL_COMMANDS.get() {
         // A failed send also drops the acknowledgement, releasing either waiter.
-        let _ = tx.try_send((PanelCommand::Visibility(false), Some(ack)));
+        let _ = tx.try_send((PanelCommand::HardHide, Some(ack)));
     } else {
         ack.complete();
     }
@@ -3266,7 +3316,11 @@ pub(super) fn show_owned(id: u64, entry: LauncherEntry) {
 }
 
 pub(crate) fn set_visible(visible: bool) {
-    send_panel_command(PanelCommand::Visibility(visible));
+    send_panel_command(if visible { PanelCommand::Visibility(true) } else { PanelCommand::HardHide });
+}
+
+pub(super) fn dismiss_visible() {
+    send_panel_command(PanelCommand::Dismiss);
 }
 
 pub(crate) fn focus_visible() {

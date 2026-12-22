@@ -16,6 +16,11 @@ use super::super::model::LauncherEntry;
 #[derive(Clone, Copy)]
 pub(super) enum PanelCommand {
     Visibility(bool),
+    /// Ordinary dismissal can run a noninteractive visual exit. A hard
+    /// Visibility(false) or sync barrier always wins when no new show follows.
+    Dismiss,
+    /// Forced or synchronous hide, even after the logical dismissal.
+    HardHide,
     /// Authoritative host show ID; stale owner work must never refocus a later session.
     OwnedShow(u64, LauncherEntry),
     Refocus,
@@ -27,13 +32,14 @@ pub(super) enum PanelAction {
     None,
     Show(u64, LauncherEntry),
     Hide,
+    Dismiss,
     Focus,
     RetryFocus,
 }
 
 impl PanelAction {
     pub(super) fn resets_hover(&self) -> bool {
-        matches!(self, Self::Hide | Self::Show(..))
+        matches!(self, Self::Hide | Self::Dismiss | Self::Show(..))
     }
 }
 
@@ -62,16 +68,45 @@ impl PanelVisibility {
     ) -> PanelAction {
         let previous = *self;
         let mut focus = None;
+        let mut dismissal = None;
         for command in commands {
             match command {
                 PanelCommand::OwnedShow(id, entry) if self.show_id != Some(id) || !self.visible => {
+                    dismissal = None;
                     self.visible = true;
                     self.show_id = Some(id);
                     self.entry = entry;
                     self.generation = self.generation.wrapping_add(1);
                 }
-                PanelCommand::Visibility(visible) if visible != self.visible => {
-                    self.visible = visible;
+                PanelCommand::Dismiss if self.visible => {
+                    self.visible = false;
+                    self.show_id = None;
+                    self.entry = LauncherEntry::Direct;
+                    self.generation = self.generation.wrapping_add(1);
+                    dismissal = Some(true);
+                }
+                PanelCommand::HardHide => {
+                    // A sync hide may arrive after the logical hide while
+                    // the exiting window is still visible. Never ack it
+                    // before the actual owner has been hard-hidden.
+                    if self.visible {
+                        self.visible = false;
+                        self.show_id = None;
+                        self.entry = LauncherEntry::Direct;
+                        self.generation = self.generation.wrapping_add(1);
+                    }
+                    dismissal = Some(false);
+                }
+                PanelCommand::Visibility(false) if self.visible => {
+                    self.visible = false;
+                    self.show_id = None;
+                    self.entry = LauncherEntry::Direct;
+                    self.generation = self.generation.wrapping_add(1);
+                    dismissal = None;
+                }
+                PanelCommand::Visibility(true) if !self.visible => {
+                    dismissal = None;
+                    self.visible = true;
                     self.show_id = None;
                     self.entry = LauncherEntry::Direct;
                     self.generation = self.generation.wrapping_add(1);
@@ -89,8 +124,8 @@ impl PanelVisibility {
         }
         if self.visible && self.generation != previous.generation {
             PanelAction::Show(self.generation, self.entry)
-        } else if !self.visible && previous.visible {
-            PanelAction::Hide
+        } else if !self.visible && (previous.visible || dismissal == Some(false)) {
+            if dismissal == Some(true) { PanelAction::Dismiss } else { PanelAction::Hide }
         } else if self.visible {
             match focus {
                 Some((generation, true)) if generation == self.generation => PanelAction::RetryFocus,
@@ -134,6 +169,24 @@ mod tests {
         assert!(dock_hover_boundary(&mut dock, 0)); // park
         assert!(!dock_hover_boundary(&mut dock, 0)); // parked heartbeat
         assert!(dock_hover_boundary(&mut dock, 12)); // reveal
+    }
+
+    #[test]
+    fn a_directional_dismiss_is_logical_hide_and_a_sync_hide_remains_a_barrier() {
+        use PanelCommand::*;
+        let mut owner = PanelVisibility::default();
+        let entry = LauncherEntry::DockAllApps;
+        assert_eq!(owner.apply([OwnedShow(1, entry)]), PanelAction::Show(1, entry));
+        assert_eq!(owner.apply([Dismiss]), PanelAction::Dismiss);
+        assert!(!owner.accepts_native(true, 1));
+        assert_eq!(owner.apply([RetryFocus(1), Refocus, Dismiss]), PanelAction::None);
+        assert_eq!(owner.apply([HardHide]), PanelAction::Hide);
+        assert_eq!(owner.apply([OwnedShow(2, entry)]), PanelAction::Show(3, entry));
+        // A new show supersedes a queued visual exit, and direct entry is not
+        // permitted to inherit the prior Dock/AppBar source.
+        assert_eq!(owner.apply([Dismiss, OwnedShow(3, LauncherEntry::Direct)]),
+            PanelAction::Show(5, LauncherEntry::Direct));
+        assert_eq!(owner.apply([Dismiss, HardHide]), PanelAction::Hide);
     }
 
     #[test]

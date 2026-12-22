@@ -194,6 +194,32 @@ over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
 open over 140 ms; closes are immediate so the lower lens/Acrylic layer is
 never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
+Native Dock All apps and the AppBar Search control carry a per-show entry
+source through the normal Launcher runtime, host and GPUI generation. They
+morph a small rounded sheet into the full client along the monitor centreline
+from the bottom or top, over 150 ms. The settled client and lens swap-chain
+extent stay fixed while the shape, crop, input contour and origin change.
+The existing live lens retargets in place; pending Glass remains transparent
+and skips motion if it misses the 300 ms qualification budget. Input, changed
+height or display policy cancels the transition; keyboard focus is acquired
+on the original show path. Hotkey, tray and Nex menu entry preserve their
+existing immediate placement. Ordinary dismissal of a directional session
+reverses from its current applied sheet toward the same centered source.
+The validated native foreground-departure route uses the same visual exit
+as the outside-click hook, preserving the clicked application's foreground
+regardless of which event owns dismissal. Native input is disabled immediately;
+the owner verifies enabled state, keyboard focus and mouse capture readback
+before starting the visual clock. `WindowFromPoint` is diagnostic only: on
+Windows 11 it can still return a disabled HWND owned by the calling thread even
+though Windows no longer routes user input to it, so it must not veto the
+reverse. The foreground HWND can likewise temporarily still identify the
+disabled launcher while Windows dispatches the outside click; it is also
+diagnostic only. The owner
+timer bounds the visual exit independently of render cadence; forced/sync hides, a direct session,
+lost material/policy, or a failed input handoff hide at once. An interrupted
+same-source/same-monitor/same-size reopen may reuse measured geometry only,
+never the prior capture receipt. Windows reduced motion skips both directions.
+
 The AppBar shows the foreground app's executable name after the Nex menu on
 the left, and groups every status item in one right-hand cluster like the
 macOS menu bar — network, sound, active privacy indicators, Control Center
@@ -740,6 +766,33 @@ inline-only results, and pre-dispatch input aren't included. This trace
 does not timestamp the visible frame. The trace contains timing and numeric
 generation only, not query text, paths, or result names. Leave the flag
 unset for normal use and for visual latency measurements.
+
+### Directional launcher morph and repeat-open material handoff
+
+Dock All apps grows from a small bottom-centered rounded sheet and AppBar
+Search grows from a small top-centered sheet. The client viewport keeps its
+settled layout and swap chain dimensions; the local sheet grows and the
+owner travels vertically, with the native input contour following it.
+Glass refracts the measured sheet, not a scaled screenshot. Text is never
+scaled; it fades into the normal layout as the sheet opens. Key input,
+content-height changes and reduced motion retain the existing instant path.
+
+Each authoritative open retires the previous optical show, including when
+a hide/reopen was coalesced. First receipt qualification uses a fresh capture
+frame and the exact current plan; retained texture re-clips never run before
+the first accepted frame. Short transient placement failures can retry
+within 300 ms; consent, capture exclusions and safe Acrylic fallback
+remain unchanged. Check rapid AppBar open/hide/reopen in Glass and compare
+each successful open with the live material log. Test the directional shapes
+at 100%, 125%, and 150% and confirm the hotkey does not animate. Dismiss with
+Escape or outside click (including native foreground departure when the
+mouse hook does not emit), verify the sheet contracts toward its own source,
+and immediately click another app or reopen during the contraction. Test
+clicking desktop wallpaper as well as a normal app; a pending foreground
+handoff must not skip the disabled exit. The reverse must not keep focus,
+delay app launch/sync hide, replay old results,
+or alter a later unrelated hotkey entry. Test toggling Windows reduced
+motion and capture consent during the exit: stop capture and hard-hide.
 
 ### Native Power motion
 

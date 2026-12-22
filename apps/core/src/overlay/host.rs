@@ -272,7 +272,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{OverlayEvent, OverlayRowRole, SharedState, ShimState, Theme, TileSize};
+use crate::overlay::model::{LauncherEntry, OverlayEvent, OverlayRowRole, SharedState, ShimState, Theme, TileSize};
 
 use super::launcher_metrics::{INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, WINDOW_WIDTH};
 /// The dock rests at the launcher's compact height; its width is the page's to
@@ -437,12 +437,15 @@ pub(crate) enum UiCommand {
     #[cfg(feature = "gpui-panel")]
     NativeDock(native_dock::Event),
     /// Show + focus the overlay (builds the WebView if not yet created).
-    Show,
+    Show(LauncherEntry),
     /// Focus the search input without showing/reshowing the overlay.
     FocusInput,
     /// Hide the overlay and arm the warm-release timer.
     Hide,
-    /// Native app switch ended this session; keep the new foreground app.
+    /// A forced shutdown, lock, or failure must never retain a visible exit.
+    HideNow,
+    /// Native foreground departure ended this session; keep the new app.
+    /// This is also a click-outside fallback when the mouse hook loses the race.
     HideAfterAppSwitch,
     /// Hide and signal completion (used for synchronous hide-before-launch).
     HideSync(HideAck),
@@ -495,6 +498,13 @@ pub(crate) enum UiCommand {
     /// Delayed close after the completed state; ignored if a newer pass
     /// reopened the window since (generation mismatch).
     CloseIndexingProgress(u64),
+}
+
+/// Both the mouse-hook dismissal and its validated foreground-loss fallback
+/// are ordinary visual exits. The GPUI owner still decides whether a given
+/// directional session can safely animate; sync/forced paths remain hard hides.
+fn visual_dismissal(native: bool, command: &UiCommand) -> bool {
+    native && matches!(command, UiCommand::Hide | UiCommand::HideAfterAppSwitch)
 }
 
 /// Everything [`run`] needs. Built by the runtime before it hands the
@@ -768,7 +778,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if native_owner() && show_pending && state.lock().is_ok_and(|mut s| cancel_native_show(&mut s, id)) => {
                         show_cmd_at = None;
                         super::hotkey::set_overlay_visible(false);
-                        Event::UserEvent(UiCommand::Hide)
+                        Event::UserEvent(UiCommand::HideNow)
                     }
                 Event::UserEvent(UiCommand::NativeShowRejected(_)) => return,
                 Event::UserEvent(UiCommand::NativeFailed) => {
@@ -788,7 +798,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     show_cmd_at = None;
                     crate::logging::warn("[gpui] native launcher unavailable; no WebView recovery");
                     if had_request || launcher_active || show_pending {
-                        Event::UserEvent(UiCommand::Hide)
+                        Event::UserEvent(UiCommand::HideNow)
                     } else {
                         return;
                     }
@@ -1394,7 +1404,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                     }
                 }
-                UiCommand::Show => {
+                UiCommand::Show(entry) => {
                     let _slow = SlowCmd::new("Show");
                     crate::runtime::log_info(&format!("[nex] host UiCommand::Show received webview_exists={} ready={} show_pending={}", webview.is_some(), ready, show_pending));
                     // The runtime marks its request before posting Show. A queued
@@ -1446,7 +1456,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         }
                         deferred_hide_armed.store(false, Ordering::SeqCst);
                         deferred_hide_epoch.fetch_add(1, Ordering::SeqCst);
-                        super::gpui_host::show_owned(id);
+                        super::gpui_host::show_owned(id, entry);
                         return;
                     }
                 }
@@ -1476,7 +1486,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         });
                     }
                 }
-                hide @ (UiCommand::Hide | UiCommand::HideAfterAppSwitch) => {
+                hide @ (UiCommand::Hide | UiCommand::HideNow | UiCommand::HideAfterAppSwitch) => {
                     launcher_active = false;
                     let _slow = SlowCmd::new("Hide");
                     // Re-inject the menu-mask key (0xE8) and spin-wait for the
@@ -1491,15 +1501,33 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     if !native_owner() || dock_mode {
                         hide_overlay_window(hwnd, &window, &glass_layer, &state);
                     }
+                    // An ordinary native dismissal releases/restores
+                    // foreground first. Its owner can then disable input and
+                    // run a bounded visual exit without stealing the clicked
+                    // app's foreground or delaying synchronous launch paths.
+                    let visual_dismiss = visual_dismissal(native_owner(), &hide);
+                    if visual_dismiss {
+                        crate::logging::info(if matches!(hide, UiCommand::HideAfterAppSwitch) {
+                            "[gpui] launcher dismissal route=foreground-departure"
+                        } else {
+                            "[gpui] launcher dismissal route=ordinary"
+                        });
+                    }
                     #[cfg(feature = "gpui-panel")]
-                    crate::overlay::gpui_host::set_visible(false);
+                    if !visual_dismiss { crate::overlay::gpui_host::set_visible(false); }
                     OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     crate::overlay_state::OverlayState::notify_show_painted();
-                    if matches!(hide, UiCommand::HideAfterAppSwitch) {
+                    let current = unsafe { GetForegroundWindow() };
+                    if matches!(hide, UiCommand::HideAfterAppSwitch)
+                        || (visual_dismiss && !current.is_null() && current != launcher_hwnd(hwnd)
+                            && !is_shell_surface(current))
+                    {
                         fg_stack.clear();
                     } else {
                         restore_fg_stack(&mut fg_stack, launcher_hwnd(hwnd));
                     }
+                    #[cfg(feature = "gpui-panel")]
+                    if visual_dismiss { crate::overlay::gpui_host::dismiss_visible(); }
                     // Cloak fallback: if focus is still ours the invisible
                     // window owns the foreground and typing would land in
                     // the void — real-hide instead so the OS moves on.
@@ -1724,7 +1752,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
                                 && state.lock().is_ok_and(|s| !s.visible)
                             {
-                                let _ = event_tx.send(OverlayEvent::OpenAppLibrary);
+                                let _ = event_tx.send(OverlayEvent::OpenAppLibraryFromDock);
                             }
                         }
                         Event::Action(epoch, target, action) => {
@@ -4420,5 +4448,19 @@ mod launcher_height_tests {
         assert_eq!(launcher_height_budget(-40, -800, 1.25), 586.0);
         assert_eq!(launcher_height_budget(450, 450, 2.0), INITIAL_HEIGHT);
         assert_eq!(launcher_height_budget(450, 250, f64::NAN), MAX_HEIGHT);
+    }
+}
+
+#[cfg(test)]
+mod launcher_dismissal_route_tests {
+    use super::{visual_dismissal, UiCommand};
+
+    #[test]
+    fn native_foreground_loss_racing_an_outside_click_keeps_visual_dismissal() {
+        assert!(visual_dismissal(true, &UiCommand::Hide));
+        assert!(visual_dismissal(true, &UiCommand::HideAfterAppSwitch));
+        assert!(!visual_dismissal(true, &UiCommand::HideNow));
+        assert!(!visual_dismissal(false, &UiCommand::Hide));
+        assert!(!visual_dismissal(false, &UiCommand::HideAfterAppSwitch));
     }
 }

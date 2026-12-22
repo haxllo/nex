@@ -11,11 +11,18 @@ pub(super) fn take_closed_owner<T: PartialEq>(owner: &mut Option<T>, remaining: 
     }
 }
 
+use super::super::model::LauncherEntry;
+
 #[derive(Clone, Copy)]
 pub(super) enum PanelCommand {
     Visibility(bool),
+    /// Ordinary dismissal can run a noninteractive visual exit. A hard
+    /// Visibility(false) or sync barrier always wins when no new show follows.
+    Dismiss,
+    /// Forced or synchronous hide, even after the logical dismissal.
+    HardHide,
     /// Authoritative host show ID; stale owner work must never refocus a later session.
-    OwnedShow(u64),
+    OwnedShow(u64, LauncherEntry),
     Refocus,
     RetryFocus(u64),
 }
@@ -23,15 +30,16 @@ pub(super) enum PanelCommand {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PanelAction {
     None,
-    Show(u64),
+    Show(u64, LauncherEntry),
     Hide,
+    Dismiss,
     Focus,
     RetryFocus,
 }
 
 impl PanelAction {
     pub(super) fn resets_hover(&self) -> bool {
-        matches!(self, Self::Hide | Self::Show(_))
+        matches!(self, Self::Hide | Self::Dismiss | Self::Show(..))
     }
 }
 
@@ -46,6 +54,7 @@ pub(super) struct PanelVisibility {
     visible: bool,
     generation: u64,
     show_id: Option<u64>,
+    entry: LauncherEntry,
 }
 
 impl PanelVisibility {
@@ -59,16 +68,47 @@ impl PanelVisibility {
     ) -> PanelAction {
         let previous = *self;
         let mut focus = None;
+        let mut dismissal = None;
         for command in commands {
             match command {
-                PanelCommand::OwnedShow(id) if self.show_id != Some(id) || !self.visible => {
+                PanelCommand::OwnedShow(id, entry) if self.show_id != Some(id) || !self.visible => {
+                    dismissal = None;
                     self.visible = true;
                     self.show_id = Some(id);
+                    self.entry = entry;
                     self.generation = self.generation.wrapping_add(1);
                 }
-                PanelCommand::Visibility(visible) if visible != self.visible => {
-                    self.visible = visible;
+                PanelCommand::Dismiss if self.visible => {
+                    self.visible = false;
                     self.show_id = None;
+                    self.entry = LauncherEntry::Direct;
+                    self.generation = self.generation.wrapping_add(1);
+                    dismissal = Some(true);
+                }
+                PanelCommand::HardHide => {
+                    // A sync hide may arrive after the logical hide while
+                    // the exiting window is still visible. Never ack it
+                    // before the actual owner has been hard-hidden.
+                    if self.visible {
+                        self.visible = false;
+                        self.show_id = None;
+                        self.entry = LauncherEntry::Direct;
+                        self.generation = self.generation.wrapping_add(1);
+                    }
+                    dismissal = Some(false);
+                }
+                PanelCommand::Visibility(false) if self.visible => {
+                    self.visible = false;
+                    self.show_id = None;
+                    self.entry = LauncherEntry::Direct;
+                    self.generation = self.generation.wrapping_add(1);
+                    dismissal = None;
+                }
+                PanelCommand::Visibility(true) if !self.visible => {
+                    dismissal = None;
+                    self.visible = true;
+                    self.show_id = None;
+                    self.entry = LauncherEntry::Direct;
                     self.generation = self.generation.wrapping_add(1);
                 }
                 PanelCommand::Refocus if self.visible => focus = Some((self.generation, false)),
@@ -83,9 +123,9 @@ impl PanelVisibility {
             }
         }
         if self.visible && self.generation != previous.generation {
-            PanelAction::Show(self.generation)
-        } else if !self.visible && previous.visible {
-            PanelAction::Hide
+            PanelAction::Show(self.generation, self.entry)
+        } else if !self.visible && (previous.visible || dismissal == Some(false)) {
+            if dismissal == Some(true) { PanelAction::Dismiss } else { PanelAction::Hide }
         } else if self.visible {
             match focus {
                 Some((generation, true)) if generation == self.generation => PanelAction::RetryFocus,
@@ -116,9 +156,9 @@ mod tests {
     fn gpui_hover_resets_on_real_and_coalesced_boundaries_not_on_focus_or_refresh() {
         use PanelCommand::*;
         let mut panel = PanelVisibility::default();
-        assert!(panel.apply([OwnedShow(1)]).resets_hover());
+        assert!(panel.apply([OwnedShow(1, LauncherEntry::Direct)]).resets_hover());
         assert!(!panel.apply([Refocus]).resets_hover());
-        assert!(panel.apply([Visibility(false), OwnedShow(2)]).resets_hover());
+        assert!(panel.apply([Visibility(false), OwnedShow(2, LauncherEntry::Direct)]).resets_hover());
         assert!(!panel.apply([RetryFocus(1)]).resets_hover());
         assert!(panel.apply([Visibility(false)]).resets_hover());
 
@@ -132,18 +172,36 @@ mod tests {
     }
 
     #[test]
+    fn a_directional_dismiss_is_logical_hide_and_a_sync_hide_remains_a_barrier() {
+        use PanelCommand::*;
+        let mut owner = PanelVisibility::default();
+        let entry = LauncherEntry::DockAllApps;
+        assert_eq!(owner.apply([OwnedShow(1, entry)]), PanelAction::Show(1, entry));
+        assert_eq!(owner.apply([Dismiss]), PanelAction::Dismiss);
+        assert!(!owner.accepts_native(true, 1));
+        assert_eq!(owner.apply([RetryFocus(1), Refocus, Dismiss]), PanelAction::None);
+        assert_eq!(owner.apply([HardHide]), PanelAction::Hide);
+        assert_eq!(owner.apply([OwnedShow(2, entry)]), PanelAction::Show(3, entry));
+        // A new show supersedes a queued visual exit, and direct entry is not
+        // permitted to inherit the prior Dock/AppBar source.
+        assert_eq!(owner.apply([Dismiss, OwnedShow(3, LauncherEntry::Direct)]),
+            PanelAction::Show(5, LauncherEntry::Direct));
+        assert_eq!(owner.apply([Dismiss, HardHide]), PanelAction::Hide);
+    }
+
+    #[test]
     fn gpui_owned_show_is_cancelled_by_hide_or_a_new_host_generation() {
         let mut owner = PanelVisibility::default();
         assert_eq!(
-            owner.apply([PanelCommand::OwnedShow(42)]),
-            PanelAction::Show(1)
+            owner.apply([PanelCommand::OwnedShow(42, LauncherEntry::Direct)]),
+            PanelAction::Show(1, LauncherEntry::Direct)
         );
         assert!(owner.accepts_native(true, 42));
         assert!(!owner.accepts_native(false, 42)); // hide requested while preparing
         assert!(!owner.accepts_native(true, 43)); // reopened before this owner turn
         assert_eq!(
-            owner.apply([PanelCommand::Visibility(false), PanelCommand::OwnedShow(43)]),
-            PanelAction::Show(3)
+            owner.apply([PanelCommand::Visibility(false), PanelCommand::OwnedShow(43, LauncherEntry::Direct)]),
+            PanelAction::Show(3, LauncherEntry::Direct)
         );
         assert_eq!(
             owner.apply([PanelCommand::RetryFocus(1)]),
@@ -151,7 +209,7 @@ mod tests {
         );
         assert!(owner.accepts_native(true, 43));
         assert_eq!(
-            owner.apply([PanelCommand::OwnedShow(43)]),
+            owner.apply([PanelCommand::OwnedShow(43, LauncherEntry::Direct)]),
             PanelAction::None
         );
     }
@@ -160,7 +218,7 @@ mod tests {
         let mut owner = PanelVisibility::default();
         assert_eq!(
             owner.apply([
-                PanelCommand::OwnedShow(1),
+                PanelCommand::OwnedShow(1, LauncherEntry::Direct),
                 PanelCommand::Refocus,
                 PanelCommand::Visibility(false)
             ]),
@@ -172,4 +230,15 @@ mod tests {
             PanelAction::None
         );
     }
+    #[test]
+    fn entry_is_scoped_to_current_owned_show() {
+        let mut owner = PanelVisibility::default();
+        use LauncherEntry::*;
+        use PanelCommand::*;
+        assert_eq!(owner.apply([OwnedShow(1, DockAllApps)]), PanelAction::Show(1, DockAllApps));
+        assert_eq!(owner.apply([OwnedShow(1, AppBarSearch)]), PanelAction::None);
+        assert_eq!(owner.apply([Visibility(false), OwnedShow(2, AppBarSearch)]), PanelAction::Show(3, AppBarSearch));
+        assert_eq!(owner.apply([Visibility(false), OwnedShow(3, Direct)]), PanelAction::Show(5, Direct));
+    }
+
 }

@@ -2437,7 +2437,7 @@ impl RuntimeWorker {
         }
 
         match event {
-            OverlayEvent::Hotkey { enqueued_at, .. } => {
+            OverlayEvent::Hotkey { enqueued_at, entry, .. } => {
                 if self.settings_open {
                     return; // Settings owns the moment — don't summon the launcher over it
                 }
@@ -2544,7 +2544,7 @@ impl RuntimeWorker {
                             // reveal yet, so the prime has to come first.
                             self.prime_idle_content();
                         }
-                        self.overlay.show_and_focus();
+                        self.overlay.show_and_focus_from(entry);
                         log_info(&format!(
                             "[nex] show_latency worker_ms={}",
                             hotkey_at.elapsed().as_millis()
@@ -2614,7 +2614,8 @@ impl RuntimeWorker {
                 }
                 crate::overlay::hotkey::finish_bare_win_press();
             }
-            OverlayEvent::OpenAppLibrary => self.open_app_library(),
+            OverlayEvent::OpenAppLibrary => self.open_app_library(crate::overlay::model::LauncherEntry::Direct),
+            OverlayEvent::OpenAppLibraryFromDock => self.open_app_library(crate::overlay::model::LauncherEntry::DockAllApps),
             OverlayEvent::AppLibraryReady => self.app_library_ready(),
             OverlayEvent::AppLibraryPage { revision, forward } => {
                 if let Some(next) = self.overlay.adjacent_app_page(revision, forward) {

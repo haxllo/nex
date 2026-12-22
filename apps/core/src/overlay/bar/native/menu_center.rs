@@ -62,35 +62,6 @@ impl Menu {
                 .border(px(1./scale)).border_color(theme.border))
     }
 
-    pub(super) fn route_wash(&self, page: Page, back: bool, progress: f32) -> Option<Div> {
-        let tiles = center::home_tiles(self.band.w, self.band.h, self.band.dpi)?;
-        let source = tiles[match page {
-            Page::Home => return None,
-            Page::Network => 0,
-            Page::Bluetooth => 1,
-            Page::Outputs => 3,
-            Page::Display => 4,
-            Page::Mixer => 7,
-            Page::Tools => 12,
-        }];
-        let t = if back { 1. - progress } else { progress };
-        let dip = |from: u32, to: i32| {
-            px((from as f32 * (1. - t) + to as f32 * t) * 96. / self.band.dpi as f32)
-        };
-        let mut color = self.theme.accent;
-        color.a = 0.14 * (1. - progress);
-        Some(
-            div()
-                .absolute()
-                .left(dip(source.x, 0))
-                .top(dip(source.y, 0))
-                .w(dip(source.w, self.band.w))
-                .h(dip(source.h, self.band.h))
-                .rounded(px(12. + 4. * t))
-                .bg(color),
-        )
-    }
-
     /// Same revision-bound pointer contract as a normal menu row. A disabled
     /// control still exists visually but cannot emit an action.
     fn home_button(&self, row: HomeRow, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {

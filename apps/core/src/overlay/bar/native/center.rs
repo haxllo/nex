@@ -288,6 +288,28 @@ pub(super) const TILE_COUNT: usize = 13;
 pub(super) struct Tile {
     pub x: u32, pub y: u32, pub w: u32, pub h: u32, pub radius: u16,
 }
+impl Tile {
+    pub(super) fn bounds(self) -> crate::overlay::gpui_host::owned_geometry::Rect {
+        crate::overlay::gpui_host::owned_geometry::Rect {
+            left: self.x as i32, top: self.y as i32, width: self.w as i32, height: self.h as i32,
+        }
+    }
+}
+
+impl Page {
+    pub(super) fn origin(self) -> Option<usize> {
+        Some(match self {
+            Self::Home => return None,
+            Self::Network => 0,
+            Self::Bluetooth => 1,
+            Self::Outputs => 3,
+            Self::Display => 4,
+            Self::Mixer => 7,
+            Self::Tools => 12,
+        })
+    }
+}
+
 /// Physical slots shared by input, GPUI, Acrylic and optical Glass.
 /// Radios and media, two rails, Focus and six utilities, More controls.
 /// On a short/narrow monitor, use the complete scrollable detail-style list.

@@ -259,6 +259,7 @@ impl Drop for Lease {
 }
 
 pub(super) struct Request {
+    anchor_x: i32,
     material: Material,
     calendar: bool,
     lifetime: Arc<Lifetime>,
@@ -389,6 +390,8 @@ pub(super) fn request(
             palette: (model.surface, game_mode, model.material),
         },
         Request {
+            anchor_x: (i64::from(strip.x) + (i64::from(strip.w) * i64::from(edge) + 5000) / 10000
+                - i64::from(r.x)).clamp(0, i64::from(r.w)) as i32,
             calendar: hit == Hit::Clock,
             lifetime,
             close: rx,
@@ -413,8 +416,8 @@ pub(super) fn request(
 
 struct Menu {
     motion: bool,
-    entrance: Option<Instant>,
-    transition: Option<(Instant, Page, bool)>,
+    reveal: Option<morph::Reveal>,
+    mask: Option<win::Mask>,
     optic: Option<crate::overlay::refraction::popover::Optic>,
     optical_attempted: bool,
     optical_pending: bool,
@@ -457,6 +460,8 @@ mod calendar_ui;
 mod center_ui;
 #[path = "menu_rhythm.rs"]
 mod rhythm;
+#[path = "menu_morph.rs"]
+mod morph;
 #[path = "menu_slider.rs"]
 mod slider;
 impl Menu {
@@ -465,7 +470,7 @@ impl Menu {
             return;
         }
         self.done = true;
-        self.entrance = None;
+        self.reveal = None;
         // Closing is immediate on purpose: Solid, clipped Acrylic and live
         // Glass each own a lower layer, so a fade that leaves that layer up
         // shows a blank panel/lens, and an optical teardown racing the fade
@@ -534,6 +539,8 @@ impl Menu {
         if !self.presented || (modifiers.modified() && tab_forward.is_none()) {
             return;
         }
+        // Keyboard input settles geometry immediately; do not navigate behind a clip.
+        if self.reveal.take().is_some() { cx.notify(); }
         if let Some(row) = self.selected.and_then(|i| self.panel.rows.get(i))
             && let (Some(Choice::Level(rail)), Some(level)) = (row.choice, row.level)
         {
@@ -893,9 +900,7 @@ impl Render for Menu {
                     }
                     let life = self.lifetime.clone();
                     let band = self.band;
-                    let tiles = self.bento().map(|tiles| tiles.map(|t| crate::overlay::refraction::live::Sheet {
-                        x:t.x,y:t.y,w:t.w,h:t.h,radius_dip:t.radius,
-                    }));
+                    let tiles = self.optical_sheets();
                     self.optic = crate::overlay::refraction::popover::Optic::start(
                         hwnd, scope, (band.x, band.y, band.w, band.h), band.dpi, tiles,
                         move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
@@ -948,22 +953,7 @@ impl Render for Menu {
         self.optical_pending = pending;
         self.optical_theme = ink.map(|_| theme);
         let now = Instant::now();
-        if self.presented && !self.done && !pending && self.entrance.is_none() {
-            self.entrance = Some(now);
-        }
-        let (body_opacity, body_slide, animating) = if !self.motion {
-            (1., 0., false)
-        } else if let Some(started) = self.entrance {
-            let (t, done) = motion::progress(started, now, motion::ENTRANCE);
-            (0.45 + 0.55 * t, -4.0 * (1.0 - t), !done)
-        } else if self.presented && !pending {
-            (1.0, 0.0, false)
-        } else {
-            // Pre-uncloak frame already carries the settled foreground at the
-            // entrance's start opacity so revealing the window never flashes
-            // a blank panel for one frame.
-            (0.45, -4.0, false)
-        };
+        let (opacity, animating) = self.present_mask(hwnd, self.presented && !pending, now);
         if animating {
             w.request_animation_frame();
         }
@@ -1021,7 +1011,6 @@ impl Render for Menu {
                         _ => "[nex][bar] native Nex dropdown presented",
                     });
                     let _ = v.events.send(Reply::MenuReady(v.lifetime.token));
-                    v.entrance = Some(Instant::now());
                     cx.notify();
                 });
             });
@@ -1157,29 +1146,12 @@ impl Render for Menu {
                 .w_full();
             list = list.child(section.child(row));
         }
-        // Paint the morph behind stationary hit targets, including during
-        // rapid reversal. Only contour changes require a new optical plan.
-        let mut wash = None;
-        let mut opacity = body_opacity;
-        if let Some((start, detail, back)) = self.transition {
-            let (t, done) = motion::progress(start, now, motion::CONTENT);
-            if pending {
-                self.transition = Some((now, detail, back));
-            } else if done || !self.motion {
-                self.transition = None;
-            } else {
-                opacity *= 0.78 + 0.22 * t;
-                wash = self.route_wash(detail, back, t);
-                w.request_animation_frame();
-            }
-        }
         let home_bento = self.bento().is_some();
         let body = if home_bento {
             div()
                 .size_full()
                 .relative()
-                // The native/optical contours are stationary; do not move ink
-                // outside its own sheet while the lower tree fades in.
+                // Keep ink registered to each tile throughout the reveal.
                 .opacity(opacity)
                 .child(self.home_bento(cx))
         } else {
@@ -1189,7 +1161,6 @@ impl Render for Menu {
                 .flex_col()
                 .p(px(rhythm::FRAME))
                 .relative()
-                .top(px(body_slide))
                 .opacity(opacity)
                 .child(self.header(cx))
                 .child(self.divider())
@@ -1214,7 +1185,6 @@ impl Render for Menu {
             // Pending live Glass paints nothing: the popup stays transparent
             // until the first verified lens frame and its ink arrive together.
             .when(self.optical_pending, |s| s.opacity(0.))
-            .when_some(wash, |s, layer| s.child(layer))
             .child(body)
     }
 }
@@ -1249,10 +1219,11 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     }
                 })
                 .detach();
+                let motion = crate::overlay::platform::animations_enabled();
                 Menu {
-                    motion: crate::overlay::platform::animations_enabled(),
-                    entrance: None,
-                    transition: None,
+                    motion,
+                    reveal: motion.then(|| morph::Reveal::strip(r, req.anchor_x)),
+                    mask: None,
                     optic: None,
                     optical_attempted: false,
                     optical_pending: false,
@@ -1310,7 +1281,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 win::withdraw(hwnd, v.lifetime.token);
                 return None;
             }
-            if v.bento().is_some() { win::post_menu_region(hwnd, true); }
+            v.present_mask(hwnd, false, Instant::now());
             // The GPUI root, clipped Acrylic layer and optical lens each draw
             // the same 16-DIP rounded contour. Turn off DWM's own rounding and
             // border so the system does not add a second, smaller stale corner
@@ -1391,19 +1362,9 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     );
                     if v.page != page {
                         v.scroll = ScrollHandle::new();
-                        let becomes_home = page == Some(Page::Home)
-                            && center::home_tiles(v.band.w,v.band.h,v.band.dpi).is_some();
-                        if v.bento().is_some() != becomes_home {
-                            if let Some(old) = v.optic.take() { old.stop(); }
-                            v.optical_attempted = false;
-                            v.reveal_wait = None;
-                            v.ink_transition = Default::default();
-                            win::post_menu_region(v.lifetime.hwnd.load(Ordering::Acquire), becomes_home);
-                        }
                         if let (Some(from), Some(to)) = (v.page, page) {
+                            v.change_route(from, to);
                             let back = to == Page::Home;
-                            let detail = if back { from } else { to };
-                            v.transition = v.motion.then(|| (Instant::now(), detail, back));
                             if keyboard {
                                 v.keyboard_focus = true;
                                 v.selected = if back {

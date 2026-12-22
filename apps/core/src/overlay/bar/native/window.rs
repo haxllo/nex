@@ -23,53 +23,95 @@ pub(super) struct Band {
 
 const MENU_REGION: u32 = WM_APP + 0x3bb;
 
-/// The owner window is shared across Home and details. Apply the disjoint
-/// input contour outside GPUI's render/update borrow; native hit testing then
-/// treats the spaces between floating controls as desktop, not blank buttons.
-pub(super) fn post_menu_region(hwnd: isize, home: bool) {
-    if hwnd != 0 { unsafe { PostMessageW(hwnd as _,MENU_REGION,usize::from(home),0); } }
+use crate::overlay::gpui_host::{
+    owned_contour::{Contour, install},
+    owned_geometry::{Rect as Clip, mix_rect},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mask {
+    pub home: bool,
+    pub bounds: Clip,
+    pub origin: Option<usize>,
+    pub progress: u16,
 }
 
-fn apply_menu_region(hwnd: HWND, home: bool) -> bool {
-    use windows_sys::Win32::Graphics::Gdi::{CombineRgn,CreateRectRgn,DeleteObject,RGN_ERROR,RGN_OR,SetRectRgn,SetWindowRgn};
-    let Some(band)=client_band(hwnd) else {return false;};
-    let tiles=home.then(||super::center::home_tiles(band.w,band.h,band.dpi)).flatten();
-    unsafe {
-        let Some(tiles)=tiles else {return SetWindowRgn(hwnd,std::ptr::null_mut(),1)!=0;};
-        let mut frame=RECT::default();
-        if GetWindowRect(hwnd,&mut frame)==0 {return false;}
-        let (dx,dy)=(band.x-frame.left,band.y-frame.top);
-        let region=CreateRectRgn(0,0,0,0);
-        if region.is_null(){return false;}
-        let segment=CreateRectRgn(0,0,0,0);
-        let mut success=!segment.is_null();
-        if success {
-            for t in tiles {
-                let (x,y,w,h)=(dx+t.x as i32,dy+t.y as i32,t.w as i32,t.h as i32);
-                let radius=(f32::from(t.radius)*band.dpi as f32/96.).min(w.min(h) as f32/2.);
-                let push=|l,top,r,bottom| SetRectRgn(segment,l,top,r,bottom)!=0
-                    && CombineRgn(region,region,segment,RGN_OR)!=RGN_ERROR;
-                // Same conservative pixel-centre bands as Launcher/Dock.
-                // Keep fractional edge coverage; the optical shader, not the
-                // integer region, draws the smooth visible corner.
-                let mut row=0;
-                while row<h/2 {
-                    let d=(radius-row as f32-0.5).max(0.);
-                    let limit=radius+0.75+2.;
-                    let inset=(radius+0.5-(limit*limit-d*d).max(0.).sqrt()).floor() as i32;
-                    if inset<=0 {break;}
-                    if !push(x+inset,y+row,x+w-inset,y+row+1)
-                        || !push(x+inset,y+h-row-1,x+w-inset,y+h-row){success=false;break;}
-                    row+=1;
-                }
-                if !success || !push(x,y+row,x+w,y+h-row) {success=false;break;}
-            }
-            DeleteObject(segment);
-        }
-        if success && SetWindowRgn(hwnd,region,1)!=0 {return true;}
-        DeleteObject(region);
-        false
+// SetWindowRgn can synchronously re-enter GPUI. Publish only the newest
+// sample and consume it outside the render borrow, on this HWND's thread.
+thread_local! {
+    static PENDING: std::cell::Cell<Option<(isize, usize, Mask)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn post_menu_region(hwnd: isize, token: usize, mask: Mask) {
+    if !owned(hwnd, token) {
+        return;
     }
+    let old = PENDING.replace(Some((hwnd, token, mask)));
+    if !old.is_some_and(|(h, t, _)| (h, t) == (hwnd, token))
+        && unsafe { PostMessageW(hwnd as _, MENU_REGION, token, 0) } == 0
+    {
+        PENDING.set(None);
+    }
+}
+
+fn apply_menu_region(hwnd: HWND, mask: Mask) -> bool {
+    let Some(band) = client_band(hwnd) else {
+        return false;
+    };
+    let mut frame = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut frame) } == 0 {
+        return false;
+    }
+    let frame = Clip {
+        left: frame.left,
+        top: frame.top,
+        width: frame.right - frame.left,
+        height: frame.bottom - frame.top,
+    };
+    let shape = |mut local: Clip, radius: f32| {
+        local.left += band.x;
+        local.top += band.y;
+        let mut contour = Contour::measured(frame, local, band.dpi)?;
+        contour.radius =
+            (radius * band.dpi as f32 / 96.).min(local.width.min(local.height) as f32 / 2.);
+        Some(contour)
+    };
+    if !mask.home {
+        return shape(mask.bounds, 16.).is_some_and(|c| install(hwnd, [c]));
+    }
+    let Some(tiles) = super::center::home_tiles(band.w, band.h, band.dpi) else {
+        return false;
+    };
+    let mut shapes = Vec::with_capacity(tiles.len());
+    for (index, tile) in tiles.into_iter().enumerate() {
+        let target = tile.bounds();
+        let clip = home_clip(index, target, mask.origin, f32::from(mask.progress) / 1000.);
+        let Some(c) = shape(clip, tile.radius as f32) else {
+            return false;
+        };
+        shapes.push(c);
+    }
+    install(hwnd, shapes)
+}
+
+// Keep the returning control at its full size. Reveal its siblings in
+// place so no shortcut ever crosses a transparent desktop gap.
+fn home_clip(index: usize, target: Clip, origin: Option<usize>, t: f32) -> Clip {
+    if origin == Some(index) {
+        return target;
+    }
+    let dx = target.width / 9;
+    let dy = target.height / 9;
+    mix_rect(
+        Clip {
+            left: target.left + dx,
+            top: target.top + dy,
+            width: target.width - 2 * dx,
+            height: target.height - 2 * dy,
+        },
+        target,
+        t,
+    )
 }
 
 const PROP: &[u16] = &[78, 101, 120, 66, 97, 114, 71, 101, 110, 0]; // NexBarGen
@@ -82,10 +124,19 @@ unsafe extern "system" fn no_activate(
     interactive: usize,
 ) -> LRESULT {
     if interactive != 0 && msg == MENU_REGION {
-        if !apply_menu_region(hwnd,w!=0) {
+        let Some((owner, token, mask)) = PENDING.get() else {
+            return 0;
+        };
+        if owner != hwnd as isize || token != w || !owned(owner, token) {
+            return 0;
+        }
+        PENDING.set(None);
+        if !apply_menu_region(hwnd, mask) {
             crate::logging::warn("[gpui] Control Center input contour unavailable");
             // Never leave a stale Home mask on the detail page.
-            unsafe { windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd,std::ptr::null_mut(),1); }
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            }
         }
         return 0;
     }
@@ -348,6 +399,32 @@ mod tests {
             assert!(install_subclass(h, false));
             assert_eq!(position(), Some(b));
             assert_eq!(IsWindowVisible(h), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gpui_appbar_mask_tests {
+    use super::*;
+
+    #[test]
+    fn every_reveal_sample_respects_gaps_and_the_return_target() {
+        for dpi in [96, 120, 144, 192] {
+            let tiles =
+                super::super::center::home_tiles(308 * dpi / 96, 416 * dpi / 96, dpi as u32)
+                    .unwrap();
+            for (i, tile) in tiles.into_iter().enumerate() {
+                let target = tile.bounds();
+                for t in [0., 0.1, 0.5, 0.95, 1.] {
+                    let rect = home_clip(i, target, Some(3), t);
+                    assert!(rect.left >= target.left && rect.top >= target.top);
+                    assert!(rect.left + rect.width <= target.left + target.width);
+                    assert!(rect.top + rect.height <= target.top + target.height);
+                    if t == 1. || i == 3 {
+                        assert_eq!(rect, target);
+                    }
+                }
+            }
         }
     }
 }

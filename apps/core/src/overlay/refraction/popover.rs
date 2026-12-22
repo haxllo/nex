@@ -224,6 +224,37 @@ impl Optic {
         Some(Self { generation, display, count })
     }
 
+    /// Re-plan once per route. Reuse the live worker only for the same
+    /// authorized popup. Glass::select handles a changed backdrop by retiring
+    /// the old show. Never carry a crop over a failed permission check.
+    pub(in crate::overlay) fn retarget(
+        &mut self,
+        owner: isize,
+        physical: (i32, i32, i32, i32),
+        dpi: u32,
+        tiles: Option<[Sheet; MAX_SHEETS]>,
+    ) -> bool {
+        if !self.live() { return false; }
+        let cell = if self.display { &DISPLAY } else { &WINDOW };
+        let control = cell.with(|s| {
+            let s = s.borrow();
+            if s.generation != self.generation { return None; }
+            let guard = s.control.lock().unwrap_or_else(|p| p.into_inner());
+            let c = guard.as_ref().filter(|c| c.hwnd == owner)?;
+            Some((c.scope, c.current.clone()))
+        });
+        let Some((scope, current)) = control else { return false };
+        if !scope.allowed() || !current() { return false; }
+        let Some(next) = plan(owner, scope, physical, dpi, tiles) else { return false };
+        cell.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.generation != self.generation { return false; }
+            s.glass.select(Some(next));
+            self.count = if tiles.is_some() { MAX_SHEETS } else { 1 };
+            true
+        })
+    }
+
     pub(in crate::overlay) fn ink(&self) -> Option<glass_ps::InkTone> {
         self.ink_at(0)
     }

@@ -261,11 +261,13 @@ Hover is transient; the focus outline appears only during keyboard navigation.
 The same device-bound slider gesture survives status-only refreshes, not a changed
 hardware receipt. Moving
 between Home and details keeps the strip anchor and keyboard return route.
-A short accent wash expands from the selected control behind stable targets.
-Reduced motion skips the wash and entry slide. Backspace and Left return to
+The Launcher’s 160 ms easing, physical rectangle interpolation and native
+contour code reveal the actual material from the strip anchor or selected tile.
+Home keeps the returning tile stable and reveals siblings inside their slots.
+Reduced motion skips the reveal. Backspace and Left return to
 Home (slider arrows adjust the value). Escape dismisses the popup.
-Changing the contour retires and replans the lower optical target rather
-than leaving Home's old tiles underneath a detail page. A short/narrow monitor
+A route publishes a new optical plan once. A live, still-authorized source
+can reclip in place. Otherwise it retires and qualifies a new plan. A short/narrow monitor
 gets the full scrolling list instead of clipping or silently dropping controls.
 Check all four material selections at 100/125/150%, radio and endpoint changes,
 disabled hardware, media session changes, Home→detail→Home, click-through gaps,

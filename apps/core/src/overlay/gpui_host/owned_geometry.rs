@@ -1,5 +1,6 @@
 //! Logical renderer measurements become physical pixels exactly once, for the
 //! monitor chosen by this show (not the old window's DPI or the primary screen).
+use super::super::model::LauncherEntry;
 use super::super::launcher_metrics::{
     INITIAL_HEIGHT, LAUNCHER_BOTTOM_GAP_DIP, MAX_HEIGHT, RESULT_ROW_HEIGHT, WINDOW_WIDTH,
 };
@@ -114,6 +115,56 @@ pub(super) fn placement(work: Rect, dpi: u32, desired: f64) -> Option<Rect> {
         width,
         height,
     })
+}
+
+/// Translate a settled client rectangle along the chosen monitor's vertical
+/// centreline. Keeping dimensions fixed avoids a first-open resize, changing
+/// the lens swap chain extent, and DPI-dependent hit-target changes.
+pub(super) fn reveal_placement(work: Rect, target: Rect, entry: LauncherEntry, progress: f32) -> Rect {
+    let bottom = work.top.saturating_add(work.height).saturating_sub(target.height).saturating_sub(2);
+    let start = match entry {
+        LauncherEntry::Direct => target.top,
+        LauncherEntry::DockAllApps => bottom.max(target.top),
+        LauncherEntry::AppBarSearch => work.top.min(target.top),
+    };
+    let p = f64::from(progress.clamp(0.0, 1.0));
+    let top = (f64::from(start) + (f64::from(target.top) - f64::from(start)) * p).round() as i32;
+    Rect { top, ..target }
+}
+
+/// Reveal a real rounded sheet inside an already-settled client viewport.
+/// The owner may travel vertically, but its swap chain and content layout are
+/// fixed. All coordinates here are local physical pixels, not screen pixels.
+pub(super) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progress: f32) -> Rect {
+    let p = f64::from(progress.clamp(0., 1.));
+    let px = |dip: f64| (dip * f64::from(dpi) / 96.).round() as i32;
+    let grow = |start: i32, end: i32| {
+        let start = start.clamp(1, end);
+        (f64::from(start) + f64::from(end - start) * p).round() as i32
+    };
+    let (width, height) = if entry == LauncherEntry::Direct {
+        (target.width, target.height)
+    } else {
+        (grow(px(160.), target.width), grow(px(32.), target.height))
+    };
+    Rect {
+        left: (target.width - width) / 2,
+        top: if entry == LauncherEntry::DockAllApps { target.height - height } else { 0 },
+        width,
+        height,
+    }
+}
+
+/// Interpolate physical rectangles without accumulating frame rounding.
+pub(super) fn mix_rect(from: Rect, to: Rect, progress: f32) -> Rect {
+    let p = f64::from(progress.clamp(0., 1.));
+    let mix = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * p).round() as i32;
+    Rect {
+        left: mix(from.left, to.left),
+        top: mix(from.top, to.top),
+        width: mix(from.width, to.width),
+        height: mix(from.height, to.height),
+    }
 }
 
 #[cfg(test)]
@@ -269,4 +320,88 @@ mod tests {
         );
         assert_eq!(placement(work, 0, SEARCH), None);
     }
+    #[test]
+    fn a_close_and_same_geometry_reopen_continue_from_the_sampled_shape() {
+        use LauncherEntry::*;
+        let work = Rect { left: -1920, top: -160, width: 1920, height: 1040 };
+        for dpi in [96, 120, 144] {
+            for (entry, desired) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
+                let final_client = placement(work, dpi, desired).unwrap();
+                let source_client = reveal_placement(work, final_client, entry, 0.);
+                let source_sheet = reveal_sheet(final_client, dpi, entry, 0.);
+                let full = reveal_sheet(final_client, dpi, Direct, 1.);
+                for start in [0.2, 0.55, 1.] {
+                    let from_client = reveal_placement(work, final_client, entry, start);
+                    let from_sheet = reveal_sheet(final_client, dpi, entry, start);
+                    assert_eq!(mix_rect(from_client, source_client, 0.), from_client);
+                    assert_eq!(mix_rect(from_sheet, source_sheet, 0.), from_sheet);
+                    let mut prior = from_sheet;
+                    for frame in 0..=10 {
+                        let p = (frame as f32 / 10.).powi(3);
+                        let client = mix_rect(from_client, source_client, p);
+                        let sheet = mix_rect(from_sheet, source_sheet, p);
+                        assert_eq!((client.width, client.height), (final_client.width, final_client.height));
+                        assert!(client.top >= work.top && client.top + client.height <= work.top + work.height);
+                        assert!(sheet.width <= prior.width && sheet.height <= prior.height);
+                        // Interpolating independently rounded left/width can differ
+                        // by one physical pixel; stay centered exactly at endpoints.
+                        assert!((2 * sheet.left + sheet.width - client.width).abs() <= 2);
+                        if entry == DockAllApps {
+                            assert!((sheet.top + sheet.height - client.height).abs() <= 1);
+                        } else { assert_eq!(sheet.top, 0); }
+                        // A reopen may start from this exact applied sample.
+                        assert_eq!(mix_rect(client, final_client, 0.), client);
+                        assert_eq!(mix_rect(sheet, full, 0.), sheet);
+                        assert_eq!(mix_rect(client, final_client, 1.), final_client);
+                        assert_eq!(mix_rect(sheet, full, 1.), full);
+                        prior = sheet;
+                    }
+                    assert_eq!(prior, source_sheet);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn directional_reveal_keeps_client_extent_center_and_work_area_at_all_scales() {
+        use LauncherEntry::*;
+        let work = Rect { left: -1920, top: -160, width: 1920, height: 1040 };
+        for dpi in [96, 120, 144] {
+            for (entry, desired) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
+                let final_rect = placement(work, dpi, desired).unwrap();
+                let initial = reveal_placement(work, final_rect, entry, 0.0);
+                if entry == DockAllApps { assert!(initial.top >= final_rect.top); }
+                else { assert!(initial.top <= final_rect.top); }
+                let mut last = initial.top;
+                let mut previous = reveal_sheet(final_rect, dpi, entry, 0.);
+                assert!(previous.width < final_rect.width && previous.height < final_rect.height);
+                for frame in 0..=9 {
+                    let p = frame as f32 / 9.;
+                    let current = reveal_placement(work, final_rect, entry, p);
+                    assert_eq!((current.left, current.width, current.height), (final_rect.left, final_rect.width, final_rect.height));
+                    assert!(current.top >= work.top);
+                    assert!(current.top + current.height <= work.top + work.height);
+                    if entry == DockAllApps { assert!(current.top <= last); }
+                    else { assert!(current.top >= last); }
+                    last = current.top;
+                    let sheet = reveal_sheet(current, dpi, entry, p);
+                    assert!(sheet.width >= previous.width && sheet.height >= previous.height);
+                    assert!((2 * sheet.left + sheet.width - current.width).abs() <= 1);
+                    assert!(sheet.top >= 0 && sheet.top + sheet.height <= current.height);
+                    if entry == DockAllApps {
+                        assert_eq!(sheet.top + sheet.height, current.height);
+                    } else {
+                        assert_eq!(sheet.top, 0);
+                    }
+                    previous = sheet;
+                }
+                assert_eq!(reveal_placement(work, final_rect, entry, 1.0), final_rect);
+                assert_eq!(reveal_placement(work, final_rect, Direct, 0.0), final_rect);
+                let full = Rect { left: 0, top: 0, width: final_rect.width, height: final_rect.height };
+                assert_eq!(reveal_sheet(final_rect, dpi, entry, 1.), full);
+                assert_eq!(reveal_sheet(final_rect, dpi, Direct, 0.), full);
+            }
+        }
+    }
+
 }

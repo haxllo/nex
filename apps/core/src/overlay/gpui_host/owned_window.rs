@@ -4,9 +4,10 @@
 mod chrome;
 pub(super) use chrome::{changed as edge_changed, panel};
 
-use super::motion;
+use super::{motion, launcher_surface::Face};
 use super::owned_geometry::{self as geometry, Rect};
 use crate::config::PanelBackground;
+use super::super::model::LauncherEntry;
 use std::time::{Duration, Instant};
 use crate::overlay::refraction::launcher;
 use std::cell::Cell;
@@ -18,17 +19,25 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::{EnableWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture, SetFocus},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetClientRect, GetCursorPos, GetWindowRect, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
+            GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, HWND_TOPMOST,
+            HTTRANSPARENT, IsChild, IsWindowVisible, KillTimer, MA_NOACTIVATE, PostMessageW,
+            SW_HIDE, SetTimer, ShowWindow, WindowFromPoint, SWP_NOACTIVATE,
+            SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, WM_APP,
             WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_SETTINGCHANGE,
-            WM_THEMECHANGED,
+            WM_THEMECHANGED, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN,
+            WM_TIMER, WM_NCHITTEST, WM_MOUSEACTIVATE,
         },
     },
 };
 
 const RELAYOUT: u32 = WM_APP + 0x3a1;
+const CANCEL_CLOSE: u32 = WM_APP + 0x3a3;
+// Private, generation-independent tick: a queued old timer never owns a
+// future HWND/session. Only the current ACTIVE close can consume it.
+const CLOSE_TIMER: usize = 0x3a2;
 #[derive(Clone, Copy)]
 struct HeightMotion {
     from: f64,
@@ -44,6 +53,59 @@ impl HeightMotion {
 }
 
 #[derive(Clone, Copy)]
+struct RevealMotion {
+    entry: LauncherEntry,
+    requested: Instant,
+    started: Option<Instant>,
+    seed: Option<ReopenSeed>,
+}
+
+impl RevealMotion {
+    fn sample(self, now: Instant) -> (f32, bool) {
+        self.started.map_or((0., false), |start| motion::progress(start, now, motion::LAUNCHER_REVEAL))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReopenSeed {
+    entry: LauncherEntry,
+    monitor: isize,
+    dpi: u32,
+    client: Rect,
+    sheet: Rect,
+}
+
+impl ReopenSeed {
+    fn matches(self, entry: LauncherEntry, monitor: isize, dpi: u32, target: Rect) -> bool {
+        self.entry == entry && self.monitor == monitor && self.dpi == dpi
+            && (self.client.width, self.client.height) == (target.width, target.height)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CloseMotion {
+    id: u32,
+    from_client: Rect,
+    to_client: Rect,
+    from_sheet: Rect,
+    to_sheet: Rect,
+    started: Instant,
+    duration: Duration,
+    face: Face,
+    policy_revision: usize,
+}
+
+impl CloseMotion {
+    fn sample(self, now: Instant) -> (Rect, Rect, bool) {
+        let (t, done) = motion::linear_progress(self.started, now, self.duration);
+        // Exact time reverse of the entrance's ease-out cubic.
+        let p = t.powi(3);
+        (geometry::mix_rect(self.from_client, self.to_client, p),
+         geometry::mix_rect(self.from_sheet, self.to_sheet, p), done)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Session {
     hwnd: isize,
     monitor: isize,
@@ -52,7 +114,14 @@ struct Session {
     /// Current animated (or settled) client height in DIP.
     shown: f64,
     motion: Option<HeightMotion>,
+    entry: LauncherEntry,
+    reveal: Option<RevealMotion>,
+    close: Option<CloseMotion>,
     applied: Option<Rect>,
+    sheet: Option<Rect>,
+    shown_at: Instant,
+    retried_at: Instant,
+    retried_failure: bool,
     background: Option<PanelBackground>,
 }
 thread_local! {
@@ -60,20 +129,90 @@ thread_local! {
     static STYLE: Cell<PanelBackground> = const { Cell::new(PanelBackground::Black) };
     static OPTICAL_PERMIT: Cell<bool> = const { Cell::new(false) };
     static EXCLUDED: Cell<bool> = const { Cell::new(false) };
+    static CLOSE_ID: Cell<u32> = const { Cell::new(0) };
 }
 
 pub(super) fn custom_edge() -> bool { chrome::custom() }
 
 /// The first GPUI draw can precede installation of the custom contour.
 /// Reserve the slot now, but bind only after apply() verifies the contour.
-pub(super) fn optics_requested() -> bool {
+fn optics_policy() -> bool {
     launcher::requested(PanelBackground::Glass, EXCLUDED.get())
-        && !launcher::failed()
         && super::owner_hwnd().is_some_and(crate::overlay::bar::native::acrylic_allowed)
+}
+
+pub(super) fn optics_requested() -> bool {
+    optics_policy() && !launcher::failed()
 }
 
 pub(super) fn optics_selected() -> bool {
     chrome::custom() && optics_requested()
+}
+
+/// A transient plan rejection during opening is not a user selection of
+/// Acrylic. Keep the capture slot unbound for a short, bounded qualification
+/// grace; permanent opt-outs and actual worker failures still fail closed.
+const QUALIFY: Duration = Duration::from_millis(300);
+
+fn qualifying(now: Instant) -> bool {
+    chrome::custom() && optics_policy() && ACTIVE.get().is_some_and(|s|
+        now.saturating_duration_since(s.shown_at) < QUALIFY
+            && (!launcher::failed() || !s.retried_failure))
+}
+
+pub(super) fn waiting_for_optics() -> bool {
+    if let Some(close) = ACTIVE.get().and_then(|s| s.close) {
+        return close.face == Face::Lens;
+    }
+    launcher::wants_lens() || qualifying(Instant::now())
+}
+
+pub(super) fn retry_optics(now: Instant) -> bool {
+    let Some(mut s) = ACTIVE.get() else { return false };
+    if s.close.is_some() || STYLE.get() != PanelBackground::Glass || !qualifying(now) {
+        return false;
+    }
+    // A very early worker rejection may be an AppBar close/retire race.
+    // Allow at most one fresh receipt, only after the previous lower tree
+    // has fully torn down. Every retry revalidates consent and exclusion.
+    if launcher::failed() {
+        if launcher::busy() { return true; }
+        launcher::begin_show();
+        s.retried_failure = true;
+        s.applied = None;
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+        return true;
+    }
+    if !OPTICAL_PERMIT.get() || launcher::busy()
+        || (launcher::wants_lens() && !launcher::declined())
+    {
+        return false;
+    }
+    if now.saturating_duration_since(s.retried_at) >= Duration::from_millis(32) {
+        s.retried_at = now;
+        s.applied = None;
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    }
+    true
+}
+
+pub(super) fn sheet() -> Option<Rect> {
+    ACTIVE.get().and_then(|s| s.sheet)
+}
+
+/// Keep real text and icons unscaled; they fade in as the rounded sheet
+/// becomes large enough to hold their normal, settled layout.
+pub(super) fn reveal_ink_opacity() -> f32 {
+    ACTIVE.get().and_then(|s| Some((s.applied?, s.sheet?, s.close)))
+        .map_or(1., |(view, sheet, close)| {
+            let retiring = close.map_or(1., |m| 1. - motion::linear_progress(m.started, Instant::now(), m.duration).0);
+            if view.width == sheet.width && view.height == sheet.height { return retiring; }
+            let p = (sheet.width as f32 / view.width as f32)
+                .min(sheet.height as f32 / view.height as f32);
+            ((p - 0.62) / 0.38).clamp(0., 1.) * retiring
+        })
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {
@@ -89,9 +228,16 @@ pub(super) fn request_material(background: PanelBackground, allow_optics: bool) 
     if (style_changed || previous_permit != allow_optics)
         && let Some(mut s) = ACTIVE.get()
     {
+        if s.close.is_some() {
+            cancel_close();
+            return;
+        }
         // `apply` publishes or retires the live glass plan for this material.
         // A live lens keeps running until the posted placement decides.
         s.applied = None;
+        if s.reveal.is_some_and(|m| m.started.is_some()) {
+            s.reveal = None;
+        }
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
     }
@@ -105,10 +251,42 @@ unsafe extern "system" fn geometry_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if msg == CANCEL_CLOSE {
+        if ACTIVE.get().and_then(|s| s.close).is_some_and(|close| close.id as usize == w) {
+            hide();
+        }
+        return 0;
+    }
+    if msg == WM_TIMER && w == CLOSE_TIMER {
+        advance_close(Instant::now());
+        return 0;
+    }
+    if ACTIVE.get().is_some_and(|s| s.hwnd == hwnd as isize && s.close.is_some()) {
+        // Disabled HWNDs are also excluded from WindowFromPoint. Keep
+        // these explicit hit/activation responses as secondary safeguards.
+        if msg == WM_NCHITTEST { return HTTRANSPARENT as i32 as isize; }
+        if msg == WM_MOUSEACTIVATE { return MA_NOACTIVATE as isize; }
+        if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED
+            | WM_SETTINGCHANGE | WM_THEMECHANGED)
+        {
+            hide();
+        }
+    }
+    // An opacity-faded child still owns GPUI hit targets. Do not activate
+    // a partly revealed control using coordinates from the travelling HWND.
+    // First pointer press settles the sheet; subsequent presses use the
+    // normal final coordinates. Keyboard events remain immediate.
+    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
+        && ACTIVE.get().is_some_and(|s| s.hwnd == hwnd as isize && s.reveal.is_some())
+    {
+        finish_reveal();
+        return 0;
+    }
     if msg == RELAYOUT {
         if let Some(s) = ACTIVE.get().filter(|s| s.hwnd == hwnd as isize) {
             if !apply(s, false) {
-                launcher::stop();
+                if s.close.is_some() { hide(); }
+                else { launcher::stop(); }
             }
         }
         return 0;
@@ -127,6 +305,7 @@ unsafe extern "system" fn geometry_proc(
     ) && let Some(mut s) = ACTIVE.get()
     {
         s.applied = None;
+        s.reveal = None;
         ACTIVE.set(Some(s));
         unsafe { PostMessageW(hwnd, RELAYOUT, 0, 0) };
     }
@@ -139,7 +318,226 @@ pub(super) fn install(hwnd: isize) -> bool {
 pub(super) fn hide() {
     OPTICAL_PERMIT.set(false);
     launcher::stop();
-    ACTIVE.set(None);
+    if let Some(s) = ACTIVE.replace(None).filter(|s| s.close.is_some()) {
+        unsafe {
+            let hwnd = s.hwnd as HWND;
+            KillTimer(hwnd, CLOSE_TIMER);
+            // Retire the capture before hiding the actual owner; restore
+            // interactive state only after the HWND is off screen.
+            ShowWindow(hwnd, SW_HIDE);
+            if IsWindowVisible(hwnd) != 0 {
+                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                    SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+            }
+            if IsWindowVisible(hwnd) == 0 { EnableWindow(hwnd, 1); }
+            PostMessageW(hwnd, 0x0400 + 5, 0, 0); // GPUI force transparent hidden frame
+        }
+    }
+}
+
+pub(super) fn is_closing() -> bool {
+    closing_face().is_some()
+}
+
+pub(super) fn closing_face() -> Option<Face> {
+    ACTIVE.get().and_then(|s| s.close.map(|close| close.face))
+}
+
+/// Called by GPUI while it owns the current draw/update stack. Retire the
+/// optical receipt immediately, but defer Win32 hide until the owner queue.
+pub(super) fn cancel_close() {
+    if let Some((s, close)) = ACTIVE.get().and_then(|s| Some((s, s.close?))) {
+        launcher::stop();
+        unsafe { PostMessageW(s.hwnd as _, CANCEL_CLOSE, close.id as usize, 0); }
+    }
+}
+
+pub(super) fn reopen_seed(entry: LauncherEntry) -> Option<ReopenSeed> {
+    let s = ACTIVE.get()?;
+    if s.close.is_none() || s.entry != entry || entry == LauncherEntry::Direct {
+        return None;
+    }
+    Some(ReopenSeed {
+        entry, monitor: s.monitor, dpi: unsafe { GetDpiForWindow(s.hwnd as _) },
+        client: s.applied?, sheet: s.sheet?,
+    })
+}
+
+/// The foreground HWND is an asynchronous activation record, not a proof
+/// of keyboard focus. Mouse-down hooks can dispatch dismissal before
+/// Windows has finished activating the clicked window. Disabling an HWND
+/// removes its input; require actual focus/capture readback instead.
+///
+/// `hit_owner` is diagnostic only: on Windows 11, `WindowFromPoint` can
+/// return a disabled HWND owned by the calling thread even though Windows
+/// no longer routes user input to it, so it is not a valid refusal gate.
+#[derive(Clone, Copy, Debug)]
+struct ExitInput {
+    visible: bool,
+    enabled: bool,
+    owns_focus: bool,
+    owns_capture: bool,
+    hit_owner: bool,
+    foreground: bool,
+}
+
+impl ExitInput {
+    fn refusal(self) -> Option<&'static str> {
+        if !self.visible { Some("owner hidden") }
+        else if self.enabled { Some("owner still enabled") }
+        else if self.owns_focus { Some("keyboard focus still owned") }
+        else if self.owns_capture { Some("mouse capture still owned") }
+        else { None }
+    }
+}
+
+fn belongs_to_owner(hwnd: HWND, candidate: HWND) -> bool {
+    !candidate.is_null() && (candidate == hwnd || unsafe { IsChild(hwnd, candidate) != 0 })
+}
+
+/// Called on the owning UI thread, so GetFocus/GetCapture measure our input
+/// queue rather than another application's. No foreground request is made.
+fn exit_input(hwnd: HWND, client: Rect, sheet: Rect) -> ExitInput {
+    let point = POINT {
+        x: client.left + sheet.left + sheet.width / 2,
+        y: client.top + sheet.top + sheet.height / 2,
+    };
+    unsafe {
+        ExitInput {
+            visible: IsWindowVisible(hwnd) != 0,
+            enabled: IsWindowEnabled(hwnd) != 0,
+            owns_focus: belongs_to_owner(hwnd, GetFocus()),
+            owns_capture: belongs_to_owner(hwnd, GetCapture()),
+            hit_owner: belongs_to_owner(hwnd, WindowFromPoint(point)),
+            foreground: GetForegroundWindow() == hwnd,
+        }
+    }
+}
+
+fn release_exit_input(hwnd: HWND) {
+    unsafe {
+        EnableWindow(hwnd, 0);
+        // WM_CANCELMODE normally releases capture and EnableWindow normally
+        // removes focus. Explicitly release either if GPUI still owns it.
+        if belongs_to_owner(hwnd, GetCapture()) { ReleaseCapture(); }
+        if belongs_to_owner(hwnd, GetFocus()) { SetFocus(std::ptr::null_mut()); }
+    }
+}
+
+/// Release native input before animating a deliberate dismissal. A sync
+/// hide, direct hotkey session, unavailable/transitioning material, or
+/// failed native input handoff instead uses the original immediate hide.
+fn close_skipped(reason: &str) -> bool {
+    crate::logging::info(&format!("[gpui] launcher reverse skipped: {reason}"));
+    false
+}
+
+pub(super) fn begin_close(face: Face) -> bool {
+    let Some(mut s) = ACTIVE.get() else { return false; };
+    let hwnd = s.hwnd as HWND;
+    if s.entry == LauncherEntry::Direct || s.close.is_some() { return false; }
+    if !chrome::custom() || unsafe { IsWindowVisible(hwnd) == 0 } {
+        return close_skipped("native contour unavailable or owner hidden");
+    }
+    if !crate::overlay::platform::animations_enabled() {
+        return close_skipped("Windows reduced motion");
+    }
+    if STYLE.get() == PanelBackground::Glass && face != Face::Lens && waiting_for_optics() {
+        return close_skipped("optical frame still pending");
+    }
+    if face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
+        || launcher::ink().is_none()) {
+        return close_skipped("optical policy/affinity/frame unavailable");
+    }
+    if face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd) {
+        return close_skipped("Acrylic policy unavailable");
+    }
+    let (Some(from_client), Some(from_sheet)) = (s.applied, s.sheet) else {
+        return close_skipped("no applied geometry");
+    };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as _, ..Default::default() };
+    if unsafe { GetMonitorInfoW(s.monitor as _, &mut info) } == 0 { return false; }
+    let w = info.rcWork;
+    let work = Rect { left: w.left, top: w.top, width: w.right - w.left, height: w.bottom - w.top };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { return false; }
+    let to_client = geometry::reveal_placement(work, from_client, s.entry, 0.);
+    let to_sheet = geometry::reveal_sheet(from_client, dpi, s.entry, 0.);
+    let distance = |a: i32, b: i32, full: i32| {
+        ((a - b).unsigned_abs() as f32 / (full - b).unsigned_abs().max(1) as f32).min(1.)
+    };
+    let portion = distance(from_sheet.width, to_sheet.width, from_client.width)
+        .max(distance(from_sheet.height, to_sheet.height, from_client.height));
+    let duration = motion::LAUNCHER_REVEAL.mul_f32(portion.clamp(0.22, 1.));
+    s.motion = None;
+    s.reveal = None;
+    let id = CLOSE_ID.get().wrapping_add(1);
+    CLOSE_ID.set(id);
+    s.close = Some(CloseMotion {
+        id, from_client, to_client, from_sheet, to_sheet, started: Instant::now(), duration,
+        face, policy_revision: crate::overlay::gpui_acrylic::revision(),
+    });
+    ACTIVE.set(Some(s));
+    release_exit_input(hwnd);
+    // EnableWindow sends synchronous messages to GPUI. A cancellation
+    // during that call must not re-arm an obsolete session.
+    if !ACTIVE.get().and_then(|s| s.close).is_some_and(|close| close.id == id) {
+        hide();
+        return close_skipped("close cancelled during input release");
+    }
+    let input = exit_input(hwnd, from_client, from_sheet);
+    if let Some(reason) = input.refusal() {
+        hide();
+        return close_skipped(&format!("noninteractive exit: {reason}; {input:?}"));
+    }
+    if unsafe { SetTimer(hwnd, CLOSE_TIMER, 16, None) } == 0 {
+        hide();
+        return close_skipped("owner close timer unavailable");
+    }
+    // Start the visual clock only once input release and the deadline timer
+    // have been established, so the handoff cannot consume the animation.
+    if let Some(mut current) = ACTIVE.get() {
+        if let Some(mut close) = current.close {
+            close.started = Instant::now();
+            current.close = Some(close);
+            ACTIVE.set(Some(current));
+        }
+    }
+    unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
+    crate::logging::info(&format!(
+        "[gpui] launcher reverse started material={} duration_ms={} foreground_pending={} input={input:?}",
+        face.name(), duration.as_millis(), input.foreground
+    ));
+    true
+}
+
+fn advance_close(now: Instant) {
+    let Some(s) = ACTIVE.get() else { return; };
+    let Some(close) = s.close else { return; };
+    let hwnd = s.hwnd as HWND;
+    let (_, _, done) = close.sample(now);
+    if done {
+        crate::logging::info("[gpui] launcher reverse completed");
+        hide();
+        return;
+    }
+    let input = exit_input(hwnd, s.applied.unwrap_or(close.from_client), s.sheet.unwrap_or(close.from_sheet));
+    let reason = if let Some(reason) = input.refusal() { Some(reason) }
+        else if !crate::overlay::platform::animations_enabled() { Some("reduced motion") }
+        else if close.policy_revision != crate::overlay::gpui_acrylic::revision() { Some("policy changed") }
+        else if close.face == Face::Lens && (!optics_policy() || !launcher::capture_excluded(s.hwnd)
+            || launcher::ink().is_none()) { Some("optical policy/affinity/frame unavailable") }
+        else if close.face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd) {
+            Some("Acrylic policy unavailable")
+        }
+        else if !apply(s, false) { Some("placement rejected") }
+        else { None };
+    if let Some(reason) = reason {
+        crate::logging::info(&format!("[gpui] launcher reverse cancelled: {reason}; {input:?}"));
+        hide();
+        return;
+    }
+    unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
 }
 
 /// Whether the launcher session is placed/shown. Frames painted while hidden
@@ -148,7 +546,21 @@ pub(super) fn is_active() -> bool {
     ACTIVE.get().is_some()
 }
 
-pub(super) fn show(hwnd: isize, desired: f64) -> bool {
+pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry, seed: Option<ReopenSeed>) -> bool {
+    // A coalesced Hide -> Show can skip the owner's Hide action. A new
+    // authoritative show still needs a fresh generation and capture receipt;
+    // the old lower tree must retire behind its teardown fence.
+    launcher::begin_show();
+    OPTICAL_PERMIT.set(false);
+    let now = Instant::now();
+    unsafe {
+        if IsWindowEnabled(hwnd as _) == 0 {
+            ShowWindow(hwnd as _, SW_HIDE);
+            if IsWindowVisible(hwnd as _) != 0 { return false; }
+            EnableWindow(hwnd as _, 1);
+            if IsWindowEnabled(hwnd as _) == 0 { return false; }
+        }
+    }
     let mut cursor = POINT::default();
     let monitor = unsafe {
         if GetCursorPos(&mut cursor) != 0 {
@@ -163,7 +575,16 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
         desired,
         shown: desired,
         motion: None,
+        entry,
+        close: None,
+        reveal: (entry != LauncherEntry::Direct && chrome::can_morph(hwnd as _)
+            && crate::overlay::platform::animations_enabled())
+            .then(|| RevealMotion { entry, requested: now, started: None, seed }),
         applied: None,
+        sheet: None,
+        shown_at: now,
+        retried_at: now,
+        retried_failure: false,
         background: None,
     };
     apply(session, true)
@@ -175,9 +596,10 @@ pub(super) fn show(hwnd: isize, desired: f64) -> bool {
 // curvature morph); retargeting mid-flight starts from the sampled height.
 pub(super) fn request_height(desired: f64) {
     let Some(mut s) = ACTIVE.get() else { return };
-    if s.desired == desired {
+    if s.close.is_some() || s.desired == desired {
         return;
     }
+    s.reveal = None;
     let now = Instant::now();
     let current = match s.motion {
         Some(m) => {
@@ -217,6 +639,39 @@ pub(super) fn advance_motion(now: Instant) -> bool {
     if done {
         s.motion = None;
     }
+    ACTIVE.set(Some(s));
+    unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    !done
+}
+
+/// Key input can interrupt even a still-pending optical reveal. Posting a
+/// relayout keeps the owner HWND out of GPUI's current event/layout stack.
+pub(super) fn finish_reveal() {
+    let Some(mut s) = ACTIVE.get() else { return };
+    if s.reveal.take().is_some() {
+        ACTIVE.set(Some(s));
+        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+    }
+}
+
+/// Start from the first usable face, not a guessed Glass frame. If material
+/// readiness takes the bounded qualification budget, skip the morph so a
+/// slow capture never adds a second visible wait.
+pub(super) fn advance_reveal(now: Instant, ready: bool) -> bool {
+    let Some(mut s) = ACTIVE.get() else { return false };
+    let Some(mut m) = s.reveal else { return false };
+    if m.started.is_none() {
+        if now.saturating_duration_since(m.requested) >= QUALIFY {
+            finish_reveal();
+            return false;
+        }
+        if !ready {
+            return true;
+        }
+        m.started = Some(now);
+    }
+    let (_, done) = m.sample(now);
+    s.reveal = (!done).then_some(m);
     ACTIVE.set(Some(s));
     unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
     !done
@@ -316,22 +771,67 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 s.motion = None;
             }
         }
-        let Some(target) = geometry::placement(work, dpi, s.shown) else {
+        let Some(settled) = geometry::placement(work, dpi, s.shown) else {
             return false;
         };
-        if !reveal && s.applied == Some(target) {
+        let (target, sheet) = if let Some(m) = s.close {
+            let (client, sheet, _) = m.sample(Instant::now());
+            (client, sheet)
+        } else if let Some(m) = s.reveal {
+            let (p, done) = m.sample(Instant::now());
+            if done { s.reveal = None; }
+            if let Some(seed) = m.seed.filter(|seed| seed.matches(m.entry, s.monitor, dpi, settled)
+                && seed.client.left >= work.left && seed.client.top >= work.top
+                && seed.client.left + seed.client.width <= work.left + work.width
+                && seed.client.top + seed.client.height <= work.top + work.height) {
+                (geometry::mix_rect(seed.client, settled, p),
+                 geometry::mix_rect(seed.sheet, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), p))
+            } else {
+                (geometry::reveal_placement(work, settled, m.entry, p),
+                 geometry::reveal_sheet(settled, dpi, m.entry, p))
+            }
+        } else {
+            (settled, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.))
+        };
+        if !reveal && s.applied == Some(target) && s.sheet == Some(sheet) {
             ACTIVE.set(Some(s));
             return true;
         }
+        let translated = !reveal && s.applied.is_some_and(|previous| {
+            (previous.width, previous.height) == (target.width, target.height)
+                && previous.left == target.left && previous.top != target.top
+        });
         s.applied = None;
         ACTIVE.set(Some(s));
 
-        if !settle_client(
+        let settled_client = settle_client(
             target,
             || measured_rects(hwnd),
-            |outer| position_without_activation(hwnd, outer),
-            |frame, client| chrome::apply(hwnd, frame, client, dpi),
-        ) {
+            |outer| {
+                if translated && measured_rects(hwnd).is_some_and(|(frame, _)| {
+                    (frame.width, frame.height) == (outer.width, outer.height)
+                }) {
+                    SetWindowPos(hwnd, std::ptr::null_mut(), outer.left, outer.top, 0, 0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE) != 0
+                } else {
+                    position_without_activation(hwnd, outer)
+                }
+            },
+            |frame, client| chrome::apply(hwnd, frame, Rect {
+                left: client.left + sheet.left,
+                top: client.top + sheet.top,
+                width: sheet.width,
+                height: sheet.height,
+            }, dpi),
+        );
+        // If the custom region or DWM attributes fail, snap to the exact
+        // normal placement instead of leaving a partial native input mask
+        // or asking the lens to follow a contour Windows did not install.
+        if (!settled_client || !chrome::custom()) && s.reveal.take().is_some() {
+            s.applied = None;
+            return apply(s, reveal);
+        }
+        if !settled_client || (s.close.is_some() && (!chrome::custom() || !is_closing())) {
             crate::logging::warn(
                 "[gpui] native client bounds did not settle after frame adjustment",
             );
@@ -366,7 +866,8 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // capture-exclusion gate.
         let material = background == PanelBackground::Glass
             && OPTICAL_PERMIT.get()
-            && optics_selected();
+            && optics_selected()
+            && s.close.is_none_or(|close| close.face == Face::Lens);
         // Publishing a plan is only geometry: the lens itself starts from
         // GPUI's draw once the Acrylic layer has released the same target.
         let optical = material;
@@ -390,6 +891,8 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 s.monitor,
                 info.rcMonitor,
                 (target.left, target.top, target.width, target.height),
+                (sheet.left, sheet.top, sheet.width, sheet.height),
+                (s.reveal.is_some() || s.close.is_some()).then_some((w.left, w.top, w.right, w.bottom)),
                 dpi,
                 background,
             );
@@ -401,6 +904,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         }
         s.background = Some(background);
         s.applied = Some(target);
+        s.sheet = Some(sheet);
         ACTIVE.set(Some(s));
         true
     }
@@ -453,6 +957,55 @@ fn measured_rects(hwnd: HWND) -> Option<(Rect, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_handoff_accepts_pending_foreground_but_never_actual_input() {
+        let released = ExitInput {
+            visible: true, enabled: false, owns_focus: false,
+            owns_capture: false, hit_owner: false, foreground: true,
+        };
+        // Windows may still report our foreground HWND while processing the
+        // outside mouse-down. This no longer vetoes an input-disabled exit.
+        assert_eq!(released.refusal(), None);
+        assert_eq!(ExitInput { foreground: false, ..released }.refusal(), None);
+        // WindowFromPoint may still name a disabled same-thread HWND on
+        // Windows 11; input is already disabled, so this must not veto the
+        // reverse animation.
+        assert_eq!(ExitInput { hit_owner: true, ..released }.refusal(), None);
+        for (state, reason) in [
+            (ExitInput { visible: false, ..released }, "owner hidden"),
+            (ExitInput { enabled: true, ..released }, "owner still enabled"),
+            (ExitInput { owns_focus: true, ..released }, "keyboard focus still owned"),
+            (ExitInput { owns_capture: true, ..released }, "mouse capture still owned"),
+        ] {
+            assert_eq!(state.refusal(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn close_clock_and_seed_are_scoped_to_current_source_dimensions() {
+        let from = Rect { left: 100, top: 300, width: 800, height: 500 };
+        let small = Rect { left: 320, top: 468, width: 160, height: 32 };
+        let target = Rect { top: 500, ..from };
+        let full = Rect { left: 0, top: 0, width: 800, height: 500 };
+        let now = Instant::now();
+        let close = CloseMotion {
+            id: 1, from_client: from, to_client: target, from_sheet: full, to_sheet: small,
+            started: now, duration: motion::LAUNCHER_REVEAL, face: Face::Solid,
+            policy_revision: 0,
+        };
+        assert_eq!(close.sample(now), (from, full, false));
+        let (client, sheet, done) = close.sample(now + motion::LAUNCHER_REVEAL / 2);
+        assert!(!done && client.top > from.top && sheet.width < full.width);
+        let seed = ReopenSeed { entry: LauncherEntry::DockAllApps, monitor: 7, dpi: 96, client, sheet };
+        assert!(seed.matches(LauncherEntry::DockAllApps, 7, 96, from));
+        assert!(!seed.matches(LauncherEntry::AppBarSearch, 7, 96, from));
+        assert!(!seed.matches(LauncherEntry::Direct, 7, 96, from));
+        assert!(!seed.matches(LauncherEntry::DockAllApps, 7, 144, from));
+        assert!(!seed.matches(LauncherEntry::DockAllApps, 8, 96, from));
+        assert!(!seed.matches(LauncherEntry::DockAllApps, 7, 96, Rect { height: 64, ..from }));
+        assert_eq!(close.sample(now + motion::LAUNCHER_REVEAL), (target, small, true));
+    }
 
     #[test]
     fn height_motion_glides_and_retargets_from_the_sampled_value() {

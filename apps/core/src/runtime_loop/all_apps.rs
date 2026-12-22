@@ -5,7 +5,7 @@ mod catalog;
 
 use super::{OverlayEvent, RuntimeWorker, SearchItem, dock_inventory::Inventory};
 use crate::core_service::LaunchTarget;
-use crate::overlay::model::{AppPage, OverlayRowRole};
+use crate::overlay::model::{AppPage, LauncherEntry, OverlayRowRole};
 use crate::runtime_overlay_rows::{header_row, result_row};
 use catalog::Catalog;
 
@@ -17,7 +17,7 @@ pub(super) struct Library {
 }
 
 impl RuntimeWorker {
-    pub(super) fn open_app_library(&mut self) {
+    pub(super) fn open_app_library(&mut self, entry: LauncherEntry) {
         if self.settings_open
             || self.overlay.is_visible()
             || self.overlay.is_chat_file_picker_active()
@@ -34,7 +34,7 @@ impl RuntimeWorker {
         self.search_worker.clear_session();
         self.library.displayed.clear();
         self.library.catalog = None;
-        self.overlay.begin_app_library();
+        self.overlay.begin_app_library(entry);
         self.overlay_state.set_visible(true);
         self.request_app_library();
     }

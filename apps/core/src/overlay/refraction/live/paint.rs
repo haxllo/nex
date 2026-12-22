@@ -46,6 +46,21 @@ impl Lens {
         })
     }
 
+    fn retarget(&mut self, device: &ID3D11Device, plane: Plane) -> Result<(), String> {
+        if self.plane.crop.panel != plane.crop.panel {
+            let pixels = surface(device, plane.crop.panel)?;
+            self.target = rtv(device, &pixels)?;
+            self.pixels = pixels;
+        }
+        // Reuse the compiled shader and its samplers across every morph
+        // frame. A new crop gets the same fresh scene qualification as a
+        // newly constructed Lens, not the old crop's vote.
+        self.ink = self.shader.surface_ink(None)?;
+        self.watch = Watch::default();
+        self.plane = plane;
+        Ok(())
+    }
+
     fn draw(&self, source: &ID3D11Texture2D, dpi: u32, look: &Look) -> Result<(), String> {
         let crop = self.plane.crop;
         let (w, h) = crop.size();
@@ -141,6 +156,26 @@ impl Composite {
             looks,
             lenses,
         })
+    }
+
+    /// Geometry updates keep the device and compiled per-sheet shaders warm.
+    /// Only changed crop/target resources and palette receipts are replaced.
+    pub(super) fn retarget(&mut self, geometry: Geometry) -> Result<(), String> {
+        for (i, plane) in geometry.planes.into_iter().enumerate() {
+            let slot = &mut self.lenses[i];
+            if let Some(p) = plane {
+                match slot {
+                    Some(lens) => lens.retarget(&self.device, p)?,
+                    None => *slot = Some(Lens::new(&self.device, &self.context, p)?),
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        self.geometry = geometry;
+        self.looks = std::array::from_fn(|_| liquid_look());
+        self.set_lens_parameters(lens_parameters(geometry));
+        Ok(())
     }
 
     /// Publish explicit lens parameters for each sheet so a resize can

@@ -1,7 +1,7 @@
 //! Shared live optical Glass surface.
 //!
 //! One nonactivating HWND whose lower DirectComposition tree carries up to
-//! five independent rounded sheets over a captured backdrop: the Dock strip
+//! thirteen independent rounded sheets over a captured backdrop: the Dock strip
 //! and picker, the Launcher panel, an AppBar dropdown or the Control Center
 //! bento tiles. Display or window capture is
 //! separately authorized in Settings. All frames stay on the local GPU; only
@@ -824,7 +824,6 @@ fn advance_morph(paint: &mut paint::Composite, morph: &mut Option<Morph>, now: I
 /// resize never shows the old picture in the wrong place. Returns whether an
 /// offset is held for `render` to clear.
 fn retarget(
-    gpu: &Gpu,
     presenter: &Presenter,
     paint: &mut paint::Composite,
     applied: &mut Plan,
@@ -851,7 +850,7 @@ fn retarget(
     } else {
         false
     };
-    let mut next = paint::Composite::new(&gpu.device, &gpu.context, desired.geometry)?;
+    paint.retarget(desired.geometry)?;
     if (nw, nh) != *size {
         presenter.resize(nw, nh)?;
     }
@@ -859,7 +858,7 @@ fn retarget(
         if let Some(active) = morph.as_ref() {
             // Continue the existing glide from the currently sampled curvature.
             let (now_params, _) = active.sample(Instant::now());
-            next.set_lens_parameters(now_params);
+            paint.set_lens_parameters(now_params);
         }
     } else {
         *morph = Morph::begin(from, to);
@@ -872,10 +871,9 @@ fn retarget(
                     start[i] = to[i];
                 }
             }
-            next.set_lens_parameters(start);
+            paint.set_lens_parameters(start);
         }
     }
-    *paint = next;
     *size = (nw, nh);
     *applied = desired;
     Ok(held)
@@ -894,11 +892,18 @@ fn render(
     if !show.first.current() {
         return Err("source changed during draw".into());
     }
-    if held {
+    let tickets = show.tickets();
+    let pending = tickets.iter().flatten().any(Ticket::pending);
+    // Do not present/acknowledge a first receipt for an intermediate plan
+    // that the owner has already superseded. The next accepted image or
+    // retained-image reclip can satisfy the current exact placement.
+    if pending && (show.plan() != *applied || !applied.valid(&show.policy)) {
+        return Ok(false);
+    }
+    if held || pending {
         presenter.offset(0., 0.)?;
     }
     paint.present(presenter)?;
-    let tickets = show.tickets();
     if !tickets.iter().flatten().any(Ticket::pending) {
         return Ok(false);
     }
@@ -906,6 +911,9 @@ fn render(
         .map_err(|e| format!("first optical frame commit: {e}"))?;
     if !show.first.current() {
         return Err("source changed after commit".into());
+    }
+    if show.plan() != *applied || !applied.valid(&show.policy) {
+        return Ok(false);
     }
     paint.acknowledge(&tickets)?;
     let [first, second] = [
@@ -927,6 +935,10 @@ fn render(
         show.policy.role, applied.geometry.dpi, show.policy.source,
     ));
     Ok(true)
+}
+
+fn retained_frame_ready(ticket: &Ticket, accepted: i64) -> bool {
+    accepted != 0 && ticket.accepts(accepted)
 }
 
 fn run(
@@ -978,7 +990,7 @@ fn run(
                   morph: &mut Option<Morph>|
      -> Result<bool, String> {
         let Some(desired) = geometry_change(show, *applied, stale)? else { return Ok(false) };
-        let held = retarget(gpu, &presenter, paint, applied, size, desired, morph)?;
+        let held = retarget(&presenter, paint, applied, size, desired, morph)?;
         advance_morph(paint, morph, Instant::now());
         paint.draw(&retained)?;
         render(&presenter, show, paint, applied, *size, held)
@@ -993,20 +1005,29 @@ fn run(
             recv(source.closed) -> _ => return Err("backdrop capture closed".into()),
             recv(pulse) -> _ => {
                 if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
+                // Before the first accepted WGC frame the retained texture
+                // is uninitialized. Never draw or vote from it, even if a
+                // placement wake arrives while capture is warming.
+                if !retained_frame_ready(&show.first, accepted) { continue; }
                 paint.vote(&show.tickets(), wake_ui)?;
                 let reclipped = reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)?;
                 if reclipped {
                     timeout = never();
                 }
-                if morph.is_some() && !reclipped {
+                // An accepted WGC frame may have been superseded while
+                // its first commit was in flight. Recheck this exact plan,
+                // even if the captured desktop stopped emitting frames.
+                if !reclipped && (morph.is_some() || show.first.pending()) {
                     advance_morph(&mut paint, &mut morph, Instant::now());
                     paint.draw(&retained)?;
-                    render(&presenter, show, &paint, &applied, size, false)?;
+                    if render(&presenter, show, &paint, &applied, size, false)? {
+                        timeout = never();
+                    }
                 }
             }
             recv(wake) -> _ => {
                 if !surface_current(show) { return Err("owner, backdrop, consent or capture exclusion changed".into()) }
-                if reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)? {
+                if retained_frame_ready(&show.first, accepted) && reclip(&mut paint, &mut applied, &mut size, &mut stale, &mut morph)? {
                     timeout = never();
                 }
             }
@@ -1025,7 +1046,6 @@ fn run(
                 };
                 let staged = match geometry_change(show, applied, &mut stale) {
                     Ok(Some(desired)) => retarget(
-                        gpu,
                         &presenter,
                         &mut paint,
                         &mut applied,
@@ -1122,6 +1142,51 @@ mod in_place_tests {
         let (end, done) = morph.sample(started + MORPH + Duration::from_millis(1));
         assert!(done);
         assert_eq!(end, next);
+    }
+
+    #[test]
+    fn a_retained_texture_cannot_open_the_first_receipt_without_a_fresh_accepted_frame() {
+        let first = Ticket::new(100);
+        assert!(!retained_frame_ready(&first, 0));
+        assert!(!retained_frame_ready(&first, 99));
+        assert!(!retained_frame_ready(&first, 100));
+        assert!(retained_frame_ready(&first, 101));
+        first.retire();
+        assert!(!retained_frame_ready(&first, 101));
+        let successor = Ticket::new(102);
+        assert!(!retained_frame_ready(&successor, 101));
+    }
+
+    #[test]
+    fn a_new_show_retires_old_failure_and_receipt_even_if_hide_was_coalesced() {
+        let policy = Policy {
+            valid: Arc::new(|_: &Plan| true),
+            wake: Arc::new(|| {}),
+            role: "Test",
+            source: "display-backdrop",
+            second: None,
+        };
+        let mut glass = Glass::new(policy.clone());
+        let old = plan(10, false);
+        let prior = Ticket::new(100);
+        prior.fail();
+        glass.plan = Some(old);
+        glass.current = Some(Arc::new(Show {
+            plan: Mutex::new(old),
+            first: prior.clone(),
+            rest: Mutex::new(std::array::from_fn(|_| None)),
+            wake: bounded(1).0,
+            policy,
+            pending_teardown: Arc::new(AtomicBool::new(false)),
+        }));
+        assert!(glass.failed());
+        let next = plan(11, false);
+        glass.select(Some(next));
+        assert!(!glass.failed());
+        assert!(!prior.current());
+        assert!(!prior.acknowledge(InkTone::Black));
+        assert_eq!(glass.startable(), Some(next));
+        assert!(glass.faces()[0].live.is_none());
     }
 
     #[test]

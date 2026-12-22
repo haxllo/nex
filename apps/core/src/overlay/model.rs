@@ -127,12 +127,23 @@ impl PinSaveReply {
     }
 }
 
+/// A launcher entry point can opt into a directional reveal; ordinary
+/// hotkeys, tray/menu entries and in-session changes never do.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherEntry {
+    #[default]
+    Direct,
+    DockAllApps,
+    AppBarSearch,
+}
+
 /// Events the runtime callback receives on the worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayEvent {
-    Hotkey { id: i32, enqueued_at: std::time::Instant },
+    Hotkey { id: i32, enqueued_at: std::time::Instant, entry: LauncherEntry },
     QueryChanged(String),
     OpenAppLibrary,
+    OpenAppLibraryFromDock,
     AppLibraryReady,
     AppLibraryPage { revision: u64, forward: bool },
     MoveSelection(i32),
@@ -277,7 +288,11 @@ pub enum OverlayEvent {
 impl OverlayEvent {
     /// Timestamp an accepted detection, not key repeat, key-down or paint.
     pub(crate) fn hotkey(id: i32) -> Self {
-        Self::Hotkey { id, enqueued_at: std::time::Instant::now() }
+        Self::Hotkey { id, enqueued_at: std::time::Instant::now(), entry: LauncherEntry::Direct }
+    }
+
+    pub(crate) fn appbar_search() -> Self {
+        Self::Hotkey { id: 0, enqueued_at: std::time::Instant::now(), entry: LauncherEntry::AppBarSearch }
     }
 }
 

@@ -44,6 +44,33 @@ pub(super) fn natural_height(rows: &[Row]) -> i32 {
     }) as i32
 }
 
+
+/// Physical-pixel rectangles of the five Control Center Home bento tiles,
+/// relative to the popup client. Shared by GPUI painting and the live Glass
+/// plan so every tile sits exactly on its own rounded optical sheet.
+pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> [(u32, u32, u32, u32); 5] {
+    let px = |dip: f32| ((dip * dpi as f32 / 96.).round() as i32).max(0);
+    let w = w.max(0) as u32;
+    let h = h.max(0) as u32;
+    let frame = px(FRAME) as u32;
+    let gap = px(8.) as u32;
+    let inner_w = w.saturating_sub(frame * 2);
+    let inner_h = h.saturating_sub(frame * 2);
+    let row_h = inner_h.saturating_sub(gap * 2) / 3;
+    let col_w = inner_w.saturating_sub(gap) / 2;
+    let x1 = frame + col_w + gap;
+    let right_w = inner_w.saturating_sub(col_w + gap);
+    let y1 = frame + row_h + gap;
+    let y2 = y1 + row_h + gap;
+    [
+        (frame, frame, col_w, row_h),
+        (x1, frame, right_w, row_h),
+        (frame, y1, inner_w, row_h),
+        (frame, y2, col_w, row_h),
+        (x1, y2, right_w, row_h),
+    ]
+}
+
 #[cfg(test)]
 mod gpui_popup_rhythm_tests {
     use super::*;
@@ -86,6 +113,24 @@ mod gpui_popup_rhythm_tests {
             CONTROLS_HEIGHT as f32
         );
     }
+    #[test]
+    fn home_tiles_cover_the_window_as_five_disjoint_cards() {
+        for (w, h, dpi) in [(308, 312, 96), (385, 390, 120), (462, 468, 144)] {
+            let tiles = home_tiles(w, h, dpi);
+            assert!(tiles.iter().all(|t| t.2 > 0 && t.3 > 0));
+            for (i, a) in tiles.iter().enumerate() {
+                assert!(a.0 + a.2 <= w as u32 && a.1 + a.3 <= h as u32);
+                for b in tiles.iter().skip(i + 1) {
+                    let overlap = a.0 < b.0 + b.2
+                        && b.0 < a.0 + a.2
+                        && a.1 < b.1 + b.3
+                        && b.1 < a.1 + a.3;
+                    assert!(!overlap, "{a:?} overlaps {b:?} at {dpi}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn natural_height_counts_rules_headings_and_real_slider_height() {
         let rows = [

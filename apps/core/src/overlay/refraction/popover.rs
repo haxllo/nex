@@ -1,17 +1,20 @@
 //! One independently authorized source per visible dropdown. Window-only
 //! permission never falls through to a display item.
 //!
-//! A live dropdown is one full-window sheet on the shared live Glass engine at
-//! the Launcher's 16-DIP corner radius. A Display capture keeps its lens
-//! padding inside the monitor's work area, so the AppBar strip neither enters
-//! the crop nor vetoes the lens; a Window capture refracts the previous
-//! foreground window. Each scope keeps one persistent worker so the GPU device
-//! and shaders stay warm between popup opens, like the Dock and Launcher.
+//! An ordinary live dropdown is one full-window sheet on the shared live Glass
+//! engine at the Launcher's 16-DIP corner radius. Control Center Home instead
+//! publishes one independent rounded sheet per bento tile, so the outer panel
+//! disappears and each tile is its own floating glass card over transparent
+//! gaps. A Display capture keeps its lens padding inside the monitor's work
+//! area, so the AppBar strip neither enters the crop nor vetoes the lens; a
+//! Window capture refracts the previous foreground window. Each scope keeps
+//! one persistent worker so the GPU device and shaders stay warm between
+//! popup opens, like the Dock and Launcher.
 use super::{
     external::{External, Rect, own_windows_excluded},
     glass_ps,
     launcher::{capture_excluded, source::Display},
-    live::{Backdrop, Glass, Plan, Policy, Sheet},
+    live::{Backdrop, Glass, MAX_SHEETS, Plan, Policy, Sheet},
 };
 use std::{
     cell::RefCell,
@@ -176,6 +179,7 @@ impl Optic {
         scope: Scope,
         physical: (i32, i32, i32, i32),
         dpi: u32,
+        tiles: Option<[(u32, u32, u32, u32); 5]>,
         current: impl Fn() -> bool + Send + Sync + 'static,
         wake: async_channel::Sender<()>,
     ) -> Option<Self> {
@@ -183,7 +187,7 @@ impl Optic {
             return None;
         }
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
-        let plan = plan(owner, scope, physical, dpi)?;
+        let plan = plan(owner, scope, physical, dpi, tiles)?;
         let display = scope == Scope::Display;
         // Retire any previous popup's lens on the other scope worker too.
         if display {
@@ -222,7 +226,11 @@ impl Optic {
         let generation = self.generation;
         with_shared(
             self.display,
-            |s| (s.generation == generation).then(|| s.glass.faces()[0].live).flatten(),
+            |s| {
+                (s.generation == generation)
+                    .then(|| s.glass.faces().iter().find_map(|face| face.live))
+                    .flatten()
+            },
             None,
         )
     }
@@ -294,6 +302,7 @@ fn plan(
     scope: Scope,
     physical: (i32, i32, i32, i32),
     dpi: u32,
+    tiles: Option<[(u32, u32, u32, u32); 5]>,
 ) -> Option<Plan> {
     if !(96..=768).contains(&dpi) {
         return None;
@@ -301,13 +310,26 @@ fn plan(
     let (x, y, w, h) = physical;
     let w = u32::try_from(w).ok().filter(|w| *w > 0)?;
     let h = u32::try_from(h).ok().filter(|h| *h > 0)?;
-    let sheet = Sheet {
-        x: 0,
-        y: 0,
-        w,
-        h,
-        radius_dip: DROPDOWN_RADIUS_DIP,
-    };
+    let mut sheets = [None; MAX_SHEETS];
+    if let Some(tiles) = tiles {
+        for (slot, (tx, ty, tw, th)) in sheets.iter_mut().zip(tiles) {
+            *slot = Some(Sheet {
+                x: tx,
+                y: ty,
+                w: tw,
+                h: th,
+                radius_dip: DROPDOWN_RADIUS_DIP,
+            });
+        }
+    } else {
+        sheets[0] = Some(Sheet {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            radius_dip: DROPDOWN_RADIUS_DIP,
+        });
+    }
     let (backdrop, within) = match scope {
         Scope::Display => {
             let display = Display::measure(owner)?;
@@ -330,14 +352,7 @@ fn plan(
         }
     };
     let measured = Plan::measure_within(
-        owner,
-        0,
-        (w, h),
-        dpi,
-        [Some(sheet), None],
-        (x, y),
-        backdrop,
-        within,
+        owner, 0, (w, h), dpi, sheets, (x, y), backdrop, within,
     )?;
     if matches!(backdrop, Backdrop::Display(_))
         && !own_windows_excluded(&measured.areas(), Some(owner))

@@ -162,12 +162,14 @@ impl Menu {
         let hover = self.theme.hover_strong;
         let pressed = self.theme.pressed;
         let selected = self.theme.sel;
-        let edge = {
-            let mut c = ink;
-            c.a = 0.075;
-            c
+        let live = self.optic.as_ref().and_then(|optic| optic.ink()).is_some();
+        let (fill, edge) = if live {
+            let mut edge = ink;
+            edge.a = 0.075;
+            (self.card_fill(), edge)
+        } else {
+            (self.theme.panel_surface, self.theme.border)
         };
-        let fill = self.card_fill();
         let media = {
             let mut c = ink;
             c.a = 0.08;
@@ -292,52 +294,44 @@ impl Menu {
             "bar-sound.svg"
         };
         let mixer_detail = meta(3).unwrap_or_else(|| "App volume and input".into());
+        let scale = self.band.dpi as f32 / 96.;
+        let tiles = rhythm::home_tiles(self.band.w, self.band.h, self.band.dpi);
+        let place = |tile: Stateful<Div>, r: (u32, u32, u32, u32)| {
+            tile.absolute()
+                .left(px(r.0 as f32 / scale))
+                .top(px(r.1 as f32 / scale))
+                .w(px(r.2 as f32 / scale))
+                .h(px(r.3 as f32 / scale))
+        };
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(8.))
-                    .child(
-                        self.bento_tile(0, "bar-wifi.svg", label(0), detail(0), None, cx)
-                            .flex_1(),
-                    )
-                    .child(
-                        self.bento_tile(1, "bar-bluetooth.svg", label(1), detail(1), None, cx)
-                            .flex_1(),
-                    ),
-            )
-            .child(
-                self.bento_tile(2, sound_icon, label(2), detail(2), meta(2), cx)
-                    .flex_1(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(8.))
-                    .child(
-                        self.bento_tile(
-                            3,
-                            "controls-mixer.svg",
-                            "Mixer".into(),
-                            mixer_detail,
-                            None,
-                            cx,
-                        )
-                        .flex_1(),
-                    )
-                    .child(
-                        self.bento_tile(4, "controls-sun.svg", label(4), detail(4), None, cx)
-                            .flex_1(),
-                    ),
-            )
+            .relative()
+            .child(place(
+                self.bento_tile(0, "bar-wifi.svg", label(0), detail(0), None, cx),
+                tiles[0],
+            ))
+            .child(place(
+                self.bento_tile(1, "bar-bluetooth.svg", label(1), detail(1), None, cx),
+                tiles[1],
+            ))
+            .child(place(
+                self.bento_tile(2, sound_icon, label(2), detail(2), meta(2), cx),
+                tiles[2],
+            ))
+            .child(place(
+                self.bento_tile(
+                    3,
+                    "controls-mixer.svg",
+                    "Mixer".into(),
+                    mixer_detail,
+                    None,
+                    cx,
+                ),
+                tiles[3],
+            ))
+            .child(place(
+                self.bento_tile(4, "controls-sun.svg", label(4), detail(4), None, cx),
+                tiles[4],
+            ))
     }
 }

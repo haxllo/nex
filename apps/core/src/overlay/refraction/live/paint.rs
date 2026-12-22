@@ -3,7 +3,7 @@
 //! Text ink is independent: e.g. a dark strip and bright popup can share
 //! the same underlying app without either lending the other its ink.
 use super::{
-    Geometry, Plane, Presenter,
+    Geometry, MAX_SHEETS, Plane, Presenter,
     launcher::{
         liquid_look,
         gate::Ticket,
@@ -91,9 +91,9 @@ impl Lens {
 /// Shoulder width and optical corner radius of each sheet, CSS px, derived
 /// from the sheet size and contour radius exactly as the shader's automatic
 /// defaults do. Zero marks an absent sheet.
-pub(super) fn lens_parameters(geometry: Geometry) -> [(f32, f32); 2] {
+pub(super) fn lens_parameters(geometry: Geometry) -> [(f32, f32); MAX_SHEETS] {
     let scale = geometry.dpi as f32 / 96.0;
-    let mut out = [(0.0f32, 0.0f32); 2];
+    let mut out = [(0.0f32, 0.0f32); MAX_SHEETS];
     for (i, plane) in geometry.planes.into_iter().enumerate() {
         let Some(plane) = plane else { continue };
         let half_w = plane.sheet.w as f32 / (2.0 * scale);
@@ -110,8 +110,8 @@ pub(super) struct Composite {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     geometry: Geometry,
-    looks: [Look; 2],
-    lenses: [Option<Lens>; 2],
+    looks: [Look; MAX_SHEETS],
+    lenses: [Option<Lens>; MAX_SHEETS],
 }
 
 impl Composite {
@@ -120,15 +120,15 @@ impl Composite {
         context: &ID3D11DeviceContext,
         geometry: Geometry,
     ) -> Result<Self, String> {
-        let mut lenses = [None, None];
+        let mut lenses: [Option<Lens>; MAX_SHEETS] = std::array::from_fn(|_| None);
         for (i, plane) in geometry.planes.into_iter().enumerate() {
             if let Some(p) = plane {
                 lenses[i] = Some(Lens::new(device, context, p)?);
             }
         }
         let params = lens_parameters(geometry);
-        let mut looks = [liquid_look(), liquid_look()];
-        for i in 0..2 {
+        let mut looks = std::array::from_fn(|_| liquid_look());
+        for i in 0..MAX_SHEETS {
             if lenses[i].is_some() {
                 looks[i].liquid_width = params[i].0;
                 looks[i].liquid_radius = params[i].1;
@@ -145,7 +145,7 @@ impl Composite {
 
     /// Publish explicit lens parameters for each sheet so a resize can
     /// interpolate the shoulder width and optical corner radius.
-    pub(super) fn set_lens_parameters(&mut self, params: [(f32, f32); 2]) {
+    pub(super) fn set_lens_parameters(&mut self, params: [(f32, f32); MAX_SHEETS]) {
         for (i, (width, radius)) in params.into_iter().enumerate() {
             if self.lenses[i].is_some() && width > 0.0 {
                 self.looks[i].liquid_width = width;
@@ -155,11 +155,8 @@ impl Composite {
     }
 
     /// The lens parameters currently published to the shader.
-    pub(super) fn current_lens_parameters(&self) -> [(f32, f32); 2] {
-        [
-            (self.looks[0].liquid_width, self.looks[0].liquid_radius),
-            (self.looks[1].liquid_width, self.looks[1].liquid_radius),
-        ]
+    pub(super) fn current_lens_parameters(&self) -> [(f32, f32); MAX_SHEETS] {
+        std::array::from_fn(|i| (self.looks[i].liquid_width, self.looks[i].liquid_radius))
     }
 
     pub(super) fn draw(&self, source: &ID3D11Texture2D) -> Result<(), String> {
@@ -191,7 +188,7 @@ impl Composite {
         destination.present()
     }
 
-    pub(super) fn acknowledge(&self, tickets: &[Option<Ticket>; 2]) -> Result<(), String> {
+    pub(super) fn acknowledge(&self, tickets: &[Option<Ticket>]) -> Result<(), String> {
         for (lens, ticket) in self.lenses.iter().zip(tickets) {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
                 let tone = lens.ink.tone().ok_or("missing glass ink")?;
@@ -209,7 +206,7 @@ impl Composite {
 
     pub(super) fn vote(
         &mut self,
-        tickets: &[Option<Ticket>; 2],
+        tickets: &[Option<Ticket>],
         wake: &(dyn Fn() + Send + Sync),
     ) -> Result<(), String> {
         let now = Instant::now();

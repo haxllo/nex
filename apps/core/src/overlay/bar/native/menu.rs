@@ -729,7 +729,9 @@ impl Client for Menu {
                 )
                 .is_some()
         };
+        let home = self.page == Some(Page::Home);
         let fallback = glass
+            && !home
             && (!planned
                 || (self.optical_attempted && self.optic.as_ref().is_none_or(|o| o.fallback())));
         self.material.popup_style(self.light, fallback)
@@ -777,8 +779,10 @@ impl Render for Menu {
                     }
                     let life = self.lifetime.clone();
                     let band = self.band;
+                    let tiles = (self.page == Some(Page::Home))
+                        .then(|| rhythm::home_tiles(band.w, band.h, band.dpi));
                     self.optic = crate::overlay::refraction::popover::Optic::start(
-                        hwnd, scope, (band.x, band.y, band.w, band.h), band.dpi,
+                        hwnd, scope, (band.x, band.y, band.w, band.h), band.dpi, tiles,
                         move || life.live.load(Ordering::Acquire) && win::owned(hwnd, life.token)
                             && (scope == Scope::Display || previous.is_some_and(|p| p.valid()))
                             && super::acrylic::revision() == settings
@@ -1074,12 +1078,10 @@ impl Render for Menu {
         } else {
             list.into_any_element()
         };
-        let body = if self.page == Some(Page::Home) {
+        let home_bento = self.page == Some(Page::Home);
+        let body = if home_bento {
             div()
                 .size_full()
-                .flex()
-                .flex_col()
-                .p(px(rhythm::FRAME))
                 .relative()
                 .top(px(body_slide))
                 .opacity(body_opacity)
@@ -1102,13 +1104,15 @@ impl Render for Menu {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .rounded(px(16.))
-            .when(!self.backdrop.live(), |s| s.bg(self.theme.panel_surface))
+            .when(!home_bento, |s| s.rounded(px(16.)))
+            .when(!home_bento && !self.backdrop.live(), |s| {
+                s.bg(self.theme.panel_surface)
+            })
             .text_color(ink)
             .font_family(LauncherType::family())
             .text_size(px(14.))
             .line_height(px(20.))
-            .when(self.backdrop.live(), |s| {
+            .when(self.backdrop.live() && !home_bento, |s| {
                 s.relative().child(crate::overlay::gpui_acrylic::outline(16.))
             })
             // Pending live Glass paints nothing: the popup stays transparent

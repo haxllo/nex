@@ -1,8 +1,9 @@
 //! Shared live optical Glass surface.
 //!
-//! One nonactivating HWND whose lower DirectComposition tree carries one or
-//! two independent rounded sheets over a captured backdrop: the Dock strip and
-//! picker, the Launcher panel, an AppBar dropdown. Display or window capture is
+//! One nonactivating HWND whose lower DirectComposition tree carries up to
+//! five independent rounded sheets over a captured backdrop: the Dock strip
+//! and picker, the Launcher panel, an AppBar dropdown or the Control Center
+//! bento tiles. Display or window capture is
 //! separately authorized in Settings. All frames stay on the local GPU; only
 //! checked, padded sheet crops reach the lens shader.
 //!
@@ -43,6 +44,10 @@ use windows_sys::Win32::{
 };
 
 const WAIT: Duration = Duration::from_secs(2);
+
+/// Maximum independent rounded sheets composited into one surface. The Dock
+/// uses two (strip + picker), Control Center Home uses one per bento tile.
+pub(crate) const MAX_SHEETS: usize = 5;
 
 /// One optical sheet inside the owner window, in physical pixels. `radius_dip`
 /// is the sheet's visual corner radius (16 for the Dock and Launcher, 12 for
@@ -88,11 +93,32 @@ pub(super) struct Plane {
     pub(super) crop: Crop,
 }
 
+/// Sheet geometry passed to the planner. Existing two-sheet callers keep
+/// their `[Option<Sheet>; 2]` literals; multi-tile surfaces pass the full
+/// `MAX_SHEETS` array.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Sheets(pub(crate) [Option<Sheet>; MAX_SHEETS]);
+
+impl From<[Option<Sheet>; 2]> for Sheets {
+    fn from(value: [Option<Sheet>; 2]) -> Self {
+        let mut out = [None; MAX_SHEETS];
+        out[0] = value[0];
+        out[1] = value[1];
+        Self(out)
+    }
+}
+
+impl From<[Option<Sheet>; MAX_SHEETS]> for Sheets {
+    fn from(value: [Option<Sheet>; MAX_SHEETS]) -> Self {
+        Self(value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Geometry {
     pub(super) size: (u32, u32),
     pub(super) dpi: u32,
-    pub(super) planes: [Option<Plane>; 2],
+    pub(super) planes: [Option<Plane>; MAX_SHEETS],
 }
 
 impl Geometry {
@@ -103,19 +129,31 @@ impl Geometry {
     fn measure(
         size: (u32, u32),
         dpi: u32,
-        sheets: [Option<Sheet>; 2],
+        sheets: impl Into<Sheets>,
         origin: (i32, i32),
         source: Rect,
         within: Rect,
     ) -> Option<Self> {
+        let sheets = sheets.into().0;
         let first = sheets[0]?;
-        if dpi == 0
-            || !first.inside(size)
-            || sheets[1].is_some_and(|p| {
-                !p.inside(size) || p.y.checked_add(p.h).is_none_or(|bottom| bottom >= first.y)
-            })
-        {
+        if dpi == 0 || !first.inside(size) {
             return None;
+        }
+        let mut present = Vec::with_capacity(MAX_SHEETS);
+        for sheet in sheets.iter().flatten() {
+            if !sheet.inside(size) {
+                return None;
+            }
+            if present.iter().any(|other: &Sheet| {
+                let left = other.x.max(sheet.x);
+                let top = other.y.max(sheet.y);
+                let right = (other.x + other.w).min(sheet.x + sheet.w);
+                let bottom = (other.y + other.h).min(sheet.y + sheet.h);
+                left < right && top < bottom
+            }) {
+                return None;
+            }
+            present.push(*sheet);
         }
         let within = Rect {
             l: within.l.max(source.l),
@@ -127,7 +165,7 @@ impl Geometry {
             return None;
         }
         let wanted = u32::try_from((u64::from(BLUR_PAD) * u64::from(dpi)).div_ceil(96)).ok()?;
-        let mut planes = [None, None];
+        let mut planes = [None; MAX_SHEETS];
         for (i, sheet) in sheets.into_iter().enumerate() {
             let Some(s) = sheet else { continue };
             let Rect { l: x, t: y, .. } = s.at(origin)?;
@@ -151,8 +189,8 @@ impl Geometry {
         Some(Self { size, dpi, planes })
     }
 
-    fn source_areas(self, source: Rect) -> Option<[Option<Rect>; 2]> {
-        let mut areas = [None, None];
+    fn source_areas(self, source: Rect) -> Option<[Option<Rect>; MAX_SHEETS]> {
+        let mut areas = [None; MAX_SHEETS];
         for (i, plane) in self.planes.into_iter().enumerate() {
             if let Some(Plane { crop, .. }) = plane {
                 let (w, h) = crop.size();
@@ -182,11 +220,8 @@ pub(crate) fn placement_test_crops(
 ) -> Option<[Option<(i32, i32, i32, i32)>; 2]> {
     let source = Rect { l, t, r, b };
     let geometry = Geometry::measure(size, dpi, sheets, origin, source, source)?;
-    Some(
-        geometry
-            .source_areas(source)?
-            .map(|r| r.map(|r| (r.l, r.t, r.r, r.b))),
-    )
+    let areas = geometry.source_areas(source)?;
+    Some([0, 1].map(|i| areas[i].map(|r| (r.l, r.t, r.r, r.b))))
 }
 
 /// Public status categories contain no title, path or window identity.
@@ -248,7 +283,7 @@ pub(crate) struct Plan {
     pub(crate) origin: (i32, i32),
     pub(crate) geometry: Geometry,
     pub(super) backdrop: Backdrop,
-    pub(super) areas: [Option<Rect>; 2],
+    pub(super) areas: [Option<Rect>; MAX_SHEETS],
 }
 
 impl Plan {
@@ -257,7 +292,7 @@ impl Plan {
         epoch: u32,
         size: (u32, u32),
         dpi: u32,
-        sheets: [Option<Sheet>; 2],
+        sheets: impl Into<Sheets>,
         origin: (i32, i32),
         backdrop: Backdrop,
     ) -> Option<Self> {
@@ -273,7 +308,7 @@ impl Plan {
         epoch: u32,
         size: (u32, u32),
         dpi: u32,
-        sheets: [Option<Sheet>; 2],
+        sheets: impl Into<Sheets>,
         origin: (i32, i32),
         backdrop: Backdrop,
         within: Rect,
@@ -348,7 +383,7 @@ struct Show {
     /// instead of tearing the optical surface down and falling back to solid.
     plan: Mutex<Plan>,
     first: Ticket,
-    second: Mutex<Option<Ticket>>,
+    rest: Mutex<[Option<Ticket>; MAX_SHEETS - 1]>,
     /// Poked when the owner publishes a new plan, so a re-clip is composed
     /// from the retained backdrop image instead of waiting for Windows to
     /// emit another captured frame (a static desktop emits none).
@@ -361,47 +396,56 @@ impl Show {
     fn plan(&self) -> Plan {
         *self.plan.lock().unwrap_or_else(|p| p.into_inner())
     }
-    fn tickets(&self) -> [Option<Ticket>; 2] {
-        [
-            Some(self.first.clone()),
-            self.second.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-        ]
+    fn tickets(&self) -> [Option<Ticket>; MAX_SHEETS] {
+        let rest = self.rest.lock().unwrap_or_else(|p| p.into_inner());
+        std::array::from_fn(|i| {
+            if i == 0 {
+                Some(self.first.clone())
+            } else {
+                rest[i - 1].clone()
+            }
+        })
     }
     fn fail(&self) {
         self.first.fail();
-        if let Some(ticket) = self.second.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let mut rest = self.rest.lock().unwrap_or_else(|p| p.into_inner());
+        for ticket in rest.iter_mut().filter_map(Option::take) {
             ticket.fail();
         }
     }
     fn failed(&self) -> bool {
         self.first.failed()
             || self
-                .second
+                .rest
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .is_some_and(Ticket::failed)
+                .iter()
+                .flatten()
+                .any(Ticket::failed)
     }
     fn retire(&self) {
         self.first.retire();
-        if let Some(ticket) = self.second.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let mut rest = self.rest.lock().unwrap_or_else(|p| p.into_inner());
+        for ticket in rest.iter_mut().filter_map(Option::take) {
             ticket.retire();
         }
     }
-    /// Publish a new geometry for the same surface. A second sheet that
-    /// appears gets its own receipt; an already-live first receipt stays live
-    /// throughout.
+    /// Publish a new geometry for the same surface. Every new sheet gets its
+    /// own receipt; an already-live first receipt stays live throughout.
     fn update(&self, next: Plan) {
         *self.plan.lock().unwrap_or_else(|p| p.into_inner()) = next;
-        let mut second = self.second.lock().unwrap_or_else(|p| p.into_inner());
-        if next.geometry.planes[1].is_none() {
-            *second = None;
-        } else if second.is_none()
-            && let Some(stamp) = launcher::now_qpc()
-        {
-            *second = Some(Ticket::new(stamp));
+        let mut rest = self.rest.lock().unwrap_or_else(|p| p.into_inner());
+        let stamp = launcher::now_qpc();
+        for i in 0..MAX_SHEETS - 1 {
+            if next.geometry.planes[i + 1].is_none() {
+                rest[i] = None;
+            } else if rest[i].is_none()
+                && let Some(stamp) = stamp
+            {
+                rest[i] = Some(Ticket::new(stamp));
+            }
         }
-        drop(second);
+        drop(rest);
         // A full channel already holds a wake, which reads this latest plan.
         let _ = self.wake.try_send(());
     }
@@ -559,7 +603,9 @@ impl Glass {
         let show = Arc::new(Show {
             plan: Mutex::new(plan),
             first: Ticket::new(stamp),
-            second: Mutex::new(plan.geometry.planes[1].map(|_| Ticket::new(stamp))),
+            rest: Mutex::new(std::array::from_fn(|i| {
+                plan.geometry.planes[i + 1].map(|_| Ticket::new(stamp))
+            })),
             wake: self.wake.clone().expect("wake sender exists with the worker"),
             policy: self.policy.clone(),
             pending_teardown: Arc::new(AtomicBool::new(true)),
@@ -577,13 +623,18 @@ impl Glass {
         true
     }
 
-    pub(crate) fn faces(&self) -> [Face; 2] {
-        let Some(show) = self.current.as_ref() else { return [Face::default(), Face::default()] };
-        let second = show.second.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        [
-            Face { live: show.first.ink() },
-            Face { live: second.as_ref().and_then(Ticket::ink) },
-        ]
+    pub(crate) fn faces(&self) -> [Face; MAX_SHEETS] {
+        let Some(show) = self.current.as_ref() else {
+            return std::array::from_fn(|_| Face::default());
+        };
+        let rest = show.rest.lock().unwrap_or_else(|p| p.into_inner());
+        std::array::from_fn(|i| Face {
+            live: if i == 0 {
+                show.first.ink()
+            } else {
+                rest[i - 1].as_ref().and_then(Ticket::ink)
+            },
+        })
     }
 }
 
@@ -709,13 +760,17 @@ const MORPH: Duration = Duration::from_millis(160);
 /// sheet's values to the new ones instead of snapping.
 struct Morph {
     started: Instant,
-    from: [(f32, f32); 2],
-    to: [(f32, f32); 2],
+    from: [(f32, f32); MAX_SHEETS],
+    to: [(f32, f32); MAX_SHEETS],
 }
 
 impl Morph {
-    fn begin(from: [(f32, f32); 2], to: [(f32, f32); 2]) -> Option<Self> {
-        let changed = (0..2).any(|i| from[i] != to[i] && from[i].0 > 0.0 && to[i].0 > 0.0);
+    fn begin(
+        from: [(f32, f32); MAX_SHEETS],
+        to: [(f32, f32); MAX_SHEETS],
+    ) -> Option<Self> {
+        let changed =
+            (0..MAX_SHEETS).any(|i| from[i] != to[i] && from[i].0 > 0.0 && to[i].0 > 0.0);
         changed.then(|| Self {
             started: Instant::now(),
             from,
@@ -727,18 +782,18 @@ impl Morph {
     /// clock. Per-frame geometry animation (a Launcher height tween feeding new
     /// plans) would otherwise restart the 160 ms tween on every frame and make
     /// the curvature lag behind the bounds until after the bounds settled.
-    fn retarget(&mut self, to: [(f32, f32); 2]) {
+    fn retarget(&mut self, to: [(f32, f32); MAX_SHEETS]) {
         self.to = to;
     }
 
     /// Interpolated parameters at `now` (ease-out cubic) and whether the
     /// morph has settled on its target. A sheet that appeared or vanished
     /// takes its target directly.
-    fn sample(&self, now: Instant) -> ([(f32, f32); 2], bool) {
+    fn sample(&self, now: Instant) -> ([(f32, f32); MAX_SHEETS], bool) {
         let raw = (now.duration_since(self.started).as_secs_f32() / MORPH.as_secs_f32()).min(1.0);
         let k = 1.0 - (1.0 - raw).powi(3);
         let mut out = self.to;
-        for i in 0..2 {
+        for i in 0..MAX_SHEETS {
             if self.from[i].0 > 0.0 && self.to[i].0 > 0.0 {
                 out[i] = (
                     self.from[i].0 + (self.to[i].0 - self.from[i].0) * k,
@@ -812,7 +867,7 @@ fn retarget(
             // Start the new geometry on the old curvature so it glides instead
             // of snapping; the shader's explicit overrides need a real sheet.
             let mut start = from;
-            for i in 0..2 {
+            for i in 0..MAX_SHEETS {
                 if start[i].0 <= 0.0 {
                     start[i] = to[i];
                 }
@@ -853,7 +908,10 @@ fn render(
         return Err("source changed after commit".into());
     }
     paint.acknowledge(&tickets)?;
-    let [first, second] = [tickets[0].as_ref().and_then(Ticket::ink), tickets[1].as_ref().and_then(Ticket::ink)];
+    let [first, second] = [
+        tickets[0].as_ref().and_then(Ticket::ink),
+        tickets[1].as_ref().and_then(Ticket::ink),
+    ];
     crate::logging::info(&format!(
         "[gpui] {} live Glass ink={first:?} second={second:?}",
         show.policy.role,
@@ -1023,8 +1081,8 @@ mod in_place_tests {
 
     #[test]
     fn a_resize_morphs_curvature_between_sheet_parameters_and_settles() {
-        let from = [(28.8, 28.8), (0.0, 0.0)];
-        let to = [(36.0, 36.0), (30.0, 30.0)];
+        let from = [(28.8, 28.8), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let to = [(36.0, 36.0), (30.0, 30.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
         let morph = Morph::begin(from, to).expect("changed sheet parameters morph");
         let (start, done) = morph.sample(morph.started);
         assert!(!done);
@@ -1042,9 +1100,9 @@ mod in_place_tests {
 
     #[test]
     fn an_in_flight_morph_redirects_without_restarting_its_clock() {
-        let from = [(20.0, 20.0), (0.0, 0.0)];
-        let first = [(30.0, 30.0), (0.0, 0.0)];
-        let next = [(36.0, 36.0), (0.0, 0.0)];
+        let from = [(20.0, 20.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let first = [(30.0, 30.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        let next = [(36.0, 36.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
         let mut morph = Morph::begin(from, first).unwrap();
         let started = morph.started;
         morph.retarget(next);
@@ -1072,7 +1130,7 @@ mod in_place_tests {
         let show = Show {
             plan: Mutex::new(strip_only),
             first: Ticket::new(0),
-            second: Mutex::new(None),
+            rest: Mutex::new([None, None, None, None]),
             wake: bounded(1).0,
             policy: Policy {
                 valid: Arc::new(|_: &Plan| true),
@@ -1084,12 +1142,14 @@ mod in_place_tests {
             pending_teardown: Arc::new(AtomicBool::new(false)),
         };
         show.update(plan(2, true));
-        let picker = show.second.lock().unwrap().clone().expect("picker receipt");
+        let picker = show.rest.lock().unwrap()[0]
+            .clone()
+            .expect("picker receipt");
         assert!(show.first.pending());
         assert!(picker.pending());
         assert!(show.first.current());
         show.update(strip_only);
-        assert!(show.second.lock().unwrap().is_none());
+        assert!(show.rest.lock().unwrap()[0].is_none());
         show.first.fail();
         assert!(show.failed());
     }

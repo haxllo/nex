@@ -915,7 +915,8 @@ impl Render for Dock {
                 }
             }
         }
-        let [strip_face, picker_face] = self.glass.faces();
+        let faces = self.glass.faces();
+        let (strip_face, picker_face) = (faces[0], faces[1]);
         // The pending live sheet paints nothing in the top tree (no scrim, no
         // guessed ink), but icons are images and would otherwise float over
         // the desktop before the glass lands. Hide each sheet's content until

@@ -226,6 +226,7 @@ mod tests {
             close: None,
             applied: None,
             sheet: None,
+            fade: 1.0,
             shown_at: std::time::Instant::now(),
             retried_at: std::time::Instant::now(),
             retried_failure: false,
@@ -269,9 +270,9 @@ mod tests {
             close: Some(owner::CloseMotion {
                 id: 7, from_client: rect, to_client: rect, from_sheet: rect, to_sheet: rect,
                 started: now, duration: std::time::Duration::from_millis(150),
-                face: Face::Solid, policy_revision: 0,
+                from_fade: 1.0, face: Face::Solid, policy_revision: 0,
             }),
-            applied: Some(rect), sheet: Some(rect), shown_at: now, retried_at: now,
+            applied: Some(rect), sheet: Some(rect), fade: 1.0, shown_at: now, retried_at: now,
             retried_failure: false, background: Some(crate::config::PanelBackground::Black),
         }));
         owner::hide();

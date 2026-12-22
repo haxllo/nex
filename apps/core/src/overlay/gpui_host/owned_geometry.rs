@@ -117,15 +117,39 @@ pub(super) fn placement(work: Rect, dpi: u32, desired: f64) -> Option<Rect> {
     })
 }
 
-/// Translate a settled client rectangle along the chosen monitor's vertical
-/// centreline. Keeping dimensions fixed avoids a first-open resize, changing
-/// the lens swap chain extent, and DPI-dependent hit-target changes.
-pub(super) fn reveal_placement(work: Rect, target: Rect, entry: LauncherEntry, progress: f32) -> Rect {
-    let bottom = work.top.saturating_add(work.height).saturating_sub(target.height).saturating_sub(2);
+/// Short directional lift/drop in DIP: enough to read as arriving from the
+/// bottom or top edge without a long slide across the screen. The sheet itself
+/// still grows from its bottom or top anchor.
+pub(super) const REVEAL_TRAVEL_DIP: f64 = 16.0;
+
+/// Translate a settled client rectangle by the short directional travel along
+/// the chosen monitor's vertical centreline. Keeping dimensions fixed avoids a
+/// first-open resize, changing the lens swap chain extent, and DPI-dependent
+/// hit-target changes.
+pub(super) fn reveal_placement(
+    work: Rect,
+    target: Rect,
+    entry: LauncherEntry,
+    dpi: u32,
+    progress: f32,
+) -> Rect {
+    let travel = ((REVEAL_TRAVEL_DIP * f64::from(dpi) / 96.).round() as i32).max(1);
+    let bottom_room = work
+        .top
+        .saturating_add(work.height)
+        .saturating_sub(target.height)
+        .saturating_sub(2);
     let start = match entry {
         LauncherEntry::Direct => target.top,
-        LauncherEntry::DockAllApps => bottom.max(target.top),
-        LauncherEntry::AppBarSearch => work.top.min(target.top),
+        LauncherEntry::DockAllApps => target
+            .top
+            .saturating_add(travel)
+            .min(bottom_room.max(target.top)),
+        LauncherEntry::AppBarSearch => target
+            .top
+            .saturating_sub(travel)
+            .max(work.top)
+            .min(target.top),
     };
     let p = f64::from(progress.clamp(0.0, 1.0));
     let top = (f64::from(start) + (f64::from(target.top) - f64::from(start)) * p).round() as i32;
@@ -327,11 +351,11 @@ mod tests {
         for dpi in [96, 120, 144] {
             for (entry, desired) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
                 let final_client = placement(work, dpi, desired).unwrap();
-                let source_client = reveal_placement(work, final_client, entry, 0.);
+                let source_client = reveal_placement(work, final_client, entry, dpi, 0.);
                 let source_sheet = reveal_sheet(final_client, dpi, entry, 0.);
                 let full = reveal_sheet(final_client, dpi, Direct, 1.);
                 for start in [0.2, 0.55, 1.] {
-                    let from_client = reveal_placement(work, final_client, entry, start);
+                    let from_client = reveal_placement(work, final_client, entry, dpi, start);
                     let from_sheet = reveal_sheet(final_client, dpi, entry, start);
                     assert_eq!(mix_rect(from_client, source_client, 0.), from_client);
                     assert_eq!(mix_rect(from_sheet, source_sheet, 0.), from_sheet);
@@ -369,7 +393,9 @@ mod tests {
         for dpi in [96, 120, 144] {
             for (entry, desired) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
                 let final_rect = placement(work, dpi, desired).unwrap();
-                let initial = reveal_placement(work, final_rect, entry, 0.0);
+                let initial = reveal_placement(work, final_rect, entry, dpi, 0.0);
+                let travel = ((REVEAL_TRAVEL_DIP * f64::from(dpi) / 96.).round() as i32).max(1);
+                assert_eq!((initial.top - final_rect.top).abs(), travel);
                 if entry == DockAllApps { assert!(initial.top >= final_rect.top); }
                 else { assert!(initial.top <= final_rect.top); }
                 let mut last = initial.top;
@@ -377,7 +403,7 @@ mod tests {
                 assert!(previous.width < final_rect.width && previous.height < final_rect.height);
                 for frame in 0..=9 {
                     let p = frame as f32 / 9.;
-                    let current = reveal_placement(work, final_rect, entry, p);
+                    let current = reveal_placement(work, final_rect, entry, dpi, p);
                     assert_eq!((current.left, current.width, current.height), (final_rect.left, final_rect.width, final_rect.height));
                     assert!(current.top >= work.top);
                     assert!(current.top + current.height <= work.top + work.height);
@@ -395,8 +421,8 @@ mod tests {
                     }
                     previous = sheet;
                 }
-                assert_eq!(reveal_placement(work, final_rect, entry, 1.0), final_rect);
-                assert_eq!(reveal_placement(work, final_rect, Direct, 0.0), final_rect);
+                assert_eq!(reveal_placement(work, final_rect, entry, dpi, 1.0), final_rect);
+                assert_eq!(reveal_placement(work, final_rect, Direct, dpi, 0.0), final_rect);
                 let full = Rect { left: 0, top: 0, width: final_rect.width, height: final_rect.height };
                 assert_eq!(reveal_sheet(final_rect, dpi, entry, 1.), full);
                 assert_eq!(reveal_sheet(final_rect, dpi, Direct, 0.), full);

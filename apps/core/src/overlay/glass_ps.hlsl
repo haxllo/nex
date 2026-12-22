@@ -47,6 +47,7 @@ cbuffer CB : register(b0)
     float4 uLens[24]; // lens i: [i] centre xy + half size zw, device px   [MAX_LENSES + i] clip rectangle x0 y0 x1 y1, device px   [2 * MAX_LENSES + i] x: radius device px  y: opacity
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
     float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
+    float4 uFade;    // x = whole-surface opacity (directional reveal/reverse fade)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -836,7 +837,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             o = ApplyLens(i, o, pos.xy);
     }
     if (uExt.x > 0.5 && (any(isnan(o)) || any(isinf(o)))) return float4(1, 0, 1, 1);
-    return o;
+    return o * saturate(uFade.x);
 }
 
 // Test-only entry. Signed pixel-space motion is the real shader math;

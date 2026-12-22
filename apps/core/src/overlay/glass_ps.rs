@@ -109,6 +109,8 @@ pub struct Look {
     pub tint: [f32; 4],
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
+    /// Whole-surface opacity, 0..=1, used by directional reveal and reverse.
+    pub fade: f32,
 }
 
 impl Look {
@@ -139,6 +141,7 @@ impl Look {
             liquid_radius: 0.0,
             tint,
             shadow: [0.16, 2.0, 30.0],
+            fade: 1.0,
         }
     }
 
@@ -199,6 +202,7 @@ impl Look {
             liquid_radius: 0.0,
             tint,
             shadow: [0.16, 2.0, 30.0],
+            fade: 1.0,
         }
     }
 }
@@ -258,6 +262,7 @@ impl Look {
             // A solid strip casts nothing: the band below it is the app's own
             // title bar, and a shadow there was the CIQ-327 complaint.
             shadow: [0.0, 0.0, 0.0],
+            fade: 1.0,
         }
     }
 }
@@ -285,6 +290,7 @@ struct Cb {
     lens: [[f32; 4]; 3 * MAX_LENSES],
     classic: [f32; 4],
     liquid: [f32; 4],
+    fade: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -807,6 +813,7 @@ impl GlassPs {
                 if look.liquid { 1.0 } else { 0.0 },
             ],
             liquid: [look.liquid_width, look.liquid_radius, 0.0, 0.0],
+            fade: [look.fade.clamp(0.0, 1.0); 4],
             ..Cb::default()
         }
     }
@@ -924,6 +931,7 @@ mod tests {
         assert_eq!(look.rim_frost, 0.12);
         assert_eq!(look.shadow, [0.16, 2.0, 30.0]);
         assert_eq!(look.tint, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(look.fade, 1.0);
     }
 
     /// The look asked for is a wide, even frost — much wider than the lens

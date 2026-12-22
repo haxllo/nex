@@ -901,10 +901,7 @@ impl PanelSpike {
         } else {
             // Optical/Acrylic body is on the lower tree. Solid has no
             // lower body, so let its rounded GPUI face remain visible.
-            let alpha = owned_window::reveal_ink_opacity();
-            root.opacity(if self.material_face == launcher_surface::Face::Solid {
-                0.45 + 0.55 * alpha
-            } else { alpha })
+            root.opacity(owned_window::reveal_ink_opacity())
         }
     }
 
@@ -2731,9 +2728,7 @@ impl Render for PanelSpike {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
         let closing = owned_window::is_closing();
-        if closing {
-            window.request_animation_frame();
-        } else {
+        if !closing {
             if owned_window::advance_motion(Instant::now()) {
                 window.request_animation_frame();
             }
@@ -2780,9 +2775,9 @@ impl Render for PanelSpike {
         }
         if !closing {
             self.apply_foreground(self.base_mode, cx);
-            if owned_window::advance_reveal(Instant::now(), !self.reveal_face_pending()) {
-                window.request_animation_frame();
-            }
+            // Start the reveal clock as soon as the usable face exists; the
+            // private owner timer drives every morph/fade frame from here.
+            owned_window::prime_reveal(Instant::now(), !self.reveal_face_pending());
         }
         if self.ink_transition.active() {
             window.request_animation_frame();

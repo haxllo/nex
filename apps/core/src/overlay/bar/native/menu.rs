@@ -1132,16 +1132,20 @@ fn feedback(theme: Theme, face: Face) -> (Rgba, Rgba) {
     }
 }
 
-#[test]
-fn gpui_popup_hover_keeps_checked_faces_opaque_and_raised_controls_visible() {
-    for mode in [ThemeMode::Light, ThemeMode::Dark] {
-        let theme = Theme::for_mode(mode);
-        let (hover, press) = feedback(theme, Face::Accent);
-        assert_eq!((hover.a, press.a), (1., 1.));
-        assert!(blue(theme).b > hover.b && hover.b > press.b);
-        let (plain, down) = feedback(theme, Face::Plain);
-        let (raised, pushed) = feedback(theme, Face::Raised);
-        assert!(plain.a < down.a && raised.a > 0.16 && raised.a < pushed.a);
+#[cfg(test)]
+mod gpui_popup_feedback_tests {
+    use super::{Face, Theme, ThemeMode, blue, feedback};
+    #[test]
+    fn gpui_popup_hover_keeps_checked_faces_opaque_and_raised_controls_visible() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = Theme::for_mode(mode);
+            let (hover, press) = feedback(theme, Face::Accent);
+            assert_eq!((hover.a, press.a), (1., 1.));
+            assert!(blue(theme).b > hover.b && hover.b > press.b);
+            let (plain, down) = feedback(theme, Face::Plain);
+            let (raised, pushed) = feedback(theme, Face::Raised);
+            assert!(plain.a < down.a && raised.a > 0.16 && raised.a < pushed.a);
+        }
     }
 }
 

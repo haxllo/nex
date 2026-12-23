@@ -2844,7 +2844,7 @@ impl Render for PanelSpike {
             self.apply_foreground(self.base_mode, cx);
             // Start the reveal clock as soon as the usable face exists; the
             // private owner timer drives every morph/fade frame from here.
-            owned_window::prime_reveal(Instant::now(), !self.reveal_face_pending());
+            owned_window::prime_reveal(!self.reveal_face_pending());
         }
         if self.ink_transition.active() {
             window.request_animation_frame();

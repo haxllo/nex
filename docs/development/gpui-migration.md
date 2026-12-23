@@ -203,12 +203,14 @@ anchor. A private 16 ms owner timer drives every
 reveal geometry and fade frame (as it already does for reverse dismissal), so
 unrelated GPUI renders cannot over-publish intermediate geometry or lens
 plans. The settled client and lens swap-chain extent stay fixed while the
-shape, crop, input contour and origin change. The whole surface fades with the
-morph on a smoothstep clock over the same 150 ms duration: open fade rises
-0 → 1 and reverse falls 1 → 0, applied both to GPUI content (from the applied
-plan's stored fade) and to the live lens output in the shader. The fade is
-deliberately separate from ease-out cubic geometry progress so the first visible
-16 ms frame is only a few percent opaque rather than jumping to ~29%. Before
+shape, crop, input contour and origin change. Geometry and whole-surface fade share
+one smoothstep clock over the same 150 ms duration, for both open and reverse,
+so every frame moves and fades together. Open fade rises 0 → 1 and reverse
+falls 1 → 0, applied both to GPUI content (from the applied plan's stored fade)
+and to the live lens output in the shader. Before the clock starts, the owner
+presents an explicit progress-0 / fade-0 frame (lens and transparent GPUI); the
+shallow smoothstep start then makes the first visible 16 ms frame only a few
+percent opaque and only a few percent moved instead of jumping to ~29%. Before
 posting each directional GPUI frame the owner waits (bounded 12 ms) for the
 Glass worker to present the matching plan, so content and native region do not
 run ahead of the lower sheet.

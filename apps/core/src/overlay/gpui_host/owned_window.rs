@@ -58,23 +58,25 @@ impl HeightMotion {
 struct RevealMotion {
     entry: LauncherEntry,
     requested: Instant,
+    /// Set by Render when the usable face exists. The owner timer presents an
+    /// explicit progress-0 frame first, then starts the animation clock.
+    ready: bool,
     started: Option<Instant>,
     seed: Option<ReopenSeed>,
 }
 
 impl RevealMotion {
+    /// Geometry and opacity share one smooth progress curve and one clock so
+    /// every frame moves and fades together instead of using mismatched
+    /// timing curves.
     fn sample(self, now: Instant) -> (f32, bool) {
-        self.started.map_or((0., false), |start| motion::progress(start, now, motion::LAUNCHER_REVEAL))
+        let Some(start) = self.started else { return (0., false) };
+        let (t, done) = motion::linear_progress(start, now, motion::LAUNCHER_REVEAL);
+        (motion::smoothstep(t), done)
     }
 
-    /// Whole-surface fade starts from zero on a smooth curve over the same
-    /// duration. It deliberately does not reuse ease-out cubic geometry
-    /// progress, whose first 16 ms step is already ~29% and reads as a pop on
-    /// the first visible frame.
     fn fade(self, now: Instant) -> f32 {
-        let Some(start) = self.started else { return 0.0 };
-        let (t, _) = motion::linear_progress(start, now, motion::LAUNCHER_REVEAL);
-        motion::smoothstep(t)
+        self.sample(now).0
     }
 }
 
@@ -111,8 +113,9 @@ struct CloseMotion {
 impl CloseMotion {
     fn sample(self, now: Instant) -> (Rect, Rect, bool) {
         let (t, done) = motion::linear_progress(self.started, now, self.duration);
-        // Exact time reverse of the entrance's ease-out cubic.
-        let p = t.powi(3);
+        // The reverse uses the same smooth clock for geometry and fade so the
+        // shape and opacity leave and return together.
+        let p = motion::smoothstep(t);
         (geometry::mix_rect(self.from_client, self.to_client, p),
          geometry::mix_rect(self.from_sheet, self.to_sheet, p), done)
     }
@@ -609,7 +612,7 @@ pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry, seed: Option
         close: None,
         reveal: (entry != LauncherEntry::Direct && chrome::can_morph(hwnd as _)
             && crate::overlay::platform::animations_enabled())
-            .then(|| RevealMotion { entry, requested: now, started: None, seed }),
+            .then(|| RevealMotion { entry, requested: now, ready: false, started: None, seed }),
         applied: None,
         sheet: None,
         fade: 0.0,
@@ -700,15 +703,17 @@ pub(super) fn finish_reveal() {
     }
 }
 
-/// Called from `Render` once the first usable face is ready. The reveal clock
-/// starts here; the owner timer below drives every geometry and fade frame,
-/// so renders triggered by unrelated state updates cannot over-publish
-/// intermediate geometry/lens plans.
-pub(super) fn prime_reveal(now: Instant, ready: bool) {
+/// Called from `Render` once the first usable face is ready. It only arms the
+/// zero frame; the owner timer presents progress 0 and starts the shared clock
+/// on the following tick, so no geometry jump rides on the first visible frame.
+pub(super) fn prime_reveal(ready: bool) {
+    if !ready {
+        return;
+    }
     let Some(mut s) = ACTIVE.get() else { return };
     let Some(mut m) = s.reveal else { return };
-    if m.started.is_none() && ready {
-        m.started = Some(now);
+    if m.started.is_none() && !m.ready {
+        m.ready = true;
         s.reveal = Some(m);
         ACTIVE.set(Some(s));
     }
@@ -728,7 +733,26 @@ fn advance_reveal_tick(now: Instant) {
             unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
             return;
         }
-        // Let Render prime the clock once the material face is ready.
+        if !m.ready {
+            // Let Render qualify the material face before we publish zero.
+            unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+            return;
+        }
+        // Present the explicit progress-0 / fade-0 frame first (lens and GPUI),
+        // then start the clock so the first visible tick is a small step from
+        // transparent rather than a jump from the source placement.
+        s.reveal = Some(m);
+        s.fade = 0.0;
+        ACTIVE.set(Some(s));
+        if !apply(s, false) {
+            launcher::stop();
+        }
+        sync_lens_frame();
+        let Some(mut s) = ACTIVE.get() else { return };
+        let Some(mut m) = s.reveal else { return };
+        m.started = Some(Instant::now());
+        s.reveal = Some(m);
+        ACTIVE.set(Some(s));
         unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
         return;
     }
@@ -1157,6 +1181,7 @@ mod tests {
         let reveal = RevealMotion {
             entry: LauncherEntry::AppBarSearch,
             requested: now,
+            ready: false,
             started: None,
             seed: None,
         };
@@ -1167,6 +1192,9 @@ mod tests {
         let half = started.fade(now + motion::LAUNCHER_REVEAL / 2);
         assert!(half > 0.0 && half < 1.0);
         assert_eq!(started.fade(now + motion::LAUNCHER_REVEAL), 1.0);
+        let (geometry, done) = started.sample(now + motion::LAUNCHER_REVEAL / 2);
+        assert_eq!(geometry, half);
+        assert!(!done);
         let rect = Rect { left: 0, top: 0, width: 760, height: 64 };
         let close = CloseMotion {
             id: 1, from_client: rect, to_client: rect, from_sheet: rect, to_sheet: rect,
@@ -1176,6 +1204,8 @@ mod tests {
         assert_eq!(close.fade(now), half);
         assert!(close.fade(now + motion::LAUNCHER_REVEAL / 2) < half);
         assert_eq!(close.fade(now + motion::LAUNCHER_REVEAL), 0.0);
+        let (_, _, close_done) = close.sample(now + motion::LAUNCHER_REVEAL / 2);
+        assert!(!close_done);
     }
 
 }

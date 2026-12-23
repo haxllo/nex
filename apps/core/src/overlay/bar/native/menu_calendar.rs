@@ -254,7 +254,6 @@ impl Menu {
                     cell().child(
                         div()
                             .size(px(day_size))
-                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -262,7 +261,8 @@ impl Menu {
                             .text_size(px(if narrow { 11. } else { 13. }))
                             .when(!d.current, |s| s.text_color(quiet))
                             .when(d.today, |s| {
-                                s.bg(accent)
+                                s.rounded_full()
+                                    .bg(accent)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(accent_fg)
                             })
@@ -364,7 +364,6 @@ impl Menu {
                 .mx(px(2.))
                 .my(px(2.))
                 .rounded(px(rhythm::CARD_RADIUS))
-                .bg(self.hover_fill())
                 .pl(px(rhythm::INSET + 2.))
                 .pr(px(2.))
                 .py(px(rhythm::SMALL_GAP + 2.))

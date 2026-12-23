@@ -1546,18 +1546,13 @@ impl Render for Menu {
                         div()
                             .size(px(rhythm::ICON_SLOT))
                             .flex_none()
-                            .when(current, |d| d.rounded_full().bg(self.accent()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(crate::overlay::gpui_chrome::glyph(
                                 icon,
                                 16.,
-                                if current {
-                                    rgb(0xffffff)
-                                } else {
-                                    self.body_ink()
-                                },
+                                self.body_ink(),
                             )),
                     )
                 })

@@ -9,7 +9,7 @@ use gpui::{prelude::*, *};
 impl Menu {
     pub(super) fn center_header(&self, mut header: Div, page: Page, cx: &mut Context<Self>) -> Div {
         if page == Page::Home {
-            return header.px(px(rhythm::INSET)).child("Control Center");
+            return header.px(px(8.)).child("Control Center");
         }
         header = header
             .child(
@@ -166,7 +166,7 @@ impl Menu {
 
     fn rule(&self, theme: Theme) -> Div {
         div()
-            .mx(px(10.))
+            .mx(px(8.))
             .flex_none()
             .h(px(96. / self.band.dpi as f32))
             .bg(theme.divider)
@@ -190,7 +190,7 @@ impl Menu {
             .min_h_0()
             .flex()
             .items_center()
-            .px(px(7.))
+            .px(px(8.))
             .gap(px(2.))
             .child(
                 self.home_button(toggle, theme, cx)
@@ -318,9 +318,9 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_between()
-            // Inset the home card enough that its hover shape clears the
-            // tile's rounded corners and matches the transport controls.
-            .px(px(if detail { 7. } else { 8. }))
+            // Inset the home card so its hover shape clears the tile's
+            // rounded corners and shares the 8 px content rail.
+            .px(px(8.))
             .py(px(8.));
         body = if detail {
             body.h(px(162.)).child(info)
@@ -444,7 +444,7 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_center()
-            .px(px(10.))
+            .px(px(8.))
             .gap(px(4.))
             .child(header)
             .child(
@@ -468,7 +468,7 @@ impl Menu {
             .flex()
             .min_h_0()
             .items_center()
-            .px(px(5.))
+            .px(px(8.))
             .py(px(3.))
             .gap(px(2.));
         for (row, label, icon) in items {

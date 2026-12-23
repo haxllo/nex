@@ -16,6 +16,7 @@ pub(super) enum Rail {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
+    ClockTab(bool),
     Navigate(Page),
     Media(super::center::MediaButton),
     Quick(super::center::QuickAction),
@@ -136,25 +137,34 @@ pub(super) fn capture_with_settings(
                 ..Row::new("Brightness", "", Some(Choice::Level(Rail::Brightness)))
             });
         } else {
-            rows.push(Row::new(
-                "Brightness unavailable for this display",
-                "",
-                None,
-            ));
+            rows.push(Row::new("Brightness", "Unavailable", None));
         }
+        rows.push(Row {
+            separator: true,
+            ..Row::heading("Display")
+        });
+        rows.push(Row {
+            meta: Some("Manage in Windows".into()),
+            ..Row::new(
+                "Night light",
+                "",
+                Some(Choice::Quick(super::center::QuickAction::NightLight)),
+            )
+        });
+        rows.push(Row::new("Display settings", "", Some(Choice::Windows(hit))));
+        rows.push(Row::new(
+            "Advanced display",
+            "",
+            Some(Choice::Quick(super::center::QuickAction::AdvancedDisplay)),
+        ));
         rows.push(Row {
             separator: true,
             ..Row::new(
                 "Dock auto-hide",
-                if dock_auto_hide { "On" } else { "Off" },
+                "",
                 Some(Choice::DockAutoHide(!dock_auto_hide)),
             )
         });
-        rows.push(Row::new(
-            "Display settings",
-            "",
-            Some(Choice::Windows(hit)),
-        ));
         return Panel {
             title: "Display",
             badge: "",
@@ -162,23 +172,36 @@ pub(super) fn capture_with_settings(
         };
     }
     if hit == Hit::Menu {
+        let mut rows = vec![Row::heading("Workspace")];
+        let entries = tray::menu_entries(game_mode);
+        for (id, label) in [
+            ("open", "Open Nex"),
+            ("all-apps", "All apps"),
+            ("settings", "Nex settings"),
+            ("updates", "Check for updates"),
+            ("game-mode", "Game mode"),
+            ("lock", "Lock screen"),
+            ("sleep", "Sleep"),
+            ("restart", "Restart"),
+            ("shutdown", "Shut down"),
+            ("sign-out", "Sign out"),
+            ("quit", "Quit Nex"),
+        ] {
+            if let Some(entry) = entries
+                .iter()
+                .find(|e| e.id == id && (e.on_bar || e.id == "open"))
+            {
+                rows.push(Row {
+                    separator: matches!(id, "game-mode" | "lock" | "quit"),
+                    checked: entry.checked,
+                    ..Row::new(label, "", Some(Choice::Nex(entry.id)))
+                });
+            }
+        }
         return Panel {
             title: "Nex",
             badge: "",
-            rows: tray::menu_entries(game_mode)
-                .into_iter()
-                .filter(|r| r.on_bar)
-                .map(|r| Row {
-                    meta: None,
-                    label: r.label,
-                    detail: String::new(),
-                    separator: r.separator_before,
-                    checked: r.checked,
-                    choice: Some(Choice::Nex(r.id)),
-                    heading: false,
-                    level: None,
-                })
-                .collect(),
+            rows,
         };
     }
     let network = hit == Hit::Network;
@@ -192,7 +215,11 @@ pub(super) fn capture_with_settings(
     let badge = if network {
         if machine.network {
             "Online"
-        } else if machine.networks.iter().any(|a| a.connected || a.link_up || a.ssid.is_some()) {
+        } else if machine
+            .networks
+            .iter()
+            .any(|a| a.connected || a.link_up || a.ssid.is_some())
+        {
             "Local"
         } else {
             "Offline"
@@ -232,9 +259,10 @@ pub(super) fn capture_with_settings(
         }
         let mut left = MAX;
         for connected in [true, false] {
-            let group = machine.networks.iter().filter(|a| {
-                (a.connected || a.link_up || a.ssid.is_some()) == connected
-            });
+            let group = machine
+                .networks
+                .iter()
+                .filter(|a| (a.connected || a.link_up || a.ssid.is_some()) == connected);
             if left == 0 || group.clone().next().is_none() {
                 continue;
             }
@@ -282,41 +310,45 @@ pub(super) fn capture_with_settings(
         if count > 0 || machine.networks.iter().any(|a| a.kind == "wifi") {
             rows.push(Row {
                 separator: true,
-                ..Row::new("Available networks", "", Some(Choice::Quick(super::center::QuickAction::AvailableNetworks)))
+                ..Row::new(
+                    "Available networks",
+                    "",
+                    Some(Choice::Quick(super::center::QuickAction::AvailableNetworks)),
+                )
             });
             rows.push(Row::new("Wi-Fi settings", "", Some(Choice::WifiSettings)));
         }
     } else {
-        rows.push(Row::heading("Reported devices"));
         if count > 1 {
             rows.push(Row::new("For all radios, see Bluetooth settings", "", None));
         }
         if radio.is_some_and(|r| !r.on) {
             rows.push(Row::new("Bluetooth is off", "", None));
         } else if machine.bluetooth_devices.is_empty() {
-            rows.push(Row::new(
-                "No classic devices reported",
-                "",
-                None,
-            ));
+            rows.push(Row::new("No classic devices reported", "", None));
         } else {
-            rows.extend(
-                machine
-                    .bluetooth_devices
-                    .iter()
-                    .take(MAX)
-                    .map(|device| Row::new(
-                        shown(&device.name),
-                        if device.connected { "Connected" } else if device.paired { "Paired" } else { "Remembered" },
-                        None,
-                    )),
-            );
+            for status in ["Connected", "Paired", "Remembered"] {
+                let mut heading = false;
+                for d in machine.bluetooth_devices.iter().take(MAX) {
+                    let state = if d.connected {
+                        "Connected"
+                    } else if d.paired {
+                        "Paired"
+                    } else {
+                        "Remembered"
+                    };
+                    if state != status {
+                        continue;
+                    }
+                    if !heading {
+                        rows.push(Row::heading(status));
+                        heading = true;
+                    }
+                    rows.push(Row::new(shown(&d.name), state, None));
+                }
+            }
             if machine.bluetooth_devices.len() > MAX {
-                rows.push(Row::new(
-                    "More devices in Windows Settings",
-                    "",
-                    None,
-                ));
+                rows.push(Row::new("More devices in Windows Settings", "", None));
             }
         }
     }
@@ -442,10 +474,27 @@ mod gpui_native_connectivity_tests {
     }
     #[test]
     fn a_confirmed_toggle_retains_focus_only_for_the_same_binding() {
-        let before = Choice::Radio { panel: Hit::Network, on: true };
+        let before = Choice::Radio {
+            panel: Hit::Network,
+            on: true,
+        };
         let rows = [
-            Row::new("Bluetooth", "", Some(Choice::Radio { panel: Hit::Bluetooth, on: false })),
-            Row::new("Wi-Fi", "", Some(Choice::Radio { panel: Hit::Network, on: false })),
+            Row::new(
+                "Bluetooth",
+                "",
+                Some(Choice::Radio {
+                    panel: Hit::Bluetooth,
+                    on: false,
+                }),
+            ),
+            Row::new(
+                "Wi-Fi",
+                "",
+                Some(Choice::Radio {
+                    panel: Hit::Network,
+                    on: false,
+                }),
+            ),
         ];
         assert_eq!(next_focus(&rows, Some(before), false), Some(1));
         assert_eq!(next_focus(&rows, Some(before), true), None);
@@ -454,7 +503,9 @@ mod gpui_native_connectivity_tests {
     fn read_only_rows_are_not_clickable_and_keyboard_skips_them() {
         let mut s = Status::default();
         s.bluetooth_devices = vec![crate::status::BluetoothDevice {
-            name: "paired speaker".into(), connected: false, paired: true,
+            name: "paired speaker".into(),
+            connected: false,
+            paired: true,
         }];
         let p = capture(Hit::Bluetooth, false, &s);
         let index = selectable(&p.rows, None, true).unwrap();
@@ -497,40 +548,86 @@ mod gpui_native_connectivity_tests {
     fn network_rows_never_masquerade_as_selectable_ssids() {
         let mut s = Status::default();
         s.networks.push(crate::status::NetworkAdapter {
-            name: "Wi-Fi adapter".into(), kind: "wifi", ssid: None,
-            connected: false, link_up: false,
+            name: "Wi-Fi adapter".into(),
+            kind: "wifi",
+            ssid: None,
+            connected: false,
+            link_up: false,
         });
         s.networks.push(crate::status::NetworkAdapter {
-            name: "Ethernet".into(), kind: "ethernet", ssid: None,
-            connected: false, link_up: true,
+            name: "Ethernet".into(),
+            kind: "ethernet",
+            ssid: None,
+            connected: false,
+            link_up: true,
         });
         let p = capture(Hit::Network, false, &s);
         assert_eq!(p.badge, "Local");
-        assert!(p.rows.iter().any(|r| r.label == "Other adapters" && r.heading));
-        assert!(p.rows.iter().any(|r| r.label == "Wi-Fi adapter" && r.choice.is_none() && r.detail == "Not connected"));
-        assert!(p.rows.iter().any(|r| r.label == "Ethernet" && r.choice.is_none() && r.detail == "Link up"));
-        assert!(p.rows.iter().any(|r| r.choice == Some(Choice::WifiSettings)));
-        assert!(p.rows.iter().any(|r| r.choice == Some(Choice::Windows(Hit::Network))));
+        assert!(
+            p.rows
+                .iter()
+                .any(|r| r.label == "Other adapters" && r.heading)
+        );
+        assert!(p.rows.iter().any(|r| r.label == "Wi-Fi adapter"
+            && r.choice.is_none()
+            && r.detail == "Not connected"));
+        assert!(
+            p.rows
+                .iter()
+                .any(|r| r.label == "Ethernet" && r.choice.is_none() && r.detail == "Link up")
+        );
+        assert!(
+            p.rows
+                .iter()
+                .any(|r| r.choice == Some(Choice::WifiSettings))
+        );
+        assert!(
+            p.rows
+                .iter()
+                .any(|r| r.choice == Some(Choice::Windows(Hit::Network)))
+        );
     }
 
     #[test]
     fn bluetooth_connection_and_radio_state_are_not_inferred_from_names() {
         let mut s = Status::default();
-        s.radios = vec![RadioSwitch { kind: "bluetooth", ..radio("bt", true) }];
+        s.radios = vec![RadioSwitch {
+            kind: "bluetooth",
+            ..radio("bt", true)
+        }];
         s.bluetooth_devices = vec![
-            crate::status::BluetoothDevice { name: "Speaker".into(), connected: true, paired: true },
-            crate::status::BluetoothDevice { name: "Keyboard".into(), connected: false, paired: true },
-            crate::status::BluetoothDevice { name: "Unknown device".into(), connected: false, paired: false },
+            crate::status::BluetoothDevice {
+                name: "Speaker".into(),
+                connected: true,
+                paired: true,
+            },
+            crate::status::BluetoothDevice {
+                name: "Keyboard".into(),
+                connected: false,
+                paired: true,
+            },
+            crate::status::BluetoothDevice {
+                name: "Unknown device".into(),
+                connected: false,
+                paired: false,
+            },
         ];
         let p = capture(Hit::Bluetooth, false, &s);
         assert!(p.rows[0].checked);
-        for (label, detail) in [("Speaker", "Connected"), ("Keyboard", "Paired"), ("Unknown device", "Remembered")] {
-            assert!(p.rows.iter().any(|r| r.label == label && r.detail == detail && r.choice.is_none()));
+        for (label, detail) in [
+            ("Speaker", "Connected"),
+            ("Keyboard", "Paired"),
+            ("Unknown device", "Remembered"),
+        ] {
+            assert!(
+                p.rows
+                    .iter()
+                    .any(|r| r.label == label && r.detail == detail && r.choice.is_none())
+            );
         }
         s.radios[0].on = false;
         let p = capture(Hit::Bluetooth, false, &s);
         assert!(!p.rows[0].checked);
         assert!(!p.rows.iter().any(|r| r.label == "Speaker"));
     }
-
 }

@@ -40,7 +40,7 @@ impl Strip {
             .tooltip(tooltip(tip, "Nex menu"));
         let search = self
             .button("bar-search", Hit::Search)
-            .w(px(if layout.long_search { 208. } else { 92. }))
+            .w(px(if layout.long_search { 120. } else { 92. }))
             .bg(alpha(ink, 0.055))
             .rounded_full()
             .px(px(8.))
@@ -48,11 +48,7 @@ impl Strip {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .child(glyph("search.svg", 16., ink))
-            .child(if layout.long_search {
-                "Search apps and files"
-            } else {
-                "Search"
-            })
+            .child("Search")
             .tooltip(tooltip(tip, "Search apps and files"));
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
         // Left carries the Nex menu followed by the foreground app name, like
@@ -158,10 +154,10 @@ impl Strip {
                 )
             },
         );
-        let mut controls = self
-            .button("bar-controls", Hit::Controls)
-            .px(px(6.))
-            .gap(px(7.));
+        let controls = self.button("bar-controls", Hit::Controls)
+            .px(px(6.)).child(glyph("controls-home.svg",17.,ink))
+            .tooltip(tooltip(tip,controls_tip));
+        let mut power=self.button("bar-battery",Hit::Display).px(px(2.)).tooltip(tooltip(tip,"Display and power"));
         if let Some(b) = m.battery {
             let color = tones
                 .battery_warning(b.percent, b.charging)
@@ -185,7 +181,7 @@ impl Strip {
                         .rounded(px(1.))
                         .bg(color),
                 );
-            controls = controls.child(
+            power = power.child(
                 div()
                     .flex_none()
                     .flex()
@@ -205,9 +201,6 @@ impl Strip {
                     ),
             );
         }
-        controls = controls
-            .child(glyph("controls-home.svg", 17., ink))
-            .tooltip(tooltip(tip, controls_tip));
         let dismiss_events = self.events.clone();
         let dismiss_alive = self.alive.clone();
         div()
@@ -254,14 +247,15 @@ impl Strip {
                         self.button("bar-privacy-mic", Hit::PrivacyMic)
                             .w(px(26.))
                             .justify_center()
-                            .child(glyph("controls-mic.svg", 16., rgb(tones.microphone)))
+                            .gap(px(3.)).child(div().size(px(5.)).rounded_full().bg(rgb(tones.microphone)))
+                            .child(glyph("controls-mic.svg", 15., ink))
                             .tooltip(tooltip(
                                 tip,
                                 "Microphone in use — open privacy settings",
                             )),
                     );
                 }
-                right.child(controls).child(divider(ink)).child(clock)
+                right.child(controls).when(m.battery.is_some(),|d|d.child(power)).child(clock)
             })
     }
 }

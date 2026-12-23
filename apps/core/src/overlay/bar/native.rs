@@ -353,7 +353,7 @@ impl BarWindow {
                     }
                 }
                 Reply::HomeAction(t, revision, choice) => {
-                    if let Some(lease) = s.menu.as_ref().filter(|m| {
+                    if let Some(lease) = s.menu.as_mut().filter(|m| {
                         m.token() == t && m.offers(revision, choice)
                     }) {
                         match choice {
@@ -365,7 +365,10 @@ impl BarWindow {
                             menu_model::Choice::DockAutoHide(on) if (lease.is_home() || lease.hit == Hit::Display) && on != config.dock_auto_hide => {
                                 super::dispatch_bar_action(&self.actions,BarAction::DockAutoHide(on));
                             }
-                            menu_model::Choice::Media(button) if lease.is_home() => {
+                            menu_model::Choice::Nex("game-mode") if lease.game_toggle(config.game_mode) => {
+                                super::dispatch_bar_action(&self.actions,BarAction::Menu("game-mode".into()));
+                            }
+                            menu_model::Choice::Media(button) => {
                                 if let Some(key)=lease.media_key() {
                                     use crate::media::Transport;
                                     let intent=match button {

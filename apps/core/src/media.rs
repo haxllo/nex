@@ -1060,6 +1060,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 /// labels and the provider's actual permitted transport actions.
 #[cfg(feature = "gpui-panel")]
 pub(crate) struct ControlCenterMedia {
+    pub(crate) source: String,
     pub(crate) key: String,
     pub(crate) title: String,
     pub(crate) artist: String,
@@ -1077,6 +1078,7 @@ pub(crate) fn control_center_snapshot() -> Option<ControlCenterMedia> {
         (p.Title().unwrap_or_default().to_string(),p.Artist().unwrap_or_default().to_string())
     ).unwrap_or_default();
     let id=session.SourceAppUserModelId().ok()?.to_string();
+    let source=if id.is_empty(){String::new()}else{friendly_source(&id)};
     let key=if id.is_empty(){ if title.is_empty(){return None;} media_fallback_key(&title) }else{id};
     let allowed=info.Controls().ok().map(|c|[
         c.IsPreviousEnabled().unwrap_or(false),
@@ -1085,7 +1087,7 @@ pub(crate) fn control_center_snapshot() -> Option<ControlCenterMedia> {
             || (status == "paused" && c.IsPlayEnabled().unwrap_or(false)),
         c.IsNextEnabled().unwrap_or(false),
     ]).unwrap_or([false;3]);
-    Some(ControlCenterMedia{key,title,artist,playing:status=="playing",allowed})
+    Some(ControlCenterMedia{key,title,artist,source,playing:status=="playing",allowed})
 }
 
 /// Snapshot the preferred media session. Cheap except the first thumbnail

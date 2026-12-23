@@ -77,7 +77,7 @@ fn apply_menu_region(hwnd: HWND, mask: Mask) -> bool {
         Some(contour)
     };
     if !mask.home {
-        return shape(mask.bounds, 16.).is_some_and(|c| install(hwnd, [c]));
+        return shape(mask.bounds, 23.).is_some_and(|c| install(hwnd, [c]));
     }
     let Some(tiles) = super::center::home_tiles(band.w, band.h, band.dpi) else {
         return false;
@@ -411,7 +411,7 @@ mod gpui_appbar_mask_tests {
     fn every_reveal_sample_respects_gaps_and_the_return_target() {
         for dpi in [96, 120, 144, 192] {
             let tiles =
-                super::super::center::home_tiles(308 * dpi / 96, 416 * dpi / 96, dpi as u32)
+                super::super::center::home_tiles(300 * dpi / 96, 355 * dpi / 96, dpi as u32)
                     .unwrap();
             for (i, tile) in tiles.into_iter().enumerate() {
                 let target = tile.bounds();

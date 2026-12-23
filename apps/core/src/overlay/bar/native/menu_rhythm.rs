@@ -3,8 +3,8 @@
 use super::menu_model::Row;
 
 // Maintain a 16 DIP text rail across the compact command and status lists.
-pub(super) const FRAME: f32 = 10.;
-pub(super) const INSET: f32 = 6.;
+pub(super) const FRAME: f32 = 12.;
+pub(super) const INSET: f32 = 4.;
 pub(super) const GAP: f32 = 8.;
 pub(super) const SMALL_GAP: f32 = 4.;
 pub(super) const RADIUS: f32 = 8.;
@@ -41,7 +41,6 @@ pub(super) fn natural_height(rows: &[Row]) -> i32 {
     }) as i32
 }
 
-
 #[cfg(test)]
 mod gpui_popup_rhythm_tests {
     use super::*;
@@ -61,38 +60,59 @@ mod gpui_popup_rhythm_tests {
         use super::super::{Choice, Page};
         use crate::{audio_mixer::AudioDevice, status::Status};
         let machine = Status {
-            output_devices: (0..3).map(|index| AudioDevice {
-                id: index.to_string(), name: "Fixture".into(), active: index == 0,
-            }).collect(),
+            output_devices: (0..3)
+                .map(|index| AudioDevice {
+                    id: index.to_string(),
+                    name: "Fixture".into(),
+                    active: index == 0,
+                })
+                .collect(),
             ..Default::default()
         };
         let expanded = Page::Outputs.panel(&machine, false);
         assert_eq!(expanded.rows[0].choice, Some(Choice::Navigate(Page::Home)));
         assert_eq!(expanded.rows.iter().filter(|r| r.checked).count(), 1);
-        assert!(expanded.rows.iter().any(|r| r.choice == Some(Choice::Navigate(Page::Mixer))));
-        assert!(Page::Mixer.panel(&machine,false).rows.iter().any(|r| r.choice == Some(Choice::Navigate(Page::Outputs))));
+        assert!(
+            expanded
+                .rows
+                .iter()
+                .any(|r| r.choice == Some(Choice::Navigate(Page::Mixer)))
+        );
+        assert!(
+            Page::Mixer
+                .panel(&machine, false)
+                .rows
+                .iter()
+                .any(|r| r.choice == Some(Choice::Navigate(Page::Outputs)))
+        );
     }
     #[test]
     fn home_tiles_cover_each_control_without_overlap_at_supported_scales() {
-        use super::super::super::center::{home_tiles, HOME_WIDTH, HOME_HEIGHT, TILE_COUNT};
+        use super::super::super::center::{HOME_HEIGHT, HOME_WIDTH, TILE_COUNT, home_tiles};
         for dpi in [96, 120, 144, 192] {
             let px = |n| (n * dpi as i32 + 48) / 96;
             for height in [HOME_HEIGHT, 372] {
-                let (w,h)=(px(HOME_WIDTH),px(height));
-                let tiles=home_tiles(w,h,dpi).expect("supported bento");
+                let (w, h) = (px(HOME_WIDTH), px(height));
+                let tiles = home_tiles(w, h, dpi).expect("supported bento");
                 assert_eq!(tiles.len(), TILE_COUNT);
-                for (i,a) in tiles.iter().enumerate() {
-                    assert!(a.w > 0 && a.h > 0 && a.x+a.w <= w as u32 && a.y+a.h <= h as u32);
-                    for b in tiles.iter().skip(i+1) {
-                        assert!(a.x+a.w < b.x || b.x+b.w < a.x || a.y+a.h < b.y || b.y+b.h < a.y);
+                for (i, a) in tiles.iter().enumerate() {
+                    assert!(a.w > 0 && a.h > 0 && a.x + a.w <= w as u32 && a.y + a.h <= h as u32);
+                    for b in tiles.iter().skip(i + 1) {
+                        assert!(
+                            a.x + a.w < b.x
+                                || b.x + b.w < a.x
+                                || a.y + a.h < b.y
+                                || b.y + b.h < a.y
+                        );
                     }
                 }
-                assert_eq!(tiles[0].x,tiles[3].x);
-                assert_eq!(tiles[1].y+tiles[1].h,tiles[2].y+tiles[2].h);
-                assert!(tiles[6..12].iter().all(|t| t.w==t.h));
+                assert_eq!(tiles[0].x, tiles[2].x);
+                assert_eq!(tiles[1].h, tiles[0].h);
+                assert_eq!(tiles[3].y + tiles[3].h, h as u32);
+                assert_eq!(tiles[2].w, w as u32);
             }
-            assert!(home_tiles(px(290),px(HOME_HEIGHT),dpi).is_none());
-            assert!(home_tiles(px(HOME_WIDTH),px(320),dpi).is_none());
+            assert!(home_tiles(px(280), px(HOME_HEIGHT), dpi).is_none());
+            assert!(home_tiles(px(HOME_WIDTH), px(320), dpi).is_none());
         }
     }
 
@@ -109,6 +129,6 @@ mod gpui_popup_rhythm_tests {
                 ..Row::new("Settings", "", None)
             },
         ];
-        assert_eq!(natural_height(&rows), 63 + 26 + 58 + 9 + 34);
+        assert_eq!(natural_height(&rows), 67 + 26 + 58 + 9 + 34);
     }
 }

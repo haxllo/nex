@@ -2,7 +2,7 @@
 //! permission never falls through to a display item.
 //!
 //! An ordinary live dropdown is one full-window sheet on the shared live Glass
-//! engine at the Launcher's 16-DIP corner radius. Control Center Home instead
+//! engine at the AppBar’s 23-DIP corner radius. Control Center Home instead
 //! publishes one independent rounded sheet per bento tile, so the outer panel
 //! disappears and each tile is its own floating glass card over transparent
 //! gaps. A Display capture keeps its lens padding inside the monitor's work
@@ -25,8 +25,8 @@ use std::{
 };
 
 /// Matches the dropdown window's own rounded contour (see `Menu::render`),
-/// the Launcher's 16-DIP radius.
-const DROPDOWN_RADIUS_DIP: u16 = 16;
+/// the AppBar’s 23-DIP radius.
+const DROPDOWN_RADIUS_DIP: u16 = 23;
 static WINDOW_CONSENT: AtomicBool = AtomicBool::new(false);
 static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
 
@@ -439,7 +439,7 @@ mod tests {
             )
             .expect("dropdown geometry inside the work area");
             let plane = placed.geometry.planes[0].expect("dropdown sheet");
-            assert_eq!(plane.sheet.radius_dip, 16);
+            assert_eq!(plane.sheet.radius_dip, 23);
             let crop = plane.crop;
             assert_eq!(crop.panel, band);
             assert_eq!(crop.display, monitor.size().unwrap());

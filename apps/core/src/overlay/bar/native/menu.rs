@@ -1121,13 +1121,19 @@ fn feedback(theme: Theme, face: Face) -> (Rgba, Rgba) {
         Face::Raised => (shade(0.19), shade(0.25)),
         Face::Accent => {
             let base = blue(theme);
-            let darken = |k: f32| Rgba {
-                r: base.r * k,
-                g: base.g * k,
-                b: base.b * k,
+            let lift = |k: f32| Rgba {
+                r: base.r + (1. - base.r) * k,
+                g: base.g + (1. - base.g) * k,
+                b: base.b + (1. - base.b) * k,
                 ..base
             };
-            (darken(0.91), darken(0.80))
+            let press = Rgba {
+                r: base.r * 0.84,
+                g: base.g * 0.84,
+                b: base.b * 0.84,
+                ..base
+            };
+            (lift(0.10), press)
         }
     }
 }
@@ -1141,7 +1147,7 @@ mod gpui_popup_feedback_tests {
             let theme = Theme::for_mode(mode);
             let (hover, press) = feedback(theme, Face::Accent);
             assert_eq!((hover.a, press.a), (1., 1.));
-            assert!(blue(theme).b > hover.b && hover.b > press.b);
+            assert!(hover.b > blue(theme).b && blue(theme).b > press.b);
             let (plain, down) = feedback(theme, Face::Plain);
             let (raised, pushed) = feedback(theme, Face::Raised);
             assert!(plain.a < down.a && raised.a > 0.16 && raised.a < pushed.a);

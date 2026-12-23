@@ -77,6 +77,27 @@ impl Menu {
     /// Same revision-bound pointer contract as a normal menu row. A disabled
     /// control still exists visually but cannot emit an action.
     fn home_button(&self, row: HomeRow, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.home_button_inner(row, theme, cx, true)
+    }
+
+    /// Icon-only toggles in the utility group hover their icon circle instead
+    /// of painting a rectangular cell around the icon and its label.
+    fn home_button_icon(
+        &self,
+        row: HomeRow,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.home_button_inner(row, theme, cx, false)
+    }
+
+    fn home_button_inner(
+        &self,
+        row: HomeRow,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        hover_cell: bool,
+    ) -> Stateful<Div> {
         let i = row.index();
         let r = &self.panel.rows[i];
         let choice = r.choice;
@@ -116,8 +137,8 @@ impl Menu {
         let revision = self.revision;
         content
             .cursor_pointer()
-            .hover(move |d| d.bg(hover))
-            .active(move |d| d.bg(pressed))
+            .when(hover_cell, move |d| d.hover(move |d| d.bg(hover)))
+            .when(hover_cell, move |d| d.active(move |d| d.bg(pressed)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, _, _| {
@@ -446,8 +467,12 @@ impl Menu {
                 label
             };
             let on = r.checked && r.choice.is_some();
+            let (hover, pressed) = super::feedback(
+                theme,
+                if on { super::Face::Accent } else { super::Face::Raised },
+            );
             line = line.child(
-                self.home_button(row, theme, cx)
+                self.home_button_icon(row, theme, cx)
                     .rounded(px(13.))
                     .flex_1()
                     .min_w_0()
@@ -456,12 +481,15 @@ impl Menu {
                     .gap(px(1.))
                     .child(
                         div()
+                            .id(("center-toggle-icon", row.index()))
                             .size(px(30.))
                             .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
                             .when(on, |d| d.bg(super::blue(theme)))
+                            .hover(move |d| d.bg(hover))
+                            .active(move |d| d.bg(pressed))
                             .child(glyph(
                                 icon,
                                 18.,

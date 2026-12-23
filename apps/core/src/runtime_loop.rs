@@ -1337,7 +1337,7 @@ impl RuntimeWorker {
                     #[cfg(feature = "gpui-panel")]
                     if native_artwork {
                         let mut groups = groups;
-                        artwork.capture(&mut groups, |path| icons.png_bytes_cached(path));
+                        artwork.capture(&mut groups, |path| icons.png_pair_cached(path));
                         return groups;
                     }
                     groups

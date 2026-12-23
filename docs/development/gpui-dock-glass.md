@@ -18,6 +18,12 @@ honored by Windows. Unsupported capture, privacy or compositor policy falls
 back to Acrylic (solid when Windows transparency is unavailable). Turning
 the setting off or hiding the Dock stops the session.
 
+Dock app icons are theme-aware where the app ships paired variants: the
+dark-surface glyph (`altform-unplated` or a vendor's dark icon file) is used
+on dark ink/adaptive dark Glass, and the light-surface glyph
+(`altform-lightunplated` or vendor light icon file) on light ink. Unpaired
+icons keep their single asset.
+
 The strip, picker, Launcher and AppBar dropdowns share the Liquid look: the
 backdrop is read slightly magnified (`LIQUID_ZOOM`, 1.05) and softened with a
 subtle uniform blur (`LIQUID_BLUR`, 2 CSS px sigma) applied from the crop's mip

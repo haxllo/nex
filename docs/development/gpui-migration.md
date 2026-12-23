@@ -427,6 +427,15 @@ read the same cache.
 - **Retention follows the cache.** GPUI drops icons removed or replaced in
   the shared cache and discards stale results from in-flight batches. The
   retention check does not touch LRU order.
+- **Theme-aware app icons.** The cache extracts both variants where an app
+  ships them: vendor pairs such as ChatGPT's `chatgpt-app-dark.ico` /
+  `chatgpt-app-light.ico`, and packaged assets `altform-unplated` (dark surface,
+  white glyph) versus `altform-lightunplated` (light surface, black glyph).
+  Each GPUI `CachedIcon` holds the dark and optional light image; Launcher rows
+  and Dock strip/leaving icons pick the variant from their effective
+  `ThemeMode`, which includes the adaptive Glass ink tone. Unpaired icons alias
+  the single default variant with no extra extraction. The icon disk entry
+  stores both PNGs, and the WebView data-URI path defaults to the dark variant.
 - **Clipboard thumbnails.** The view keeps thumbnail PNGs keyed by clipboard
   entry id for the current rows. Changed pixels refresh the image even when
   the PNG byte count is unchanged.

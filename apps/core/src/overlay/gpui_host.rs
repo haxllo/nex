@@ -1751,7 +1751,11 @@ impl PanelSpike {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        owned_window::finish_reveal();
+        // Escape can reverse an opening sheet from its visible extent.
+        // Settling here first would flash a full-sized Launcher on dismissal.
+        if event.keystroke.key.as_str() != "escape" {
+            owned_window::finish_reveal();
+        }
         if self.handle_result_menu_key(event, window, cx) { return; }
         if self.search.read(cx).is_composing()
             || self.compact_idle()

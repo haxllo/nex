@@ -160,6 +160,33 @@ pub(super) fn reveal_placement(
 /// The owner may travel vertically, but its swap chain and content layout are
 /// fixed. All coordinates here are local physical pixels, not screen pixels.
 pub(in crate::overlay) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progress: f32) -> Rect {
+    anchored_sheet(target, dpi, entry, progress, (160., 32.))
+}
+
+/// Match the source control's silhouette without changing the AppBar popup
+/// seed shared by the other menus.
+pub(super) fn launcher_sheet(work: Rect, target: Rect, dpi: u32, entry: LauncherEntry, progress: f32) -> Rect {
+    let seed = match entry {
+        LauncherEntry::DockAllApps => (44., 44.),
+        LauncherEntry::AppBarSearch if i64::from(work.width) * 96 < 880 * i64::from(dpi) => (92., 24.),
+        _ => (120., 24.),
+    };
+    anchored_sheet(target, dpi, entry, progress, seed)
+}
+
+/// Reserve the same symmetric blur padding at both travel endpoints.
+/// Otherwise approaching a work-area edge changes the texture dimensions
+/// by a few pixels on every tick, reallocating every level of the pyramid.
+pub(super) fn motion_clip(work: Rect, settled: Rect, current: Rect, dpi: u32, entry: LauncherEntry) -> (i32, i32, i32, i32) {
+    let start = reveal_placement(work, settled, entry, dpi, 0.);
+    let top = start.top.min(settled.top).min(current.top) - work.top;
+    let bottom = work.top + work.height - start.top.max(settled.top).max(current.top) - current.height;
+    let pad = top.min(bottom).max(0);
+    (work.left, work.top.max(current.top - pad), work.left + work.width,
+        (work.top + work.height).min(current.top + current.height + pad))
+}
+
+fn anchored_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progress: f32, seed: (f64, f64)) -> Rect {
     let p = f64::from(progress.clamp(0., 1.));
     let px = |dip: f64| (dip * f64::from(dpi) / 96.).round() as i32;
     let grow = |start: i32, end: i32| {
@@ -169,7 +196,7 @@ pub(in crate::overlay) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEn
     let (width, height) = if entry == LauncherEntry::Direct {
         (target.width, target.height)
     } else {
-        (grow(px(160.), target.width), grow(px(32.), target.height))
+        (grow(px(seed.0), target.width), grow(px(seed.1), target.height))
     };
     Rect {
         left: (target.width - width) / 2,
@@ -381,6 +408,36 @@ mod tests {
                         prior = sheet;
                     }
                     assert_eq!(prior, source_sheet);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpui_directional_sources_and_blur_extent_survive_reversal() {
+        use LauncherEntry::*;
+        for dpi in [96, 120, 144, 192] {
+            for width in [800, 1920] {
+                let px = |v: i32| (v * dpi as i32 + 48) / 96;
+                let work = Rect { left: -px(width), top: -70, width: px(width), height: px(640) };
+                for (entry, height) in [(DockAllApps, app_library_height()), (AppBarSearch, SEARCH)] {
+                    let full = placement(work, dpi, height).unwrap();
+                    let seed = launcher_sheet(work, full, dpi, entry, 0.);
+                    let expected = if entry == DockAllApps { 44 } else if width < 880 { 92 } else { 120 };
+                    assert_eq!(seed.width, px(expected));
+                    let mut padding = None;
+                    for tick in (0..=40).chain((0..40).rev()) {
+                        let progress = tick as f32 / 40.;
+                        let client = reveal_placement(work, full, entry, dpi, progress);
+                        let sheet = launcher_sheet(work, full, dpi, entry, progress);
+                        let (_, top, _, bottom) = motion_clip(work, full, client, dpi, entry);
+                        assert!(top >= work.top && bottom <= work.top + work.height);
+                        assert_eq!(client.top - top, bottom - client.top - client.height);
+                        assert_eq!(*padding.get_or_insert(client.top - top), client.top - top);
+                        assert!((2 * sheet.left + sheet.width - client.width).abs() <= 1);
+                        if entry == DockAllApps { assert_eq!(sheet.top + sheet.height, client.height); }
+                        else { assert_eq!(sheet.top, 0); }
+                    }
                 }
             }
         }

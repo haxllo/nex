@@ -111,6 +111,8 @@ pub struct Look {
     pub shadow: [f32; 3],
     /// Whole-surface opacity, 0..=1, used by directional reveal and reverse.
     pub fade: f32,
+    /// Output sheet origin within a larger, already validated client crop.
+    pub sample_offset: (u32, u32),
 }
 
 impl Look {
@@ -142,6 +144,7 @@ impl Look {
             tint,
             shadow: [0.16, 2.0, 30.0],
             fade: 1.0,
+            sample_offset: (0, 0),
         }
     }
 
@@ -203,6 +206,7 @@ impl Look {
             tint,
             shadow: [0.16, 2.0, 30.0],
             fade: 1.0,
+            sample_offset: (0, 0),
         }
     }
 }
@@ -263,6 +267,7 @@ impl Look {
             // title bar, and a shadow there was the CIQ-327 complaint.
             shadow: [0.0, 0.0, 0.0],
             fade: 1.0,
+            sample_offset: (0, 0),
         }
     }
 }
@@ -783,7 +788,7 @@ impl GlassPs {
         let (half_w, half_h) = (panel.0 as f32 / (2.0 * scale), panel.1 as f32 / (2.0 * scale));
         Cb {
             win: [buffer.0 as f32, buffer.1 as f32, rw as f32, rh as f32],
-            reg: [0.0, 0.0, rw as f32, rh as f32],
+            reg: [look.sample_offset.0 as f32, look.sample_offset.1 as f32, rw as f32, rh as f32],
             // half sizes never quite zero: an empty shape covers no pixel
             shape: [half_w.max(1e-3), half_h.max(1e-3), radius_css, scale],
             a: [look.depth, look.bezel, look.max_bezel, look.zoom],

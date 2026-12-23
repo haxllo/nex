@@ -719,6 +719,15 @@ watch and round the lens target texture up to a power-of-two capacity, so a
 morph does not compile a shader, block on a GPU ink readback, or recreate D3D
 targets every frame; the compositor copies only the current sheet sub-rect.
 
+For Dock All Apps and AppBar Search, the blur pyramid covers the Launcher
+client with padding bounded by both ends of the travel path. The exclusion
+check covers the entire sampled area. The visible sheet moves within that
+texture. `Look.sample_offset` supplies its physical origin in `uReg.xy` to
+the lens and palette passes. Other surfaces keep a zero offset. The same
+animation sample drives lens curvature, opacity and native clipping. A
+matching presentation wakes the GPUI owner asynchronously. Stale revisions
+cannot consume the new frame's wake.
+
 ## Native GPUI Dock optical preview
 
 The native Dock and its grouped-window picker use the Liquid

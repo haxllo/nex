@@ -148,9 +148,17 @@ fn new_glass() -> Glass {
             requested(PanelBackground::Glass, capture_excluded(plan.hwnd))
                 && owner_visible(plan.hwnd)
         }),
-        // The launcher polls `changed()` on its visible mirror tick, so a
-        // receipt or ink change repaints without a capture-thread callback.
-        wake: Arc::new(|| {}),
+        // Only enqueue a paint. Never enter GPUI or wait on the HWND from
+        // the capture worker. The owner reads its current generation at draw.
+        wake: Arc::new(|| {
+            if let Some(hwnd) = crate::overlay::gpui_host::owner_hwnd() {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        hwnd as _, 0x0400 + 5, 0, 0,
+                    );
+                }
+            }
+        }),
         role: "Launcher",
         source: "display-backdrop",
         second: None,
@@ -190,10 +198,11 @@ fn measure(
     // than asking to sample an overlapping, potentially non-excluded shell
     // surface. Normal settled Launcher optics keep their original bounds.
     let plan = if let Some((l, t, r, b)) = clip {
+        let client = Sheet { x: 0, y: 0, w, h, radius_dip: RADIUS_DIP };
         Plan::measure_within(
-            hwnd, EPOCH.get(), (w, h), dpi, [Some(sheet), None], (x, y),
+            hwnd, EPOCH.get(), (w, h), dpi, [Some(client), None], (x, y),
             Backdrop::Display(display), Rect { l, t, r, b },
-        )
+        )?.reveal_sheet(sheet)
     } else {
         Plan::measure(
             hwnd, EPOCH.get(), (w, h), dpi, [Some(sheet), None], (x, y),
@@ -253,9 +262,9 @@ pub(crate) fn busy() -> bool {
     GLASS.with(|cell| cell.borrow().busy())
 }
 
-/// Bounded wait for the latest published launcher lens plan to be presented.
-pub(crate) fn wait_frame(timeout: std::time::Duration) {
-    GLASS.with(|cell| cell.borrow().wait_frame(timeout));
+/// The worker requests a GPUI paint when the current lens is presented.
+pub(crate) fn defer_repaint() -> bool {
+    GLASS.with(|cell| cell.borrow().defer_repaint())
 }
 
 pub(crate) fn startable() -> Option<Plan> {

@@ -435,3 +435,37 @@ fn gpui_control_center_classic_warp_has_four_independent_faces_and_clear_gaps() 
         assert_eq!(composite.lenses[3].as_ref().unwrap().ink.tone(),Some(InkTone::White));
     }
 }
+
+#[test]
+fn gpui_launcher_warp_reuses_the_crop_and_samples_the_moving_sheet() {
+    let (dev, ctx) = warp();
+    let size = (320, 192);
+    let source = sample_fixture(&dev, size, 96);
+    let bounds = Rect { l: 0, t: 0, r: 320, b: 192 };
+    let full = Sheet { x: 0, y: 0, w: 320, h: 192, radius_dip: 16 };
+    let geometry = Geometry::measure(size, 96, [Some(full), None], (0, 0), bounds, bounds).unwrap();
+    let mut lens = Composite::new(&dev, &ctx, geometry).unwrap();
+    let output = surface(&dev, size).unwrap();
+    let target = rtv(&dev, &output).unwrap();
+    let mut centers = Vec::new();
+    // A bright top and dark bottom distinguish true desktop registration
+    // from accidentally sampling the top left of the retained crop.
+    for (y, fade) in [(0, 0.), (0, 0.5), (144, 0.5), (144, 0.)] {
+        let mut frame = geometry;
+        frame.planes[0].as_mut().unwrap().sheet = Sheet { x: 96, y, w: 128, h: 48, radius_dip: 16 };
+        lens.retarget(frame, fade).unwrap();
+        lens.draw(&source).unwrap();
+        lens.compose(&output, &target);
+        let pixels = readback(&dev, &ctx, &output, size);
+        let center = pixels[((y + 24) * size.0 + 160) as usize];
+        assert_eq!(pixels[((y + 24) * size.0 + 95) as usize], [0; 4]);
+        assert_eq!(pixels[((191 - y) * size.0 + 160) as usize], [0; 4]);
+        if fade == 0. {
+            assert_eq!(center, [0; 4]);
+        } else {
+            assert!((127..=128).contains(&center[3]));
+            centers.push(center[0]);
+        }
+    }
+    assert!(centers[0] > centers[1], "top and bottom samples: {centers:?}");
+}

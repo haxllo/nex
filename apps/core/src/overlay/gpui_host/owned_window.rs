@@ -40,6 +40,9 @@ const CANCEL_CLOSE: u32 = WM_APP + 0x3a3;
 const CLOSE_TIMER: usize = 0x3a2;
 // Private reveal tick; same generation-independent contract as CLOSE_TIMER.
 const REVEAL_TIMER: usize = 0x3a4;
+// USER_TIMER_MINIMUM. A 16 ms request can miss the first 15.6 ms Windows
+// timer boundary. Advance from elapsed time, never a count of messages.
+const MOTION_TICK_MS: u32 = 10;
 #[derive(Clone, Copy)]
 struct HeightMotion {
     from: f64,
@@ -71,12 +74,16 @@ impl RevealMotion {
     /// timing curves.
     fn sample(self, now: Instant) -> (f32, bool) {
         let Some(start) = self.started else { return (0., false) };
-        let (t, done) = motion::linear_progress(start, now, motion::LAUNCHER_REVEAL);
+        let remaining = 1. - self.seed.map_or(0., |s| s.fade);
+        let duration = motion::LAUNCHER_REVEAL.mul_f32(remaining.clamp(0.22, 1.));
+        let (t, done) = motion::linear_progress(start, now, duration);
         (motion::smoothstep(t), done)
     }
 
     fn fade(self, now: Instant) -> f32 {
-        self.sample(now).0
+        if self.started.is_none() { return 0.; }
+        let from = self.seed.map_or(0., |s| s.fade);
+        from + (1. - from) * self.sample(now).0
     }
 }
 
@@ -87,6 +94,7 @@ pub(super) struct ReopenSeed {
     dpi: u32,
     client: Rect,
     sheet: Rect,
+    fade: f32,
 }
 
 impl ReopenSeed {
@@ -382,7 +390,7 @@ pub(super) fn reopen_seed(entry: LauncherEntry) -> Option<ReopenSeed> {
     }
     Some(ReopenSeed {
         entry, monitor: s.monitor, dpi: unsafe { GetDpiForWindow(s.hwnd as _) },
-        client: s.applied?, sheet: s.sheet?,
+        client: s.applied?, sheet: s.sheet?, fade: s.fade,
     })
 }
 
@@ -484,18 +492,14 @@ pub(super) fn begin_close(face: Face) -> bool {
     let work = Rect { left: w.left, top: w.top, width: w.right - w.left, height: w.bottom - w.top };
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { return false; }
-    let to_client = geometry::reveal_placement(work, from_client, s.entry, dpi, 0.);
-    let to_sheet = geometry::reveal_sheet(from_client, dpi, s.entry, 0.);
-    let distance = |a: i32, b: i32, full: i32| {
-        ((a - b).unsigned_abs() as f32 / (full - b).unsigned_abs().max(1) as f32).min(1.)
-    };
-    let portion = distance(from_sheet.width, to_sheet.width, from_client.width)
-        .max(distance(from_sheet.height, to_sheet.height, from_client.height));
-    let duration = motion::LAUNCHER_REVEAL.mul_f32(portion.clamp(0.22, 1.));
-    let close_from_fade = s
-        .reveal
-        .map_or(s.fade.max(1.0), |reveal| reveal.fade(Instant::now()))
-        .clamp(0.0, 1.0);
+    // Reverse from the last applied pair, not the next theoretical clock
+    // sample. Measuring travel from a mid-flight client adds a second lift.
+    let Some(settled) = geometry::placement(work, dpi, s.shown) else { return false };
+    let to_client = geometry::reveal_placement(work, settled, s.entry, dpi, 0.);
+    let to_sheet = geometry::launcher_sheet(work, from_client, dpi, s.entry, 0.);
+    let close_from_fade = s.fade.clamp(0., 1.);
+    if close_from_fade == 0. { return false; }
+    let duration = motion::LAUNCHER_REVEAL.mul_f32(close_from_fade.clamp(0.22, 1.));
     s.motion = None;
     s.reveal = None;
     s.fade = close_from_fade;
@@ -520,7 +524,7 @@ pub(super) fn begin_close(face: Face) -> bool {
         hide();
         return close_skipped(&format!("noninteractive exit: {reason}; {input:?}"));
     }
-    if unsafe { SetTimer(hwnd, CLOSE_TIMER, 16, None) } == 0 {
+    if unsafe { SetTimer(hwnd, CLOSE_TIMER, MOTION_TICK_MS, None) } == 0 {
         hide();
         return close_skipped("owner close timer unavailable");
     }
@@ -560,6 +564,9 @@ fn advance_close(now: Instant) {
         else if close.face == Face::Frost && !crate::overlay::bar::native::acrylic_allowed(s.hwnd) {
             Some("Acrylic policy unavailable")
         }
+        // One outstanding optical frame at a time. The deadline and input
+        // checks above always win, even if the GPU stops responding.
+        else if launcher::defer_repaint() { return; }
         else if !apply(s, false) { Some("placement rejected") }
         else { None };
     if let Some(reason) = reason {
@@ -567,8 +574,7 @@ fn advance_close(now: Instant) {
         hide();
         return;
     }
-    sync_lens_frame();
-    unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
+    request_motion_paint(hwnd);
 }
 
 /// Whether the launcher session is placed/shown. Frames painted while hidden
@@ -626,7 +632,7 @@ pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry, seed: Option
         let reveal = ACTIVE.get().is_some_and(|s| s.reveal.is_some());
         if reveal {
             let hwnd = hwnd as HWND;
-            if unsafe { SetTimer(hwnd, REVEAL_TIMER, 16, None) } == 0 {
+            if unsafe { SetTimer(hwnd, REVEAL_TIMER, MOTION_TICK_MS, None) } == 0 {
                 finish_reveal();
             }
         }
@@ -716,77 +722,59 @@ pub(super) fn prime_reveal(ready: bool) {
         m.ready = true;
         s.reveal = Some(m);
         ACTIVE.set(Some(s));
+        // The initial apply already published progress zero. Arm the clock
+        // after this GPUI draw instead of losing a full tick to startup.
+        unsafe { PostMessageW(s.hwnd as _, WM_TIMER, REVEAL_TIMER, 0); }
     }
 }
 
-/// One 16 ms reveal tick. Mirrors `advance_close`: sample once, apply the
-/// geometry, then ask GPUI for the matching frame. Before the lens/fallback
-/// face is ready the tick only wakes GPUI so its qualification/retry path can
-/// complete; the bounded QUALIFY budget still settles a slow start.
+/// The worker posts the matching content repaint after Present. For a
+/// settled frame or a non-optical surface there is no worker to wait for.
+fn request_motion_paint(hwnd: HWND) {
+    if !launcher::defer_repaint() {
+        unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
+    }
+}
+
 fn advance_reveal_tick(now: Instant) {
     let Some(mut s) = ACTIVE.get() else { return };
-    let Some(mut m) = s.reveal else { return };
     let hwnd = s.hwnd as HWND;
+    let Some(mut m) = s.reveal else {
+        unsafe { KillTimer(hwnd, REVEAL_TIMER); }
+        return;
+    };
     if m.started.is_none() {
         if now.saturating_duration_since(m.requested) >= QUALIFY {
             finish_reveal();
-            unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
             return;
         }
-        if !m.ready {
-            // Let Render qualify the material face before we publish zero.
-            unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+        if !m.ready || launcher::defer_repaint() {
+            if !m.ready {
+                unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
+            }
             return;
         }
-        // Present the explicit progress-0 / fade-0 frame first (lens and GPUI),
-        // then start the clock so the first visible tick is a small step from
-        // transparent rather than a jump from the source placement.
-        s.reveal = Some(m);
-        s.fade = 0.0;
-        ACTIVE.set(Some(s));
-        if !apply(s, false) {
-            launcher::stop();
-        }
-        sync_lens_frame();
-        let Some(mut s) = ACTIVE.get() else { return };
-        let Some(mut m) = s.reveal else { return };
-        m.started = Some(Instant::now());
+        // Both layers have now qualified the transparent source frame.
+        m.started = Some(now);
         s.reveal = Some(m);
         ACTIVE.set(Some(s));
-        unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
-        return;
+        if m.seed.is_none() { return; }
     }
     let (_, done) = m.sample(now);
     if done {
         s.reveal = None;
-        ACTIVE.set(Some(s));
-        unsafe { KillTimer(hwnd, REVEAL_TIMER) };
-        if !apply(s, false) {
-            launcher::stop();
-        }
-        sync_lens_frame();
-        unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+        unsafe { KillTimer(hwnd, REVEAL_TIMER); }
+    } else if launcher::defer_repaint() {
         return;
     }
-    s.reveal = Some(m);
-    s.fade = m.fade(now);
-    ACTIVE.set(Some(s));
     if !apply(s, false) {
         launcher::stop();
     }
-    sync_lens_frame();
-    unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+    request_motion_paint(hwnd);
 }
 
 // Installing a region can synchronously change the non-client insets. Allow
 // one pass using those new measurements before declaring real placement loss.
-
-/// Keep the GPUI content frame behind the lower Glass frame it belongs to.
-/// Bounded so a slow/refused worker cannot stall the owner; non-optical
-/// surfaces have no active show and return immediately.
-fn sync_lens_frame() {
-    crate::overlay::refraction::launcher::wait_frame(Duration::from_millis(12));
-}
 // Both the initial reveal and a visible relayout use this same bounded path.
 fn settle_client(
     target: Rect,
@@ -886,20 +874,22 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         let (target, sheet, fade) = if let Some(m) = s.close {
             let (client, sheet, _) = m.sample(now);
             (client, sheet, m.fade(now))
-        } else if let Some(m) = s.reveal {
-            let (p, done) = m.sample(now);
-            if done { s.reveal = None; }
-            let fade = m.fade(now);
-            if let Some(seed) = m.seed.filter(|seed| seed.matches(m.entry, s.monitor, dpi, settled)
+        } else if let Some(mut m) = s.reveal {
+            m.seed = m.seed.filter(|seed| seed.matches(m.entry, s.monitor, dpi, settled)
                 && seed.client.left >= work.left && seed.client.top >= work.top
                 && seed.client.left + seed.client.width <= work.left + work.width
-                && seed.client.top + seed.client.height <= work.top + work.height) {
+                && seed.client.top + seed.client.height <= work.top + work.height);
+            let (p, done) = m.sample(now);
+            s.reveal = (!done).then_some(m);
+            if done { KillTimer(hwnd, REVEAL_TIMER); }
+            let fade = m.fade(now);
+            if let Some(seed) = m.seed {
                 (geometry::mix_rect(seed.client, settled, p),
                  geometry::mix_rect(seed.sheet, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), p),
                  fade)
             } else {
                 (geometry::reveal_placement(work, settled, m.entry, dpi, p),
-                 geometry::reveal_sheet(settled, dpi, m.entry, p), fade)
+                 geometry::launcher_sheet(work, settled, dpi, m.entry, p), fade)
             }
         } else {
             (settled, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), 1.0)
@@ -1009,7 +999,8 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 info.rcMonitor,
                 (target.left, target.top, target.width, target.height),
                 (sheet.left, sheet.top, sheet.width, sheet.height),
-                (s.reveal.is_some() || s.close.is_some()).then_some((w.left, w.top, w.right, w.bottom)),
+                (s.reveal.is_some() || s.close.is_some())
+                    .then(|| geometry::motion_clip(work, settled, target, dpi, s.entry)),
                 dpi,
                 background,
                 fade,
@@ -1117,7 +1108,15 @@ mod tests {
         assert!(close.fade(now + motion::LAUNCHER_REVEAL / 2) < 1.0);
         let (client, sheet, done) = close.sample(now + motion::LAUNCHER_REVEAL / 2);
         assert!(!done && client.top > from.top && sheet.width < full.width);
-        let seed = ReopenSeed { entry: LauncherEntry::DockAllApps, monitor: 7, dpi: 96, client, sheet };
+        let seed = ReopenSeed { entry: LauncherEntry::DockAllApps, monitor: 7, dpi: 96, client, sheet, fade: 0.5 };
+        let resumed = RevealMotion {
+            entry: seed.entry, requested: now, ready: true, started: None, seed: Some(seed),
+        };
+        assert_eq!(resumed.fade(now), 0.);
+        let resumed = RevealMotion { started: Some(now), ..resumed };
+        assert_eq!(resumed.fade(now), close.fade(now + motion::LAUNCHER_REVEAL / 2));
+        assert_eq!(resumed.sample(now), (0., false));
+        assert_eq!(resumed.fade(now + motion::LAUNCHER_REVEAL / 2), 1.);
         assert!(seed.matches(LauncherEntry::DockAllApps, 7, 96, from));
         assert!(!seed.matches(LauncherEntry::AppBarSearch, 7, 96, from));
         assert!(!seed.matches(LauncherEntry::Direct, 7, 96, from));

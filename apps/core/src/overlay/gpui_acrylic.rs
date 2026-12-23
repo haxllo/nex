@@ -9,6 +9,7 @@ pub(super) fn cloak_shadow(raw: isize, on: bool) { shadow::cloak(raw, on); }
 pub(super) fn is_ambient_shadow(owner: isize, candidate: isize) -> bool { shadow::is_attached(owner, candidate) }
 
 use crate::config::PanelBackground;
+use super::refraction::live::MAX_SHEETS;
 use crate::overlay::{bar::native::set_desktop_acrylic, gpui_theme::ThemeMode};
 use gpui::{Context, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -116,17 +117,27 @@ pub(super) struct Geometry {
     w: i32,
     h: i32,
     dpi: u32,
-    sheets: [Option<Sheet>; 2],
+    sheets: [Option<Sheet>; MAX_SHEETS],
 }
 impl Geometry {
     fn new(w: i32, h: i32, dpi: u32, a: Sheet, b: Option<Sheet>) -> Option<Self> {
+        let mut sheets = [None; MAX_SHEETS];
+        sheets[0] = Some(a);
+        sheets[1] = b;
+        Self::many(w, h, dpi, sheets)
+    }
+    fn many(w: i32, h: i32, dpi: u32, sheets: [Option<Sheet>; MAX_SHEETS]) -> Option<Self> {
         let inside = |s: Sheet| s.x >= 0 && s.y >= 0 && s.w > 0 && s.h > 0
             && s.x.checked_add(s.w).is_some_and(|right| right <= w)
             && s.y.checked_add(s.h).is_some_and(|bottom| bottom <= h);
-        if dpi == 0 || !inside(a) { return None; }
-        let other = b.is_none_or(|s| inside(s)
-            && (a.y + a.h <= s.y || s.y + s.h <= a.y || a.x + a.w <= s.x || s.x + s.w <= a.x));
-        other.then_some(Self { w, h, dpi, sheets: [Some(a), b] })
+        if dpi == 0 || sheets[0].is_none() { return None; }
+        for (i, a) in sheets.iter().enumerate().filter_map(|(i,s)| s.map(|s|(i,s))) {
+            if !inside(a) || sheets[..i].iter().flatten().any(|b|
+                !(a.y + a.h <= b.y || b.y + b.h <= a.y || a.x + a.w <= b.x || b.x + b.w <= a.x)) {
+                return None;
+            }
+        }
+        Some(Self { w,h,dpi,sheets })
     }
     fn size(self) -> (i32, i32) { (self.w, self.h) }
     fn dpi(self) -> u32 { self.dpi }
@@ -152,6 +163,9 @@ impl Layout {
     }
     pub(super) fn sheets(w: i32, h: i32, dpi: u32, a: Sheet, b: Option<Sheet>) -> Self {
         Geometry::new(w, h, dpi, a, b).map_or(Self::Waiting, Self::Overlay)
+    }
+    pub(super) fn many(w: i32, h: i32, dpi: u32, sheets: [Option<Sheet>; MAX_SHEETS]) -> Self {
+        Geometry::many(w,h,dpi,sheets).map_or(Self::Waiting, Self::Overlay)
     }
 }
 

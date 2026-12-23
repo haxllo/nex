@@ -1055,6 +1055,41 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Lightweight Control Center projection. No thumbnail, timeline, volume or
+/// Launcher LAST_GOOD cache access: the bar needs only current identity,
+/// labels and the provider's actual permitted transport actions.
+#[cfg(feature = "gpui-panel")]
+pub(crate) struct ControlCenterMedia {
+    pub(crate) source: String,
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) playing: bool,
+    pub(crate) allowed: [bool; 3],
+}
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn control_center_snapshot() -> Option<ControlCenterMedia> {
+    let manager=session_manager()?;
+    let session=pick_session(&manager)?;
+    let info=session.GetPlaybackInfo().ok()?;
+    let status=status_name(info.PlaybackStatus().ok()?);
+    if !matches!(status,"playing"|"paused"|"changing"){return None;}
+    let (title,artist)=session.TryGetMediaPropertiesAsync().and_then(|op|op.get()).ok().map(|p|
+        (p.Title().unwrap_or_default().to_string(),p.Artist().unwrap_or_default().to_string())
+    ).unwrap_or_default();
+    let id=session.SourceAppUserModelId().ok()?.to_string();
+    let source=if id.is_empty(){String::new()}else{friendly_source(&id)};
+    let key=if id.is_empty(){ if title.is_empty(){return None;} media_fallback_key(&title) }else{id};
+    let allowed=info.Controls().ok().map(|c|[
+        c.IsPreviousEnabled().unwrap_or(false),
+        c.IsPlayPauseToggleEnabled().unwrap_or(false)
+            || (status == "playing" && c.IsPauseEnabled().unwrap_or(false))
+            || (status == "paused" && c.IsPlayEnabled().unwrap_or(false)),
+        c.IsNextEnabled().unwrap_or(false),
+    ]).unwrap_or([false;3]);
+    Some(ControlCenterMedia{key,title,artist,source,playing:status=="playing",allowed})
+}
+
 /// Snapshot the preferred media session. Cheap except the first thumbnail
 /// read per track (cached afterwards); safe to call on a ~1s poll.
 pub fn snapshot() -> MediaState {
@@ -1252,11 +1287,21 @@ fn control_session(session: Session, action: MediaAction) -> Result<bool, String
         return Err("media session is gone".to_string());
     }
     match action {
-        MediaAction::Toggle => session
-            .TryTogglePlayPauseAsync()
-            .map_err(|e| format!("media control failed: {e}"))?
-            .get()
-            .map_err(|e| format!("media control failed: {e}")),
+        MediaAction::Toggle => {
+            let info = session.GetPlaybackInfo().map_err(|e| format!("media control failed: {e}"))?;
+            let controls = info.Controls().map_err(|e| format!("media control failed: {e}"))?;
+            let status = status_name(info.PlaybackStatus().map_err(|e| format!("media control failed: {e}"))?);
+            let request = if controls.IsPlayPauseToggleEnabled().unwrap_or(false) {
+                session.TryTogglePlayPauseAsync()
+            } else if status == "playing" && controls.IsPauseEnabled().unwrap_or(false) {
+                session.TryPauseAsync()
+            } else if status == "paused" && controls.IsPlayEnabled().unwrap_or(false) {
+                session.TryPlayAsync()
+            } else {
+                return Ok(false);
+            };
+            request.map_err(|e| format!("media control failed: {e}"))?.get().map_err(|e| format!("media control failed: {e}"))
+        }
         MediaAction::Next => session
             .TrySkipNextAsync()
             .map_err(|e| format!("media control failed: {e}"))?

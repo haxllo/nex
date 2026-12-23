@@ -367,19 +367,6 @@ pub fn set_default_device(device_id: &str) -> Result<(), String> {
         set_endpoint_visibility: *const core::ffi::c_void,
     }
 
-    const CLSID_POLICY_CONFIG_CLIENT: windows_sys::core::GUID = windows_sys::core::GUID {
-        data1: 0x870af99c,
-        data2: 0x171d,
-        data3: 0x4f9e,
-        data4: [0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9],
-    };
-    const IID_IPOLICY_CONFIG: windows_sys::core::GUID = windows_sys::core::GUID {
-        data1: 0xf8679f50,
-        data2: 0x850a,
-        data3: 0x41c9,
-        data4: [0x90, 0xc7, 0x12, 0xd3, 0x0e, 0xff, 0xbf, 0xc6],
-    };
-
     crate::media::ensure_com();
     let mut config: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: COM is initialized on this worker; the GUIDs are the interface's
@@ -442,5 +429,34 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
         } else {
             Some(text)
         }
+    }
+}
+
+// IPolicyConfigWin7 (Win7–8 and Windows 10 RS1 onward), matching
+// the ten methods ahead of SetDefaultEndpoint above. Keep the canonical
+// GUID spelling to avoid byte-order errors in hand-written fields.
+const CLSID_POLICY_CONFIG_CLIENT: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x870AF99C_171D_4F9E_AF0D_E63DF40C2BC9);
+const IID_IPOLICY_CONFIG: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0xF8679F50_850A_41CF_9C72_430F290290C8);
+
+// Probe the same interface on Windows CI even without playback hardware.
+// Never select a device or change a role during the test.
+#[test]
+fn gpui_audio_policy_interface_opens_without_mutating_devices() {
+    crate::media::ensure_com();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: as in set_default_device. The owned COM reference is dropped
+    // via its IUnknown prefix, without calling any policy methods.
+    unsafe {
+        let hr = windows_sys::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            std::ptr::null_mut(),
+            windows_sys::Win32::System::Com::CLSCTX_ALL,
+            &IID_IPOLICY_CONFIG,
+            &mut raw,
+        );
+        assert!(hr >= 0 && !raw.is_null(), "IPolicyConfig: 0x{hr:08x}");
+        drop(windows::core::IUnknown::from_raw(raw));
     }
 }

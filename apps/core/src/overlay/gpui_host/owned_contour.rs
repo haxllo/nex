@@ -5,7 +5,7 @@ use super::owned_geometry::Rect;
 use crate::overlay::refraction::CORNER_RADIUS;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Contour {
+pub(in crate::overlay) struct Contour {
     x: i32,
     y: i32,
     width: i32,
@@ -80,7 +80,7 @@ impl Contour {
 /// The region includes every nonzero GPUI edge sample. DWM paints *all* of
 /// its client, so also keep Acrylic out of the gap between disjoint faces.
 #[cfg(windows)]
-pub(super) fn install(
+pub(in crate::overlay) fn install(
     hwnd: windows_sys::Win32::Foundation::HWND,
     shapes: impl IntoIterator<Item = Contour>,
 ) -> bool {

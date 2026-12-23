@@ -3,7 +3,7 @@
 //! not the Windows light/dark preference (Black and White can override it).
 pub(super) const WALLPAPER_SCRIM: f32 = 0.72;
 pub(super) const CONTROL: f32 = 24.;
-pub(super) const RADIUS: f32 = 4.;
+pub(super) const RADIUS: f32 = 8.;
 pub(super) const HOVER: f32 = 0.075;
 pub(super) const PRESSED: f32 = 0.12;
 pub(in super::super) fn base_ink(light: bool) -> u32 {

@@ -204,6 +204,7 @@ impl Strip {
         // the viewport keeps popup placement independent of the monitor scale.
         let edge = Rc::new(Cell::new(0_i32));
         let painted = edge.clone();
+        let open = self.model.open == Some(hit);
         let button = div()
             .id(id)
             .group(id)
@@ -215,8 +216,8 @@ impl Strip {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(self.model.open == Some(hit), |s| s.bg(alpha(ink, PRESSED)))
-            .hover(move |s| s.bg(alpha(ink, HOVER)))
+            .when(open, |s| s.bg(alpha(ink, PRESSED)))
+            .when(!open, |s| s.hover(move |s| s.bg(alpha(ink, HOVER))))
             .active(move |s| s.bg(alpha(ink, PRESSED)))
             // Keep button clicks from bubbling to the strip surface, which
             // dismisses an open dropdown on a background click.
@@ -257,7 +258,15 @@ impl Client for Strip {
     const ROLE: &'static str = "AppBar";
 
     fn surface(&mut self) -> &mut Surface { &mut self.surface }
-    fn style(&self) -> (PanelBackground, ThemeMode) { self.model.material.style(self.model.light_surface) }
+    fn style(&self) -> (PanelBackground, ThemeMode) {
+        let mode = if self.model.light_surface { ThemeMode::Light } else { ThemeMode::Dark };
+        match self.model.material {
+            // Glass strip gets a real frosted Desktop Acrylic body, capture-free;
+            // the popups still use the live lens or their own Acrylic fallback.
+            Material::Glass { .. } => (PanelBackground::Acrylic, mode),
+            material => material.style(self.model.light_surface),
+        }
+    }
     fn material_policy(&self) -> usize { super::acrylic::revision() }
     fn layout(&self, window: &Window, raw: isize) -> Layout {
         if raw != self.hwnd || !self.alive.load(Ordering::Acquire) || !win::owned(raw, self.token)
@@ -323,7 +332,7 @@ impl Render for Strip {
             }
             self.glass_policy.is_some_and(|(_, _, allowed)| allowed)
         } else { false };
-        let wallpaper = wallpaper && !self.surface.has_layer();
+        let wallpaper = wallpaper && !self.surface.live() && !self.surface.has_layer();
         if wallpaper != self.wallpaper_active {
             // A premultiplied top-tree swapchain alone is not proof that the
             // top-level window beneath it is transparent. Activate only the

@@ -6,9 +6,9 @@
 pub(super) mod native_dock;
 mod launcher_surface;
 pub(crate) mod motion;
-mod owned_contour;
+pub(super) mod owned_contour;
 mod owned_focus;
-mod owned_geometry;
+pub(super) mod owned_geometry;
 mod owned_window;
 pub(crate) mod settings;
 mod visibility;

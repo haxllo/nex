@@ -403,3 +403,35 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
         }
     }
 }
+
+#[test]
+fn gpui_control_center_classic_warp_has_four_independent_faces_and_clear_gaps() {
+    let (dev,ctx)=warp();
+    for dpi in [96u32,120,144] {
+        let px=|dip:u32|(dip*dpi+48)/96;
+        let size=(px(300),px(355));
+        let sheets=crate::overlay::bar::native::test_home_sheets(size.0 as i32,size.1 as i32,dpi).unwrap();
+        let source_size=(px(800),px(700));
+        let bounds=Rect{l:-1000,t:-50,r:-1000+source_size.0 as i32,b:-50+source_size.1 as i32};
+        let origin=(bounds.l+px(100) as i32,bounds.t+px(100) as i32);
+        let geometry=Geometry::measure(size,dpi,sheets.map(Some),origin,bounds,bounds).unwrap();
+        let source=sample_fixture(&dev,source_size,px(290));
+        let composite=Composite::new(&dev,&ctx,geometry).unwrap();
+        composite.draw(&source).unwrap();
+        let output=surface(&dev,size).unwrap();
+        composite.compose(&output,&rtv(&dev,&output).unwrap());
+        let pixels=readback(&dev,&ctx,&output,size);
+        let at=|x:u32,y:u32|pixels[(y*size.0+x) as usize];
+        for sheet in sheets {
+            assert_eq!(at(sheet.x+sheet.w/2,sheet.y+sheet.h/2)[3],255);
+            assert_eq!(at(sheet.x,sheet.y),[0;4]);
+        }
+        for y in 0..size.1 { for x in 0..size.0 {
+            if !sheets.iter().any(|t|x>=t.x && x<t.x+t.w && y>=t.y && y<t.y+t.h) {
+                assert_eq!(at(x,y),[0;4],"gap ({x},{y}), dpi={dpi}");
+            }
+        }}
+        assert_eq!(composite.lenses[0].as_ref().unwrap().ink.tone(),Some(InkTone::Black));
+        assert_eq!(composite.lenses[3].as_ref().unwrap().ink.tone(),Some(InkTone::White));
+    }
+}

@@ -7,24 +7,29 @@ pub(super) fn supported_width(pixels: i32, dpi: u32) -> bool {
 
 pub(super) const TIME_CAP: i32 = 110;
 pub(super) const DATE_CAP: i32 = 122;
-pub(super) const OUTPUT_CAP: i32 = 168;
+pub(super) const BUTTON: i32 = 30;
+pub(super) const POWER: i32 = 38;
+pub(super) const PRIVACY: i32 = 26;
+const RIGHT_CONTROLS: i32 = BUTTON * 3 + POWER + PRIVACY * 2 + 6 * 2;
 
 pub(super) struct CenterLayout {
     pub date: bool,
-    pub long_search: bool,
-    pub mic_label: bool,
-    pub output_label: bool,
+    pub search: i32,
+    pub time_cap: i32,
 }
 
 // Reserve the larger of both lanes, including the widest time and date,
 // charging meter, privacy indicators and direct sound/network targets.
 pub(super) fn center_layout(width: i32, dpi: u32) -> CenterLayout {
     let units = i64::from(width) * 96 / i64::from(dpi.max(96));
+    let search = if units >= 880 { 120 } else { 92 };
+    let lane = (units as i32 - search) / 2 - SIDE_INSET as i32;
+    let date = units >= 1080;
+    let available = lane - RIGHT_CONTROLS - 16 - if date { DATE_CAP + 8 } else { 0 };
     CenterLayout {
-        date: units >= 1080,
-        long_search: units >= 880,
-        mic_label: units >= 960,
-        output_label: units >= 1260,
+        date,
+        search,
+        time_cap: available.clamp(0, TIME_CAP),
     }
 }
 
@@ -46,19 +51,17 @@ mod gpui_bar_layout_tests {
         for dpi in [96, 120, 144, 192] {
             for dip in 680..=1920 {
                 let layout = center_layout(dip * dpi / 96, dpi as u32);
-                let clock = TIME_CAP + 16 + if layout.date { DATE_CAP + 10 } else { 0 };
-                let lane = (dip - if layout.long_search { 208 } else { 92 }) / 2 - SIDE_INSET as i32;
-                let left = 188 + if layout.mic_label { 72 } else { 0 }
-                    + if layout.output_label { OUTPUT_CAP + 11 } else { 0 };
-                let right = clock + 146;
+                let clock = layout.time_cap + 16 + if layout.date { DATE_CAP + 8 } else { 0 };
+                let lane = (dip - layout.search) / 2 - SIDE_INSET as i32;
+                let left = BUTTON + 1 + 12 + 190;
+                let right = clock + RIGHT_CONTROLS;
+                assert!(layout.time_cap >= 76);
                 assert!(lane >= left && lane >= right, "{dip} DIP at {dpi} DPI");
             }
             let compact = center_layout(800 * dpi / 96, dpi as u32);
-            assert!(!compact.date && !compact.long_search);
+            assert!(!compact.date && compact.search == 92);
             let desktop = center_layout(1280 * dpi / 96, dpi as u32);
-            assert!(
-                desktop.date && desktop.long_search && desktop.mic_label && desktop.output_label
-            );
+            assert!(desktop.date && desktop.search == 120 && desktop.time_cap == TIME_CAP);
         }
     }
 }

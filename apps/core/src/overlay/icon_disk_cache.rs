@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 4] = b"NXIC";
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 const HEADER_LEN: usize = 4 + 1 + 8 + 4;
 const ENTRY_EXT: &str = "nxicon";
 const TMP_EXT: &str = "tmp";
@@ -133,16 +133,26 @@ impl IconDiskCache {
     /// fingerprint. A mismatched fingerprint means the source changed:
     /// the entry is deleted and the caller re-extracts.
     pub(crate) fn load(&self, source: &str, fingerprint: Fingerprint) -> Option<Vec<u8>> {
+        self.load_pair(source, fingerprint).map(|(dark, _)| dark)
+    }
+
+    /// Both theme variants stored for `source`: the dark-surface icon and an
+    /// optional distinct light-surface icon.
+    pub(crate) fn load_pair(
+        &self,
+        source: &str,
+        fingerprint: Fingerprint,
+    ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         let file = self.entry_path(source);
         let bytes = fs::read(&file).ok()?;
         match parse_entry(&bytes, source, fingerprint) {
-            Parsed::Hit(png) => {
+            Parsed::Hit(dark, light) => {
                 // Refresh mtime so pruning evicts least recently used.
                 let _ = fs::File::options()
                     .write(true)
                     .open(&file)
                     .and_then(|f| f.set_modified(SystemTime::now()));
-                Some(png.to_vec())
+                Some((dark.to_vec(), light.map(|png| png.to_vec())))
             }
             Parsed::OtherSource => None,
             Parsed::Invalid => {
@@ -155,20 +165,38 @@ impl IconDiskCache {
     }
 
     pub(crate) fn store(&self, source: &str, fingerprint: Fingerprint, png: &[u8]) {
-        if !png.starts_with(PNG_SIGNATURE) {
+        self.store_pair(source, fingerprint, png, None);
+    }
+
+    pub(crate) fn store_pair(
+        &self,
+        source: &str,
+        fingerprint: Fingerprint,
+        dark: &[u8],
+        light: Option<&[u8]>,
+    ) {
+        if !dark.starts_with(PNG_SIGNATURE)
+            || light.is_some_and(|png| !png.starts_with(PNG_SIGNATURE))
+        {
             return;
         }
         if self.ensure_scanned().is_none() {
             return;
         }
         let file = self.entry_path(source);
-        let mut entry = Vec::with_capacity(HEADER_LEN + source.len() + png.len());
+        let light = light.unwrap_or(&[]);
+        let mut entry = Vec::with_capacity(
+            HEADER_LEN + source.len() + 8 + dark.len() + light.len(),
+        );
         entry.extend_from_slice(MAGIC);
         entry.push(FORMAT_VERSION);
         entry.extend_from_slice(&fingerprint.value().to_le_bytes());
         entry.extend_from_slice(&(source.len() as u32).to_le_bytes());
         entry.extend_from_slice(source.as_bytes());
-        entry.extend_from_slice(png);
+        entry.extend_from_slice(&(dark.len() as u32).to_le_bytes());
+        entry.extend_from_slice(dark);
+        entry.extend_from_slice(&(light.len() as u32).to_le_bytes());
+        entry.extend_from_slice(light);
 
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let tmp = self.dir.join(format!(
@@ -308,7 +336,7 @@ fn clamp_budget(max_bytes: u64) -> u64 {
 }
 
 enum Parsed<'a> {
-    Hit(&'a [u8]),
+    Hit(&'a [u8], Option<&'a [u8]>),
     /// Hash collision with a different source path: leave it alone.
     OtherSource,
     /// Corrupt, old format, or stale fingerprint.
@@ -327,11 +355,38 @@ fn parse_entry<'a>(bytes: &'a [u8], source: &str, fingerprint: Fingerprint) -> P
     if path != source.as_bytes() {
         return Parsed::OtherSource;
     }
-    let png = &bytes[HEADER_LEN + path_len..];
-    if stored_fp != fingerprint.value() || !png.starts_with(PNG_SIGNATURE) {
+    let mut at = HEADER_LEN + path_len;
+    let dark_len = bytes
+        .get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(u32::MAX) as usize;
+    at += 4;
+    let Some(dark) = bytes.get(at..at.saturating_add(dark_len)) else {
+        return Parsed::Invalid;
+    };
+    at += dark_len;
+    let light_len = bytes
+        .get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(u32::MAX) as usize;
+    at += 4;
+    let light = if light_len == 0 {
+        None
+    } else {
+        let Some(light) = bytes.get(at..at.saturating_add(light_len)) else {
+            return Parsed::Invalid;
+        };
+        if !light.starts_with(PNG_SIGNATURE) {
+            return Parsed::Invalid;
+        }
+        Some(light)
+    };
+    if stored_fp != fingerprint.value() || !dark.starts_with(PNG_SIGNATURE) {
         return Parsed::Invalid;
     }
-    Parsed::Hit(png)
+    Parsed::Hit(dark, light)
 }
 
 #[cfg(test)]
@@ -355,6 +410,20 @@ mod tests {
         cache.store(r"C:\a.exe", fp(1), &png(7, 64));
         assert_eq!(cache.load(r"C:\a.exe", fp(1)), Some(png(7, 64)));
         assert_eq!(cache.load(r"C:\b.exe", fp(1)), None);
+    }
+
+    #[test]
+    fn round_trips_theme_variant_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IconDiskCache::new(dir.path(), "v1", 0);
+        let light = png(9, 80);
+        cache.store_pair(r"C:\a.exe", fp(1), &png(7, 64), Some(&light));
+        assert_eq!(
+            cache.load_pair(r"C:\a.exe", fp(1)),
+            Some((png(7, 64), Some(light)))
+        );
+        cache.store_pair(r"C:\b.exe", fp(1), &png(7, 64), None);
+        assert_eq!(cache.load_pair(r"C:\b.exe", fp(1)), Some((png(7, 64), None)));
     }
 
     #[test]

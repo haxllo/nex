@@ -38,6 +38,8 @@ const CANCEL_CLOSE: u32 = WM_APP + 0x3a3;
 // Private, generation-independent tick: a queued old timer never owns a
 // future HWND/session. Only the current ACTIVE close can consume it.
 const CLOSE_TIMER: usize = 0x3a2;
+// Private reveal tick; same generation-independent contract as CLOSE_TIMER.
+const REVEAL_TIMER: usize = 0x3a4;
 #[derive(Clone, Copy)]
 struct HeightMotion {
     from: f64,
@@ -63,6 +65,16 @@ struct RevealMotion {
 impl RevealMotion {
     fn sample(self, now: Instant) -> (f32, bool) {
         self.started.map_or((0., false), |start| motion::progress(start, now, motion::LAUNCHER_REVEAL))
+    }
+
+    /// Whole-surface fade starts from zero on a smooth curve over the same
+    /// duration. It deliberately does not reuse ease-out cubic geometry
+    /// progress, whose first 16 ms step is already ~29% and reads as a pop on
+    /// the first visible frame.
+    fn fade(self, now: Instant) -> f32 {
+        let Some(start) = self.started else { return 0.0 };
+        let (t, _) = motion::linear_progress(start, now, motion::LAUNCHER_REVEAL);
+        motion::smoothstep(t)
     }
 }
 
@@ -91,6 +103,7 @@ struct CloseMotion {
     to_sheet: Rect,
     started: Instant,
     duration: Duration,
+    from_fade: f32,
     face: Face,
     policy_revision: usize,
 }
@@ -102,6 +115,11 @@ impl CloseMotion {
         let p = t.powi(3);
         (geometry::mix_rect(self.from_client, self.to_client, p),
          geometry::mix_rect(self.from_sheet, self.to_sheet, p), done)
+    }
+
+    fn fade(self, now: Instant) -> f32 {
+        let (t, _) = motion::linear_progress(self.started, now, self.duration);
+        self.from_fade * (1.0 - motion::smoothstep(t))
     }
 }
 
@@ -119,6 +137,7 @@ struct Session {
     close: Option<CloseMotion>,
     applied: Option<Rect>,
     sheet: Option<Rect>,
+    fade: f32,
     shown_at: Instant,
     retried_at: Instant,
     retried_failure: bool,
@@ -202,17 +221,11 @@ pub(super) fn sheet() -> Option<Rect> {
     ACTIVE.get().and_then(|s| s.sheet)
 }
 
-/// Keep real text and icons unscaled; they fade in as the rounded sheet
-/// becomes large enough to hold their normal, settled layout.
+/// Whole-surface opacity for the GPUI layer alongside the optical sheet's
+/// shader fade. Read the fade published with the applied geometry so both
+/// layers share one sample instead of recomputing separate clocks.
 pub(super) fn reveal_ink_opacity() -> f32 {
-    ACTIVE.get().and_then(|s| Some((s.applied?, s.sheet?, s.close)))
-        .map_or(1., |(view, sheet, close)| {
-            let retiring = close.map_or(1., |m| 1. - motion::linear_progress(m.started, Instant::now(), m.duration).0);
-            if view.width == sheet.width && view.height == sheet.height { return retiring; }
-            let p = (sheet.width as f32 / view.width as f32)
-                .min(sheet.height as f32 / view.height as f32);
-            ((p - 0.62) / 0.38).clamp(0., 1.) * retiring
-        })
+    ACTIVE.get().map_or(1., |s| s.fade.clamp(0.0, 1.0))
 }
 
 pub(super) fn set_capture_excluded(excluded: bool) {
@@ -259,6 +272,10 @@ unsafe extern "system" fn geometry_proc(
     }
     if msg == WM_TIMER && w == CLOSE_TIMER {
         advance_close(Instant::now());
+        return 0;
+    }
+    if msg == WM_TIMER && w == REVEAL_TIMER {
+        advance_reveal_tick(Instant::now());
         return 0;
     }
     if ACTIVE.get().is_some_and(|s| s.hwnd == hwnd as isize && s.close.is_some()) {
@@ -318,19 +335,22 @@ pub(super) fn install(hwnd: isize) -> bool {
 pub(super) fn hide() {
     OPTICAL_PERMIT.set(false);
     launcher::stop();
-    if let Some(s) = ACTIVE.replace(None).filter(|s| s.close.is_some()) {
+    if let Some(s) = ACTIVE.replace(None) {
         unsafe {
             let hwnd = s.hwnd as HWND;
-            KillTimer(hwnd, CLOSE_TIMER);
-            // Retire the capture before hiding the actual owner; restore
-            // interactive state only after the HWND is off screen.
-            ShowWindow(hwnd, SW_HIDE);
-            if IsWindowVisible(hwnd) != 0 {
-                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
-                    SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+            KillTimer(hwnd, REVEAL_TIMER);
+            if s.close.is_some() {
+                KillTimer(hwnd, CLOSE_TIMER);
+                // Retire the capture before hiding the actual owner; restore
+                // interactive state only after the HWND is off screen.
+                ShowWindow(hwnd, SW_HIDE);
+                if IsWindowVisible(hwnd) != 0 {
+                    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                        SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+                }
+                if IsWindowVisible(hwnd) == 0 { EnableWindow(hwnd, 1); }
+                PostMessageW(hwnd, 0x0400 + 5, 0, 0); // GPUI force transparent hidden frame
             }
-            if IsWindowVisible(hwnd) == 0 { EnableWindow(hwnd, 1); }
-            PostMessageW(hwnd, 0x0400 + 5, 0, 0); // GPUI force transparent hidden frame
         }
     }
 }
@@ -461,7 +481,7 @@ pub(super) fn begin_close(face: Face) -> bool {
     let work = Rect { left: w.left, top: w.top, width: w.right - w.left, height: w.bottom - w.top };
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { return false; }
-    let to_client = geometry::reveal_placement(work, from_client, s.entry, 0.);
+    let to_client = geometry::reveal_placement(work, from_client, s.entry, dpi, 0.);
     let to_sheet = geometry::reveal_sheet(from_client, dpi, s.entry, 0.);
     let distance = |a: i32, b: i32, full: i32| {
         ((a - b).unsigned_abs() as f32 / (full - b).unsigned_abs().max(1) as f32).min(1.)
@@ -469,12 +489,19 @@ pub(super) fn begin_close(face: Face) -> bool {
     let portion = distance(from_sheet.width, to_sheet.width, from_client.width)
         .max(distance(from_sheet.height, to_sheet.height, from_client.height));
     let duration = motion::LAUNCHER_REVEAL.mul_f32(portion.clamp(0.22, 1.));
+    let close_from_fade = s
+        .reveal
+        .map_or(s.fade.max(1.0), |reveal| reveal.fade(Instant::now()))
+        .clamp(0.0, 1.0);
     s.motion = None;
     s.reveal = None;
+    s.fade = close_from_fade;
+    unsafe { KillTimer(hwnd, REVEAL_TIMER); }
     let id = CLOSE_ID.get().wrapping_add(1);
     CLOSE_ID.set(id);
     s.close = Some(CloseMotion {
         id, from_client, to_client, from_sheet, to_sheet, started: Instant::now(), duration,
+        from_fade: close_from_fade,
         face, policy_revision: crate::overlay::gpui_acrylic::revision(),
     });
     ACTIVE.set(Some(s));
@@ -537,6 +564,7 @@ fn advance_close(now: Instant) {
         hide();
         return;
     }
+    sync_lens_frame();
     unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0); }
 }
 
@@ -554,6 +582,8 @@ pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry, seed: Option
     OPTICAL_PERMIT.set(false);
     let now = Instant::now();
     unsafe {
+        KillTimer(hwnd as _, REVEAL_TIMER);
+        KillTimer(hwnd as _, CLOSE_TIMER);
         if IsWindowEnabled(hwnd as _) == 0 {
             ShowWindow(hwnd as _, SW_HIDE);
             if IsWindowVisible(hwnd as _) != 0 { return false; }
@@ -582,12 +612,23 @@ pub(super) fn show(hwnd: isize, desired: f64, entry: LauncherEntry, seed: Option
             .then(|| RevealMotion { entry, requested: now, started: None, seed }),
         applied: None,
         sheet: None,
+        fade: 0.0,
         shown_at: now,
         retried_at: now,
         retried_failure: false,
         background: None,
     };
-    apply(session, true)
+    let ok = apply(session, true);
+    if ok {
+        let reveal = ACTIVE.get().is_some_and(|s| s.reveal.is_some());
+        if reveal {
+            let hwnd = hwnd as HWND;
+            if unsafe { SetTimer(hwnd, REVEAL_TIMER, 16, None) } == 0 {
+                finish_reveal();
+            }
+        }
+    }
+    ok
 }
 
 // Called by render only when visible. Post instead of moving an HWND while
@@ -600,6 +641,7 @@ pub(super) fn request_height(desired: f64) {
         return;
     }
     s.reveal = None;
+    unsafe { KillTimer(s.hwnd as _, REVEAL_TIMER); }
     let now = Instant::now();
     let current = match s.motion {
         Some(m) => {
@@ -648,37 +690,79 @@ pub(super) fn advance_motion(now: Instant) -> bool {
 /// relayout keeps the owner HWND out of GPUI's current event/layout stack.
 pub(super) fn finish_reveal() {
     let Some(mut s) = ACTIVE.get() else { return };
+    unsafe { KillTimer(s.hwnd as _, REVEAL_TIMER); }
     if s.reveal.take().is_some() {
         ACTIVE.set(Some(s));
-        unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
+        unsafe {
+            PostMessageW(s.hwnd as _, RELAYOUT, 0, 0);
+            PostMessageW(s.hwnd as _, 0x0400 + 5, 0, 0);
+        }
     }
 }
 
-/// Start from the first usable face, not a guessed Glass frame. If material
-/// readiness takes the bounded qualification budget, skip the morph so a
-/// slow capture never adds a second visible wait.
-pub(super) fn advance_reveal(now: Instant, ready: bool) -> bool {
-    let Some(mut s) = ACTIVE.get() else { return false };
-    let Some(mut m) = s.reveal else { return false };
+/// Called from `Render` once the first usable face is ready. The reveal clock
+/// starts here; the owner timer below drives every geometry and fade frame,
+/// so renders triggered by unrelated state updates cannot over-publish
+/// intermediate geometry/lens plans.
+pub(super) fn prime_reveal(now: Instant, ready: bool) {
+    let Some(mut s) = ACTIVE.get() else { return };
+    let Some(mut m) = s.reveal else { return };
+    if m.started.is_none() && ready {
+        m.started = Some(now);
+        s.reveal = Some(m);
+        ACTIVE.set(Some(s));
+    }
+}
+
+/// One 16 ms reveal tick. Mirrors `advance_close`: sample once, apply the
+/// geometry, then ask GPUI for the matching frame. Before the lens/fallback
+/// face is ready the tick only wakes GPUI so its qualification/retry path can
+/// complete; the bounded QUALIFY budget still settles a slow start.
+fn advance_reveal_tick(now: Instant) {
+    let Some(mut s) = ACTIVE.get() else { return };
+    let Some(mut m) = s.reveal else { return };
+    let hwnd = s.hwnd as HWND;
     if m.started.is_none() {
         if now.saturating_duration_since(m.requested) >= QUALIFY {
             finish_reveal();
-            return false;
+            unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+            return;
         }
-        if !ready {
-            return true;
-        }
-        m.started = Some(now);
+        // Let Render prime the clock once the material face is ready.
+        unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+        return;
     }
     let (_, done) = m.sample(now);
-    s.reveal = (!done).then_some(m);
+    if done {
+        s.reveal = None;
+        ACTIVE.set(Some(s));
+        unsafe { KillTimer(hwnd, REVEAL_TIMER) };
+        if !apply(s, false) {
+            launcher::stop();
+        }
+        sync_lens_frame();
+        unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
+        return;
+    }
+    s.reveal = Some(m);
+    s.fade = m.fade(now);
     ACTIVE.set(Some(s));
-    unsafe { PostMessageW(s.hwnd as _, RELAYOUT, 0, 0) };
-    !done
+    if !apply(s, false) {
+        launcher::stop();
+    }
+    sync_lens_frame();
+    unsafe { PostMessageW(hwnd, 0x0400 + 5, 0, 0) };
 }
 
 // Installing a region can synchronously change the non-client insets. Allow
 // one pass using those new measurements before declaring real placement loss.
+
+/// Keep the GPUI content frame behind the lower Glass frame it belongs to.
+/// Bounded so a slow/refused worker cannot stall the owner; non-optical
+/// surfaces have no active show and return immediately.
+fn sync_lens_frame() {
+    crate::overlay::refraction::launcher::wait_frame(Duration::from_millis(12));
+}
 // Both the initial reveal and a visible relayout use this same bounded path.
 fn settle_client(
     target: Rect,
@@ -759,13 +843,14 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         // Use the settled window DPI, not the old HWND's or the estimate used
         // to reach the new monitor. GPUI handles WM_DPICHANGED synchronously.
         let dpi = GetDpiForWindow(hwnd);
+        let now = Instant::now();
         if reveal {
             // The reveal lands on the content's settled height; never replay a
             // stale height tween from before the hide.
             s.motion = None;
             s.shown = s.desired;
         } else if let Some(m) = s.motion {
-            let (h, done) = m.sample(Instant::now());
+            let (h, done) = m.sample(now);
             s.shown = if done { m.to } else { h };
             if done {
                 s.motion = None;
@@ -774,26 +859,34 @@ fn apply(mut s: Session, reveal: bool) -> bool {
         let Some(settled) = geometry::placement(work, dpi, s.shown) else {
             return false;
         };
-        let (target, sheet) = if let Some(m) = s.close {
-            let (client, sheet, _) = m.sample(Instant::now());
-            (client, sheet)
+        let (target, sheet, fade) = if let Some(m) = s.close {
+            let (client, sheet, _) = m.sample(now);
+            (client, sheet, m.fade(now))
         } else if let Some(m) = s.reveal {
-            let (p, done) = m.sample(Instant::now());
+            let (p, done) = m.sample(now);
             if done { s.reveal = None; }
+            let fade = m.fade(now);
             if let Some(seed) = m.seed.filter(|seed| seed.matches(m.entry, s.monitor, dpi, settled)
                 && seed.client.left >= work.left && seed.client.top >= work.top
                 && seed.client.left + seed.client.width <= work.left + work.width
                 && seed.client.top + seed.client.height <= work.top + work.height) {
                 (geometry::mix_rect(seed.client, settled, p),
-                 geometry::mix_rect(seed.sheet, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), p))
+                 geometry::mix_rect(seed.sheet, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), p),
+                 fade)
             } else {
-                (geometry::reveal_placement(work, settled, m.entry, p),
-                 geometry::reveal_sheet(settled, dpi, m.entry, p))
+                (geometry::reveal_placement(work, settled, m.entry, dpi, p),
+                 geometry::reveal_sheet(settled, dpi, m.entry, p), fade)
             }
         } else {
-            (settled, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.))
+            (settled, geometry::reveal_sheet(settled, dpi, LauncherEntry::Direct, 1.), 1.0)
         };
-        if !reveal && s.applied == Some(target) && s.sheet == Some(sheet) {
+        let previous_fade = s.fade;
+        s.fade = fade;
+        if !reveal && s.applied == Some(target) && s.sheet == Some(sheet)
+            && s.background == Some(STYLE.get())
+            && (previous_fade - fade).abs() < 1e-4
+            && (s.close.is_none() && s.reveal.is_none())
+        {
             ACTIVE.set(Some(s));
             return true;
         }
@@ -895,6 +988,7 @@ fn apply(mut s: Session, reveal: bool) -> bool {
                 (s.reveal.is_some() || s.close.is_some()).then_some((w.left, w.top, w.right, w.bottom)),
                 dpi,
                 background,
+                fade,
             );
         } else if background != PanelBackground::Glass || !launcher::failed() {
             // A failed Glass lens stays latched on its Acrylic fallback until
@@ -991,10 +1085,12 @@ mod tests {
         let now = Instant::now();
         let close = CloseMotion {
             id: 1, from_client: from, to_client: target, from_sheet: full, to_sheet: small,
-            started: now, duration: motion::LAUNCHER_REVEAL, face: Face::Solid,
-            policy_revision: 0,
+            started: now, duration: motion::LAUNCHER_REVEAL, from_fade: 1.0,
+            face: Face::Solid, policy_revision: 0,
         };
         assert_eq!(close.sample(now), (from, full, false));
+        assert_eq!(close.fade(now), 1.0);
+        assert!(close.fade(now + motion::LAUNCHER_REVEAL / 2) < 1.0);
         let (client, sheet, done) = close.sample(now + motion::LAUNCHER_REVEAL / 2);
         assert!(!done && client.top > from.top && sheet.width < full.width);
         let seed = ReopenSeed { entry: LauncherEntry::DockAllApps, monitor: 7, dpi: 96, client, sheet };
@@ -1054,4 +1150,32 @@ mod tests {
             assert_eq!(placed, !unstable);
         }
     }
+
+    #[test]
+    fn directional_fades_follow_the_morph_clock_and_reverse() {
+        let now = Instant::now();
+        let reveal = RevealMotion {
+            entry: LauncherEntry::AppBarSearch,
+            requested: now,
+            started: None,
+            seed: None,
+        };
+        assert_eq!(reveal.fade(now), 0.0);
+        let started = RevealMotion { started: Some(now), ..reveal };
+        let first = started.fade(now + Duration::from_millis(16));
+        assert!(first > 0.0 && first < 0.06, "first visible fade is gentle: {first}");
+        let half = started.fade(now + motion::LAUNCHER_REVEAL / 2);
+        assert!(half > 0.0 && half < 1.0);
+        assert_eq!(started.fade(now + motion::LAUNCHER_REVEAL), 1.0);
+        let rect = Rect { left: 0, top: 0, width: 760, height: 64 };
+        let close = CloseMotion {
+            id: 1, from_client: rect, to_client: rect, from_sheet: rect, to_sheet: rect,
+            started: now, duration: motion::LAUNCHER_REVEAL, from_fade: half,
+            face: Face::Lens, policy_revision: 0,
+        };
+        assert_eq!(close.fade(now), half);
+        assert!(close.fade(now + motion::LAUNCHER_REVEAL / 2) < half);
+        assert_eq!(close.fade(now + motion::LAUNCHER_REVEAL), 0.0);
+    }
+
 }

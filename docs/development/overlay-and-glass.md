@@ -711,6 +711,14 @@ the AppBar strip background also dismisses an open dropdown; button clicks
 stop propagation so they keep their own toggle/switch behaviour. All of this honours Windows "Show animations in Windows"; a new
 window, display, epoch or policy retires the show.
 
+Directional Launcher reveals and reverse dismissals also fade the whole
+surface: `Look.fade` multiplies the final premultiplied shader output
+(`uFade`) while GPUI content opacity follows the same smoothstep clock. Mid-show
+geometry retargets reuse the compiled lens shader, ink classifier and palette
+watch and round the lens target texture up to a power-of-two capacity, so a
+morph does not compile a shader, block on a GPU ink readback, or recreate D3D
+targets every frame; the compositor copies only the current sheet sub-rect.
+
 ## Native GPUI Dock optical preview
 
 The native Dock and its grouped-window picker use the Liquid

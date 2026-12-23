@@ -21,9 +21,19 @@ struct Lens {
     shader: GlassPs,
     pixels: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
+    /// Allocated pixel capacity of `pixels`; rounded up so a directional
+    /// morph does not create a new D3D texture and RTV every frame.
+    capacity: (u32, u32),
     plane: Plane,
     ink: SurfaceInk,
     watch: Watch,
+}
+
+fn capacity(panel: (u32, u32)) -> (u32, u32) {
+    (
+        panel.0.max(1).next_power_of_two(),
+        panel.1.max(1).next_power_of_two(),
+    )
 }
 
 impl Lens {
@@ -33,13 +43,15 @@ impl Lens {
         plane: Plane,
     ) -> Result<Self, String> {
         let shader = GlassPs::new(device, context)?;
-        let pixels = surface(device, plane.crop.panel)?;
+        let capacity = capacity(plane.crop.panel);
+        let pixels = surface(device, capacity)?;
         let target = rtv(device, &pixels)?;
         let ink = shader.surface_ink(None)?;
         Ok(Self {
             shader,
             pixels,
             target,
+            capacity,
             plane,
             ink,
             watch: Watch::default(),
@@ -47,16 +59,20 @@ impl Lens {
     }
 
     fn retarget(&mut self, device: &ID3D11Device, plane: Plane) -> Result<(), String> {
-        if self.plane.crop.panel != plane.crop.panel {
-            let pixels = surface(device, plane.crop.panel)?;
+        let (w, h) = plane.crop.panel;
+        if w > self.capacity.0 || h > self.capacity.1 {
+            let capacity = (
+                self.capacity.0.max(w.next_power_of_two()),
+                self.capacity.1.max(h.next_power_of_two()),
+            );
+            let pixels = surface(device, capacity)?;
             self.target = rtv(device, &pixels)?;
             self.pixels = pixels;
+            self.capacity = capacity;
         }
-        // Reuse the compiled shader and its samplers across every morph
-        // frame. A new crop gets the same fresh scene qualification as a
-        // newly constructed Lens, not the old crop's vote.
-        self.ink = self.shader.surface_ink(None)?;
-        self.watch = Watch::default();
+        // Reuse the compiled shader, samplers, ink classifier and palette
+        // watch across every morph frame. Recreating the ink classifier used
+        // to compile a pixel shader and block on a GPU readback each frame.
         self.plane = plane;
         Ok(())
     }
@@ -125,6 +141,7 @@ pub(super) struct Composite {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     geometry: Geometry,
+    fade: f32,
     looks: [Look; MAX_SHEETS],
     lenses: [Option<Lens>; MAX_SHEETS],
 }
@@ -153,14 +170,22 @@ impl Composite {
             device: device.clone(),
             context: context.clone(),
             geometry,
+            fade: 1.0,
             looks,
             lenses,
         })
     }
 
+    pub(super) fn set_fade(&mut self, fade: f32) {
+        self.fade = fade.clamp(0.0, 1.0);
+        for look in &mut self.looks {
+            look.fade = self.fade;
+        }
+    }
+
     /// Geometry updates keep the device and compiled per-sheet shaders warm.
     /// Only changed crop/target resources and palette receipts are replaced.
-    pub(super) fn retarget(&mut self, geometry: Geometry) -> Result<(), String> {
+    pub(super) fn retarget(&mut self, geometry: Geometry, fade: f32) -> Result<(), String> {
         for (i, plane) in geometry.planes.into_iter().enumerate() {
             let slot = &mut self.lenses[i];
             if let Some(p) = plane {
@@ -174,6 +199,7 @@ impl Composite {
         }
         self.geometry = geometry;
         self.looks = std::array::from_fn(|_| liquid_look());
+        self.set_fade(fade);
         self.set_lens_parameters(lens_parameters(geometry));
         Ok(())
     }
@@ -208,8 +234,25 @@ impl Composite {
             self.context.ClearRenderTargetView(target, &[0.; 4]);
             for lens in self.lenses.iter().flatten() {
                 let p = lens.plane.sheet;
-                self.context
-                    .CopySubresourceRegion(out, 0, p.x, p.y, 0, &lens.pixels, 0, None);
+                let (w, h) = lens.plane.crop.panel;
+                let region = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                    front: 0,
+                    back: 1,
+                };
+                self.context.CopySubresourceRegion(
+                    out,
+                    0,
+                    p.x,
+                    p.y,
+                    0,
+                    &lens.pixels,
+                    0,
+                    Some(&region),
+                );
             }
         }
     }

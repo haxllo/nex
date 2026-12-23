@@ -516,13 +516,13 @@ impl IconLoads {
     }
 }
 
-struct CachedIcon {
+struct CachedImage {
     bytes: Weak<Vec<u8>>,
     image: Arc<gpui::Image>,
     tile: TileRasterSlot,
 }
 
-impl CachedIcon {
+impl CachedImage {
     fn new(bytes: &Arc<Vec<u8>>) -> Self {
         Self {
             bytes: Arc::downgrade(bytes),
@@ -544,6 +544,48 @@ impl CachedIcon {
     }
 }
 
+struct CachedIcon {
+    dark: CachedImage,
+    light: Option<CachedImage>,
+}
+
+impl CachedIcon {
+    fn new(bytes: &Arc<Vec<u8>>, light: Option<&Arc<Vec<u8>>>) -> Self {
+        let light = light
+            .filter(|light| light.as_ptr() != bytes.as_ptr())
+            .map(|light| CachedImage::new(light));
+        Self {
+            dark: CachedImage::new(bytes),
+            light,
+        }
+    }
+
+    fn image_for(&self, mode: ThemeMode) -> &CachedImage {
+        if mode == ThemeMode::Light {
+            self.light.as_ref().unwrap_or(&self.dark)
+        } else {
+            &self.dark
+        }
+    }
+
+    fn release(self, cx: &mut App) {
+        self.dark.release(cx);
+        if let Some(light) = self.light {
+            light.release(cx);
+        }
+    }
+
+    fn matches(&self, bytes: &Arc<Vec<u8>>, light: Option<&Arc<Vec<u8>>>) -> bool {
+        let expected_light = light.filter(|light| light.as_ptr() != bytes.as_ptr());
+        self.dark.matches(bytes)
+            && match (&self.light, expected_light) {
+                (Some(actual), Some(expected)) => actual.matches(expected),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 struct CachedThumbnail {
     source: Thumbnail,
     image: Arc<gpui::Image>,
@@ -552,11 +594,14 @@ struct CachedThumbnail {
 /// Drop evicted icons and replacements at the same path without touching LRU order.
 fn prune_icons(
     icons: &mut HashMap<String, CachedIcon>,
-    cached: impl Fn(&str) -> Option<Arc<Vec<u8>>>,
+    cached: impl Fn(&str) -> Option<(Arc<Vec<u8>>, Option<Arc<Vec<u8>>>)>,
 ) -> Vec<CachedIcon> {
     let gone: Vec<String> = icons
         .iter()
-        .filter(|(path, icon)| !cached(path).is_some_and(|bytes| icon.matches(&bytes)))
+        .filter(|(path, icon)| {
+            !cached(path)
+                .is_some_and(|(dark, light)| icon.matches(&dark, light.as_ref()))
+        })
         .map(|(path, _)| path.clone())
         .collect();
     gone.into_iter()
@@ -901,10 +946,7 @@ impl PanelSpike {
         } else {
             // Optical/Acrylic body is on the lower tree. Solid has no
             // lower body, so let its rounded GPUI face remain visible.
-            let alpha = owned_window::reveal_ink_opacity();
-            root.opacity(if self.material_face == launcher_surface::Face::Solid {
-                0.45 + 0.55 * alpha
-            } else { alpha })
+            root.opacity(owned_window::reveal_ink_opacity())
         }
     }
 
@@ -1336,7 +1378,7 @@ impl PanelSpike {
         if epoch != self.icon_epoch {
             self.icon_epoch = epoch;
             let cache = self.icon_cache.clone();
-            let dropped = prune_icons(&mut self.icons, |path| cache.peek_png_bytes(path));
+            let dropped = prune_icons(&mut self.icons, |path| cache.peek_png_pair(path));
             changed |= !dropped.is_empty();
             for icon in dropped {
                 icon.release(cx);
@@ -1352,9 +1394,12 @@ impl PanelSpike {
             if path.is_empty() || self.icons.contains_key(path) {
                 continue;
             }
-            match self.icon_cache.png_bytes_cached(path) {
-                Some(bytes) => {
-                    self.icons.insert(path.clone(), CachedIcon::new(&bytes));
+            match self.icon_cache.png_pair_cached(path) {
+                Some((bytes, light)) => {
+                    self.icons.insert(
+                        path.clone(),
+                        CachedIcon::new(&bytes, light.as_ref()),
+                    );
                     changed = true;
                 }
                 None => cold.push(path.as_str()),
@@ -1370,30 +1415,41 @@ impl PanelSpike {
             let started = Instant::now();
             let loaded = cx
                 .background_executor()
-                .spawn(async move { cache.load_batch_off_thread(&batch) })
+                .spawn(async move { cache.load_batch_pairs_off_thread(&batch) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let requested = loaded.len();
                 let mut added = 0;
                 let mut misses = Vec::new();
-                for (path, bytes) in loaded {
-                    let Some(bytes) = bytes else {
+                for (path, pair) in loaded {
+                    let Some((bytes, light)) = pair else {
                         misses.push(path);
                         continue;
                     };
                     // A cache clear or replacement can make a completed load stale.
-                    if !this
+                    let fresh = this
                         .icon_cache
-                        .peek_png_bytes(&path)
-                        .is_some_and(|current| Arc::ptr_eq(&bytes, &current))
+                        .peek_png_pair(&path)
+                        .is_some_and(|(dark, current_light)| {
+                            Arc::ptr_eq(&bytes, &dark)
+                                && match (&light, current_light) {
+                                    (Some(a), Some(b)) => Arc::ptr_eq(a, &b),
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                        });
+                    if !fresh
                         || this
                             .icons
                             .get(&path)
-                            .is_some_and(|icon| icon.matches(&bytes))
+                            .is_some_and(|icon| icon.matches(&bytes, light.as_ref()))
                     {
                         continue;
                     }
-                    if let Some(old) = this.icons.insert(path, CachedIcon::new(&bytes)) {
+                    if let Some(old) = this
+                        .icons
+                        .insert(path, CachedIcon::new(&bytes, light.as_ref()))
+                    {
                         old.release(cx);
                     }
                     added += 1;
@@ -2572,11 +2628,17 @@ impl PanelSpike {
             Artwork::Folder => raster(folder_image()),
             Artwork::Command(path) => glyph(path, size, self.theme.text).into_any_element(),
             Artwork::Web => match icon {
-                Some(icon) => raster(slot.cached_image(icon.image.clone(), &icon.tile)),
+                Some(icon) => {
+                    let image = icon.image_for(self.theme.mode);
+                    raster(slot.cached_image(image.image.clone(), &image.tile))
+                }
                 None => raster(web_image(self.theme.mode)),
             },
             Artwork::Cached => match icon {
-                Some(icon) => raster(slot.cached_image(icon.image.clone(), &icon.tile)),
+                Some(icon) => {
+                    let image = icon.image_for(self.theme.mode);
+                    raster(slot.cached_image(image.image.clone(), &image.tile))
+                }
                 None if path.is_empty() || self.icon_loads.missing.contains_key(path) => missing(),
                 None => blank(),
             },
@@ -2632,9 +2694,11 @@ impl PanelSpike {
                         },
                     )),
                     None => self.icons.get(&row.icon_path).map(|icon| {
-                        img(ImageSource::Image(icon.image.clone()))
-                            .size(px(16.0))
-                            .into_any_element()
+                        img(ImageSource::Image(
+                            icon.image_for(self.theme.mode).image.clone(),
+                        ))
+                        .size(px(16.0))
+                        .into_any_element()
                     }),
                 };
                 // An image clip has no text; name it rather than leave a
@@ -2731,9 +2795,7 @@ impl Render for PanelSpike {
         // All launcher modes use panel_root(), including the early returns
         // for Media, Power, Clipboard and What's New.
         let closing = owned_window::is_closing();
-        if closing {
-            window.request_animation_frame();
-        } else {
+        if !closing {
             if owned_window::advance_motion(Instant::now()) {
                 window.request_animation_frame();
             }
@@ -2780,9 +2842,9 @@ impl Render for PanelSpike {
         }
         if !closing {
             self.apply_foreground(self.base_mode, cx);
-            if owned_window::advance_reveal(Instant::now(), !self.reveal_face_pending()) {
-                window.request_animation_frame();
-            }
+            // Start the reveal clock as soon as the usable face exists; the
+            // private owner timer drives every morph/fade frame from here.
+            owned_window::prime_reveal(Instant::now(), !self.reveal_face_pending());
         }
         if self.ink_transition.active() {
             window.request_animation_frame();
@@ -4023,19 +4085,19 @@ mod tests {
         let bytes = Arc::new(vec![0]);
         let replacement = Arc::new(vec![1]);
         let mut icons = HashMap::from([
-            ("kept".to_string(), CachedIcon::new(&bytes)),
-            ("gone".to_string(), CachedIcon::new(&bytes)),
-            ("replaced".to_string(), CachedIcon::new(&bytes)),
+            ("kept".to_string(), CachedIcon::new(&bytes, None)),
+            ("gone".to_string(), CachedIcon::new(&bytes, None)),
+            ("replaced".to_string(), CachedIcon::new(&bytes, None)),
         ]);
         let dropped = prune_icons(&mut icons, |path| match path {
-            "kept" => Some(bytes.clone()),
-            "replaced" => Some(replacement.clone()),
+            "kept" => Some((bytes.clone(), None)),
+            "replaced" => Some((replacement.clone(), None)),
             _ => None,
         });
         assert_eq!(dropped.len(), 2);
         assert_eq!(icons.len(), 1);
         assert!(icons.contains_key("kept"));
-        assert!(prune_icons(&mut icons, |_| Some(bytes.clone())).is_empty());
+        assert!(prune_icons(&mut icons, |_| Some((bytes.clone(), None))).is_empty());
     }
 
     #[test]

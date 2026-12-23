@@ -196,9 +196,26 @@ never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
 Native Dock All apps and the AppBar Search control carry a per-show entry
 source through the normal Launcher runtime, host and GPUI generation. They
-morph a small rounded sheet into the full client along the monitor centreline
-from the bottom or top, over 150 ms. The settled client and lens swap-chain
-extent stay fixed while the shape, crop, input contour and origin change.
+morph a small rounded sheet into the full client from the bottom or top, over
+150 ms, with a short 16-DIP directional lift/drop instead of a long slide
+across the work area; the sheet itself still grows from its bottom or top
+anchor. A private 16 ms owner timer drives every
+reveal geometry and fade frame (as it already does for reverse dismissal), so
+unrelated GPUI renders cannot over-publish intermediate geometry or lens
+plans. The settled client and lens swap-chain extent stay fixed while the
+shape, crop, input contour and origin change. The whole surface fades with the
+morph on a smoothstep clock over the same 150 ms duration: open fade rises
+0 → 1 and reverse falls 1 → 0, applied both to GPUI content (from the applied
+plan's stored fade) and to the live lens output in the shader. The fade is
+deliberately separate from ease-out cubic geometry progress so the first visible
+16 ms frame is only a few percent opaque rather than jumping to ~29%. Before
+posting each directional GPUI frame the owner waits (bounded 12 ms) for the
+Glass worker to present the matching plan, so content and native region do not
+run ahead of the lower sheet.
+During directional frames the live Glass renderer keeps one compiled lens
+shader, ink classifier and palette watch per show, rounds its render-target
+capacity up so the morph does not allocate D3D textures every frame, and keeps
+the ink tone instead of compiling a shader + blocking GPU readback per frame.
 The existing live lens retargets in place; pending Glass remains transparent
 and skips motion if it misses the 300 ms qualification budget. Input, changed
 height or display policy cancels the transition; keyboard focus is acquired
@@ -475,6 +492,15 @@ read the same cache.
 - **Retention follows the cache.** GPUI drops icons removed or replaced in
   the shared cache and discards stale results from in-flight batches. The
   retention check does not touch LRU order.
+- **Theme-aware app icons.** The cache extracts both variants where an app
+  ships them: vendor pairs such as ChatGPT's `chatgpt-app-dark.ico` /
+  `chatgpt-app-light.ico`, and packaged assets `altform-unplated` (dark surface,
+  white glyph) versus `altform-lightunplated` (light surface, black glyph).
+  Each GPUI `CachedIcon` holds the dark and optional light image; Launcher rows
+  and Dock strip/leaving icons pick the variant from their effective
+  `ThemeMode`, which includes the adaptive Glass ink tone. Unpaired icons alias
+  the single default variant with no extra extraction. The icon disk entry
+  stores both PNGs, and the WebView data-URI path defaults to the dark variant.
 - **Clipboard thumbnails.** The view keeps thumbnail PNGs keyed by clipboard
   entry id for the current rows. Changed pixels refresh the image even when
   the PNG byte count is unchanged.

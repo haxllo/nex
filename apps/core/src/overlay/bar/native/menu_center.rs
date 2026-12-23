@@ -103,9 +103,14 @@ impl Menu {
         let choice = r.choice;
         let face = match row {
             HomeRow::WifiToggle | HomeRow::BluetoothToggle if r.checked => super::Face::Accent,
-            HomeRow::WifiToggle | HomeRow::BluetoothToggle | HomeRow::PlayPause => {
-                super::Face::Raised
-            }
+            HomeRow::WifiToggle
+            | HomeRow::BluetoothToggle
+            | HomeRow::Previous
+            | HomeRow::PlayPause
+            | HomeRow::Next
+            | HomeRow::Outputs
+            | HomeRow::Display
+            | HomeRow::VolumeMute => super::Face::Raised,
             _ => super::Face::Plain,
         };
         let (hover, pressed) = super::feedback(theme, face);
@@ -313,14 +318,16 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_between()
-            .px(px(if detail { 7. } else { 4. }))
+            // Inset the home card enough that its hover shape clears the
+            // tile's rounded corners and matches the transport controls.
+            .px(px(if detail { 7. } else { 8. }))
             .py(px(8.));
         body = if detail {
             body.h(px(162.)).child(info)
         } else {
             body.size_full().child(
                 self.home_button(HomeRow::Playing, theme, cx)
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .px(px(4.))
                     .h(px(43.))
                     .child(info),
@@ -398,21 +405,25 @@ impl Menu {
         let header = div()
             .flex()
             .items_center()
-            .h(px(20.))
+            .h(px(18.))
             .gap(px(4.))
-            .pr(px(31.))
+            // 24 px shortcut + 4 px row gap keeps the value right-aligned
+            // with the end of the slider track.
+            .pr(px(28.))
             .child(
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(18.))
                     .text_size(px(13.))
                     .child(label),
             )
             .when(output, |d| {
                 d.child(
                     self.home_button(HomeRow::VolumeMute, theme, cx)
-                        .h(px(20.))
+                        .h(px(18.))
                         .px(px(5.))
+                        .line_height(px(14.))
                         .text_size(px(11.))
                         .child(if self.panel.rows[HomeRow::VolumeMute.index()].checked {
                             "Unmute"
@@ -424,6 +435,7 @@ impl Menu {
             .child(
                 div()
                     .text_color(theme.text_dim)
+                    .line_height(px(14.))
                     .text_size(px(11.))
                     .child(text),
             );
@@ -433,14 +445,14 @@ impl Menu {
             .flex_col()
             .justify_center()
             .px(px(10.))
-            .gap(px(2.))
+            .gap(px(4.))
             .child(header)
             .child(
                 div().flex().items_center().gap(px(4.)).child(track).child(
                     self.home_button(route, theme, cx)
-                        .size(px(26.))
+                        .size(px(24.))
                         .flex_none()
-                        .child(glyph("controls-next.svg", 14., theme.text_dim)),
+                        .child(glyph("controls-next.svg", 13., theme.text_dim)),
                 ),
             )
     }

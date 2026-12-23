@@ -937,18 +937,20 @@ impl Menu {
         let revision = self.revision;
         let face = match choice {
             Choice::AudioMute { was: true, .. } => Face::Accent,
-            Choice::AudioMute { .. } | Choice::Media(center::MediaButton::PlayPause) => {
-                Face::Raised
-            }
-            Choice::ClockTab(tab) if tab == self.notices => Face::Raised,
+            Choice::AudioMute { .. }
+            | Choice::Media(
+                center::MediaButton::Previous
+                | center::MediaButton::PlayPause
+                | center::MediaButton::Next,
+            )
+            | Choice::ClockTab(_)
+            | Choice::Dismiss(_)
+            | Choice::ClearShown => Face::Raised,
             Choice::Navigate(_) if i == 0 && self.page != Some(Page::Home) => Face::Raised,
             _ => Face::Plain,
         };
         let (mut hover, mut pressed) = feedback(self.theme, face);
-        if matches!(
-            choice,
-            Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Nex("game-mode")
-        ) {
+        if matches!(choice, Choice::Radio { .. } | Choice::Nex("game-mode")) {
             // Keep the switch itself primary while the full row stays clickable.
             hover.a = 0.055;
             pressed.a = 0.10;
@@ -983,6 +985,12 @@ impl Menu {
 
     /// Shared visual vocabulary for native dropdowns. Static rows remain
     /// labels; only actual actions receive an icon/hover affordance.
+    fn is_device_row(&self, row: &menu_model::Row) -> bool {
+        matches!(self.page, Some(Page::Outputs | Page::Mixer))
+            && (matches!(row.choice, Some(Choice::Device { .. }))
+                || (row.choice.is_none() && row.checked))
+    }
+
     fn row_icon(&self, row: &menu_model::Row) -> Option<&'static str> {
         if row.heading {
             return None;
@@ -1063,8 +1071,12 @@ impl Menu {
             Some(Choice::Windows(_) | Choice::NotificationAccess) => Some("settings.svg"),
             _ if row.label == "Battery" => Some("controls-battery.svg"),
             _ if self.page == Some(Page::Bluetooth) => Some("bar-bluetooth.svg"),
-            _ if row.checked && self.page == Some(Page::Outputs) => Some("controls-output.svg"),
-            _ if row.checked && self.page == Some(Page::Mixer) => Some("controls-mic.svg"),
+            _ if row.checked && row.choice.is_none() && self.page == Some(Page::Outputs) => {
+                Some("controls-output.svg")
+            }
+            _ if row.checked && row.choice.is_none() && self.page == Some(Page::Mixer) => {
+                Some("controls-mic.svg")
+            }
             _ if row.meta.as_deref() == Some("Wired") => Some("bar-wired.svg"),
             _ if row.meta.as_deref() == Some("Wi-Fi") => Some("bar-wifi.svg"),
             _ => None,
@@ -1484,8 +1496,7 @@ impl Render for Menu {
             }
             // Detail lists keep their established compact rhythm. Only
             // meaningful sections get a divider, not a bordered card per row.
-            let device = matches!(self.page, Some(Page::Outputs | Page::Mixer))
-                && (r.checked || matches!(r.choice, Some(Choice::Device { .. })));
+            let device = self.is_device_row(r);
             let current = device && r.checked;
             let device_hint = r.choice.filter(|_| device).and_then(|choice| {
                 if self.pending_change(choice) {

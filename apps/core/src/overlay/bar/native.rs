@@ -353,7 +353,7 @@ impl BarWindow {
                     }
                 }
                 Reply::HomeAction(t, revision, choice) => {
-                    if let Some(lease) = s.menu.as_ref().filter(|m| {
+                    if let Some(lease) = s.menu.as_mut().filter(|m| {
                         m.token() == t && m.offers(revision, choice)
                     }) {
                         match choice {
@@ -365,7 +365,10 @@ impl BarWindow {
                             menu_model::Choice::DockAutoHide(on) if (lease.is_home() || lease.hit == Hit::Display) && on != config.dock_auto_hide => {
                                 super::dispatch_bar_action(&self.actions,BarAction::DockAutoHide(on));
                             }
-                            menu_model::Choice::Media(button) if lease.is_home() => {
+                            menu_model::Choice::Nex("game-mode") if lease.game_toggle(config.game_mode) => {
+                                super::dispatch_bar_action(&self.actions,BarAction::Menu("game-mode".into()));
+                            }
+                            menu_model::Choice::Media(button) => {
                                 if let Some(key)=lease.media_key() {
                                     use crate::media::Transport;
                                     let intent=match button {
@@ -399,6 +402,12 @@ impl BarWindow {
                                 use center::QuickAction;
                                 match action {
                                     QuickAction::Settings=>super::dispatch_bar_action(&self.actions,BarAction::Settings),
+                                    QuickAction::AvailableNetworks => super::open_system_settings("ms-availablenetworks:", "available networks"),
+                                    QuickAction::MicrophonePrivacy => super::open_system_settings("ms-settings:privacy-microphone", "microphone privacy"),
+                                    QuickAction::AdvancedDisplay => super::open_system_settings("ms-settings:display-advanced", "advanced display"),
+                                    QuickAction::Snip => super::open_system_settings("ms-screenclip:", "screen snip"),
+                                    QuickAction::Calculator => super::open_system_settings("calculator:", "calculator"),
+                                    QuickAction::Clock => super::open_system_settings("ms-clock:", "clock"),
                                     QuickAction::Focus=>super::open_system_settings("ms-settings:quiethours","focus"),
                                     QuickAction::NightLight=>super::open_system_settings("ms-settings:nightlight","night light"),
                                     QuickAction::Cast=>center::open_shell_shortcut(b'K' as u16,"ms-settings:display","cast"),

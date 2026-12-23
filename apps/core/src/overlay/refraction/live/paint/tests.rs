@@ -405,11 +405,11 @@ fn gpui_dock_bubble_warp_bends_visibly_without_folding_the_corner() {
 }
 
 #[test]
-fn gpui_control_center_classic_warp_has_thirteen_independent_faces_and_clear_gaps() {
+fn gpui_control_center_classic_warp_has_four_independent_faces_and_clear_gaps() {
     let (dev,ctx)=warp();
-    for dpi in [96u32,144] {
+    for dpi in [96u32,120,144] {
         let px=|dip:u32|(dip*dpi+48)/96;
-        let size=(px(320),px(416));
+        let size=(px(300),px(355));
         let sheets=crate::overlay::bar::native::test_home_sheets(size.0 as i32,size.1 as i32,dpi).unwrap();
         let source_size=(px(800),px(700));
         let bounds=Rect{l:-1000,t:-50,r:-1000+source_size.0 as i32,b:-50+source_size.1 as i32};
@@ -432,6 +432,6 @@ fn gpui_control_center_classic_warp_has_thirteen_independent_faces_and_clear_gap
             }
         }}
         assert_eq!(composite.lenses[0].as_ref().unwrap().ink.tone(),Some(InkTone::Black));
-        assert_eq!(composite.lenses[12].as_ref().unwrap().ink.tone(),Some(InkTone::White));
+        assert_eq!(composite.lenses[3].as_ref().unwrap().ink.tone(),Some(InkTone::White));
     }
 }

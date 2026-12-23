@@ -176,14 +176,14 @@ fn device_rows(
 
 fn endpoint_rows(rows: &mut Vec<Row>, s: &Status, b: &Binding, flow: Flow) {
     let (rail, capability, devices, bindings, level_label, heading, empty) = match flow {
-        Flow::Output => (Rail::Output, s.audio, &s.output_devices, &b.outs, "Master volume", "Playback devices", "No playback devices available"),
-        Flow::Input => (Rail::Input, s.microphone, &s.input_devices, &b.ins, "Microphone level", "Input devices", "No input devices available"),
+        Flow::Output => (Rail::Output, s.audio, &s.output_devices, &b.outs, "Output volume", "Playback devices", "No playback devices available"),
+        Flow::Input => (Rail::Input, s.microphone, &s.input_devices, &b.ins, "Input volume", "Microphone", "No input devices available"),
     };
     let has_default = b.selected(flow).is_some();
     if let Some(a) = capability.filter(|_| has_default) {
         levels(rows, rail, level_label, a.percent, a.muted);
     } else {
-        rows.push(Row::new("Level control unavailable", "", None));
+        rows.push(Row::new(level_label, "Unavailable", None));
     }
     rows.push(Row::heading(heading));
     if devices.is_empty() {
@@ -203,8 +203,10 @@ pub(super) fn output_panel(s: &Status) -> Panel {
 pub(super) fn mixer_panel(s: &Status) -> Panel {
     let b = Binding::new(s);
     let mut rows = Vec::new();
-    rows.push(Row::heading("Microphone"));
     endpoint_rows(&mut rows, s, &b, Flow::Input);
+    if let Some(index) = rows.iter().position(|r| r.heading) {
+        rows.rotate_left(index);
+    }
     rows.push(Row::heading("App volume"));
     if s.app_volumes.is_empty() {
         rows.push(Row::new("No active app sessions", "", None));

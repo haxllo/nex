@@ -1,7 +1,7 @@
 //! Shared live optical Glass surface.
 //!
 //! One nonactivating HWND whose lower DirectComposition tree carries up to
-//! thirteen independent rounded sheets over a captured backdrop: the Dock strip
+//! four independent rounded sheets over a captured backdrop: the Dock strip
 //! and picker, the Launcher panel, an AppBar dropdown or the Control Center
 //! bento tiles. Display or window capture is
 //! separately authorized in Settings. All frames stay on the local GPU; only
@@ -47,7 +47,7 @@ const WAIT: Duration = Duration::from_secs(2);
 
 /// Maximum independent rounded sheets composited into one surface. The Dock
 /// uses two (strip + picker), Control Center Home uses one per bento tile.
-pub(crate) const MAX_SHEETS: usize = 13;
+pub(crate) const MAX_SHEETS: usize = 4;
 
 /// One optical sheet inside the owner window, in physical pixels. `radius_dip`
 /// is the sheet's visual corner radius (16 for the Dock and Launcher, 12 for

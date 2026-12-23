@@ -2,7 +2,7 @@
 //! permission never falls through to a display item.
 //!
 //! An ordinary live dropdown is one full-window sheet on the shared live Glass
-//! engine at the Launcher's 16-DIP corner radius. Control Center Home instead
+//! engine at the AppBar’s 23-DIP corner radius. Control Center Home instead
 //! publishes one independent rounded sheet per bento tile, so the outer panel
 //! disappears and each tile is its own floating glass card over transparent
 //! gaps. A Display capture keeps its lens padding inside the monitor's work
@@ -25,8 +25,8 @@ use std::{
 };
 
 /// Matches the dropdown window's own rounded contour (see `Menu::render`),
-/// the Launcher's 16-DIP radius.
-const DROPDOWN_RADIUS_DIP: u16 = 16;
+/// the AppBar’s 23-DIP radius.
+const DROPDOWN_RADIUS_DIP: u16 = 23;
 static WINDOW_CONSENT: AtomicBool = AtomicBool::new(false);
 static DISPLAY_CONSENT: AtomicBool = AtomicBool::new(false);
 
@@ -224,6 +224,37 @@ impl Optic {
         Some(Self { generation, display, count })
     }
 
+    /// Re-plan once per route. Reuse the live worker only for the same
+    /// authorized popup. Glass::select handles a changed backdrop by retiring
+    /// the old show. Never carry a crop over a failed permission check.
+    pub(in crate::overlay) fn retarget(
+        &mut self,
+        owner: isize,
+        physical: (i32, i32, i32, i32),
+        dpi: u32,
+        tiles: Option<[Sheet; MAX_SHEETS]>,
+    ) -> bool {
+        if !self.live() { return false; }
+        let cell = if self.display { &DISPLAY } else { &WINDOW };
+        let control = cell.with(|s| {
+            let s = s.borrow();
+            if s.generation != self.generation { return None; }
+            let guard = s.control.lock().unwrap_or_else(|p| p.into_inner());
+            let c = guard.as_ref().filter(|c| c.hwnd == owner)?;
+            Some((c.scope, c.current.clone()))
+        });
+        let Some((scope, current)) = control else { return false };
+        if !scope.allowed() || !current() { return false; }
+        let Some(next) = plan(owner, scope, physical, dpi, tiles) else { return false };
+        cell.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.generation != self.generation { return false; }
+            s.glass.select(Some(next));
+            self.count = if tiles.is_some() { MAX_SHEETS } else { 1 };
+            true
+        })
+    }
+
     pub(in crate::overlay) fn ink(&self) -> Option<glass_ps::InkTone> {
         self.ink_at(0)
     }
@@ -408,7 +439,7 @@ mod tests {
             )
             .expect("dropdown geometry inside the work area");
             let plane = placed.geometry.planes[0].expect("dropdown sheet");
-            assert_eq!(plane.sheet.radius_dip, 16);
+            assert_eq!(plane.sheet.radius_dip, 23);
             let crop = plane.crop;
             assert_eq!(crop.panel, band);
             assert_eq!(crop.display, monitor.size().unwrap());

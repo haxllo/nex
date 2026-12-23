@@ -1,6 +1,6 @@
 //! Search stays centered as privacy, power and audio state change.
 //! Sound and network have their own anchors for direct device access.
-use super::super::policy::{DATE_CAP, SIDE_INSET, TIME_CAP, center_layout};
+use super::super::policy::{BUTTON, DATE_CAP, POWER, PRIVACY, SIDE_INSET, center_layout};
 use super::{Hit, Reply, STATUS_FONT, Strip, Tones, alpha, glyph};
 use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
 use crate::overlay::gpui_widgets::tooltip;
@@ -15,32 +15,41 @@ impl Strip {
     pub(super) fn center_strip(&self, wallpaper: bool) -> Stateful<Div> {
         let m = &self.model;
         let ink = rgb(m.ink);
-        let glass_strip = matches!(self.model.material, super::super::acrylic::Material::Glass { .. });
+        let glass_strip = matches!(
+            self.model.material,
+            super::super::acrylic::Material::Glass { .. }
+        );
         let tones = if wallpaper || glass_strip {
             Tones::on_wallpaper(m.light_surface)
         } else {
             Tones::new(m.light_surface)
         };
         let accent = rgb(if m.light_surface { 0x5659ce } else { 0x9498ff });
-        let tip = Theme::for_mode(if m.light_surface { ThemeMode::Light } else { ThemeMode::Dark });
+        let tip = Theme::for_mode(if m.light_surface {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        });
         let layout = center_layout(self.band.w, self.band.dpi);
         let brand = self
             .button("bar-menu", Hit::Menu)
-            .px(px(7.))
-            .gap(px(7.))
-            .child(glyph("brand.svg", 16., ink))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Nex"))
-            // Whether or not an update is available, retain the same hit rect.
-            .child(
-                div()
-                    .size(px(5.))
-                    .rounded_full()
-                    .when(m.update.is_some(), |s| s.bg(accent)),
-            )
+            .w(px(BUTTON as f32))
+            .child(glyph("bar-butterfly.svg", 19., ink))
+            .when(m.update.is_some(), |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(2.))
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(accent),
+                )
+            })
             .tooltip(tooltip(tip, "Nex menu"));
         let search = self
             .button("bar-search", Hit::Search)
-            .w(px(if layout.long_search { 208. } else { 92. }))
+            .w(px(layout.search as f32))
             .bg(alpha(ink, 0.055))
             .rounded_full()
             .px(px(8.))
@@ -48,11 +57,7 @@ impl Strip {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .child(glyph("search.svg", 16., ink))
-            .child(if layout.long_search {
-                "Search apps and files"
-            } else {
-                "Search"
-            })
+            .child("Search")
             .tooltip(tooltip(tip, "Search apps and files"));
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
         // Left carries the Nex menu followed by the foreground app name, like
@@ -94,7 +99,7 @@ impl Strip {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .max_w(px(TIME_CAP as f32))
+                    .max_w(px(layout.time_cap as f32))
                     .truncate()
                     .child(m.clock.time.clone()),
             )
@@ -109,7 +114,7 @@ impl Strip {
         };
         let sound = self
             .button("bar-sound", Hit::Sound)
-            .w(px(30.))
+            .w(px(BUTTON as f32))
             .justify_center()
             .child(glyph(
                 if m.muted {
@@ -124,7 +129,7 @@ impl Strip {
 
         let network = self
             .button("bar-network", Hit::Network)
-            .w(px(30.))
+            .w(px(BUTTON as f32))
             .child(glyph(
                 if m.wired {
                     "bar-wired.svg"
@@ -158,10 +163,15 @@ impl Strip {
                 )
             },
         );
-        let mut controls = self
+        let controls = self
             .button("bar-controls", Hit::Controls)
-            .px(px(6.))
-            .gap(px(7.));
+            .w(px(BUTTON as f32))
+            .child(glyph("controls-home.svg", 17., ink))
+            .tooltip(tooltip(tip, controls_tip));
+        let mut power = self
+            .button("bar-battery", Hit::Display)
+            .w(px(POWER as f32))
+            .tooltip(tooltip(tip, "Display and power"));
         if let Some(b) = m.battery {
             let color = tones
                 .battery_warning(b.percent, b.charging)
@@ -185,7 +195,7 @@ impl Strip {
                         .rounded(px(1.))
                         .bg(color),
                 );
-            controls = controls.child(
+            power = power.child(
                 div()
                     .flex_none()
                     .flex()
@@ -205,9 +215,6 @@ impl Strip {
                     ),
             );
         }
-        controls = controls
-            .child(glyph("controls-home.svg", 17., ink))
-            .tooltip(tooltip(tip, controls_tip));
         let dismiss_events = self.events.clone();
         let dismiss_alive = self.alive.clone();
         div()
@@ -218,7 +225,9 @@ impl Strip {
             .px(px(SIDE_INSET))
             .whitespace_nowrap()
             .overflow_hidden()
-            .when(!wallpaper, |s| s.border_b_1().border_color(alpha(ink, 0.13)))
+            .when(!wallpaper, |s| {
+                s.border_b_1().border_color(alpha(ink, 0.13))
+            })
             .font_family(LauncherType::family())
             .text_size(px(13.))
             .line_height(px(17.))
@@ -228,7 +237,12 @@ impl Strip {
                     let _ = dismiss_events.send(Reply::DismissMenu);
                 }
             })
-            .when(wallpaper, |s| s.bg(alpha(rgb(if m.light_surface { 0xffffff } else { 0 }), super::appearance::WALLPAPER_SCRIM)))
+            .when(wallpaper, |s| {
+                s.bg(alpha(
+                    rgb(if m.light_surface { 0xffffff } else { 0 }),
+                    super::appearance::WALLPAPER_SCRIM,
+                ))
+            })
             .when(!wallpaper && !self.surface.live(), |s| s.bg(rgb(m.surface)))
             .child(left)
             .child(search)
@@ -243,7 +257,7 @@ impl Strip {
                 if m.privacy.camera {
                     right = right.child(
                         self.button("bar-privacy-camera", Hit::PrivacyCamera)
-                            .w(px(26.))
+                            .w(px(PRIVACY as f32))
                             .justify_center()
                             .child(glyph("controls-camera.svg", 16., rgb(tones.camera)))
                             .tooltip(tooltip(tip, "Camera in use — open privacy settings")),
@@ -252,16 +266,18 @@ impl Strip {
                 if m.privacy.microphone {
                     right = right.child(
                         self.button("bar-privacy-mic", Hit::PrivacyMic)
-                            .w(px(26.))
+                            .w(px(PRIVACY as f32))
                             .justify_center()
-                            .child(glyph("controls-mic.svg", 16., rgb(tones.microphone)))
-                            .tooltip(tooltip(
-                                tip,
-                                "Microphone in use — open privacy settings",
-                            )),
+                            .gap(px(3.))
+                            .child(div().size(px(5.)).rounded_full().bg(rgb(tones.microphone)))
+                            .child(glyph("controls-mic.svg", 15., ink))
+                            .tooltip(tooltip(tip, "Microphone in use — open privacy settings")),
                     );
                 }
-                right.child(controls).child(divider(ink)).child(clock)
+                right
+                    .child(controls)
+                    .when(m.battery.is_some(), |d| d.child(power))
+                    .child(clock)
             })
     }
 }

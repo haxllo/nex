@@ -4,6 +4,16 @@ use std::borrow::Cow;
 use gpui::{AssetSource, SharedString, Svg, prelude::*, px, svg};
 
 const GLYPHS: &[(&str, &str)] = &[
+    ("controls-tools.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M5 6h14M5 12h14M5 18h14M9 4v4M15 10v4M11 16v4"/></svg>"#),
+    ("controls-clock.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18M12 7v5l3 2"/></svg>"#),
+    ("controls-calculator.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M5 3h14v18H5zM8 7h8M9 12h.1M15 12h.1M9 16h.1M15 16h.1"/></svg>"#),
+    ("controls-snip.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M4 9V5h4M16 5h4v4M20 15v4h-4M8 19H4v-4M9 12h6M12 9v6"/></svg>"#),
+    ("controls-more.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M5 12h.2M12 12h.2M19 12h.2"/></svg>"#),
+    ("controls-external.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M13 4h7v7M20 4 10 14M9 5H5v14h14v-4"/></svg>"#),
+    ("controls-monitor.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M3 4h18v13H3zM12 17v4M8 21h8"/></svg>"#),
+    ("controls-bell.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M5 16h14l-2-3V9a5 5 0 0 0-10 0v4zM10 20h4"/></svg>"#),
+    ("controls-close.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M6 6l12 12M6 18 18 6"/></svg>"#),
+    ("controls-battery.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M2 7h17v10H2zM22 10v4M5 10v4M8 10v4M11 10v4"/></svg>"#),
     ("controls-mic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>"#),
     ("controls-camera.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12" r="3.2"/></svg>"#),
     ("controls-sun.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M16.5 12a4.5 4.5 0 1 1-9 0a4.5 4.5 0 1 1 9 0M12 2v2M2 12h2M20 12h2M12 20v2M19.1 4.9l-1.4 1.4M6.3 6.3L4.9 4.9M4.9 19.1l1.4-1.4M17.7 17.7l1.4 1.4"/></svg>"#),
@@ -35,6 +45,10 @@ const GLYPHS: &[(&str, &str)] = &[
     (
         "search.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>"#,
+    ),
+    (
+        "bar-butterfly.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="29 29 164 164"><path fill-rule="evenodd" fill="white" d="M57.6371 53C42.877 53 30.9116 65.7292 30.9116 81.4314C30.9116 94.5098 39.441 103.38 50.245 109.294L60.4802 114.98C53.9979 122.373 50.245 130.902 50.245 140.569C50.245 156.271 62.2104 169 76.9704 169C94.0293 169 104.833 153.078 111.088 140.569C107.108 131.471 104.833 121.804 104.833 111C104.833 99.0588 107.108 88.2549 111.088 79.1569L71.2842 56.8667C67.0763 54.3647 62.2999 53 57.6371 53ZM164.539 53C179.299 53 191.265 65.7292 191.265 81.4314C191.265 94.5098 182.735 103.38 171.931 109.294L161.696 114.98C168.178 122.373 171.931 130.902 171.931 140.569C171.931 156.271 159.966 169 145.206 169C128.147 169 117.343 153.078 111.088 140.569C115.068 131.471 117.343 121.804 117.343 111C117.343 99.0588 115.068 88.2549 111.088 79.1569L150.892 56.8667C155.1 54.3647 159.876 53 164.539 53Z"/></svg>"#,
     ),
     (
         "brand.svg",

@@ -6,7 +6,7 @@ use super::super::launcher_metrics::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Rect {
+pub(in crate::overlay) struct Rect {
     pub left: i32,
     pub top: i32,
     pub width: i32,
@@ -135,7 +135,7 @@ pub(super) fn reveal_placement(work: Rect, target: Rect, entry: LauncherEntry, p
 /// Reveal a real rounded sheet inside an already-settled client viewport.
 /// The owner may travel vertically, but its swap chain and content layout are
 /// fixed. All coordinates here are local physical pixels, not screen pixels.
-pub(super) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progress: f32) -> Rect {
+pub(in crate::overlay) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progress: f32) -> Rect {
     let p = f64::from(progress.clamp(0., 1.));
     let px = |dip: f64| (dip * f64::from(dpi) / 96.).round() as i32;
     let grow = |start: i32, end: i32| {
@@ -156,7 +156,7 @@ pub(super) fn reveal_sheet(target: Rect, dpi: u32, entry: LauncherEntry, progres
 }
 
 /// Interpolate physical rectangles without accumulating frame rounding.
-pub(super) fn mix_rect(from: Rect, to: Rect, progress: f32) -> Rect {
+pub(in crate::overlay) fn mix_rect(from: Rect, to: Rect, progress: f32) -> Rect {
     let p = f64::from(progress.clamp(0., 1.));
     let mix = |a: i32, b: i32| (f64::from(a) + (f64::from(b) - f64::from(a)) * p).round() as i32;
     Rect {

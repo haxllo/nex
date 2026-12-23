@@ -222,14 +222,17 @@ never the prior capture receipt. Windows reduced motion skips both directions.
 
 In Glass mode the AppBar strip gets a capture-free frosted Desktop Acrylic
 body and a unified SF-style stroke icon set (search, network, sound, privacy,
-Control Center, chevron). Control Center is a 320×416 DIP floating composition, without changing the
-strip's established status layout: separate Wi-Fi/Bluetooth capsules, a larger
-Now Playing tile, directly adjustable Sound and Brightness rails, and two rows
-of four circular utility controls. The radio icons toggle only uniquely bound
+Control Center, chevron). Control Center uses four grouped surfaces at 300 × 355 DIP.
+Wi-Fi and Bluetooth share the left group. Media metadata opens Now playing,
+with session-bound transport and output volume. Idle media retains its slots.
+Sound and Display share 22 DIP capsule rails, and a labelled 4 × 2 grid
+holds Focus, Mic, Cast, Mixer, Task View, Dock hide, Settings and More.
+More groups system actions and direct Windows utilities.
+The radio icons toggle only uniquely bound
 controllable radios, while their label opens the complete details. Output mute,
 output selection, microphone mute, app mixer and dock auto-hide use existing
 checked device/configuration receipts. Media transport uses the presented
-session identity; the Home-only sample worker never blocks the AppBar heartbeat.
+session identity; the media and Focus sample worker never blocks the AppBar heartbeat.
 Focus and Night Light open Windows' documented settings pages, Cast and Task
 View invoke documented Windows shortcuts (settings fallback when injection is
 refused), and the Nex settings control opens the existing native dashboard.
@@ -237,13 +240,13 @@ No fake active state or toggle is shown for these routes. Unsupported radios,
 outputs, brightness, microphone and media retain their positions with inactive
 controls or explicit unavailable states; settings/details remain available.
 
-Home uses one popup HWND and one consented capture source, with thirteen
+Home uses one popup HWND and one consented capture source, with four
 independent rounded sheets and per-sheet ink votes. The physical tile geometry
 is shared by GPUI, native antialias-conservative input contour, optical capture
 and clipped Acrylic. Gaps are actual transparent desktop, not a hidden hit
 surface; the fallback clips Acrylic to the same tiles (or paints solid tile
 faces if unavailable). The ordinary single-sheet details share the same typography, icon vocabulary,
-hover/press feedback and one Back route. The strip Sound and Network shortcuts
+hover/press feedback and a Back button following the route stack. The strip Sound and Network shortcuts
 enter the same detail pages and can return Home without opening another HWND.
 Sound separates playback outputs and master volume from Mixer (microphone,
 input endpoints and per-app sessions); display has physical-monitor brightness,
@@ -252,13 +255,31 @@ Only actual Wi-Fi/Bluetooth links are labeled connected. Radio failures keep
 observed On/Off and display bounded feedback rather than silently flipping state. Pairing/joining networks,
 Focus and Night Light use their explicit Windows management routes; Nex does not
 invent capability or request extra location permissions on popup open.
-Calendar/notifications share the quiet visual treatment, retain scoped exact-row
+Calendar and Notifications share one clock popup and two keyboard-accessible tabs, retain scoped exact-row
 dismissal, and expose real date/time, system notifications and privacy settings.
+The butterfly opens Workspace. Game mode waits for configuration readback.
+Playback and microphone rows reserve identical icon and checkmark space.
+The worker checks the previous and requested endpoints before calling
+IPolicyConfig. Only the observed Windows default receives the checkmark.
+An unconfirmed request shows “Not confirmed” after two seconds. To test,
+switch between real devices in both directions and change the default from
+Windows while the popup stays open. The CI interface probe opens and
+releases the policy client without changing any device.
+Focus uses FocusSessionManager.IsFocusActive when supported. Microsoft limits
+session start and stop to authorized applications. Focus and DND are distinct.
+Night light opens the Windows management page. The published backup schema
+does not establish a supported mutation API. No schedule data is written.
 Hover is transient; the focus outline appears only during keyboard navigation.
 The same device-bound slider gesture survives status-only refreshes, not a changed
 hardware receipt. Moving
-between Home and details retires and replans the lower optical target rather
-than leaving Home's old tiles underneath a detail page. A short/narrow monitor
+between Home and details keeps the strip anchor and keyboard return route.
+The Launcher’s 160 ms easing, physical rectangle interpolation and native
+contour code reveal the actual material from the strip anchor or selected tile.
+Home keeps the returning tile stable and reveals siblings inside their slots.
+Reduced motion skips the reveal. Backspace and Left return to
+the previous page (slider arrows adjust the value). Escape dismisses the popup.
+A route publishes a new optical plan once. A live, still-authorized source
+can reclip in place. Otherwise it retires and qualifies a new plan. A short/narrow monitor
 gets the full scrolling list instead of clipping or silently dropping controls.
 Check all four material selections at 100/125/150%, radio and endpoint changes,
 disabled hardware, media session changes, Home→detail→Home, click-through gaps,

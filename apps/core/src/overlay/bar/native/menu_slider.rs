@@ -242,6 +242,9 @@ impl Menu {
         let value = self.visual_level(rail, level);
         let mut hover = theme.text;
         hover.a = 0.06;
+        let mut pressed = theme.text;
+        pressed.a = 0.12;
+        let dragging = self.drag.is_some_and(|(r, _, _)| r == rail);
         div()
             .id(("popup-slider-track", index))
             .relative()
@@ -252,6 +255,7 @@ impl Menu {
             .cursor_pointer()
             .rounded_full()
             .hover(move |s| s.bg(hover))
+            .when(dragging, move |s| s.bg(pressed))
             .child(self.capsule(rail, value, theme))
             .child(
                 canvas(

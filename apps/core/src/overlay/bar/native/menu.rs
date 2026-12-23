@@ -937,10 +937,15 @@ impl Menu {
         let revision = self.revision;
         let face = match choice {
             Choice::AudioMute { was: true, .. } => Face::Accent,
-            Choice::AudioMute { .. } | Choice::Media(center::MediaButton::PlayPause) => {
-                Face::Raised
-            }
-            Choice::ClockTab(tab) if tab == self.notices => Face::Raised,
+            Choice::AudioMute { .. }
+            | Choice::Media(
+                center::MediaButton::Previous
+                | center::MediaButton::PlayPause
+                | center::MediaButton::Next,
+            )
+            | Choice::ClockTab(_)
+            | Choice::Dismiss(_)
+            | Choice::ClearShown => Face::Raised,
             Choice::Navigate(_) if i == 0 && self.page != Some(Page::Home) => Face::Raised,
             _ => Face::Plain,
         };

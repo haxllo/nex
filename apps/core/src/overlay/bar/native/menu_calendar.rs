@@ -122,7 +122,7 @@ impl Menu {
         rtl: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (hover, pressed) = super::feedback(self.theme, super::Face::Plain);
+        let (hover, pressed) = super::feedback(self.theme, super::Face::Raised);
         let ink = self.body_ink();
         let hint = match direction {
             -1 => "Previous month",

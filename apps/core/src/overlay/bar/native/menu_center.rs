@@ -103,9 +103,14 @@ impl Menu {
         let choice = r.choice;
         let face = match row {
             HomeRow::WifiToggle | HomeRow::BluetoothToggle if r.checked => super::Face::Accent,
-            HomeRow::WifiToggle | HomeRow::BluetoothToggle | HomeRow::PlayPause => {
-                super::Face::Raised
-            }
+            HomeRow::WifiToggle
+            | HomeRow::BluetoothToggle
+            | HomeRow::Previous
+            | HomeRow::PlayPause
+            | HomeRow::Next
+            | HomeRow::Outputs
+            | HomeRow::Display
+            | HomeRow::VolumeMute => super::Face::Raised,
             _ => super::Face::Plain,
         };
         let (hover, pressed) = super::feedback(theme, face);

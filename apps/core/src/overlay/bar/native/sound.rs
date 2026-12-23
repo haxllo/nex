@@ -204,7 +204,7 @@ pub(super) fn mixer_panel(s: &Status) -> Panel {
     let b = Binding::new(s);
     let mut rows = Vec::new();
     endpoint_rows(&mut rows, s, &b, Flow::Input);
-    if let Some(index)=rows.iter().position(|r|r.heading) {
+    if let Some(index) = rows.iter().position(|r| r.heading) {
         rows.rotate_left(index);
     }
     rows.push(Row::heading("App volume"));
@@ -260,7 +260,7 @@ pub(super) fn panel(s: &Status) -> Panel {
                 a.muted,
             );
         } else {
-            rows.push(Row::new(level_label, "Unavailable", None));
+            rows.push(Row::new("Level control unavailable", "", None));
         }
         device_rows(
             &mut rows,

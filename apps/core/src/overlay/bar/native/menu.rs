@@ -1546,13 +1546,18 @@ impl Render for Menu {
                         div()
                             .size(px(rhythm::ICON_SLOT))
                             .flex_none()
+                            .when(current, |d| d.rounded_full().bg(self.accent()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(crate::overlay::gpui_chrome::glyph(
                                 icon,
                                 16.,
-                                self.body_ink(),
+                                if current {
+                                    rgb(0xffffff)
+                                } else {
+                                    self.body_ink()
+                                },
                             )),
                     )
                 })
@@ -1654,20 +1659,11 @@ impl Render for Menu {
                             .child(hint),
                     )
                 })
-                .when(device, |s| {
-                    s.child(div().flex_none().size(px(16.)).when(current, |d| {
-                        d.child(crate::overlay::gpui_chrome::glyph(
-                            "controls-check.svg",
-                            16.,
-                            self.accent(),
-                        ))
-                    }))
-                    .when(device_hint.is_none(), |d| {
-                        d.tooltip(crate::overlay::gpui_widgets::tooltip(
-                            self.theme,
-                            r.label.clone(),
-                        ))
-                    })
+                .when(device && device_hint.is_none(), |d| {
+                    d.tooltip(crate::overlay::gpui_widgets::tooltip(
+                        self.theme,
+                        r.label.clone(),
+                    ))
                 })
                 .w_full();
             list = list.child(section.child(row));

@@ -435,7 +435,7 @@ pub(super) fn request(
             w: work.right.checked_sub(work.left)?,
             h: work.bottom.checked_sub(work.top)?,
         },
-        edge,
+        10_000,
         strip.dpi,
         if page.is_some() {
             center::HOME_HEIGHT
@@ -446,11 +446,9 @@ pub(super) fn request(
         } else {
             height.clamp(160, 354)
         },
-        if hit.align_start() {
-            menu_policy::Anchor::Start
-        } else {
-            menu_policy::Anchor::End
-        },
+        // Every AppBar panel shares the calendar panel's right-aligned edge;
+        // switching panels should not make the whole surface jump sideways.
+        menu_policy::Anchor::End,
         match hit {
             Hit::Menu => 300,
             Hit::Clock => 300,

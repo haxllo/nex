@@ -334,6 +334,19 @@ impl Plan {
         })
     }
 
+    /// A directional Launcher samples one bounded client crop. The visible
+    /// quad moves inside that crop without resizing the GPU mip pyramid.
+    /// Keep the full crop in areas so exclusion checks cover every read.
+    pub(super) fn reveal_sheet(mut self, sheet: Sheet) -> Option<Self> {
+        let size = self.geometry.size;
+        let plane = self.geometry.planes[0].as_mut()?;
+        if plane.crop.panel != size || !sheet.inside(size) {
+            return None;
+        }
+        plane.sheet = sheet;
+        Some(self)
+    }
+
     pub(crate) fn with_fade(mut self, fade: f32) -> Self {
         self.fade = fade.clamp(0.0, 1.0);
         self
@@ -399,6 +412,7 @@ struct Show {
     /// `update`, and the revision already presented by the worker.
     revision: std::sync::atomic::AtomicU64,
     presented: std::sync::atomic::AtomicU64,
+    repaint_on_present: AtomicBool,
     first: Ticket,
     rest: Mutex<[Option<Ticket>; MAX_SHEETS - 1]>,
     /// Poked when the owner publishes a new plan, so a re-clip is composed
@@ -452,12 +466,23 @@ impl Show {
         if *plan == *applied {
             let revision = self.revision.load(Ordering::Acquire);
             self.presented.store(revision, Ordering::Release);
+            let wake = self.repaint_on_present.swap(false, Ordering::AcqRel);
+            drop(plan);
+            if wake {
+                self.policy.poke();
+            }
         }
     }
 
-    fn frame_presented(&self) -> bool {
+    // Serialize the check and subscription with mark_presented. A worker
+    // that already finished needs no wake. A stale frame cannot consume it.
+    fn defer_repaint(&self) -> bool {
         let _plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
-        self.presented.load(Ordering::Acquire) == self.revision.load(Ordering::Acquire)
+        if self.presented.load(Ordering::Acquire) == self.revision.load(Ordering::Acquire) {
+            return false;
+        }
+        self.repaint_on_present.store(true, Ordering::Release);
+        true
     }
 
     /// Publish a new geometry for the same surface. Every new sheet gets its
@@ -570,22 +595,9 @@ impl Glass {
                 .is_some_and(|r| r.pending_teardown.load(Ordering::Acquire))
     }
 
-    /// Wait, bounded, until the worker has presented the latest published
-    /// plan. The directional Launcher uses this to keep GPUI content and the
-    /// native region from running ahead of the lower Glass sheet.
-    pub(crate) fn wait_frame(&self, timeout: std::time::Duration) {
-        let Some(show) = self.current.as_ref() else { return };
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if show.failed() || show.frame_presented() {
-                return;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return;
-            }
-            std::thread::sleep((deadline - now).min(std::time::Duration::from_micros(250)));
-        }
+    /// Subscribe to the current plan without sleeping on the input thread.
+    pub(crate) fn defer_repaint(&self) -> bool {
+        self.current.as_ref().is_some_and(|show| !show.failed() && show.defer_repaint())
     }
 
     /// The last show failed (source, compositor or policy refused it).
@@ -655,6 +667,7 @@ impl Glass {
             plan: Mutex::new(plan),
             revision: std::sync::atomic::AtomicU64::new(0),
             presented: std::sync::atomic::AtomicU64::new(u64::MAX),
+            repaint_on_present: AtomicBool::new(false),
             first: Ticket::new(stamp),
             rest: Mutex::new(std::array::from_fn(|i| {
                 plan.geometry.planes[i + 1].map(|_| Ticket::new(stamp))
@@ -894,6 +907,18 @@ fn retarget(
         // First, before anything slow: the finished frame stays on the same
         // screen pixels while the replacement is composed.
         presenter.offset(dx, dy)?;
+    }
+    // The directional owner already eases the contour on every frame.
+    // A second curvature tween would trail it and redraw between owner ticks.
+    if applied.fade < 1.0 || desired.fade < 1.0 {
+        *morph = None;
+        paint.retarget(desired.geometry, desired.fade)?;
+        if (nw, nh) != *size {
+            presenter.resize(nw, nh)?;
+        }
+        *size = (nw, nh);
+        *applied = desired;
+        return Ok(held);
     }
     let from = paint.current_lens_parameters();
     let to = paint::lens_parameters(desired.geometry);
@@ -1354,6 +1379,7 @@ mod in_place_tests {
             plan: Mutex::new(old),
             revision: std::sync::atomic::AtomicU64::new(0),
             presented: std::sync::atomic::AtomicU64::new(u64::MAX),
+            repaint_on_present: AtomicBool::new(false),
             first: prior.clone(),
             rest: Mutex::new(std::array::from_fn(|_| None)),
             wake: bounded(1).0,
@@ -1387,6 +1413,7 @@ mod in_place_tests {
             plan: Mutex::new(strip_only),
             revision: std::sync::atomic::AtomicU64::new(0),
             presented: std::sync::atomic::AtomicU64::new(u64::MAX),
+            repaint_on_present: AtomicBool::new(false),
             first: Ticket::new(0),
             rest: Mutex::new(std::array::from_fn(|_| None)),
             wake: bounded(1).0,
@@ -1399,7 +1426,15 @@ mod in_place_tests {
             },
             pending_teardown: Arc::new(AtomicBool::new(false)),
         };
+        show.mark_presented(&strip_only);
+        assert!(!show.defer_repaint());
         show.update(plan(2, true));
+        assert!(show.defer_repaint());
+        show.mark_presented(&strip_only);
+        assert!(show.repaint_on_present.load(Ordering::Acquire));
+        show.mark_presented(&plan(2, true));
+        assert!(!show.repaint_on_present.load(Ordering::Acquire));
+        assert!(!show.defer_repaint());
         let picker = show.rest.lock().unwrap()[0]
             .clone()
             .expect("picker receipt");

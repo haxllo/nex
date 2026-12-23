@@ -199,19 +199,19 @@ source through the normal Launcher runtime, host and GPUI generation. They
 morph a small rounded sheet into the full client from the bottom or top, over
 150 ms, with a short 16-DIP directional lift/drop instead of a long slide
 across the work area; the sheet itself still grows from its bottom or top
-anchor. A private 16 ms owner timer drives every
-reveal geometry and fade frame (as it already does for reverse dismissal), so
-unrelated GPUI renders cannot over-publish intermediate geometry or lens
-plans. The settled client and lens swap-chain extent stay fixed while the
-shape, crop, input contour and origin change. The whole surface fades with the
-morph on a smoothstep clock over the same 150 ms duration: open fade rises
-0 → 1 and reverse falls 1 → 0, applied both to GPUI content (from the applied
-plan's stored fade) and to the live lens output in the shader. The fade is
-deliberately separate from ease-out cubic geometry progress so the first visible
-16 ms frame is only a few percent opaque rather than jumping to ~29%. Before
-posting each directional GPUI frame the owner waits (bounded 12 ms) for the
-Glass worker to present the matching plan, so content and native region do not
-run ahead of the lower sheet.
+anchor. All Apps starts with a 44 DIP tile. Search starts with a 24 DIP
+high capsule matching the compact or regular AppBar search width. The client
+and swap chain stay at the final size, keeping text at its native resolution.
+A private Win32 timer samples the elapsed 150 ms smoothstep for both geometry
+and opacity. The first qualified frame is transparent. Render posts a tick
+to start the clock once that frame is ready.
+
+Glass schedules a GPUI repaint when the worker presents the matching lens
+revision. The owner continues processing input while the GPU works. It skips
+intermediate samples if the last frame is still pending and always honors the
+exit deadline. Escape reverses the last applied bounds and opacity without a
+full-size flash. Reversal targets the original travel endpoint even partway
+through opening. A compatible reopen uses only the remaining travel time.
 During directional frames the live Glass renderer keeps one compiled lens
 shader, ink classifier and palette watch per show, rounds its render-target
 capacity up so the morph does not allocate D3D textures every frame, and keeps
@@ -234,7 +234,7 @@ disabled launcher while Windows dispatches the outside click; it is also
 diagnostic only. The owner
 timer bounds the visual exit independently of render cadence; forced/sync hides, a direct session,
 lost material/policy, or a failed input handoff hide at once. An interrupted
-same-source/same-monitor/same-size reopen may reuse measured geometry only,
+same-source/same-monitor/same-size reopen may reuse geometry and opacity,
 never the prior capture receipt. Windows reduced motion skips both directions.
 
 In Glass mode the AppBar strip gets a capture-free frosted Desktop Acrylic

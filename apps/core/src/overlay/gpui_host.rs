@@ -1751,7 +1751,11 @@ impl PanelSpike {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        owned_window::finish_reveal();
+        // Escape can reverse an opening sheet from its visible extent.
+        // Settling here first would flash a full-sized Launcher on dismissal.
+        if event.keystroke.key.as_str() != "escape" {
+            owned_window::finish_reveal();
+        }
         if self.handle_result_menu_key(event, window, cx) { return; }
         if self.search.read(cx).is_composing()
             || self.compact_idle()
@@ -2844,7 +2848,7 @@ impl Render for PanelSpike {
             self.apply_foreground(self.base_mode, cx);
             // Start the reveal clock as soon as the usable face exists; the
             // private owner timer drives every morph/fade frame from here.
-            owned_window::prime_reveal(Instant::now(), !self.reveal_face_pending());
+            owned_window::prime_reveal(!self.reveal_face_pending());
         }
         if self.ink_transition.active() {
             window.request_animation_frame();

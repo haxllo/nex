@@ -17,9 +17,9 @@ pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// Smooth 0..1 curve for the directional Launcher surface fade. Kept
-/// separate from ease-out cubic so the very first visible frame does not jump
-/// to a large fraction of full opacity.
+/// Smooth 0..1 curve shared by directional Launcher geometry and fade. The
+/// shallow start keeps the first visible frame from jumping to ~29% like
+/// ease-out cubic would, and the reverse uses the same clock.
 pub(crate) fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)

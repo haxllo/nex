@@ -374,7 +374,7 @@ float4 ApplyLens(uint i, float4 base, float2 pos)
         float dRim = (RimShift(t2, B, T) - RimShift(t1, B, T)) / (max(t2 - t1, 1e-4) * B);
         float squeeze = max(1.0, abs(1.0 + dRim));
         float lod = min(SigmaToLod(uLensA.y * s) + 0.5 * log2(squeeze), MAX_LOD);
-        float2 uv = (pos + uExt.z + v * s) / uWin.zw;
+        float2 uv = (pos + uReg.xy + uExt.z + v * s) / uWin.zw;
         float3 c = tA.SampleLevel(sLin, uv, lod).rgb;
 
         // the window's grade, then brighter, then the lens's own tint
@@ -429,7 +429,7 @@ float BaselineSceneInk()
         [loop] for (int x = 0; x < 8; ++x)
         {
             float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
-            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uReg.xy + uExt.z) / uWin.zw, 2.5).rgb;
             float lit = dot(LinearRgb(rgb), LUMA_W);
             // Choose the ink which needs the smallest visible lightness
             // correction. Work in roughly perceptual space for this score.
@@ -453,7 +453,7 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
         [loop] for (int x = 0; x < 8; ++x)
         {
             float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
-            float3 rgb = tA.SampleLevel(sLin, (t * size + uExt.z) / uWin.zw, 2.5).rgb;
+            float3 rgb = tA.SampleLevel(sLin, (t * size + uReg.xy + uExt.z) / uWin.zw, 2.5).rgb;
             if (uClassic.w > 0.5) rgb += 0.12 * rgb * (1.0 - rgb);
             float lit = dot(LinearRgb(rgb), LUMA_W);
             lightVotes += smoothstep(0.10, 0.26, lit);
@@ -630,7 +630,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     float rim = (uExt.y == 2.0) ? 0.0 : WindowRimShift(saturate(D / B), B, uA.x);
     float2 v0 = LensOffset(p, h, r, n, rim);
     if (uA.w != 1.0) v0 += -p * (1.0 - 1.0 / uA.w);
-    float2 q0 = pos.xy + uExt.z + v0 * s;
+    float2 q0 = pos.xy + uReg.xy + uExt.z + v0 * s;
     // ddx_fine / ddy_fine (the pixel's own row pair / column pair), not ddx / ddy: those are allowed to take one value for the whole 2 x 2
     // quad, in practice the top row's and the left column's, so the footprint in the bent corners differed between the left and the right
     // side of a symmetric window (up to 20 of 255).
@@ -664,7 +664,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float2 v = v0;
         if (uExt.y == 1.0) return float4(v.x, v.y, rim, B);
 
-        float2 rp = pos.xy + uExt.z;                // this pixel in region px
+        float2 rp = pos.xy + uReg.xy + uExt.z;                // this pixel in region px
         // STEP 4: frost, the blur is in the region pyramid, taken before the displacement.
         // Deviation from the sheet: the outermost ring samples a sharper mip (factor uOpt.y at the edge, 1 where the band ends) so the rim bending stays visible.
         float lod = SigmaToLod(uB.y * s) * lerp(uOpt.y, 1.0, smoothstep(0.0, 1.0, t));

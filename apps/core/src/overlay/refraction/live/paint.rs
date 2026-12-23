@@ -88,17 +88,23 @@ impl Lens {
             front: 0,
             back: 1,
         };
+        let sheet = self.plane.sheet;
+        let output = (sheet.w, sheet.h);
+        let mut look = *look;
+        if output != crop.panel {
+            look.sample_offset = (sheet.x, sheet.y);
+        }
         let result = self.shader.draw_with_surface_ink(
             source,
             Some(&region),
             crop.size(),
-            crop.panel,
-            crop.panel,
+            output,
+            output,
             0,
             crop.pad,
             self.plane.sheet.radius_dip as f32,
             dpi as f32 / 96.,
-            look,
+            &look,
             &self.target,
             Some(&self.ink),
         );
@@ -234,7 +240,7 @@ impl Composite {
             self.context.ClearRenderTargetView(target, &[0.; 4]);
             for lens in self.lenses.iter().flatten() {
                 let p = lens.plane.sheet;
-                let (w, h) = lens.plane.crop.panel;
+                let (w, h) = (p.w, p.h);
                 let region = D3D11_BOX {
                     left: 0,
                     top: 0,

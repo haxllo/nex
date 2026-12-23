@@ -422,6 +422,9 @@ pub(super) fn request(
         row.detail = model.update.clone().unwrap_or_default();
     }
     let height = rhythm::natural_height(&panel.rows);
+    // Right-hand items align with the calendar panel; only the Nex menu stays
+    // anchored at its own left-side control.
+    let right_aligned = hit != Hit::Menu;
     let r = menu_policy::place(
         Rect {
             x: strip.x,
@@ -435,7 +438,7 @@ pub(super) fn request(
             w: work.right.checked_sub(work.left)?,
             h: work.bottom.checked_sub(work.top)?,
         },
-        10_000,
+        if right_aligned { 10_000 } else { edge },
         strip.dpi,
         if page.is_some() {
             center::HOME_HEIGHT
@@ -446,9 +449,11 @@ pub(super) fn request(
         } else {
             height.clamp(160, 354)
         },
-        // Every AppBar panel shares the calendar panel's right-aligned edge;
-        // switching panels should not make the whole surface jump sideways.
-        menu_policy::Anchor::End,
+        if right_aligned {
+            menu_policy::Anchor::End
+        } else {
+            menu_policy::Anchor::Start
+        },
         match hit {
             Hit::Menu => 300,
             Hit::Clock => 300,

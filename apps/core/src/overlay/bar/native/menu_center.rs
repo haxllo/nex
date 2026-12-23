@@ -403,21 +403,25 @@ impl Menu {
         let header = div()
             .flex()
             .items_center()
-            .h(px(20.))
+            .h(px(18.))
             .gap(px(4.))
-            .pr(px(31.))
+            // 24 px shortcut + 4 px row gap keeps the value right-aligned
+            // with the end of the slider track.
+            .pr(px(28.))
             .child(
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(18.))
                     .text_size(px(13.))
                     .child(label),
             )
             .when(output, |d| {
                 d.child(
                     self.home_button(HomeRow::VolumeMute, theme, cx)
-                        .h(px(20.))
+                        .h(px(18.))
                         .px(px(5.))
+                        .line_height(px(14.))
                         .text_size(px(11.))
                         .child(if self.panel.rows[HomeRow::VolumeMute.index()].checked {
                             "Unmute"
@@ -429,6 +433,7 @@ impl Menu {
             .child(
                 div()
                     .text_color(theme.text_dim)
+                    .line_height(px(14.))
                     .text_size(px(11.))
                     .child(text),
             );
@@ -438,14 +443,14 @@ impl Menu {
             .flex_col()
             .justify_center()
             .px(px(10.))
-            .gap(px(2.))
+            .gap(px(4.))
             .child(header)
             .child(
                 div().flex().items_center().gap(px(4.)).child(track).child(
                     self.home_button(route, theme, cx)
-                        .size(px(26.))
+                        .size(px(24.))
                         .flex_none()
-                        .child(glyph("controls-next.svg", 14., theme.text_dim)),
+                        .child(glyph("controls-next.svg", 13., theme.text_dim)),
                 ),
             )
     }

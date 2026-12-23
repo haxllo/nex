@@ -634,8 +634,10 @@ pub(super) fn home_tiles(w: i32, h: i32, dpi: u32) -> Option<[Tile; TILE_COUNT]>
     }
     let gap = px(8);
     let left = (w - gap) / 2;
-    let top = (h - 2 * gap) * 112 / 339;
-    let rails = (h - 2 * gap) * 111 / 339;
+    // Give the Sound/Display tile enough height for even padding around its
+    // two rails, while keeping the connectivity/media and utility tiles airy.
+    let top = (h - 2 * gap) * 106 / 339;
+    let rails = (h - 2 * gap) * 125 / 339;
     let y = top + rails + 2 * gap;
     let tile = |x, y, w, h| Tile {
         x,

@@ -7,13 +7,15 @@ pub(super) const FRAME: f32 = 12.;
 pub(super) const INSET: f32 = 4.;
 pub(super) const GAP: f32 = 8.;
 pub(super) const SMALL_GAP: f32 = 4.;
-pub(super) const RADIUS: f32 = 8.;
+pub(super) const RADIUS: f32 = 10.;
 /// Floating bento card metrics: cards keep the original row footprint while
 /// each tile insets vertically inside it, leaving a 2 DIP gap above and below.
 pub(super) const CARD_GAP: f32 = 4.;
 pub(super) const CARD_RADIUS: f32 = 10.;
 pub(super) const BUTTON: f32 = 34.;
 pub(super) const ROW: f32 = 34.;
+pub(super) const DEVICE: f32 = 40.;
+pub(super) const ICON_SLOT: f32 = 26.;
 pub(super) const SLIDER: f32 = 58.;
 pub(super) const HEADING: f32 = 26.;
 // Reserve an invisible stroke when not selected. Label, slider and focus
@@ -29,7 +31,17 @@ pub(super) fn height(row: &Row) -> f32 {
     } else if row.heading {
         HEADING
     } else {
-        if row.meta.is_some() { 42. } else { ROW }
+        if row.meta.is_some() { 44. } else { ROW }
+    }
+}
+
+pub(super) fn list_height(row: &Row, device: bool, secondary: bool) -> f32 {
+    if device {
+        DEVICE
+    } else if secondary {
+        44.
+    } else {
+        height(row)
     }
 }
 
@@ -70,6 +82,15 @@ mod gpui_popup_rhythm_tests {
             ..Default::default()
         };
         let expanded = Page::Outputs.panel(&machine, false);
+        let heights: Vec<_> = expanded
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let device = row.checked || matches!(row.choice, Some(Choice::Device { .. }));
+                device.then(|| list_height(row, device, row.meta.is_some()))
+            })
+            .collect();
+        assert_eq!(heights, vec![DEVICE; 3]);
         assert_eq!(expanded.rows[0].choice, Some(Choice::Navigate(Page::Home)));
         assert_eq!(expanded.rows.iter().filter(|r| r.checked).count(), 1);
         assert!(

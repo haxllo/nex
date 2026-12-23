@@ -122,8 +122,7 @@ impl Menu {
         rtl: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let hover = self.hover_fill();
-        let pressed = self.theme.pressed;
+        let (hover, pressed) = super::feedback(self.theme, super::Face::Plain);
         let ink = self.body_ink();
         let hint = match direction {
             -1 => "Previous month",
@@ -295,7 +294,8 @@ impl Menu {
             .flex_none()
             .w(px(if clear { 106. } else { 28. }))
             .justify_center()
-            .h(px(rhythm::BUTTON))
+            .h(px(if clear { rhythm::BUTTON } else { 28. }))
+            .when(!clear, |s| s.rounded_full())
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.accent())

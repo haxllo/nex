@@ -257,7 +257,14 @@ Focus and Night Light use their explicit Windows management routes; Nex does not
 invent capability or request extra location permissions on popup open.
 Calendar and Notifications share one clock popup and two keyboard-accessible tabs, retain scoped exact-row
 dismissal, and expose real date/time, system notifications and privacy settings.
-Game mode stays in the Nex menu and waits for real configuration readback.
+The butterfly opens Workspace. Game mode waits for configuration readback.
+Playback and microphone rows reserve identical icon and checkmark space.
+The worker checks the previous and requested endpoints before calling
+IPolicyConfig. Only the observed Windows default receives the checkmark.
+An unconfirmed request shows “Not confirmed” after two seconds. To test,
+switch between real devices in both directions and change the default from
+Windows while the popup stays open. The CI interface probe opens and
+releases the policy client without changing any device.
 Focus uses FocusSessionManager.IsFocusActive when supported. Microsoft limits
 session start and stop to authorized applications. Focus and DND are distinct.
 Night light opens the Windows management page. The published backup schema

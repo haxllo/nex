@@ -553,6 +553,7 @@ struct Menu {
     keyboard_focus: bool,
     pressed: Option<(u64, Choice)>,
     waiting: Vec<(Choice, Instant)>,
+    unconfirmed_device: Option<Choice>,
     drag: Option<(Rail, u64, u8)>,
     last_set: Option<(Rail, u8, Instant)>,
     level_feedback: Option<Task<()>>,
@@ -629,11 +630,21 @@ impl Menu {
             if self.pending_change(choice) {
                 return;
             }
+            if matches!(choice, Choice::Device { .. }) {
+                self.unconfirmed_device = None;
+            }
             let sent = Instant::now();
             self.waiting.push((choice, sent));
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = this.update(cx, |v, cx| {
+                    // A confirmed device change replaces the binding and
+                    // clears this receipt before the timer runs.
+                    if matches!(choice, Choice::Device { .. })
+                        && v.waiting.contains(&(choice, sent))
+                    {
+                        v.unconfirmed_device = Some(choice);
+                    }
                     v.waiting.retain(|(_, stamp)| *stamp != sent);
                     cx.notify();
                 });
@@ -877,9 +888,7 @@ impl Menu {
     }
 
     fn hover_fill(&self) -> Rgba {
-        let mut ink = self.theme.text;
-        ink.a = 0.10;
-        ink
+        feedback(self.theme, Face::Plain).0
     }
 
     fn focus_ink(&self) -> Rgba {
@@ -926,15 +935,29 @@ impl Menu {
                 ));
         }
         let revision = self.revision;
-        let hover = self.hover_fill();
-        let mut pressed = self.theme.text;
-        pressed.a = 0.17;
-        let selected = self.theme.sel;
+        let face = match choice {
+            Choice::AudioMute { was: true, .. } => Face::Accent,
+            Choice::AudioMute { .. } | Choice::Media(center::MediaButton::PlayPause) => {
+                Face::Raised
+            }
+            Choice::ClockTab(tab) if tab == self.notices => Face::Raised,
+            Choice::Navigate(_) if i == 0 && self.page != Some(Page::Home) => Face::Raised,
+            _ => Face::Plain,
+        };
+        let (mut hover, mut pressed) = feedback(self.theme, face);
+        if matches!(
+            choice,
+            Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Nex("game-mode")
+        ) {
+            // Keep the switch itself primary while the full row stays clickable.
+            hover.a = 0.055;
+            pressed.a = 0.10;
+        }
         let focus = self.focus_ink();
         button
             .cursor_pointer()
             .when(self.keyboard_focus && self.selected == Some(i), |s| {
-                s.bg(selected).border_color(focus)
+                s.border_color(focus)
             })
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
@@ -1077,6 +1100,48 @@ impl Menu {
                         .child(self.panel.badge),
                 )
             })
+    }
+}
+
+// Feedback overlays follow the local material ink. Never replace a
+// saturated toggle with translucent ink under its white foreground glyph.
+#[derive(Clone, Copy)]
+enum Face {
+    Plain,
+    Raised,
+    Accent,
+}
+fn feedback(theme: Theme, face: Face) -> (Rgba, Rgba) {
+    let shade = |alpha| Rgba {
+        a: alpha,
+        ..theme.text
+    };
+    match face {
+        Face::Plain => (shade(0.09), shade(0.16)),
+        Face::Raised => (shade(0.19), shade(0.25)),
+        Face::Accent => {
+            let base = blue(theme);
+            let darken = |k: f32| Rgba {
+                r: base.r * k,
+                g: base.g * k,
+                b: base.b * k,
+                ..base
+            };
+            (darken(0.91), darken(0.80))
+        }
+    }
+}
+
+#[test]
+fn gpui_popup_hover_keeps_checked_faces_opaque_and_raised_controls_visible() {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let theme = Theme::for_mode(mode);
+        let (hover, press) = feedback(theme, Face::Accent);
+        assert_eq!((hover.a, press.a), (1., 1.));
+        assert!(blue(theme).b > hover.b && hover.b > press.b);
+        let (plain, down) = feedback(theme, Face::Plain);
+        let (raised, pushed) = feedback(theme, Face::Raised);
+        assert!(plain.a < down.a && raised.a > 0.16 && raised.a < pushed.a);
     }
 }
 
@@ -1400,7 +1465,6 @@ impl Render for Menu {
             if let (Some(Choice::Level(rail)), Some(level)) = (r.choice, r.level) {
                 let tile = div()
                     .w_full()
-                    .px(px(2.))
                     .h(px(rhythm::SLIDER))
                     .flex()
                     .items_center()
@@ -1410,7 +1474,18 @@ impl Render for Menu {
             }
             // Detail lists keep their established compact rhythm. Only
             // meaningful sections get a divider, not a bordered card per row.
-            let device = r.checked && matches!(self.page, Some(Page::Outputs | Page::Mixer));
+            let device = matches!(self.page, Some(Page::Outputs | Page::Mixer))
+                && (r.checked || matches!(r.choice, Some(Choice::Device { .. })));
+            let current = device && r.checked;
+            let device_hint = r.choice.filter(|_| device).and_then(|choice| {
+                if self.pending_change(choice) {
+                    Some("Switching…")
+                } else if self.unconfirmed_device == Some(choice) {
+                    Some("Not confirmed")
+                } else {
+                    None
+                }
+            });
             let status = r.choice.is_none()
                 && !r.heading
                 && matches!(self.page, Some(Page::Network | Page::Bluetooth));
@@ -1433,16 +1508,10 @@ impl Render for Menu {
             };
             let row = self
                 .target(i, cx)
-                .h(px(if secondary.is_some() || device {
-                    44.
-                } else {
-                    rhythm::height(r)
-                }))
-                .when(device, |d| {
-                    d.bg(self.hover_fill()).font_weight(FontWeight::SEMIBOLD)
-                })
+                .h(px(rhythm::list_height(r, device, secondary.is_some())))
+                .when(current, |d| d.bg(self.hover_fill()))
                 .when(r.heading, |s| {
-                    s.px(px(rhythm::INSET))
+                    s.px(px(rhythm::TARGET_PAD))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(11.))
                         .text_color(self.secondary())
@@ -1451,16 +1520,16 @@ impl Render for Menu {
                 .when_some(self.row_icon(r), |s, icon| {
                     s.child(
                         div()
-                            .size(px(if device { 28. } else { 18. }))
+                            .size(px(rhythm::ICON_SLOT))
                             .flex_none()
-                            .when(device, |d| d.rounded_full().bg(self.accent()))
+                            .when(current, |d| d.rounded_full().bg(self.accent()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(crate::overlay::gpui_chrome::glyph(
                                 icon,
                                 16.,
-                                if device {
+                                if current {
                                     rgb(0xffffff)
                                 } else {
                                     self.body_ink()
@@ -1495,7 +1564,8 @@ impl Render for Menu {
                     s.child(div().size(px(7.)).rounded_full().bg(rgb(0x5acda0)))
                 })
                 .when(
-                    !status
+                    !device
+                        && !status
                         && !r.detail.is_empty()
                         && !matches!(
                             r.choice,
@@ -1514,7 +1584,10 @@ impl Render for Menu {
                     },
                 )
                 .when_some(toggle, |row, active| {
-                    row.child(
+                    let face = if active { Face::Accent } else { Face::Raised };
+                    let (hover, _) = feedback(self.theme, face);
+                    let live = r.choice.is_some_and(|c| !self.pending_change(c));
+                    row.group("bar-switch").child(
                         div()
                             .flex_none()
                             .flex()
@@ -1528,6 +1601,7 @@ impl Render for Menu {
                             } else {
                                 self.theme.track
                             })
+                            .when(live, |d| d.group_hover("bar-switch", move |s| s.bg(hover)))
                             .when(active, |d| d.justify_end())
                             .child(div().size(px(17.)).rounded_full().bg(rgb(0xffffff))),
                     )
@@ -1552,12 +1626,29 @@ impl Render for Menu {
                     )),
                     _ => row,
                 })
+                .when_some(device_hint, |s, hint| {
+                    s.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(self.secondary())
+                            .child(hint),
+                    )
+                })
                 .when(device, |s| {
-                    s.child(crate::overlay::gpui_chrome::glyph(
-                        "controls-check.svg",
-                        16.,
-                        self.accent(),
-                    ))
+                    s.child(div().flex_none().size(px(16.)).when(current, |d| {
+                        d.child(crate::overlay::gpui_chrome::glyph(
+                            "controls-check.svg",
+                            16.,
+                            self.accent(),
+                        ))
+                    }))
+                    .when(device_hint.is_none(), |d| {
+                        d.tooltip(crate::overlay::gpui_widgets::tooltip(
+                            self.theme,
+                            r.label.clone(),
+                        ))
+                    })
                 })
                 .w_full();
             list = list.child(section.child(row));
@@ -1677,6 +1768,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                     keyboard_focus: false,
                     pressed: None,
                     waiting: Vec::new(),
+                    unconfirmed_device: None,
                     drag: None,
                     last_set: None,
                     level_feedback: None,
@@ -1808,6 +1900,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                             })
                     });
                     if reset {
+                        v.unconfirmed_device = None;
                         v.drag = None;
                         v.last_set = None;
                         v.level_feedback = None;

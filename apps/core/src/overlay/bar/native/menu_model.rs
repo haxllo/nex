@@ -172,12 +172,12 @@ pub(super) fn capture_with_settings(
         };
     }
     if hit == Hit::Menu {
-        let mut rows = vec![Row::heading("Workspace")];
+        let mut rows = Vec::new();
         let entries = tray::menu_entries(game_mode);
         for (id, label) in [
-            ("open", "Open Nex"),
+            ("open", "Open launcher"),
             ("all-apps", "All apps"),
-            ("settings", "Nex settings"),
+            ("settings", "Settings"),
             ("updates", "Check for updates"),
             ("game-mode", "Game mode"),
             ("lock", "Lock screen"),
@@ -199,7 +199,7 @@ pub(super) fn capture_with_settings(
             }
         }
         return Panel {
-            title: "Nex",
+            title: "Workspace",
             badge: "",
             rows,
         };

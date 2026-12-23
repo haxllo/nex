@@ -14,8 +14,7 @@ impl Menu {
         header = header
             .child(
                 self.target(0, cx)
-                    .h(px(rhythm::BUTTON))
-                    .w(px(32.))
+                    .size(px(rhythm::BUTTON))
                     .justify_center()
                     .rounded(px(11.))
                     .bg(self.hover_fill())
@@ -81,28 +80,14 @@ impl Menu {
         let i = row.index();
         let r = &self.panel.rows[i];
         let choice = r.choice;
-        // Hover is distinct from the persistent, checked control face.
-        // For a colored radio icon preserve its readable foreground.
-        let checked_radio = matches!(row, HomeRow::WifiToggle | HomeRow::BluetoothToggle)
-            && r.checked
-            && choice.is_some();
-        let shade = |amount: f32| {
-            if checked_radio {
-                let mix = |c: f32, ink: f32| c + (ink - c) * amount;
-                Rgba {
-                    r: mix(super::blue(theme).r, theme.accent_fg.r),
-                    g: mix(super::blue(theme).g, theme.accent_fg.g),
-                    b: mix(super::blue(theme).b, theme.accent_fg.b),
-                    a: super::blue(theme).a,
-                }
-            } else {
-                let mut ink = theme.text;
-                ink.a = amount;
-                ink
+        let face = match row {
+            HomeRow::WifiToggle | HomeRow::BluetoothToggle if r.checked => super::Face::Accent,
+            HomeRow::WifiToggle | HomeRow::BluetoothToggle | HomeRow::PlayPause => {
+                super::Face::Raised
             }
+            _ => super::Face::Plain,
         };
-        let hover = shade(0.13);
-        let pressed = shade(0.22);
+        let (hover, pressed) = super::feedback(theme, face);
         let tooltip_text = if choice.is_some_and(|c| self.pending_change(c)) {
             "Waiting for confirmation".to_owned()
         } else if r.detail.is_empty() {
@@ -180,7 +165,7 @@ impl Menu {
             .flex()
             .items_center()
             .px(px(7.))
-            .gap(px(5.))
+            .gap(px(2.))
             .child(
                 self.home_button(toggle, theme, cx)
                     .size(px(32.))
@@ -197,6 +182,7 @@ impl Menu {
                     .flex_1()
                     .min_w_0()
                     .h(px(42.))
+                    .px(px(4.))
                     .rounded(px(10.))
                     .justify_start()
                     .child(
@@ -306,14 +292,15 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_between()
-            .px(px(7.))
-            .py(px(9.));
+            .px(px(if detail { 7. } else { 4. }))
+            .py(px(8.));
         body = if detail {
             body.h(px(162.)).child(info)
         } else {
             body.size_full().child(
                 self.home_button(HomeRow::Playing, theme, cx)
                     .rounded(px(10.))
+                    .px(px(4.))
                     .h(px(43.))
                     .child(info),
             )
@@ -390,8 +377,9 @@ impl Menu {
         let header = div()
             .flex()
             .items_center()
-            .h(px(18.))
-            .pr(px(32.))
+            .h(px(20.))
+            .gap(px(4.))
+            .pr(px(31.))
             .child(
                 div()
                     .flex_1()
@@ -442,7 +430,14 @@ impl Menu {
         items: [(HomeRow, &'static str, &'static str); 4],
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut line = div().flex_1().flex().min_h_0().items_center().px(px(3.));
+        let mut line = div()
+            .flex_1()
+            .flex()
+            .min_h_0()
+            .items_center()
+            .px(px(5.))
+            .py(px(3.))
+            .gap(px(2.));
         for (row, label, icon) in items {
             let r = &self.panel.rows[row.index()];
             let label = if matches!(row, HomeRow::Focus) && r.detail == "Session active" {
@@ -453,11 +448,12 @@ impl Menu {
             let on = r.checked && r.choice.is_some();
             line = line.child(
                 self.home_button(row, theme, cx)
-                    .rounded(px(14.))
+                    .rounded(px(13.))
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex_col()
+                    .gap(px(1.))
                     .child(
                         div()
                             .size(px(30.))

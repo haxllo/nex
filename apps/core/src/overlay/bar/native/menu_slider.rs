@@ -106,7 +106,7 @@ impl Menu {
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.))
             .when(self.keyboard_focus && self.selected == Some(index), |s| {
-                s.bg(self.theme.sel).border_color(self.theme.sel_border)
+                s.border_color(self.focus_ink())
             })
             .child(
                 div()

@@ -194,6 +194,8 @@ over 135 ms, Dock picker content settles over 160 ms, and AppBar dropdowns
 open over 140 ms; closes are immediate so the lower lens/Acrylic layer is
 never exposed as a blank panel. Clicking empty AppBar strip space dismisses
 the active dropdown; clicking a bar button keeps its own close/reopen path.
+All native AppBar panels share the calendar panel's right-aligned work-area
+edge, so moving between controls keeps the surface horizontally stable.
 Native Dock All apps and the AppBar Search control carry a per-show entry
 source through the normal Launcher runtime, host and GPUI generation. They
 morph a small rounded sheet into the full client from the bottom or top, over

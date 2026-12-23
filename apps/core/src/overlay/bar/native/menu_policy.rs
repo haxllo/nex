@@ -100,6 +100,18 @@ mod gpui_menu_policy_tests {
         }
     }
     #[test]
+    fn all_panel_widths_share_the_calendar_right_edge() {
+        let dpi = 96;
+        let strip = Rect { x: 0, y: 0, w: 1920, h: 30 };
+        let work = Rect { x: 0, y: 30, w: 1920, h: 1000 };
+        let right = work.x + work.w - 4;
+        for width in [244, 306, 308, 350] {
+            let r = place(strip, work, 10_000, dpi, 300, Anchor::End, width).unwrap();
+            assert_eq!(r.x + r.w, right, "width {width}");
+        }
+    }
+
+    #[test]
     fn refuses_invalid_or_unusable_areas_and_clamps_height() {
         let strip = Rect {
             x: 0,

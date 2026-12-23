@@ -143,14 +143,11 @@ pub(super) fn capture_with_settings(
             separator: true,
             ..Row::heading("Display")
         });
-        rows.push(Row {
-            meta: Some("Manage in Windows".into()),
-            ..Row::new(
-                "Night light",
-                "",
-                Some(Choice::Quick(super::center::QuickAction::NightLight)),
-            )
-        });
+        rows.push(Row::new(
+            "Night light",
+            "",
+            Some(Choice::Quick(super::center::QuickAction::NightLight)),
+        ));
         rows.push(Row::new("Display settings", "", Some(Choice::Windows(hit))));
         rows.push(Row::new(
             "Advanced display",

@@ -318,14 +318,16 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_between()
-            .px(px(if detail { 7. } else { 4. }))
+            // Inset the home card enough that its hover shape clears the
+            // tile's rounded corners and matches the transport controls.
+            .px(px(if detail { 7. } else { 8. }))
             .py(px(8.));
         body = if detail {
             body.h(px(162.)).child(info)
         } else {
             body.size_full().child(
                 self.home_button(HomeRow::Playing, theme, cx)
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .px(px(4.))
                     .h(px(43.))
                     .child(info),

@@ -42,10 +42,11 @@ pub struct NetworkAdapter {
     /// and the panel says which one it is instead of leaving a row that reads as a
     /// broken connection.
     pub ssid: Option<String>,
-    /// Carrying the machine's traffic right now, as opposed to present and
-    /// usable. The page groups on this: connected adapters first, the rest under
-    /// Available.
+    /// Selected as the primary/default route, not necessarily every live link.
     pub connected: bool,
+    /// Operational interface state; kept separate from preferred route.
+    #[serde(skip)]
+    pub(crate) link_up: bool,
 }
 
 /// Read a NUL-terminated UTF-16 string the API handed us.
@@ -174,6 +175,7 @@ fn networks() -> Vec<NetworkAdapter> {
                 kind,
                 ssid,
                 connected: false,
+                link_up: oper_up,
             },
             index,
             has_gateway,
@@ -241,6 +243,9 @@ fn networks() -> Vec<NetworkAdapter> {
 unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex,
+    };
     use windows_sys::Win32::NetworkManagement::WiFi::{
         WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
         WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_current_connection,
@@ -276,9 +281,16 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
             (*list).dwNumberOfItems as usize,
         );
         for interface in interfaces {
-            // The WLAN API has its own interface GUIDs, so the adapter is matched by
-            // taking the connection this GUID reports and comparing its index with
-            // the one `GetAdaptersAddresses` gave us.
+            // Match the WLAN GUID to the actual interface index before querying.
+            // Two radios can be on different networks; never borrow another SSID.
+            let mut luid = std::mem::zeroed();
+            let mut index = 0u32;
+            if ConvertInterfaceGuidToLuid(&interface.InterfaceGuid, &mut luid) != 0
+                || ConvertInterfaceLuidToIndex(&luid, &mut index) != 0
+                || index != if_index
+            {
+                continue;
+            }
             let mut size = 0u32;
             let mut data: *mut c_void = std::ptr::null_mut();
             let mut kind = 0;
@@ -292,6 +304,10 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
                 &mut kind,
             );
             if result != 0 || data.is_null() {
+                continue;
+            }
+            if (size as usize) < std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                WlanFreeMemory(data);
                 continue;
             }
             let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
@@ -315,42 +331,40 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
         WlanFreeMemory(list as *const c_void);
     }
     unsafe { WlanCloseHandle(client, std::ptr::null()) };
-    // `if_index` is not used to filter here on purpose: the WLAN API does not expose
-    // the NDIS index, and the caller passes it only to document which adapter asked.
-    // The first associated interface is the machine's Wi-Fi network either way.
-    let _ = if_index;
     out
 }
 
-/// The devices the Bluetooth radio remembers, by name.
+/// Classic Bluetooth devices Windows reports without doing an inquiry. Neither
+/// a remembered name nor a live device implies that a generic Connect API exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothDevice {
+    pub name: String,
+    pub connected: bool,
+    pub paired: bool,
+}
+
+// Preserve the old status wire format (names only) for the remaining consumers.
+fn bluetooth_names<S: serde::Serializer>(devices: &[BluetoothDevice], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(devices.iter().map(|d| &d.name))
+}
+
+/// The classic devices the Bluetooth radio remembers and their observed state.
 ///
 /// Remembered and authenticated, not scanning: `fIssueInquiry` is off, so this is
 /// the list Windows already holds and not a discovery pass that would spin the radio
 /// for seconds every ten seconds. A radio that is off reports nothing, and the panel
 /// says so rather than showing an empty list as "no devices".
 #[cfg(windows)]
-fn bluetooth_devices() -> Vec<String> {
+fn bluetooth_devices() -> Vec<BluetoothDevice> {
     use windows_sys::Win32::Devices::Bluetooth::{
-        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
-        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
-        BluetoothFindNextDevice, BluetoothFindRadioClose,
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
     };
-    use windows_sys::Win32::Foundation::CloseHandle;
 
-    /// The panel is a glance, not a device manager.
-    const MAX_DEVICES: usize = 8;
-
+    // A bounded snapshot of remembered/connected classic devices; no pairing
+    // inquiry and no attempt to connect. Null radio means all local radios.
+    const MAX_DEVICES: usize = 65;
     let mut out = Vec::new();
-    let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
-        dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
-    };
-    let mut radio: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
-    // SAFETY: the params are sized as the API requires and `radio` is a live out
-    // parameter. Every handle opened below is closed on this thread before return.
-    let find = unsafe { BluetoothFindFirstRadio(&radio_params, &mut radio) };
-    if find.is_null() {
-        return out;
-    }
 
     let mut info = BLUETOOTH_DEVICE_INFO {
         dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
@@ -364,15 +378,20 @@ fn bluetooth_devices() -> Vec<String> {
         fReturnUnknown: 0,
         fIssueInquiry: 0,
         cTimeoutMultiplier: 0,
-        hRadio: radio,
+        hRadio: std::ptr::null_mut(),
     };
 
-    let mut found = unsafe { BluetoothFindFirstDevice(&search, &mut info) };
+    let found = unsafe { BluetoothFindFirstDevice(&search, &mut info) };
     if !found.is_null() {
         loop {
-            let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(0);
-            if end > 0 {
-                out.push(String::from_utf16_lossy(&info.szName[..end]));
+            let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(info.szName.len());
+            let name = String::from_utf16_lossy(&info.szName[..end]);
+            if !name.trim().is_empty() {
+                out.push(BluetoothDevice {
+                    name,
+                    connected: info.fConnected != 0,
+                    paired: info.fAuthenticated != 0,
+                });
             }
             if out.len() >= MAX_DEVICES {
                 break;
@@ -388,15 +407,12 @@ fn bluetooth_devices() -> Vec<String> {
         }
         unsafe { BluetoothFindDeviceClose(found) };
     }
-    unsafe {
-        BluetoothFindRadioClose(find);
-        let _ = CloseHandle(radio);
-    }
+    out.sort_by_key(|device| !device.connected);
     out
 }
 
 #[cfg(not(windows))]
-fn bluetooth_devices() -> Vec<String> {
+fn bluetooth_devices() -> Vec<BluetoothDevice> {
     Vec::new()
 }
 
@@ -485,8 +501,9 @@ pub struct Status {
     pub networks: Vec<NetworkAdapter>,
     /// Whether a Bluetooth radio is present and switched on.
     pub bluetooth: bool,
-    /// Devices the radio remembers, by name. Empty when the radio is off.
-    pub bluetooth_devices: Vec<String>,
+    /// Remembered/connected classic devices as reported by Windows.
+    #[serde(serialize_with = "bluetooth_names")]
+    pub bluetooth_devices: Vec<BluetoothDevice>,
     /// The default output device's level, when Core Audio answers.
     pub audio: Option<Audio>,
     /// The default capture device's level, when Core Audio answers.
@@ -495,6 +512,9 @@ pub struct Status {
     pub privacy: Privacy,
     /// The radios the strip can switch: Wi-Fi, Bluetooth.
     pub radios: Vec<RadioSwitch>,
+    /// Recent rejected commands, local-only and tied to radio identity.
+    #[serde(skip)]
+    pub(crate) radio_failures: Vec<RadioFailure>,
     /// Monitor brightness 0-100, when the panel answers. `None` on a display that
     /// cannot report it, so the row is hidden rather than shown dead.
     pub brightness: Option<u8>,
@@ -518,6 +538,12 @@ pub struct Status {
 }
 
 impl Status {
+    /// A failed command is only shown for the same current radio and state,
+    /// never for a replacement device or if Windows has since applied it.
+    pub(crate) fn radio_change_failed(&self, radio: &RadioSwitch) -> bool {
+        self.radio_failures.iter().any(|failure| failure.matches(radio, std::time::Instant::now()))
+    }
+
     /// The same wire representation consumed by the WebView bar.
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!(self)
@@ -542,6 +568,7 @@ pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status
         microphone: microphone(),
         privacy: privacy_now(),
         radios: radios(),
+        radio_failures: radio_failures(),
         brightness: level,
         brightness_generation: generation,
         dnd: dnd(),
@@ -825,6 +852,54 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
     })
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RadioFailure {
+    device_id: String,
+    wanted: bool,
+    at: std::time::Instant,
+}
+impl RadioFailure {
+    fn matches(&self, radio: &RadioSwitch, now: std::time::Instant) -> bool {
+        self.device_id == radio.device_id
+            && self.wanted != radio.on
+            && now.saturating_duration_since(self.at) < std::time::Duration::from_secs(8)
+    }
+}
+impl std::fmt::Debug for RadioFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RadioFailure(<redacted>)")
+    }
+}
+static RADIO_FAILURES: std::sync::Mutex<Vec<RadioFailure>> = std::sync::Mutex::new(Vec::new());
+
+fn radio_failures() -> Vec<RadioFailure> {
+    RADIO_FAILURES.lock().map(|mut rows| {
+        rows.retain(|failure| failure.at.elapsed() < std::time::Duration::from_secs(8));
+        rows.clone()
+    }).unwrap_or_default()
+}
+
+// At most two recent changes; replacement IDs and
+// transient failures never stay latched. Do not expose hardware IDs in logs.
+#[cfg(windows)]
+fn note_radio_result(device_id: &str, on: bool, failed: bool) {
+    if let Ok(mut rows) = RADIO_FAILURES.lock() {
+        rows.retain(|failure| failure.device_id != device_id
+            && failure.at.elapsed() < std::time::Duration::from_secs(8));
+        if failed {
+            if rows.len() >= 2 {
+                rows.remove(0);
+            }
+            rows.push(RadioFailure {
+                device_id: device_id.into(),
+                wanted: on,
+                at: std::time::Instant::now(),
+            });
+        }
+    }
+    RADIO_UPDATED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// The radios last read by the machine worker.
 static RADIOS: std::sync::OnceLock<std::sync::Mutex<Vec<RadioSwitch>>> = std::sync::OnceLock::new();
 
@@ -944,7 +1019,9 @@ fn radio_worker() -> &'static std::sync::mpsc::Sender<RadioCmd> {
                             on,
                             device_id,
                         }) => {
-                            if let Err(error) = apply_radio(&kind, &device_id, on) {
+                            let result = apply_radio(&kind, &device_id, on);
+                            note_radio_result(&device_id, on, result.is_err());
+                            if let Err(error) = result {
                                 crate::logging::warn(&format!(
                                     "[nex][status] radio {kind} -> {on}: {error}"
                                 ));
@@ -1660,6 +1737,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radio_failure_expires_and_cannot_follow_a_replacement() {
+        let mut status = Status::default();
+        let mut radio = RadioSwitch {
+            kind: "wifi", name: "sample".into(), on: false,
+            device_id: "first".into(), controllable: true,
+        };
+        status.radio_failures.push(RadioFailure {
+            device_id: radio.device_id.clone(), wanted: true, at: std::time::Instant::now(),
+        });
+        assert!(status.radio_change_failed(&radio));
+        assert!(!format!("{status:?}").contains("first"));
+        assert!(!status.json().to_string().contains("first"));
+        radio.on = true;
+        assert!(!status.radio_change_failed(&radio));
+        radio.on = false;
+        radio.device_id = "replacement".into();
+        assert!(!status.radio_change_failed(&radio));
+        radio.device_id = "first".into();
+        let failure = &status.radio_failures[0];
+        assert!(!failure.matches(&radio, failure.at + std::time::Duration::from_secs(9)));
+    }
+
+    #[test]
     fn json_reports_no_battery_as_null_not_zero() {
         let status = Status {
             battery: None,
@@ -1686,15 +1786,19 @@ mod tests {
                     kind: "wifi",
                     ssid: Some("HOME-5G".to_string()),
                     connected: true,
+                    link_up: true,
                 },
                 NetworkAdapter {
                     name: "Ethernet".to_string(),
                     kind: "ethernet",
                     ssid: None,
                     connected: false,
+                    link_up: false,
                 },
             ],
-            bluetooth_devices: vec!["Surface Headphones".to_string()],
+            bluetooth_devices: vec![BluetoothDevice {
+                name: "Surface Headphones".into(), connected: true, paired: true,
+            }],
             ..Default::default()
         };
         let json = status.json();

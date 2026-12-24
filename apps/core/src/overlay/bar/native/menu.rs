@@ -83,6 +83,7 @@ struct View {
 }
 
 pub(super) struct Lease {
+    pub(super) tray: Option<super::system_tray::Session>,
     lifetime: Arc<Lifetime>,
     close: async_channel::Sender<View>,
     page: Option<Page>,
@@ -132,6 +133,10 @@ impl Lease {
     }
 
     pub(super) fn offers(&self, revision: u64, choice: Choice) -> bool {
+        let choice = match choice {
+            Choice::Tray(slot, true) => Choice::Tray(slot, false),
+            other => other,
+        };
         self.due.is_none()
             && self.pending.is_none()
             && self.revision == revision
@@ -168,6 +173,30 @@ impl Lease {
         machine: &crate::status::Status,
         revision: u64,
     ) -> Result<(), &'static str> {
+        if let Some(session) = self.tray.as_mut() {
+            if self.due.is_none()
+                && let Some(panel) = session.poll().cloned()
+            {
+                let next = self.revision.wrapping_add(1);
+                match self.close.try_send(View {
+                    bindings_changed: false,
+                    revision: next,
+                    page: None,
+                    panel: panel.clone(),
+                }) {
+                    Ok(()) => {
+                        self.revision = next;
+                        self.projected = panel;
+                        session.published();
+                    }
+                    Err(async_channel::TrySendError::Closed(_)) => {
+                        return Err("System tray closed");
+                    }
+                    Err(async_channel::TrySendError::Full(_)) => {}
+                }
+            }
+            return Ok(());
+        }
         if let Some(feed) = self.calendar.as_mut() {
             if self.due.is_none()
                 && let Some(panel) = feed.refresh()
@@ -438,10 +467,16 @@ pub(super) fn request(
             w: work.right.checked_sub(work.left)?,
             h: work.bottom.checked_sub(work.top)?,
         },
-        if right_aligned { 10_000 } else { edge },
+        if right_aligned && hit != Hit::Tray {
+            10_000
+        } else {
+            edge
+        },
         strip.dpi,
         if page.is_some() {
             center::HOME_HEIGHT
+        } else if hit == Hit::Tray {
+            332
         } else if hit == Hit::Clock {
             412
         } else if hit == Hit::Menu {
@@ -469,6 +504,7 @@ pub(super) fn request(
     let (tx, rx) = async_channel::bounded(1);
     Some((
         Lease {
+            tray: (hit == Hit::Tray).then(super::system_tray::Session::start),
             lifetime: lifetime.clone(),
             close: tx,
             page,
@@ -527,6 +563,7 @@ pub(super) fn request(
 }
 
 struct Menu {
+    tray_images: std::collections::HashMap<usize, Arc<gpui::Image>>,
     motion: bool,
     reveal: Option<morph::Reveal>,
     mask: Option<win::Mask>,
@@ -586,6 +623,9 @@ impl Menu {
             return;
         }
         self.done = true;
+        for (_, image) in self.tray_images.drain() {
+            crate::overlay::gpui_artwork::remove_icon_assets(image, cx);
+        }
         self.reveal = None;
         // Closing is immediate on purpose: Solid, clipped Acrylic and live
         // Glass each own a lower layer, so a fade that leaves that layer up
@@ -675,7 +715,8 @@ impl Menu {
                 choice,
             ));
             cx.notify();
-        } else if choice == Choice::Nex("game-mode")
+        } else if matches!(choice, Choice::Tray(..) | Choice::Overflow(_))
+            || choice == Choice::Nex("game-mode")
             || self.page.is_some()
                 && matches!(
                     choice,
@@ -700,6 +741,16 @@ impl Menu {
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let modifiers = e.keystroke.modifiers;
+        if self.presented
+            && !self.done
+            && (key == "contextmenu" || (key == "f10" && modifiers.shift))
+            && let Some(Choice::Tray(slot, _)) =
+                self.selected.and_then(|i| self.panel.rows.get(i)?.choice)
+        {
+            self.activate(Choice::Tray(slot, true), cx);
+            cx.stop_propagation();
+            return;
+        }
         let tab_forward = tab_direction(key, modifiers);
         if !self.presented || (modifiers.modified() && tab_forward.is_none()) {
             return;
@@ -1004,6 +1055,119 @@ impl Menu {
                 || (row.choice.is_none() && row.checked))
     }
 
+    fn tray_row(
+        &self,
+        i: usize,
+        slot: usize,
+        row: &menu_model::Row,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ink = self.body_ink();
+        let quiet = self.secondary();
+        let icon = div()
+            .size(px(26.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center();
+        let icon = if let Some(image) = self.tray_images.get(&slot) {
+            icon.child(img(image.clone()).size(px(19.)))
+        } else {
+            icon.rounded(px(8.))
+                .bg(self.hover_fill())
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(
+                    row.label
+                        .chars()
+                        .next()
+                        .unwrap_or('?')
+                        .to_uppercase()
+                        .to_string(),
+                )
+        };
+        let revision = self.revision;
+        let context = Choice::Tray(slot, true);
+        let open = self
+            .target(i, cx)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(17.))
+                            .truncate()
+                            .child(row.label.clone()),
+                    )
+                    .when_some(row.meta.clone(), |d, status| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(14.))
+                                .text_color(quiet)
+                                .truncate()
+                                .child(status),
+                        )
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _, _, _| {
+                    v.pressed = Some((revision, context));
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |v, _, _, cx| {
+                    if v.revision == revision && v.pressed.take() == Some((revision, context)) {
+                        v.activate(context, cx);
+                    }
+                }),
+            );
+        let self_hover = self.hover_fill();
+        let menu = div()
+            .id(("tray-menu", slot))
+            .flex_none()
+            .size(px(30.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |d| d.bg(self_hover))
+            .child(crate::overlay::gpui_chrome::glyph(
+                "controls-more.svg",
+                16.,
+                ink,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, _| v.pressed = Some((revision, context))),
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if v.revision == revision && v.pressed.take() == Some((revision, context)) {
+                    v.activate(context, cx);
+                }
+            }));
+        div()
+            .w_full()
+            .flex_none()
+            .h(px(if row.meta.is_some() { 44. } else { 38. }))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(open)
+            .child(menu)
+    }
+
     fn row_icon(&self, row: &menu_model::Row) -> Option<&'static str> {
         if row.heading {
             return None;
@@ -1077,6 +1241,8 @@ impl Menu {
                     Power => "power-button.svg",
                 })
             }
+            Some(Choice::RestoreTaskbar) => Some("controls-monitor.svg"),
+            Some(Choice::Overflow(_)) => Some("controls-up.svg"),
             Some(Choice::DateTimeSettings) => Some("controls-clock.svg"),
             Some(Choice::Windows(Hit::Clock)) => Some("controls-bell.svg"),
             Some(Choice::Windows(Hit::Display)) => Some("controls-monitor.svg"),
@@ -1465,6 +1631,10 @@ impl Render for Menu {
                 list = list.child(self.notification_row(i, r, choice, cx));
                 continue;
             }
+            if let Some(Choice::Tray(slot, _)) = r.choice {
+                list = list.child(self.tray_row(i, slot, r, cx));
+                continue;
+            }
             let section = self.section(r.separator);
             if r.level.is_none()
                 && r.choice.is_none()
@@ -1785,6 +1955,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 .detach();
                 let motion = crate::overlay::platform::animations_enabled();
                 Menu {
+                    tray_images: Default::default(),
                     motion,
                     reveal: motion.then(|| morph::Reveal::strip(r, req.anchor_x)),
                     mask: None,
@@ -2011,6 +2182,28 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         }
                     }
                     v.page = page;
+                    v.tray_images.retain(|slot, image| {
+                        let keep = panel
+                            .rows
+                            .iter()
+                            .any(|row| row.choice == Some(Choice::Tray(*slot, false)));
+                        if !keep {
+                            crate::overlay::gpui_artwork::remove_icon_assets(image.clone(), cx);
+                        }
+                        keep
+                    });
+                    for row in &panel.rows {
+                        if let (Some(Choice::Tray(slot, _)), Some(icon)) =
+                            (row.choice, &row.tray_icon)
+                        {
+                            v.tray_images.entry(slot).or_insert_with(|| {
+                                Arc::new(gpui::Image::from_bytes(
+                                    ImageFormat::Png,
+                                    icon.as_ref().clone(),
+                                ))
+                            });
+                        }
+                    }
                     v.panel = panel;
                     v.revision = revision;
                     cx.notify();
@@ -2119,6 +2312,7 @@ mod gpui_controls_lease_tests {
     fn fixture(machine: &crate::status::Status) -> (Lease, async_channel::Receiver<super::View>) {
         let (tx, rx) = async_channel::bounded(1);
         let lease = Lease {
+            tray: None,
             lifetime: Arc::new(Lifetime {
                 token: 17,
                 live: AtomicBool::new(true),

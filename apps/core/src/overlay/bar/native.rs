@@ -18,6 +18,7 @@ mod menu_policy;
 mod policy;
 mod render;
 mod sound;
+mod system_tray;
 mod window;
 use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::BarAction;
@@ -33,6 +34,7 @@ use window::Band;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Tray,
     Menu,
     Controls,
     Search,
@@ -49,6 +51,7 @@ impl Hit {
         matches!(
             self,
             Self::Menu
+                | Self::Tray
                 | Self::Controls
                 | Self::Network
                 | Self::Bluetooth
@@ -357,6 +360,12 @@ impl BarWindow {
                         m.token() == t && m.offers(revision, choice)
                     }) {
                         match choice {
+                            menu_model::Choice::Tray(slot, context) => {
+                                if let Some(session) = lease.tray.as_mut() {session.act(slot,context);}
+                            }
+                            menu_model::Choice::Overflow(slot) => {
+                                if let Some(session) = lease.tray.as_mut() {session.act(slot,false);}
+                            }
                             menu_model::Choice::Radio { panel, on } => {
                                 if let Some(r) = menu_model::radio_action(panel,panel,on,lease.radio_receipt(panel),&self.machine) {
                                     crate::status::set_checked_radio(r,on);
@@ -398,6 +407,9 @@ impl BarWindow {
                             continue;
                         }
                         match choice {
+                            Some(menu_model::Choice::RestoreTaskbar) if lease.hit == Hit::Tray && crate::overlay::taskbar::primary_hidden() => {
+                                let _ = self.actions.send(crate::overlay::model::OverlayEvent::RestoreWindowsTaskbar);
+                            }
                             Some(menu_model::Choice::Quick(action)) => {
                                 use center::QuickAction;
                                 match action {
@@ -444,6 +456,7 @@ impl BarWindow {
                             }
                             Some(menu_model::Choice::Windows(hit)) if lease.hit == hit => match hit
                             {
+                                Hit::Tray => super::open_system_settings("ms-settings:taskbar", "system tray"),
                                 Hit::Clock => super::open_system_settings(
                                     "ms-settings:notifications",
                                     "notification",

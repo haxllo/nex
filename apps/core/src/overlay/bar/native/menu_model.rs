@@ -16,6 +16,9 @@ pub(super) enum Rail {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
+    Tray(usize, bool),
+    Overflow(usize),
+    RestoreTaskbar,
     ClockTab(bool),
     Navigate(Page),
     Media(super::center::MediaButton),
@@ -44,6 +47,7 @@ pub(super) enum Choice {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Row {
+    pub tray_icon: Option<std::sync::Arc<Vec<u8>>>,
     pub bluetooth_class: Option<u32>,
     pub meta: Option<String>,
     pub label: String,
@@ -61,6 +65,7 @@ impl Row {
         choice: Option<Choice>,
     ) -> Self {
         Self {
+            tray_icon: None,
             bluetooth_class: None,
             meta: None,
             label: label.into(),
@@ -119,6 +124,9 @@ pub(super) fn capture_with_settings(
     machine: &Status,
     dock_auto_hide: bool,
 ) -> Panel {
+    if hit == Hit::Tray {
+        return super::system_tray::panel("Reading system tray…");
+    }
     if hit == Hit::Controls {
         return Page::Home.panel(machine, dock_auto_hide);
     }

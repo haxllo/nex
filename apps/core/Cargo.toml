@@ -96,7 +96,7 @@ tempfile = "3.12.0"
 default = ["gpui-panel"]
 # GPUI builds use the native launcher without a WebView renderer fallback.
 gpui-panel = [
-    "windows-sys/Win32_UI_Accessibility", "dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation",
+    "windows/Win32_UI_Accessibility", "windows/Win32_System_Ole", "windows-sys/Win32_UI_Accessibility", "dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation",
     "dep:windows-future", "windows/UI_Composition_Desktop", "windows/System",
     "windows/Graphics_Effects", "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",

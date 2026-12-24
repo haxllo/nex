@@ -75,6 +75,7 @@ impl Strip {
             && let Some(hit) = self.status_hit
         {
             let hint = match hit {
+                Hit::Tray => Some("System tray".to_owned()),
                 Hit::Menu => Some("Nex menu".to_owned()),
                 Hit::Controls => Some("Control Center".to_owned()),
                 Hit::Clock => Some("Calendar and notifications".to_owned()),
@@ -160,6 +161,10 @@ impl Strip {
                 ink,
             ));
 
+        let tray = self
+            .button("bar-tray", Hit::Tray, cx)
+            .w(px(BUTTON as f32))
+            .child(glyph("controls-up.svg", 16., ink));
         let network = self
             .button("bar-network", Hit::Network, cx)
             .w(px(BUTTON as f32))
@@ -264,10 +269,12 @@ impl Strip {
             .child(search)
             .child({
                 let mut right = lane()
+                    .min_w(px(super::super::policy::RIGHT_CONTROLS as f32 + 92.))
                     .justify_end()
                     .gap(px(2.))
                     .font(STATUS_FONT.clone())
                     .text_size(px(12.))
+                    .child(tray)
                     .child(network)
                     .child(sound);
                 if m.privacy.camera {

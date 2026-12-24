@@ -1258,6 +1258,7 @@ impl PanelSpike {
             }
             if query_changed || self.app_library != app_library {
                 self.app_library = app_library;
+                self.results_bar.update(cx, |bar, _| bar.cancel_scroll());
                 self.results_scroll.scroll_to(ListOffset::default());
             }
             cx.notify();
@@ -1522,12 +1523,15 @@ impl PanelSpike {
         });
         if reveal {
             if self.bento_view {
-                self.clipboard.reveal(index);
-            } else if let Some(layout) = &self.results_layout
-                && let Ok(slot) = layout.indices.binary_search(&index)
-                && let Some(band) = gpui_grid::locate(&layout.bands, slot)
-            {
-                self.reveal_result_band(band);
+                self.clipboard.reveal(index, cx);
+            } else {
+                let band = self.results_layout.as_ref().and_then(|layout| {
+                    let slot = layout.indices.binary_search(&index).ok()?;
+                    gpui_grid::locate(&layout.bands, slot)
+                });
+                if let Some(band) = band {
+                    self.reveal_result_band(band, cx);
+                }
             }
         }
         if changed || mirrored || reveal {
@@ -1561,17 +1565,8 @@ impl PanelSpike {
         }
     }
 
-    fn reveal_result_band(&self, band: usize) {
-        if self.results_scroll.bounds_for_item(band).is_some() {
-            self.results_scroll.scroll_to_reveal_item(band);
-        } else {
-            // GPUI's reveal calculation needs measured heights. Start at the
-            // destination if the target is beyond the measured viewport.
-            self.results_scroll.scroll_to(ListOffset {
-                item_ix: band,
-                offset_in_item: px(0.0),
-            });
-        }
+    fn reveal_result_band(&mut self, band: usize, cx: &mut Context<Self>) {
+        self.results_bar.update(cx, |bar, cx| bar.reveal_band(band, Instant::now(), cx));
     }
 
     fn selected_index(&self) -> usize {
@@ -2390,7 +2385,7 @@ impl PanelSpike {
     fn render_results(
         &mut self,
         indices: Vec<usize>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let content_width = f32::from(window.viewport_size().width) - 2.0 * gpui_grid::SIDE_INSET;
@@ -2440,6 +2435,10 @@ impl PanelSpike {
             });
         }
 
+        let now = Instant::now();
+        if self.results_bar.update(cx, |bar, _| bar.advance_scroll(now)) {
+            window.request_animation_frame();
+        }
         let reserve_gutter = self.results_bar.read(cx).reserve_gutter(grid);
         let (left, right) = gpui_grid::band_insets(reserve_gutter);
         let results = list(
@@ -2521,6 +2520,7 @@ impl PanelSpike {
                 grid,
                 reserve_gutter,
             ))
+            .child(ResultsScrollbar::wheel_capture(self.results_bar.clone()))
             .into_any_element()
     }
 

@@ -56,6 +56,23 @@ impl Bands {
         }
     }
 
+    fn total_height(&self) -> f32 {
+        self.boundaries.last().copied().unwrap_or(0.) + self.padding
+    }
+
+    pub(super) fn pixel_offset(&self, index: usize, offset_in_item: f32) -> f32 {
+        let end = self.boundaries.last().copied().unwrap_or(0.);
+        self.boundaries.get(index).copied().unwrap_or(end) + offset_in_item
+    }
+
+    pub(super) fn max_scroll(&self, viewport: f32) -> f32 {
+        (self.total_height() - viewport).max(0.)
+    }
+
+    pub(super) fn bounds(&self, band: usize) -> Option<(f32, f32)> {
+        Some((*self.boundaries.get(band)?, *self.boundaries.get(band + 1)?))
+    }
+
     pub(super) fn track(&self, viewport: f32, index: usize, offset_in_item: f32) -> Option<Track> {
         let &end = self.boundaries.last()?;
         let start = self.boundaries.get(index).copied().unwrap_or(end);
@@ -70,6 +87,22 @@ impl Bands {
             .saturating_sub(1)
             .min(self.boundaries.len().saturating_sub(2));
         (i, (y - self.boundaries[i]).max(0.))
+    }
+
+    /// Target pixel offset that fully reveals `band`, or `None` if it already
+    /// is. Mirrors GPUI's reveal math, including the grid's bottom padding.
+    pub(super) fn reveal_target(&self, band: usize, viewport: f32, current: f32) -> Option<f32> {
+        if viewport <= 0. {
+            return None;
+        }
+        let (start, end) = self.bounds(band)?;
+        if start < current {
+            Some(start)
+        } else if end + self.padding > current + viewport {
+            Some((end + self.padding - viewport).max(0.))
+        } else {
+            None
+        }
     }
 }
 
@@ -183,6 +216,21 @@ mod tests {
         assert_eq!(Activity::shown(fading).sample(fading, true), (1., false));
         assert_eq!(active.sample(start, false), (1., false));
         assert_eq!(active.sample(start + IDLE, false), (0., false));
+    }
+
+    #[test]
+    fn gpui_scrollbar_reveals_bands_without_overscrolling() {
+        let bands = Bands::new([40., 96., 96., 32.].into_iter(), 6.);
+        assert_eq!(bands.bounds(1), Some((40., 136.)));
+        assert_eq!(bands.pixel_offset(2, 12.), 148.);
+        assert_eq!(bands.max_scroll(160.), 110.);
+        assert_eq!(bands.reveal_target(0, 160., 0.), None);
+        assert_eq!(bands.reveal_target(1, 160., 0.), None);
+        assert_eq!(bands.reveal_target(2, 160., 0.), Some(78.));
+        assert_eq!(bands.reveal_target(3, 160., 0.), Some(110.));
+        assert_eq!(bands.reveal_target(1, 160., 100.), Some(40.));
+        assert_eq!(bands.reveal_target(2, 160., 78.), None);
+        assert_eq!(bands.reveal_target(0, 0., 0.), None);
     }
 
     #[test]

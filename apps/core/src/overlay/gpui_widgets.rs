@@ -17,7 +17,7 @@ use gpui::{
     AnyElement, AnyView, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun,
+    MouseDownEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, Task, TextRun,
     UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative, size,
 };
 
@@ -397,6 +397,8 @@ pub(crate) struct SearchInput {
     motion: bool,
     command_mark: bool,
     command_since: Option<Instant>,
+    caret: CaretBlink,
+    caret_task: Option<Task<()>>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -427,6 +429,8 @@ impl SearchInput {
             motion: false,
             command_mark: false,
             command_since: None,
+            caret: CaretBlink::new(),
+            caret_task: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -455,6 +459,7 @@ impl SearchInput {
             self.motion_visible = visible;
             self.motion = visible && super::platform::animations_enabled();
             self.command_since = None;
+            self.reset_caret();
         }
         if visible && self.is_composing() {
             return;
@@ -465,6 +470,7 @@ impl SearchInput {
             self.selection_reversed = false;
             let end = self.content.len();
             self.selected_range = end..end;
+            self.reset_caret();
             cx.notify();
         }
         if self.completion != completion {
@@ -475,6 +481,11 @@ impl SearchInput {
 
     pub(super) fn allows_motion(&self) -> bool {
         self.motion
+    }
+
+    fn reset_caret(&mut self) {
+        self.caret.reset();
+        self.caret_task = None;
     }
 
     fn can_complete(&self, window: &Window) -> bool {
@@ -534,6 +545,7 @@ impl SearchInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.reset_caret();
         cx.notify();
     }
 
@@ -605,6 +617,7 @@ impl SearchInput {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.reset_caret();
         cx.notify();
     }
 
@@ -618,6 +631,7 @@ impl SearchInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.reset_caret();
         cx.notify();
     }
 
@@ -647,6 +661,7 @@ impl SearchInput {
     fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
+        self.reset_caret();
         cx.notify();
     }
 
@@ -696,6 +711,8 @@ impl SearchInput {
         // A mouse click in the editor should recover logical search focus
         // even if another control previously owned it.
         window.focus(&self.focus_handle);
+        self.reset_caret();
+        cx.notify();
         let (Some(viewport), Some(layout)) = (self.last_viewport, self.last_layout.as_ref()) else {
             return;
         };
@@ -739,6 +756,21 @@ impl Focusable for SearchInput {
 
 impl Render for SearchInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let blinking = self.focus_handle.is_focused(window) && self.motion && !self.is_composing();
+        if blinking {
+            if !self.caret.scheduled {
+                self.caret.scheduled = true;
+                self.caret_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(CARET_BLINK_HALF).await;
+                    let _ = this.update(cx, |input, cx| {
+                        input.caret.toggle();
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.reset_caret();
+        }
         let border = if self.focus_handle.is_focused(window) {
             self.theme.search_focus_border()
         } else {
@@ -834,6 +866,33 @@ impl IntoElement for SearchInputElement {
 }
 
 const CARET_WIDTH: Pixels = px(2.0);
+const CARET_ALPHA: f32 = 0.8;
+const CARET_BLINK_HALF: Duration = Duration::from_millis(530);
+
+#[derive(Clone, Copy, Debug)]
+struct CaretBlink {
+    visible: bool,
+    scheduled: bool,
+}
+
+impl CaretBlink {
+    fn new() -> Self {
+        Self {
+            visible: true,
+            scheduled: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.visible = true;
+        self.scheduled = false;
+    }
+
+    fn toggle(&mut self) {
+        self.visible = !self.visible;
+        self.scheduled = false;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct InputViewport {
@@ -1033,15 +1092,27 @@ impl Element for SearchInputElement {
         };
 
         let (selection, cursor) = if selected_range.is_empty() {
+            let mut caret_color = theme.accent;
+            caret_color.a *= CARET_ALPHA;
             (
                 None,
-                Some(fill(
-                    Bounds::new(
-                        point(viewport.screen_x(cursor_x), bounds.top() + px(if input.boxed { 1.0 } else { 3.0 })),
-                        size(CARET_WIDTH, (bounds.size.height - px(if input.boxed { 2.0 } else { 6.0 })).max(px(1.0))),
-                    ),
-                    theme.accent,
-                )),
+                Some(
+                    fill(
+                        Bounds::new(
+                            point(
+                                viewport.screen_x(cursor_x),
+                                bounds.top() + px(if input.boxed { 1.0 } else { 3.0 }),
+                            ),
+                            size(
+                                CARET_WIDTH,
+                                (bounds.size.height - px(if input.boxed { 2.0 } else { 6.0 }))
+                                    .max(px(1.0)),
+                            ),
+                        ),
+                        caret_color,
+                    )
+                    .corner_radii(px(1.0)),
+                ),
             )
         } else {
             (
@@ -1082,7 +1153,10 @@ impl Element for SearchInputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
+        let (focus_handle, caret_visible) = {
+            let input = self.input.read(cx);
+            (input.focus_handle.clone(), input.caret.visible)
+        };
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -1112,6 +1186,7 @@ impl Element for SearchInputElement {
                     .expect("paint search input completion");
             }
             if focus_handle.is_focused(window)
+                && caret_visible
                 && let Some(cursor) = prepaint.cursor.take()
             {
                 window.paint_quad(cursor);
@@ -1163,6 +1238,7 @@ impl EntityInputHandler for SearchInput {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.completion = None;
+        self.reset_caret();
         // Composition finished: now the text is worth searching for.
         self.emit_query();
         cx.notify();
@@ -1190,6 +1266,7 @@ impl EntityInputHandler for SearchInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
         self.completion = None;
+        self.reset_caret();
         self.emit_query();
         cx.notify();
     }
@@ -1225,7 +1302,7 @@ impl EntityInputHandler for SearchInput {
             .map(|new_range| new_range.start + range.start..new_range.end + range.start)
             .map(|range| clamp_range(&self.content, range))
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-
+        self.reset_caret();
         cx.notify();
     }
 
@@ -1394,6 +1471,23 @@ mod tests {
         assert_eq!(viewport.screen_x(px(79.0)), px(170.0));
         assert_eq!(viewport.line_x_at(point(px(204.0), px(35.0))), None);
         assert_eq!(viewport.line_x_at(point(px(135.0), px(51.0))), None);
+    }
+
+    #[test]
+    fn gpui_caret_blink_toggles_and_resets_visible_phase() {
+        let mut caret = CaretBlink::new();
+        assert!(caret.visible && !caret.scheduled);
+        caret.scheduled = true;
+        caret.toggle();
+        assert!(!caret.visible && !caret.scheduled);
+        caret.toggle();
+        assert!(caret.visible && !caret.scheduled);
+        caret.scheduled = true;
+        caret.toggle();
+        assert!(!caret.visible);
+        caret.reset();
+        assert!(caret.visible && !caret.scheduled);
+        assert!((0.5..1.0).contains(&CARET_ALPHA));
     }
 
     #[test]

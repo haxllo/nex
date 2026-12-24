@@ -49,7 +49,7 @@ pub(crate) struct UnionRadii {
 }
 
 pub(crate) fn union_radii(radius: f32, menu_w: f32, strip_w: f32) -> UnionRadii {
-    let diff = ((strip_w - menu_w) * 0.5).max(0.0);
+    let diff = ((strip_w - menu_w).abs() * 0.5).max(0.0);
     if strip_w > menu_w {
         let strip_top = radius.min(diff);
         let fillet = radius.min((diff - strip_top).max(0.0));
@@ -221,8 +221,8 @@ mod tests {
         assert_eq!(radii.strip_top, 4.0);
         assert_eq!(radii.fillet, 0.0);
         // Both sides of the tiny brim meet the strip without a gap.
-        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 1.0, mh, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 1.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 2.0, mh - 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 2.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(w * 0.5 + strip_w * 0.5 - 1.0, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
     }
 }

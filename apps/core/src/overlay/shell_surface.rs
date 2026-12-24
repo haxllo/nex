@@ -119,11 +119,18 @@ pub(crate) struct DockSession {
     pulse: Option<Instant>,
     health: PresentationHealth,
     plan: Option<DockPlan>,
+    keep_edge: bool,
 }
 
 impl DockSession {
     pub(crate) fn shown(&self) -> bool {
         self.shown == Some(true)
+    }
+
+    /// Whether the bottom work-area reservation should remain in place even
+    /// while the Launcher temporarily hides the Dock.
+    pub(crate) fn keep_edge(&self) -> bool {
+        self.keep_edge
     }
 
     pub(crate) fn reset_peek(&mut self) {
@@ -183,6 +190,10 @@ impl DockSession {
         );
         let show = show && (!native || !launcher);
         let hidden = launcher || fullscreen || (auto_hide && !show);
+        // Keep the reserved bottom strip while the Launcher only hides the
+        // Dock visually; releasing it would resize maximized windows on every
+        // open/close. Fullscreen, auto-hide and disabling still release it.
+        self.keep_edge = !auto_hide && active && !fullscreen && (show || host.launcher_open());
         let painted = show
             && self.shown()
             && if native { host.native_painted() } else { host.recovery_fresh() };

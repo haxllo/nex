@@ -100,7 +100,11 @@ impl BottomReservation {
         unsafe {
             let monitor = monitor_rect(owner)?;
             let dpi = GetDpiForWindow(owner).max(96) as i32;
-            let height = ((super::model::STRIP + super::model::BOTTOM_GAP) * dpi as f32 / 96.)
+            let height = ((super::model::STRIP
+                + super::model::BOTTOM_GAP
+                + super::model::RESERVE_GAP)
+                * dpi as f32
+                / 96.)
                 .round() as i32;
             let mut query = APPBARDATA {
                 uEdge: ABE_BOTTOM,

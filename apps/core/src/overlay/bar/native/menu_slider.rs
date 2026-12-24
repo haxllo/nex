@@ -154,10 +154,6 @@ impl Menu {
                                     .rounded_full()
                                     .justify_center()
                                     .bg(fill)
-                                    .tooltip(crate::overlay::gpui_widgets::tooltip(
-                                        self.theme,
-                                        self.panel.rows[index + 1].label.clone(),
-                                    ))
                                     .child(crate::overlay::gpui_chrome::glyph(
                                         icon,
                                         16.,

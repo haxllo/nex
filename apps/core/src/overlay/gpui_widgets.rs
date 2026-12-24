@@ -82,23 +82,28 @@ pub(crate) fn pill(theme: &Theme, label: impl Into<SharedString>) -> impl IntoEl
 }
 
 struct TooltipView {
+    ready: bool,
     theme: Theme,
     label: SharedString,
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.ready {
+            return div();
+        }
         div()
+            .max_w(px(288.))
             .px(px(8.0))
-            .py(px(3.0))
+            .py(px(4.0))
             .rounded(self.theme.r_sm)
             .bg(self.theme.bg_raised)
             .border_1()
             .border_color(self.theme.border_strong)
             .text_xs()
             .font_family(LauncherType::family())
-            .text_color(self.theme.text_dim)
-            .child(self.label.clone())
+            .text_color(self.theme.text)
+            .child(div().truncate().child(self.label.clone()))
     }
 }
 
@@ -109,9 +114,17 @@ pub(crate) fn tooltip(
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let label = label.into();
     move |_window, cx| {
-        cx.new(|_cx| TooltipView {
-            theme,
-            label: label.clone(),
+        cx.new(|cx| {
+            // GPUI already waits for hover. Give icon-only help another
+            // short dwell. A dismissed view is held only by a weak handle.
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                let _ = view.update(cx, |view: &mut TooltipView, cx| {
+                    view.ready = true;
+                    cx.notify();
+                });
+            }).detach();
+            TooltipView { ready: false, theme, label: label.clone() }
         })
         .into()
     }

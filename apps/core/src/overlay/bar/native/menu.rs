@@ -942,12 +942,7 @@ impl Menu {
             return button;
         };
         if self.pending_change(choice) {
-            return button
-                .opacity(0.62)
-                .tooltip(crate::overlay::gpui_widgets::tooltip(
-                    self.theme,
-                    "Waiting for confirmation",
-                ));
+            return button.opacity(0.62);
         }
         let revision = self.revision;
         let face = match choice {
@@ -1518,6 +1513,18 @@ impl Render for Menu {
             // meaningful sections get a divider, not a bordered card per row.
             let device = self.is_device_row(r);
             let current = device && r.checked;
+            let clipped = device && {
+                let width = w.viewport_size().width
+                    - px(2. * (rhythm::FRAME + rhythm::INSET) + rhythm::ICON_SLOT + rhythm::GAP);
+                let mut font = w.text_style().font();
+                font.family = LauncherType::family().into();
+                let mut wrapper = cx.text_system().line_wrapper(font, px(13.));
+                let fragments = [LineFragment::text(r.label.as_str())];
+                wrapper
+                    .wrap_line(&fragments, width.max(px(1.)))
+                    .next()
+                    .is_some()
+            };
             let device_hint = r.choice.filter(|_| device).and_then(|choice| {
                 if self.pending_change(choice) {
                     Some("Switching…")
@@ -1691,7 +1698,7 @@ impl Render for Menu {
                             .child(hint),
                     )
                 })
-                .when(device && device_hint.is_none(), |d| {
+                .when(clipped && device_hint.is_none(), |d| {
                     d.tooltip(crate::overlay::gpui_widgets::tooltip(
                         self.theme,
                         r.label.clone(),

@@ -2,6 +2,7 @@
 //! Preparation is invisible. Only the Tao coordinator can reveal a painted
 //! presentation. The runtime owns Explorer and its independent recovery route.
 mod hwnd;
+mod label;
 mod model;
 pub(crate) use model::current_turn;
 mod view;

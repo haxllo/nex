@@ -102,8 +102,18 @@ mod gpui_menu_policy_tests {
     #[test]
     fn all_panel_widths_share_the_calendar_right_edge() {
         let dpi = 96;
-        let strip = Rect { x: 0, y: 0, w: 1920, h: 30 };
-        let work = Rect { x: 0, y: 30, w: 1920, h: 1000 };
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 30,
+        };
+        let work = Rect {
+            x: 0,
+            y: 30,
+            w: 1920,
+            h: 1000,
+        };
         let right = work.x + work.w - 4;
         for width in [244, 306, 308, 350] {
             let r = place(strip, work, 10_000, dpi, 300, Anchor::End, width).unwrap();
@@ -154,4 +164,43 @@ mod gpui_menu_policy_tests {
         assert_eq!(step(Some(0), 0, true), None);
         assert_eq!(step(Some(8), 2, true), Some(0));
     }
+}
+
+pub(super) const TRAY_COLUMNS: usize = 4;
+
+/// App choices precede the footer actions. Scroll by rendered row, not slot.
+pub(super) fn tray_line(index: usize, apps: usize) -> usize {
+    if index < apps {
+        index / TRAY_COLUMNS
+    } else {
+        apps.div_ceil(TRAY_COLUMNS) + index - apps
+    }
+}
+
+pub(super) fn tray_vertical(index: usize, apps: usize, down: bool) -> Option<usize> {
+    match (down, index) {
+        (false, i) if i == apps && apps > 0 => Some(apps - 1),
+        (false, i) if i < apps && i >= TRAY_COLUMNS => Some(i - TRAY_COLUMNS),
+        (true, i) if i < apps => {
+            let next_line = (i / TRAY_COLUMNS + 1) * TRAY_COLUMNS;
+            Some(if next_line >= apps {
+                apps
+            } else {
+                (i + TRAY_COLUMNS).min(apps - 1)
+            })
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn six_tray_apps_share_two_lines_and_reach_the_footer() {
+    assert_eq!(
+        (0..8).map(|i| tray_line(i, 6)).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 1, 1, 2, 3]
+    );
+    assert_eq!(tray_vertical(3, 6, true), Some(5));
+    assert_eq!(tray_vertical(5, 6, true), Some(6));
+    assert_eq!(tray_vertical(6, 6, false), Some(5));
+    assert_eq!(tray_vertical(5, 6, false), Some(1));
 }

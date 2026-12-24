@@ -476,7 +476,7 @@ pub(super) fn request(
         if page.is_some() {
             center::HOME_HEIGHT
         } else if hit == Hit::Tray {
-            332
+            184
         } else if hit == Hit::Clock {
             412
         } else if hit == Hit::Menu {
@@ -490,6 +490,7 @@ pub(super) fn request(
             menu_policy::Anchor::Start
         },
         match hit {
+            Hit::Tray => 204,
             Hit::Menu => 300,
             Hit::Clock => 300,
             _ if page.is_some() => center::HOME_WIDTH,
@@ -562,7 +563,9 @@ pub(super) fn request(
     ))
 }
 
+use menu_policy::TRAY_COLUMNS;
 struct Menu {
+    hovered_tray: Option<usize>,
     tray_images: std::collections::HashMap<usize, Arc<gpui::Image>>,
     motion: bool,
     reveal: Option<morph::Reveal>,
@@ -832,6 +835,23 @@ impl Menu {
                     self.activate(back, cx);
                 }
             }
+            "left" | "right" | "up" | "down" if self.tray_count() > 0 => {
+                self.keyboard_focus = true;
+                let apps = self.tray_count();
+                self.selected = self
+                    .selected
+                    .and_then(|i| match key {
+                        "up" | "down" => menu_policy::tray_vertical(i, apps, key == "down"),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        menu_model::selectable(
+                            &self.panel.rows,
+                            self.selected,
+                            matches!(key, "down" | "right"),
+                        )
+                    });
+            }
             "up" | "down" | "tab" => {
                 self.keyboard_focus = true;
                 self.selected = menu_model::selectable(
@@ -912,6 +932,10 @@ impl Menu {
     }
 
     fn list_index(&self, index: usize) -> Option<usize> {
+        let apps = self.tray_count();
+        if apps > 0 {
+            return Some(menu_policy::tray_line(index, apps));
+        }
         let head = if self.calendar.is_some() {
             2
         } else {
@@ -1052,15 +1076,13 @@ impl Menu {
                 || (row.choice.is_none() && row.checked))
     }
 
-    fn tray_row(
+    fn tray_tile(
         &self,
         i: usize,
         slot: usize,
         row: &menu_model::Row,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ink = self.body_ink();
-        let quiet = self.secondary();
         let icon = div()
             .size(px(26.))
             .flex_none()
@@ -1085,36 +1107,22 @@ impl Menu {
         };
         let revision = self.revision;
         let context = Choice::Tray(slot, true);
-        let open = self
+        let tile = self
             .target(i, cx)
             .flex_1()
             .min_w_0()
             .h_full()
+            .justify_center()
             .child(icon)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(17.))
-                            .truncate()
-                            .child(row.label.clone()),
-                    )
-                    .when_some(row.meta.clone(), |d, status| {
-                        d.child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
-                                .text_color(quiet)
-                                .truncate()
-                                .child(status),
-                        )
-                    }),
-            )
+            .on_hover(cx.listener(move |v, over: &bool, _, cx| {
+                if *over {
+                    v.hovered_tray = Some(slot);
+                    v.keyboard_focus = false;
+                } else if v.hovered_tray == Some(slot) {
+                    v.hovered_tray = None;
+                }
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, _, _, _| {
@@ -1129,40 +1137,14 @@ impl Menu {
                     }
                 }),
             );
-        let self_hover = self.hover_fill();
-        let menu = div()
-            .id(("tray-menu", slot))
-            .flex_none()
-            .size(px(30.))
-            .rounded(px(10.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(move |d| d.bg(self_hover))
-            .child(crate::overlay::gpui_chrome::glyph(
-                "controls-more.svg",
-                16.,
-                ink,
-            ))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, _, _, _| v.pressed = Some((revision, context))),
-            )
-            .on_click(cx.listener(move |v, _, _, cx| {
-                if v.revision == revision && v.pressed.take() == Some((revision, context)) {
-                    v.activate(context, cx);
-                }
-            }));
-        div()
-            .w_full()
-            .flex_none()
-            .h(px(if row.meta.is_some() { 44. } else { 38. }))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(open)
-            .child(menu)
+        div().flex_1().min_w_0().flex().h_full().child(tile)
+    }
+    fn tray_count(&self) -> usize {
+        self.panel
+            .rows
+            .iter()
+            .take_while(|row| matches!(row.choice, Some(Choice::Tray(..))))
+            .count()
     }
 
     fn row_icon(&self, row: &menu_model::Row) -> Option<&'static str> {
@@ -1262,6 +1244,35 @@ impl Menu {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
+        if self.panel.title == "System tray" {
+            let app = if self.keyboard_focus {
+                self.selected
+                    .and_then(|i| self.panel.rows.get(i))
+                    .filter(|row| matches!(row.choice, Some(Choice::Tray(..))))
+            } else {
+                self.hovered_tray.and_then(|slot| {
+                    self.panel
+                        .rows
+                        .iter()
+                        .find(|row| row.choice == Some(Choice::Tray(slot, false)))
+                })
+            };
+            let caption = if !self.panel.badge.is_empty() {
+                self.panel.badge.to_string()
+            } else if let Some(row) = app {
+                row.label.clone()
+            } else {
+                self.panel.title.to_string()
+            };
+            return div()
+                .px(px(4.))
+                .flex_none()
+                .h(px(24.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(caption);
+        }
         let header = div()
             .h(px(rhythm::BUTTON))
             .flex_none()
@@ -1569,6 +1580,7 @@ impl Render for Menu {
                     }
                     v.presented = true;
                     crate::logging::info(match v.panel.title {
+                        "System tray" => "[nex][bar] native tray presented",
                         "Controls" => "[nex][bar] native Control Center presented",
                         "Network" => "[nex][bar] native Network dropdown presented",
                         "Bluetooth" => "[nex][bar] native Bluetooth dropdown presented",
@@ -1591,6 +1603,19 @@ impl Render for Menu {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
+        let apps = self.tray_count();
+        for (line, group) in self.panel.rows[..apps].chunks(TRAY_COLUMNS).enumerate() {
+            let mut grid = div().w_full().flex().items_center().h(px(40.)).gap(px(2.));
+            for (column, row) in group.iter().enumerate() {
+                if let Some(Choice::Tray(slot, _)) = row.choice {
+                    grid = grid.child(self.tray_tile(line * TRAY_COLUMNS + column, slot, row, cx));
+                }
+            }
+            for _ in group.len()..TRAY_COLUMNS {
+                grid = grid.child(div().flex_1().min_w_0());
+            }
+            list = list.child(grid);
+        }
         if !self.notices
             && let Some(cal) = &mut self.calendar
         {
@@ -1628,8 +1653,7 @@ impl Render for Menu {
                 list = list.child(self.notification_row(i, r, choice, cx));
                 continue;
             }
-            if let Some(Choice::Tray(slot, _)) = r.choice {
-                list = list.child(self.tray_row(i, slot, r, cx));
+            if i < apps {
                 continue;
             }
             let section = self.section(r.separator);
@@ -1958,6 +1982,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 .detach();
                 let motion = crate::overlay::platform::animations_enabled();
                 Menu {
+                    hovered_tray: None,
                     tray_images: Default::default(),
                     motion,
                     reveal: motion.then(|| morph::Reveal::strip(r, req.anchor_x)),

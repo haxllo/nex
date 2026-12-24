@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 mod artwork;
+mod discovery;
 static BUSY: AtomicBool = AtomicBool::new(false);
 const LIMIT: usize = 96;
 struct Worker;
@@ -94,7 +95,7 @@ impl Session {
             return;
         }
         if self.send.try_send((slot, menu, Instant::now())).is_err() {
-            self.pending = Some(panel("Tray unavailable · reopen to retry"));
+            self.pending = Some(panel("Tray busy · try again"));
         } else {
             self.deadline = Some(Instant::now() + Duration::from_secs(4));
         }
@@ -111,7 +112,7 @@ impl Session {
                 }) =>
             {
                 self.deadline = None;
-                self.pending = Some(panel("Explorer unavailable · reopen to retry"));
+                self.pending = Some(panel("Explorer unavailable"));
             }
             _ => {}
         }
@@ -138,49 +139,61 @@ fn shell_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-fn scan(ui: &IUIAutomation) -> Vec<Item> {
+fn scan(ui: &IUIAutomation, diagnose: bool) -> Vec<Item> {
     let mut items = Vec::new();
     unsafe {
         let explorer = shell_pid(HWND(GetShellWindow()));
         if explorer == 0 {
             return items;
         }
-        let taskbar = FindWindowW(windows_sys::w!("Shell_TrayWnd"), std::ptr::null());
-        if taskbar.is_null() {
-            return items;
-        }
-        let area = FindWindowExW(
-            taskbar,
-            std::ptr::null_mut(),
-            windows_sys::w!("TrayNotifyWnd"),
-            std::ptr::null(),
-        );
-        let roots = [
-            (taskbar, false),
-            (
-                FindWindowW(
-                    windows_sys::w!("TopLevelWindowForOverflowXamlIsland"),
-                    std::ptr::null(),
-                ),
-                true,
-            ),
-            (
-                FindWindowW(
-                    windows_sys::w!("NotifyIconOverflowWindow"),
-                    std::ptr::null(),
-                ),
-                true,
-            ),
-        ];
+        let find = |class| FindWindowW(class, std::ptr::null());
+        let child =
+            |parent, class| FindWindowExW(parent, std::ptr::null_mut(), class, std::ptr::null());
+        let taskbar = find(windows_sys::w!("Shell_TrayWnd"));
+        let overflow = find(windows_sys::w!("TopLevelWindowForOverflowXamlIsland"));
+        let legacy = find(windows_sys::w!("NotifyIconOverflowWindow"));
+        let bridge = windows_sys::w!("Windows.UI.Composition.DesktopWindowContentBridge");
+        let toolbar = windows_sys::w!("ToolbarWindow32");
         let Ok(condition) = ui.CreateTrueCondition() else {
             return items;
         };
-        for (raw, hidden) in roots {
-            let hwnd = HWND(raw);
-            if shell_pid(hwnd) != explorer {
+        // Query the content HWND directly. Explorer can omit the entire
+        // XAML island from its parent UIA tree while the flyout is closed.
+        let mut roots = Vec::new();
+        for (parent, hidden) in [(overflow, true), (legacy, true), (taskbar, false)] {
+            if shell_pid(HWND(parent)) != explorer {
                 continue;
             }
-            let Ok(root) = ui.ElementFromHandle(hwnd) else {
+            let mut content = child(parent, bridge);
+            while !content.is_null() && roots.len() < 16 {
+                roots.push((content, hidden, hidden));
+                content = FindWindowExW(parent, content, bridge, std::ptr::null());
+            }
+            let area = if hidden {
+                parent
+            } else {
+                child(parent, windows_sys::w!("TrayNotifyWnd"))
+            };
+            if !area.is_null() {
+                let pager = child(area, windows_sys::w!("SysPager"));
+                for container in [area, pager] {
+                    if !container.is_null() {
+                        let bar = child(container, toolbar);
+                        if !bar.is_null() {
+                            roots.push((bar, hidden, true));
+                        }
+                    }
+                }
+            }
+            roots.push((parent, hidden, hidden));
+        }
+        let mut inspected = 0;
+        let root_count = roots.len();
+        for (raw, hidden, dedicated) in roots {
+            if shell_pid(HWND(raw)) != explorer {
+                continue;
+            }
+            let Ok(root) = ui.ElementFromHandle(HWND(raw)) else {
                 continue;
             };
             let Ok(elements) = root.FindAll(TreeScope_Descendants, &condition) else {
@@ -188,43 +201,62 @@ fn scan(ui: &IUIAutomation) -> Vec<Item> {
             };
             for i in 0..elements.Length().unwrap_or(0).min(512) {
                 if items.len() >= LIMIT {
-                    break;
+                    return items;
                 }
                 let Ok(element) = elements.GetElement(i) else {
+                    continue;
+                };
+                inspected += 1;
+                let class = element.CurrentClassName().unwrap_or_default().to_string();
+                let id = if class.ends_with("NormalButton") {
+                    element
+                        .CurrentAutomationId()
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                let button = dedicated
+                    && (matches!(
+                        element.CurrentControlType().ok(),
+                        Some(UIA_ButtonControlTypeId | UIA_ListItemControlTypeId)
+                    ) || element
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .is_ok());
+                let Some(kind) = discovery::classify(&class, &id, dedicated, button) else {
                     continue;
                 };
                 if element.CurrentProcessId().ok() != Some(explorer as i32) {
                     continue;
                 }
-                let class = element.CurrentClassName().unwrap_or_default().to_string();
-                let chevron = class == "SystemTray.ChevronIcon";
-                let legacy = (hidden
-                    || (!area.is_null()
-                        && element.CurrentNativeWindowHandle().is_ok_and(|h| {
-                            !h.0.is_null()
-                                && windows_sys::Win32::UI::WindowsAndMessaging::IsChild(area, h.0)
-                                    != 0
-                        })))
-                    && element.CurrentControlType().ok() == Some(UIA_ButtonControlTypeId)
-                    && element
-                        .CurrentFrameworkId()
-                        .is_ok_and(|id| id.to_string() == "Win32")
-                    && (class == "ToolbarWindow32" || class.is_empty());
-                if !(chevron || class == "SystemTray.NotifyIconView" || legacy) {
+                let chevron = kind == discovery::Kind::Chevron;
+                let mut name = element.CurrentName().unwrap_or_default().to_string();
+                if name.trim().is_empty() {
+                    name = element.CurrentHelpText().unwrap_or_default().to_string();
+                }
+                if name.trim().is_empty() && !chevron {
                     continue;
                 }
-                let name = element.CurrentName().unwrap_or_default().to_string();
-                if name.trim().is_empty() || !element.CurrentIsEnabled().is_ok_and(|b| b.as_bool())
-                {
-                    continue;
-                }
-                items.push(Item {
+                let item = Item {
                     element,
                     name,
                     hidden,
                     chevron,
-                });
+                };
+                // A parent and its bridge may expose the same provider.
+                // Two distinct apps can legitimately have identical labels.
+                if !items.iter().any(|prior| same(ui, prior, &item)) {
+                    items.push(item);
+                }
             }
+        }
+        if diagnose {
+            crate::logging::info(&format!(
+                "[nex][tray] overflow={} roots={root_count} inspected={inspected} apps={} chevron={}",
+                !overflow.is_null() || !legacy.is_null(),
+                items.iter().filter(|i| !i.chevron).count(),
+                items.iter().any(|i| i.chevron)
+            ));
         }
     }
     items
@@ -232,6 +264,9 @@ fn scan(ui: &IUIAutomation) -> Vec<Item> {
 
 fn invoke(item: &Item, context: bool) -> bool {
     unsafe {
+        if item.element.CurrentIsEnabled().is_ok_and(|v| !v.as_bool()) {
+            return false;
+        }
         if context {
             return !item.chevron
                 && item
@@ -257,23 +292,18 @@ fn invoke(item: &Item, context: bool) -> bool {
 
 fn project(items: &[Item], base: usize) -> Panel {
     let mut view = panel(if items.is_empty() {
-        "No icons reported by Explorer"
+        "Tray icons unavailable"
     } else {
         ""
     });
     let mut rows = Vec::new();
     let icons = artwork::load();
     for hidden in [false, true] {
-        let mut heading = false;
         for (slot, item) in items
             .iter()
             .enumerate()
             .filter(|(_, i)| i.hidden == hidden && !i.chevron)
         {
-            if !heading {
-                rows.push(Row::heading(if hidden { "Hidden icons" } else { "Apps" }));
-                heading = true;
-            }
             let mut lines = item.name.lines().map(str::trim).filter(|s| !s.is_empty());
             let name = lines.next().unwrap_or_default();
             let mut row = Row::new(name, "", Some(Choice::Tray(base + slot, false)));
@@ -286,7 +316,7 @@ fn project(items: &[Item], base: usize) -> Panel {
         && let Some(slot) = items.iter().position(|i| i.chevron)
     {
         rows.push(Row::new(
-            "Show hidden icons",
+            "Open Windows tray",
             "",
             Some(Choice::Overflow(base + slot)),
         ));
@@ -307,7 +337,7 @@ fn serve(
     commands: mpsc::Receiver<(usize, bool, Instant)>,
     publish: mpsc::Sender<Panel>,
 ) {
-    let mut items = scan(&ui);
+    let mut items = scan(&ui, true);
     let mut base = 0;
     let mut view = project(&items, base);
     if publish.send(view.clone()).is_err() {
@@ -319,7 +349,7 @@ fn serve(
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => None,
         };
-        let live = scan(&ui);
+        let live = scan(&ui, false);
         let changed =
             items.len() != live.len() || items.iter().zip(&live).any(|(a, b)| !same(&ui, a, b));
         if !changed && command.is_none() {

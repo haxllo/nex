@@ -100,7 +100,13 @@ impl BottomReservation {
             };
             SHAppBarMessage(ABM_QUERYPOS, &mut query);
             query.rc.top = query.rc.bottom - height;
-            if self.last == Some(query.rc) {
+            let same = self.last.is_some_and(|last| {
+                last.left == query.rc.left
+                    && last.top == query.rc.top
+                    && last.right == query.rc.right
+                    && last.bottom == query.rc.bottom
+            });
+            if same {
                 return Some(());
             }
             let mut set = APPBARDATA {

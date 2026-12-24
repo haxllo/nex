@@ -382,7 +382,12 @@ pub(super) fn place(
         {
             return false;
         }
-        let Some((x, y, area)) = work_area_placement(mi.rcWork, dpi, groups, rows, hold) else {
+        // Our bottom AppBar shrinks the shell work area by exactly the reserved
+        // margin. Restore that bottom for placement so the Dock sits inside the
+        // margin rather than on top of maximized windows above it.
+        let mut base = mi.rcWork;
+        base.bottom += super::reserve::reserved_bottom_px();
+        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, hold) else {
             return false;
         };
         let (w, h) = (area.width, area.height);

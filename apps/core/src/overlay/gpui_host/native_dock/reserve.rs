@@ -2,6 +2,7 @@
 //! so maximized windows stop above it instead of sitting behind its clicks.
 use std::cell::RefCell;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, Ordering};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
@@ -18,6 +19,13 @@ thread_local! {
     static RESERVATION: RefCell<Option<BottomReservation>> = const { RefCell::new(None) };
 }
 
+static RESERVED_PX: AtomicI32 = AtomicI32::new(0);
+
+/// Height currently removed from the bottom work area by this reservation.
+pub(super) fn reserved_bottom_px() -> i32 {
+    RESERVED_PX.load(Ordering::Acquire)
+}
+
 struct BottomReservation {
     hwnd: HWND,
     last: Option<RECT>,
@@ -25,6 +33,7 @@ struct BottomReservation {
 
 impl Drop for BottomReservation {
     fn drop(&mut self) {
+        RESERVED_PX.store(0, Ordering::Release);
         unsafe {
             let mut data = APPBARDATA {
                 cbSize: size_of::<APPBARDATA>() as u32,
@@ -115,6 +124,7 @@ impl BottomReservation {
                 ..data(self.hwnd)
             };
             SHAppBarMessage(ABM_SETPOS, &mut set);
+            RESERVED_PX.store((set.rc.bottom - set.rc.top).max(0), Ordering::Release);
             self.last = Some(set.rc);
             Some(())
         }

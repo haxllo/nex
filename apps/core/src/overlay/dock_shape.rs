@@ -37,29 +37,55 @@ impl SheetShape {
     }
 }
 
-/// Signed distance to a rounded box, negative inside, plus outward normal.
-fn rounded(p: (f32, f32), center: (f32, f32), half: (f32, f32), radius: f32) -> (f32, (f32, f32)) {
-    let px = p.0 - center.0;
-    let py = p.1 - center.1;
-    let qx = px.abs() - (half.0 - radius);
-    let qy = py.abs() - (half.1 - radius);
-    let sx = if px >= 0.0 { 1.0 } else { -1.0 };
-    let sy = if py >= 0.0 { 1.0 } else { -1.0 };
-    if qx > 0.0 && qy > 0.0 {
-        let l = (qx * qx + qy * qy).sqrt();
-        (l - radius, (qx / l * sx, qy / l * sy))
-    } else if qx > qy {
-        (qx - radius, (sx, 0.0))
+/// Radii that keep the junction connected for every strip/menu width.
+/// `outer` is the exposed shoulder corner (menu bottom on a narrow strip,
+/// Dock top on a wide strip); `fillet` is the concave join; both share the
+/// available half-difference between the two widths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UnionRadii {
+    pub menu_bottom: f32,
+    pub strip_top: f32,
+    pub fillet: f32,
+}
+
+pub(crate) fn union_radii(radius: f32, menu_w: f32, strip_w: f32) -> UnionRadii {
+    let diff = ((strip_w - menu_w) * 0.5).max(0.0);
+    if strip_w > menu_w {
+        let strip_top = radius.min(diff);
+        let fillet = radius.min((diff - strip_top).max(0.0));
+        UnionRadii { menu_bottom: 0.0, strip_top, fillet }
+    } else if strip_w < menu_w {
+        let menu_bottom = radius.min(diff);
+        let fillet = radius.min((diff - menu_bottom).max(0.0));
+        UnionRadii { menu_bottom, strip_top: 0.0, fillet }
     } else {
-        (qy - radius, (0.0, sy))
+        UnionRadii { menu_bottom: 0.0, strip_top: 0.0, fillet: 0.0 }
     }
 }
 
-fn distance_only(p: (f32, f32), center: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
-    rounded(p, center, half, radius).0
+/// Signed distance to a rounded box with different top and bottom radii.
+fn vertical_box(
+    p: (f32, f32),
+    center: (f32, f32),
+    half: (f32, f32),
+    r_top: f32,
+    r_bottom: f32,
+) -> f32 {
+    let px = p.0 - center.0;
+    let py = p.1 - center.1;
+    let r = (if py < 0.0 { r_top } else { r_bottom })
+        .min(half.0)
+        .min(half.1);
+    let qx = px.abs() - (half.0 - r);
+    let qy = py.abs() - (half.1 - r);
+    if qx > 0.0 && qy > 0.0 {
+        (qx * qx + qy * qy).sqrt() - r
+    } else {
+        qx.max(qy) - r
+    }
 }
 
-/// Exact row-wise interior helper for the union silhouette.
+/// Signed distance to the Dock+menu union silhouette, negative inside.
 /// Coordinates are device pixels from the window's top-left.
 pub(crate) fn union_sdf(
     x: f32,
@@ -75,48 +101,43 @@ pub(crate) fn union_sdf(
     let r = radius.min(w * 0.5).min(h * 0.5);
     let m = menu_w.min(w) * 0.5;
     let s = strip_w.min(w) * 0.5;
+    let radii = union_radii(r, menu_w.min(w), strip_w.min(w));
     // Center coordinates, y down, matching the Glass shader.
     let p = (x - w * 0.5, y - h * 0.5);
     let top = -h * 0.5;
     let joint = top + menu_h;
-    let menu_center = (0.0, top + menu_h * 0.5);
-    let menu_half = (m, menu_h * 0.5);
-    let mut d = distance_only(p, menu_center, menu_half, r);
-    if s >= m {
-        let body_top = top + r.min(menu_h);
-        let bh = (joint - body_top).max(0.0);
-        if bh > 0.0 {
-            d = d.min(distance_only(p, (0.0, body_top + bh * 0.5), (m, bh * 0.5), 0.0));
-        }
-    }
+    let d_menu = vertical_box(
+        p,
+        (0.0, top + menu_h * 0.5),
+        (m, menu_h * 0.5),
+        r,
+        radii.menu_bottom,
+    );
     let sh = (h - menu_h).max(0.0);
-    let strip_center = (0.0, joint + sh * 0.5);
-    let strip_half = (s, sh * 0.5);
-    let mut ds = distance_only(p, strip_center, strip_half, r);
-    if s <= m {
-        let body_bottom = joint + sh - r.min(sh);
-        let bh = (body_bottom - joint).max(0.0);
-        if bh > 0.0 {
-            ds = ds.min(distance_only(p, (0.0, joint + bh * 0.5), (s, bh * 0.5), 0.0));
-        }
-    }
-    d = d.min(ds);
-    let diff = (s - m).abs();
-    if diff > 0.001 {
-        let f = r.min(diff);
-        if f > 0.001 {
-            let corner_x = s.min(m);
-            let cy = if s > m { joint - f } else { joint + f };
-            let q = (p.0.abs(), p.1);
-            let center = (corner_x + f, cy);
-            let sq_center = (corner_x + f * 0.5, (joint + cy) * 0.5);
-            let sq_half = (f * 0.5, f * 0.5);
-            let dsq = distance_only(q, sq_center, sq_half, 0.0);
-            let dx = q.0 - center.0;
-            let dy = q.1 - center.1;
-            let dfil = dsq.max(f - (dx * dx + dy * dy).sqrt());
-            d = d.min(dfil);
-        }
+    let d_strip = vertical_box(
+        p,
+        (0.0, joint + sh * 0.5),
+        (s, sh * 0.5),
+        radii.strip_top,
+        r,
+    );
+    let mut d = d_menu.min(d_strip);
+    let f = radii.fillet;
+    if f > 0.001 {
+        let q = (p.0.abs(), p.1);
+        let (corner_x, cy) = if s > m {
+            (m, joint - f)
+        } else {
+            (s, joint + f)
+        };
+        let center = (corner_x + f, cy);
+        let sq_center = (corner_x + f * 0.5, (joint + cy) * 0.5);
+        let sq_half = (f * 0.5, f * 0.5);
+        let dsq = vertical_box(q, sq_center, sq_half, 0.0, 0.0);
+        let dx = q.0 - center.0;
+        let dy = q.1 - center.1;
+        let dfil = dsq.max(f - (dx * dx + dy * dy).sqrt());
+        d = d.min(dfil);
     }
     d
 }
@@ -153,8 +174,7 @@ pub(crate) fn rounded_contains(
 ) -> bool {
     let r = radius.min(w * 0.5).min(h * 0.5);
     let p = (x - w * 0.5, y - h * 0.5);
-    let (d, _) = rounded(p, (0.0, 0.0), (w * 0.5, h * 0.5), r);
-    d <= 0.0
+    vertical_box(p, (0.0, 0.0), (w * 0.5, h * 0.5), r, r) <= 0.0
 }
 
 #[cfg(test)]
@@ -166,16 +186,11 @@ mod tests {
         let (w, h, r) = (209.0, 200.0, 16.0);
         let (menu_w, strip_w, strip_h) = (163.0, 209.0, 56.0);
         let mh = h - strip_h;
-        // Center spine is solid from top to bottom (no gap).
         for y in 0..200 {
             assert!(union_sdf(w * 0.5, y as f32 + 0.5, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         }
-        // Above the joint, outside the menu but inside the wider strip width is
-        // empty; the concave fillet adds only near the junction.
         assert!(union_sdf(205.0, mh - 30.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
-        // At the strip side of the joint it is solid.
         assert!(union_sdf(205.0, mh + 20.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        // The fillet is solid at the corner and open above it.
         let corner_x = w * 0.5 + menu_w * 0.5 + 2.0;
         assert!(union_sdf(corner_x, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(corner_x, mh - 15.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
@@ -190,7 +205,24 @@ mod tests {
         assert!(union_sdf(w * 0.5, mh + 10.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(10.0, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(10.0, mh + 10.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
-        // The overhanging menu underside has rounded bottom corners.
         assert!(union_sdf(1.5, mh - 1.5, w, h, r, menu_w, strip_w, strip_h) > 0.0);
+        // The concave join stays inside the menu's bottom edge, never a horn.
+        let jx = w * 0.5 + strip_w * 0.5 + 1.0;
+        assert!(union_sdf(jx, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w - 1.5, mh - 1.5, w, h, r, menu_w, strip_w, strip_h) > 0.0);
+    }
+
+    #[test]
+    fn almost_equal_widths_stay_connected_with_a_small_shoulder() {
+        let (w, h, r) = (171.0, 180.0, 16.0);
+        let (menu_w, strip_w, strip_h) = (163.0, 171.0, 56.0);
+        let mh = h - strip_h;
+        let radii = union_radii(r, menu_w, strip_w);
+        assert_eq!(radii.strip_top, 4.0);
+        assert_eq!(radii.fillet, 0.0);
+        // Both sides of the tiny brim meet the strip without a gap.
+        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 1.0, mh, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w * 0.5 + strip_w * 0.5 - 1.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w * 0.5 + strip_w * 0.5 - 1.0, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
     }
 }

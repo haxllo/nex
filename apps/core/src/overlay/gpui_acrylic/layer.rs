@@ -109,71 +109,43 @@ impl Layer {
     }
 }
 
-/// Split a sheet into DirectComposition rounded rectangles. A Dock union
-/// sheet is a strip, a menu, and row slices for the two concave fillets; this
-/// keeps the Acrylic frost off the exterior while Glass/GPUI use the exact SDF.
+/// Split a sheet into DirectComposition rounded rectangles. An ordinary sheet
+/// is one primitive; a Dock union sheet is coalesced row bands of its exact
+/// silhouette so the Acrylic frost follows the same concave join as Glass.
 fn clip_rects(sheet: crate::overlay::gpui_acrylic::Sheet, dpi: u32) -> Vec<(i32, i32, i32, i32, f32)> {
-    use crate::overlay::dock_shape::SheetShape;
+    use crate::overlay::dock_shape::{SheetShape, union_right_edge};
     let scale = dpi as f32 / 96.;
     let radius = (sheet.radius_dip as f32 * scale).min(sheet.w.min(sheet.h) as f32 / 2.);
     let SheetShape::DockUnion { menu_w, strip_w, strip_h } = sheet.shape else {
         return vec![(sheet.x, sheet.y, sheet.w, sheet.h, radius)];
     };
-    let menu_w = (menu_w as i32).clamp(0, sheet.w);
-    let strip_w = (strip_w as i32).clamp(0, sheet.w);
-    let strip_h = (strip_h as i32).clamp(0, sheet.h);
-    let menu_h = sheet.h - strip_h;
-    let menu_x = sheet.x + (sheet.w - menu_w) / 2;
-    let strip_x = sheet.x + (sheet.w - strip_w) / 2;
-    let strip_y = sheet.y + menu_h;
-    let mut out = vec![(strip_x, strip_y, strip_w, strip_h, radius)];
-    if strip_w >= menu_w {
-        out.push((menu_x, sheet.y, menu_w, menu_h, radius));
-        let square_top = sheet.y + radius.ceil() as i32;
-        let square_h = (sheet.y + menu_h - square_top).max(0);
-        if square_h > 0 {
-            out.push((menu_x, square_top, menu_w, square_h, 0.));
-        }
-    } else {
-        out.push((menu_x, sheet.y, menu_w, menu_h, radius));
-    }
-    let diff = (strip_w - menu_w).abs() as f32;
-    let f = radius.min(diff * 0.5);
-    if f <= 0.5 {
-        return out;
-    }
-    let joint = sheet.y + menu_h;
-    let center_x = sheet.x as f32 + sheet.w as f32 * 0.5;
-    let (corner, cy) = if strip_w > menu_w {
-        ((menu_x + menu_w) as f32, joint as f32 - f)
-    } else {
-        ((strip_x + strip_w) as f32, joint as f32 + f)
-    };
-    let top = cy.min(joint as f32);
-    let bottom = cy.max(joint as f32);
-    // Build the right-side interval properly in sheet coordinates.
-    let mut y = top.floor() as i32;
-    let y_end = bottom.ceil() as i32;
-    while y < y_end {
+    let (w, h) = (sheet.w as f32, sheet.h as f32);
+    let (menu_w, strip_w, strip_h) = (menu_w as f32, strip_w as f32, strip_h as f32);
+    let mut out: Vec<(i32, i32, i32, i32, f32)> = Vec::new();
+    let mut run: Option<(i32, i32, i32)> = None; // (left, right, first_y)
+    for y in 0..sheet.h {
         let yc = y as f32 + 0.5;
-        if yc >= top && yc < bottom {
-            let dy = yc - cy;
-            let dx = (f * f - dy * dy).max(0.).sqrt();
-            let cx = corner + f;
-            let left = corner;
-            let right = (cx - dx).min(corner + f);
-            if right > left + 0.05 {
-                let l = left.floor() as i32;
-                let r = right.ceil() as i32;
-                out.push((l, y, (r - l).max(1), 1, 0.));
-                let ml = (2.0 * center_x - r as f32).ceil() as i32;
-                let mr = (2.0 * center_x - l as f32).floor() as i32;
-                if mr > ml {
-                    out.push((ml, y, mr - ml, 1, 0.));
-                }
+        let right = (union_right_edge(yc, w, h, radius, menu_w, strip_w, strip_h) + 0.5)
+            .ceil()
+            .clamp(0., w) as i32;
+        let left = (sheet.w - right).max(0);
+        match run {
+            Some((l, r, first)) if l == left && r == right => {
+                let _ = first;
             }
+            Some((l, r, first)) => {
+                if r > l {
+                    out.push((sheet.x + l, sheet.y + first, r - l, y - first, 0.));
+                }
+                run = Some((left, right, y));
+            }
+            None => run = Some((left, right, y)),
         }
-        y += 1;
+    }
+    if let Some((l, r, first)) = run {
+        if r > l {
+            out.push((sheet.x + l, sheet.y + first, r - l, sheet.h - first, 0.));
+        }
     }
     out
 }

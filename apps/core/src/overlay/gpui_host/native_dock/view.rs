@@ -1191,13 +1191,10 @@ impl Render for Dock {
             .max_w_full()
             .h(px(model::STRIP))
             .px(px(model::PAD))
-            .when(!menu_open, |strip| {
-                strip
-                    .rounded(px(model::RADIUS))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(fill)
-            })
+            .rounded(px(model::RADIUS))
+            .border_1()
+            .border_color(if menu_open { gpui::rgba(0) } else { t.border })
+            .when(!menu_open, |strip| strip.bg(fill))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),
@@ -1281,14 +1278,16 @@ fn dock_outline_path(
     let s = strip_w.clamp(0., width);
     let mx = (width - m) * 0.5;
     let sx = (width - s) * 0.5;
-    let joints = (s - m).abs();
-    let f = r.min(joints);
+    let radii = crate::overlay::dock_shape::union_radii(r, m, s);
+    let menu_rb = radii.menu_bottom;
+    let strip_rt = radii.strip_top;
+    let f = radii.fillet;
     let mut b = match stroke {
         Some(w) => gpui::PathBuilder::stroke(px(w)),
         None => gpui::PathBuilder::fill(),
     };
     let pt = |x: f32, y: f32| gpui::point(px(x), px(y));
-    if joints <= 0.01 {
+    if (s - m).abs() <= 0.01 {
         b.move_to(pt(r, 0.));
         b.line_to(pt(width - r, 0.));
         arc_quarter(&mut b, (width - r, 0.), (width, r), (width - r, r), true);
@@ -1302,64 +1301,108 @@ fn dock_outline_path(
         return b.build().ok();
     }
     if s > m {
+        // Top-hat: narrower menu, wider strip beneath. The strip's exposed
+        // top corner radius and the concave fillet share the brim width.
         b.move_to(pt(mx + r, 0.));
         b.line_to(pt(mx + m - r, 0.));
         arc_quarter(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
         b.line_to(pt(mx + m, menu_h - f));
-        arc_quarter(
-            &mut b,
-            (mx + m, menu_h - f),
-            (mx + m + f, menu_h),
-            (mx + m + f, menu_h - f),
-            false,
-        );
-        b.line_to(pt(sx + s - r, menu_h));
-        arc_quarter(&mut b, (sx + s - r, menu_h), (sx + s, menu_h + r), (sx + s - r, menu_h + r), true);
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx + m, menu_h - f),
+                (mx + m + f, menu_h),
+                (mx + m + f, menu_h - f),
+                false,
+            );
+        }
+        b.line_to(pt(sx + s - strip_rt, menu_h));
+        if strip_rt > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx + s - strip_rt, menu_h),
+                (sx + s, menu_h + strip_rt),
+                (sx + s - strip_rt, menu_h + strip_rt),
+                true,
+            );
+        }
         b.line_to(pt(sx + s, height - r));
         arc_quarter(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
         b.line_to(pt(sx + r, height));
         arc_quarter(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
-        b.line_to(pt(sx, menu_h + r));
-        arc_quarter(&mut b, (sx, menu_h + r), (sx + r, menu_h), (sx + r, menu_h + r), true);
+        b.line_to(pt(sx, menu_h + strip_rt));
+        if strip_rt > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx, menu_h + strip_rt),
+                (sx + strip_rt, menu_h),
+                (sx + strip_rt, menu_h + strip_rt),
+                true,
+            );
+        }
         b.line_to(pt(mx - f, menu_h));
-        arc_quarter(
-            &mut b,
-            (mx - f, menu_h),
-            (mx, menu_h - f),
-            (mx - f, menu_h - f),
-            false,
-        );
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx - f, menu_h),
+                (mx, menu_h - f),
+                (mx - f, menu_h - f),
+                false,
+            );
+        }
         b.line_to(pt(mx, r));
         arc_quarter(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
         b.close();
     } else {
+        // Wider menu overhanging a narrower strip. The menu bottom corner
+        // and the concave join sit inside the overhang, never forming a horn.
         b.move_to(pt(mx + r, 0.));
         b.line_to(pt(mx + m - r, 0.));
         arc_quarter(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
-        b.line_to(pt(mx + m, menu_h - r));
-        arc_quarter(&mut b, (mx + m, menu_h - r), (mx + m - r, menu_h), (mx + m - r, menu_h - r), true);
+        b.line_to(pt(mx + m, menu_h - menu_rb));
+        if menu_rb > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx + m, menu_h - menu_rb),
+                (mx + m - menu_rb, menu_h),
+                (mx + m - menu_rb, menu_h - menu_rb),
+                true,
+            );
+        }
         b.line_to(pt(sx + s + f, menu_h));
-        arc_quarter(
-            &mut b,
-            (sx + s + f, menu_h),
-            (sx + s, menu_h + f),
-            (sx + s + f, menu_h + f),
-            false,
-        );
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx + s + f, menu_h),
+                (sx + s, menu_h + f),
+                (sx + s + f, menu_h + f),
+                false,
+            );
+        }
         b.line_to(pt(sx + s, height - r));
         arc_quarter(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
         b.line_to(pt(sx + r, height));
         arc_quarter(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
         b.line_to(pt(sx, menu_h + f));
-        arc_quarter(
-            &mut b,
-            (sx, menu_h + f),
-            (sx - f, menu_h),
-            (sx - f, menu_h + f),
-            false,
-        );
-        b.line_to(pt(mx + r, menu_h));
-        arc_quarter(&mut b, (mx + r, menu_h), (mx, menu_h - r), (mx + r, menu_h - r), true);
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx, menu_h + f),
+                (sx - f, menu_h),
+                (sx - f, menu_h + f),
+                false,
+            );
+        }
+        b.line_to(pt(mx + menu_rb, menu_h));
+        if menu_rb > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx + menu_rb, menu_h),
+                (mx, menu_h - menu_rb),
+                (mx + menu_rb, menu_h - menu_rb),
+                true,
+            );
+        }
         b.line_to(pt(mx, r));
         arc_quarter(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
         b.close();

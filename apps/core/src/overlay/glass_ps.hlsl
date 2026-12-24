@@ -211,10 +211,22 @@ float BoxDistOnly(float2 p, float2 center, float2 half, float r)
     return ShapeDist(p - center, half, r, n);
 }
 
+// Rounded box with independent top/bottom corner radii (used where the
+// Dock shoulder consumes part of the available brim).
+float BoxDistV(float2 p, float2 center, float2 half, float rTop, float rBottom)
+{
+    float2 d = p - center;
+    float r = min(min((d.y < 0.0) ? rTop : rBottom, half.x), half.y);
+    float2 q = abs(d) - half + r;
+    if (q.x > 0.0 && q.y > 0.0)
+        return length(q) - r;
+    return max(q.x, q.y) - r;
+}
+
 // One silhouette for the Dock strip plus its centered upper menu. The two
-// rounded boxes meet at the joint; when their widths differ a quarter-circle
-// fillet fills the reflex corner (concave on a wider Dock, an overhang join on
-// a narrower one). Coordinates are CSS px from the window centre, y down.
+// rounded boxes meet at the joint; the exposed shoulder radius and the
+// concave fillet share the available half width difference so a narrow brim
+// still connects and never makes a horn outside the menu.
 float UnionDistOnly(float2 p, float2 h, float r)
 {
     float m = uUnion.x;
@@ -222,45 +234,38 @@ float UnionDistOnly(float2 p, float2 h, float r)
     float mh = uUnion.z;
     float top = -h.y;
     float joint = top + mh;
-    float2 menuCenter = float2(0.0, top + mh * 0.5);
-    float2 menuHalf = float2(m, mh * 0.5);
-    float d = BoxDistOnly(p, menuCenter, menuHalf, r);
-    if (s >= m)
+    float diff = max(0.0, abs(s - m));
+    float menuBottom = 0.0;
+    float stripTop = 0.0;
+    float fillet = 0.0;
+    if (s > m)
     {
-        float bodyTop = top + min(r, mh);
-        float bh = max(0.0, joint - bodyTop);
-        if (bh > 0.0)
-            d = min(d, BoxDistOnly(p, float2(0.0, bodyTop + bh * 0.5), float2(m, bh * 0.5), 0.0));
+        stripTop = min(r, diff);
+        fillet = min(r, max(0.0, diff - stripTop));
     }
+    else if (s < m)
+    {
+        menuBottom = min(r, diff);
+        fillet = min(r, max(0.0, diff - menuBottom));
+    }
+    float d = BoxDistV(
+        p, float2(0.0, top + mh * 0.5), float2(m, mh * 0.5), r, menuBottom);
     float sh = 2.0 * h.y - mh;
-    float2 stripCenter = float2(0.0, joint + sh * 0.5);
-    float2 stripHalf = float2(s, sh * 0.5);
-    float ds = BoxDistOnly(p, stripCenter, stripHalf, r);
-    if (s <= m)
-    {
-        float bodyBottom = joint + sh - min(r, sh);
-        float bh = max(0.0, bodyBottom - joint);
-        if (bh > 0.0)
-            ds = min(ds, BoxDistOnly(p, float2(0.0, joint + bh * 0.5), float2(s, bh * 0.5), 0.0));
-    }
+    float ds = BoxDistV(
+        p, float2(0.0, joint + sh * 0.5), float2(s, sh * 0.5), stripTop, r);
     d = min(d, ds);
-    float diff = abs(s - m);
-    if (diff > 0.001)
+    if (fillet > 0.001)
     {
-        float f = min(r, diff);
-        if (f > 0.001)
-        {
-            float cornerX = min(s, m);
-            float cy = (s > m) ? joint - f : joint + f;
-            float2 q = float2(abs(p.x), p.y);
-            float2 c = float2(cornerX + f, cy);
-            float2 sqCenter = float2(cornerX + f * 0.5, (joint + cy) * 0.5);
-            float dsq = BoxDistOnly(q, sqCenter, float2(f * 0.5, f * 0.5), 0.0);
-            float dx = q.x - c.x;
-            float dy = q.y - c.y;
-            float dfil = max(dsq, f - sqrt(dx * dx + dy * dy));
-            d = min(d, dfil);
-        }
+        float cornerX = min(s, m);
+        float cy = (s > m) ? joint - fillet : joint + fillet;
+        float2 q = float2(abs(p.x), p.y);
+        float2 c = float2(cornerX + fillet, cy);
+        float2 sqCenter = float2(cornerX + fillet * 0.5, (joint + cy) * 0.5);
+        float dsq = BoxDistOnly(q, sqCenter, float2(fillet * 0.5, fillet * 0.5), 0.0);
+        float dx = q.x - c.x;
+        float dy = q.y - c.y;
+        float dfil = max(dsq, fillet - sqrt(dx * dx + dy * dy));
+        d = min(d, dfil);
     }
     return d;
 }

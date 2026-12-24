@@ -1,4 +1,5 @@
-//! Physical coordinates throughout, including monitors left of the primary.
+//! Top bar menus grow inward from the selected tile's lower-right edge.
+//! Physical screen coordinates include negative secondary-monitor origins.
 pub(super) fn position(
     [x, y]: [i32; 2],
     [w, h]: [i32; 2],
@@ -7,23 +8,34 @@ pub(super) fn position(
     if w <= 0 || h <= 0 || w > right - left || h > bottom - top {
         return None;
     }
-    let x = if x + w > right { x - w } else { x };
-    let y = if y + h > bottom { y - h } else { y };
-    Some([x.clamp(left, right - w), y.clamp(top, bottom - h)])
+    Some([(x - w).clamp(left, right - w), y.clamp(top, bottom - h)])
 }
-#[test]
-fn context_menu_flips_at_edges_and_respects_reserved_work_area() {
-    assert_eq!(
-        position([500, 70], [240, 320], [0, 40, 1920, 1000]),
-        Some([500, 70])
-    );
-    assert_eq!(
-        position([-20, 950], [240, 320], [-1920, 40, 0, 1000]),
-        Some([-260, 630])
-    );
-    assert_eq!(
-        position([-20, 10], [240, 320], [-1920, 40, 0, 1000]),
-        Some([-260, 40])
-    );
-    assert_eq!(position([0, 0], [80, 120], [0, 0, 100, 100]), None);
+
+#[cfg(test)]
+mod gpui_tray_placement_tests {
+    use super::*;
+    #[test]
+    fn different_widths_keep_one_corner_even_when_they_fit_on_the_right() {
+        for dpi in [96, 120, 144] {
+            let scale = |dip: i32| (dip * dpi + 48) / 96;
+            for width in [130, 220, 380] {
+                let w = scale(width);
+                let [x, y] = position(
+                    [scale(900), scale(110)],
+                    [w, scale(240)],
+                    [0, scale(30), scale(1100), scale(800)],
+                )
+                .unwrap();
+                assert_eq!([x + w, y], [scale(900), scale(110)]);
+            }
+        }
+    }
+    #[test]
+    fn clamp_at_work_area_edges_without_switching_sides() {
+        let work = [-1920, 40, 0, 1000];
+        assert_eq!(position([-20, 950], [240, 320], work), Some([-260, 680]));
+        assert_eq!(position([-20, 10], [240, 320], work), Some([-260, 40]));
+        assert_eq!(position([-1850, 80], [240, 320], work), Some([-1920, 80]));
+        assert_eq!(position([0, 0], [80, 120], [0, 0, 100, 100]), None);
+    }
 }

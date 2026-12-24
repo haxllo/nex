@@ -569,6 +569,7 @@ const TRAY_CAPTION: f32 = 24.;
 const TRAY_GAP: f32 = 2.;
 struct Menu {
     hovered_tray: Option<usize>,
+    tray_anchors: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, [i32; 2]>>>,
     tray_images: std::collections::HashMap<usize, Arc<gpui::Image>>,
     motion: bool,
     reveal: Option<morph::Reveal>,
@@ -727,29 +728,12 @@ impl Menu {
                 )
         {
             let anchor = if let Choice::Tray(slot, true) = choice {
-                let Some(i) = self
-                    .panel
-                    .rows
-                    .iter()
-                    .position(|r| r.choice == Some(Choice::Tray(slot, false)))
-                else {
+                // The paint pass already applied scrolling, padding and DPI.
+                // Never dispatch against a previous generation's rectangle.
+                let Some(point) = self.tray_anchors.borrow().get(&slot).copied() else {
                     return;
                 };
-                let scale = self.band.dpi as f32 / 96.;
-                let pitch = (self.band.w as f32 / scale - 2. * rhythm::FRAME + TRAY_GAP)
-                    / TRAY_COLUMNS as f32;
-                let col = (i % TRAY_COLUMNS) as f32;
-                let line = (i / TRAY_COLUMNS) as f32;
-                let x = rhythm::FRAME + (col + 0.5) * pitch - TRAY_GAP * 0.5;
-                let y = rhythm::FRAME
-                    + TRAY_CAPTION
-                    + 8.
-                    + (line + 0.5) * TRAY_TILE
-                    + f32::from(self.scroll.offset().y);
-                Some([
-                    self.band.x + (x * scale).round() as i32,
-                    self.band.y + ((y * scale).round() as i32).clamp(0, self.band.h - 1),
-                ])
+                Some(point)
             } else {
                 None
             };
@@ -1139,12 +1123,30 @@ impl Menu {
         };
         let revision = self.revision;
         let context = Choice::Tray(slot, true);
+        let anchors = self.tray_anchors.clone();
+        let band = self.band;
         let tile = self
             .target(i, cx)
             .flex_1()
             .min_w_0()
             .h_full()
             .justify_center()
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let scale = window.scale_factor();
+                        let x = (f32::from(bounds.right()) * scale).round() as i32;
+                        let y = ((f32::from(bounds.bottom()) + 4.) * scale).round() as i32;
+                        anchors
+                            .borrow_mut()
+                            .insert(slot, [band.x + x, band.y + y.clamp(0, band.h - 1)]);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(icon)
             .on_hover(cx.listener(move |v, over: &bool, _, cx| {
                 if *over {
@@ -2022,6 +2024,7 @@ pub(super) fn open(req: Request, cx: &mut App) {
                 let motion = crate::overlay::platform::animations_enabled();
                 Menu {
                     hovered_tray: None,
+                    tray_anchors: Default::default(),
                     tray_images: Default::default(),
                     motion,
                     reveal: motion.then(|| morph::Reveal::strip(r, req.anchor_x)),
@@ -2249,6 +2252,12 @@ pub(super) fn open(req: Request, cx: &mut App) {
                         }
                     }
                     v.page = page;
+                    v.tray_anchors.borrow_mut().retain(|slot, _| {
+                        panel
+                            .rows
+                            .iter()
+                            .any(|r| r.choice == Some(Choice::Tray(*slot, false)))
+                    });
                     v.tray_images.retain(|slot, image| {
                         let keep = panel
                             .rows

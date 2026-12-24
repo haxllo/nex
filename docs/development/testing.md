@@ -14,8 +14,9 @@ before a pull request is what keeps a red build from being a surprise.
 | Runtime smoke | `cargo test --locked -p nex --test windows_runtime_smoke_test` |
 
 CI also verifies the three binaries exist before running the test gates, and, on a
-pull request, checks that a `CIQ-<n>` id appears in the title or body if any file
-under `apps/`, `scripts/`, or `manifests/` changed.
+pull request, checks that a Linear (`CIQ-<n>`) or GitHub (`#<n>` or issue URL)
+reference appears in the title or body if any file under `apps/`, `scripts/`, or
+`manifests/` changed.
 
 ## What each gate covers
 

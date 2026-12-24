@@ -4,13 +4,14 @@
 
 1. **Find the existing issue before touching code.** For any user-reported bug,
    feature request, or implementation task, run the lookup in "Finding the issue
-   you are about to fix" *before* editing. Reuse the issue you find, widen it if
-   the symptom differs, and create one only when nothing covers it. Never create
-   a near-duplicate of an issue that is already open. Questions, planning and
-   status requests need no issue. Details: "Linear Project Tracking" below.
-2. **Never close an issue yourself.** Finished work moves to **In Review**; only
-   a merged PR moves it to **Done**. Setting Done before the PR merges is not
-   allowed, no matter how complete the implementation looks.
+   you are about to fix" *before* editing. A Linear issue or a GitHub issue is a
+   valid record. Reuse the issue you find, widen it if the symptom differs, and
+   create one only when nothing covers it. Never create a near-duplicate of an
+   issue that is already open. Questions, planning and status requests need no
+   issue. Details: "Finding the issue you are about to fix" below.
+2. **Never close a Linear issue yourself.** Finished work moves to **In Review**;
+   only a merged PR moves it to **Done**. Setting Done before the PR merges is
+   not allowed, no matter how complete the implementation looks.
 3. **Verify, then report.** Use the release profile and `G:\nex-target`, run the
    relevant gate, and never claim a check passed unless it was run.
 4. **Commit identity.** Author is the human responsible for the change — the
@@ -126,10 +127,10 @@ manifest, so the harness exits with "The requested operation requires elevation"
 **CI order**: two policy gates run first, before anything is compiled, and
 they are the ones an agent skips when it follows the build-and-test part of
 this file only. Neither is reachable from the `commit-msg` hook, which checks
-only the Linear id and the branch, so a green hook says nothing about them.
+only the issue reference and the branch, so a green hook says nothing about them.
 
-1. `Require Linear issue for code changes` — a `CIQ-<n>` in the PR title or
-   body.
+1. `Require issue reference for code changes` — a Linear `CIQ-<n>` or GitHub
+   `#<n>` / issue URL in the PR title or body.
 2. `Require docs update for behaviour changes` — `scripts/check-docs-currency.sh`
    maps a source file to the document it invalidates (`config.rs` →
    `docs/user/settings.md` and so on; `scripts/check-docs-currency.sh --list`
@@ -218,17 +219,19 @@ active meanwhile. The snapshot-sync loop respawns a dead indexer.
   stranger), and for the owner's own commits it also strips AI trailers and
   assistant signatures and refuses a bot author. A contributor's identity and
   message are never rejected. It then rejects a commit that changes `apps/`,
-  `scripts/`, or `manifests/` without a `CIQ-<n>` id, and rejects an issue commit
-  made on `master`/`main` (staged changes survive, so the commit is redone on a
-  branch). Enable it per clone with `git config core.hooksPath scripts/git-hooks`.
-  Exceptional commits can bypass once via `NEX_ALLOW_NO_LINEAR=1` (no id) or
-  `NEX_ALLOW_MASTER_COMMIT=1` (issue commit on master).
+  `scripts/`, or `manifests/` without an issue reference (`CIQ-<n>`, `#<n>`, or a
+  GitHub issue URL), and rejects an issue commit made on `master`/`main`
+  (staged changes survive, so the commit is redone on a branch). Enable it per
+  clone with `git config core.hooksPath scripts/git-hooks`. Exceptional commits
+  can bypass once via `NEX_ALLOW_NO_ISSUE=1` (no issue; legacy
+  `NEX_ALLOW_NO_LINEAR=1` also works) or `NEX_ALLOW_MASTER_COMMIT=1` (issue
+  commit on master).
 - Hooks are opt-in per clone and `--no-verify` skips them, so the branch rule is
   a guard, not a guarantee; CI and review are the backstop.
 - `CLAUDE.md` and `.github/copilot-instructions.md`
   repeat the non-negotiables for agents that do not load this file.
-- CI rejects pull requests that change code paths without a Linear id in the
-  title or body.
+- CI rejects pull requests that change code paths without an issue reference
+  (Linear `CIQ-<n>`, GitHub `#<n>`, or issue URL) in the title or body.
 
 ## Toolchain
 
@@ -401,34 +404,40 @@ Commit message bodies MUST contain NO AI agent embedded names. This means absolu
 
 A duplicate has already been created here by skipping the step below, so the order
 is fixed. Each step is cheaper than the one after it, and the first one that
-answers ends the search.
+answers ends the search. Linear and GitHub issues are both valid records.
 
-1. **Did the task arrive as a GitHub issue?** Read its backlink comment; it names
-   the Linear issue outright and nothing else needs searching:
+1. **Did the task arrive as a GitHub or Linear issue?** Use that issue as the
+   record. If a GitHub issue's backlink comment names a Linear issue, you may
+   quote that id too, but it is not required:
 
    ```bash
    gh issue view <n> --json comments --jq '.comments[].body' | grep -o 'CIQ-[0-9]*'
    ```
 
-   That is the id to work. Do not create a second Linear issue for the same
-   report.
-2. **No backlink, and Linear is reachable?** Search P-CIQ-2 with **at least three
-   different vocabularies** before concluding nothing exists: the symptom in the
-   reporter's words, the symbol or config key involved, and the surface (installer,
-   overlay, search, discovery). Titles are a weak match; open the plausible hits
-   and compare their "Observed" section against the report in front of you.
-3. **No Linear access (an outside contributor)?** Search the GitHub issues instead
-   and use that issue as the record. See "Contributors without Linear" below.
+   That is the id to work with if present. Do not create a second issue in the
+   other tracker for the same report.
+2. **Search existing issues with at least three different vocabularies** before
+   concluding nothing exists: the symptom in the reporter's words, the symbol or
+   config key involved, and the surface (installer, overlay, search, discovery).
+   Search GitHub issues and, if reachable, Linear project P-CIQ-2. Titles are a
+   weak match; open the plausible hits and compare what was observed against the
+   report in front of you. Outside contributors search GitHub only.
+3. **Nothing covers it?** Create a GitHub issue, or a Linear issue if Linear is
+   available and you prefer it. Either is enough. Do not open twins in both:
+   a Linear issue's GitHub mirror is created automatically. See "Linear Project
+   Tracking" and "Contributors without Linear" below.
 4. **Found the same problem under a different symptom?** Do not open a twin.
    Comment what you are about to change on the existing issue and widen its body
    so it still describes the whole problem. Two symptoms, one cause, one issue.
 5. **Found an issue that only partly covers this?** Create a new issue only when
-   the work genuinely splits, link it with `relatedTo`, name the older issue in
-   the new one, and use *Related to CIQ-n* in the PR. If the older issue also
-   still needs work, say so in a comment before you start.
-6. **Realised later that a duplicate exists anyway?** Mark it with
+   the work genuinely splits, link them when Linear is used (`relatedTo`), name
+   the older issue in the new one, and use *Related to CIQ-n* or *Related to #n*
+   in the PR. If the older issue also still needs work, say so in a comment
+   before you start.
+6. **Realised later that a duplicate exists anyway?** For Linear, mark it with
    `save_issue({ id, duplicateOf: "<the other id>" })`, comment naming the issue
-   that survives, and close it as **Duplicate** (never Done). Close the mirrored
+   that survives, and close it as **Duplicate** (never Done). For a GitHub
+   duplicate, close it with a pointer to the surviving issue. Close the mirrored
    GitHub issue by hand with a pointer, because the mirror is create-only.
 
 **The one time this was got wrong here**, for calibration: a report that
@@ -442,8 +451,10 @@ never offered) open. Instead #388 still sits open and #443 shipped separately.
 ## Linear Project Tracking
 
 The Nex Linear project is [P-CIQ-2](https://linear.app/ciqada/project/nex-838bd9949214).
+Linear is available, but a GitHub issue alone is a valid record for any change —
+do not create a Linear issue for work already recorded in GitHub.
 
-- For Nex bug reports, feature requests, and coding tasks that require implementation, search the Nex project for a matching issue before editing code. Reuse the matching issue when one exists; otherwise create an issue in the Nex project. Do not create issues for questions, planning, or status requests that do not ask for implementation.
+- When tracking in Linear, search the Nex project for a matching issue before editing code. Reuse the matching issue when one exists; otherwise create an issue in the Nex project or a GitHub issue. Do not create issues for questions, planning, or status requests that do not ask for implementation.
 - Track a release-only request with a Linear Release record, following the configured Nex release pipeline. Do not create a regular issue solely to build, package, tag, or publish a release. Link related implementation issues to the release when available. If no release pipeline is configured or accessible, tell the user and do not create a regular issue as a substitute.
 - Keep the issue current as work progresses. Before finishing, record the implemented behavior and the build/test checks that were or were not run.
 - **State policy:** agents may move issues to In Progress or In Review. Only a
@@ -464,11 +475,12 @@ request works in GitHub only:
 - **The record is the GitHub issue.** Search the open issues (several wordings,
   same as step 2 above) and reuse or open one there. Do not create Linear issues,
   and never invent a `CIQ-<n>` id.
-- **The id is the maintainer's job.** A PR from a contributor may go up without a
-  `CIQ-<n>` in its body; the owner links it to a Linear issue and adds the id
-  before merge. The contributor is not asked to wait for access.
+- **No Linear id required.** A pull request can cite the GitHub issue (`#<n>`)
+  in its title or body and passes CI and the hook without a `CIQ-<n>`. If the
+  owner also tracks it in Linear, the owner links it and adds the id before
+  merge. The contributor is not asked to wait for access.
 - **The local hooks are the owner's rules.** A contributor's commit message is
-  their own (see "Commit Message Content"); `NEX_ALLOW_NO_LINEAR=1` exists for
+  their own (see "Commit Message Content"); `NEX_ALLOW_NO_ISSUE=1` exists for
   maintenance commits and is not something a contributor has to reach for.
 - If an agent is doing the work for a contributor, it follows this section, not
   the Linear steps above.
@@ -518,7 +530,7 @@ what already exists first (`list_project_labels`, `list_milestones`,
 
 Every Linear issue in P-CIQ-2 has a GitHub issue with the same title. GitHub
 `#126` is not Linear `CIQ-126`; the numbers drift apart, so never assume they
-match. Title is the join key.
+match. Title is the join key. A GitHub-only issue does not need a Linear twin.
 
 **Creation is automatic.** A Linear integration creates the GitHub issue from
 the Linear one, usually within seconds and with the full description. Do **not**
@@ -530,8 +542,9 @@ GitHub side appeared.
 PR body closes the *GitHub* issue while doing nothing to Linear. Handle both:
 
 1. Put the GH reference in the PR body (`Closes #128`) so GitHub closes itself.
-2. Put the Linear id in the PR title/body (`CIQ-127`) so the branch and commit
-   pass CI, and set the Linear issue to In Review.
+2. Put an issue reference in the PR title/body (`CIQ-127` or `#128`) so the
+   branch and commit pass CI, and set the Linear issue to In Review if Linear is
+   used.
 3. After merge, close both: the Linear issue to Done, and the GitHub issue
    with `gh issue close <n> --reason completed --comment "Fixed in #<pr> (<commit>)"`.
 
@@ -568,9 +581,10 @@ Do not put in a GitHub comment:
 - first-person review language ("checked rather than assumed", "your other
   point was right too") that only makes sense to the owner.
 
-The same facts, in full, go on the Linear issue. Keeping the two audiences
-apart is the whole point: a reporter wants to know it is fixed and whether to
-retest, and nothing else in the comment should compete with that.
+The same facts, in full, go on the Linear issue when the work is tracked there.
+Keeping the two audiences apart is the whole point: a reporter wants to know it
+is fixed and whether to retest, and nothing else in the comment should compete
+with that.
 
 ### Other Linear surfaces worth using
 

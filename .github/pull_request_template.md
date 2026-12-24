@@ -2,11 +2,9 @@
 
 <!-- What changed and why (one or two sentences). -->
 
-## Linked Linear issue
+## Linked issue
 
-<!-- Required when this PR changes apps/, scripts/, or manifests/. -->
-
-CIQ-
+<!-- Required when this PR changes apps/, scripts/, or manifests/. Use CIQ-<n>, #<n>, or a GitHub issue URL. -->
 
 ## Verification
 

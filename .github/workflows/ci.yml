@@ -41,7 +41,7 @@ jobs:
           # on a push, which a depth-1 clone does not contain.
           fetch-depth: 2
 
-      - name: Require Linear issue for code changes
+      - name: Require issue reference for code changes
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,14 +54,15 @@ jobs:
           changed=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate \
             --jq '.[].filename' | grep -E '^(apps|scripts|manifests)/' || true)
           if [ -z "$changed" ]; then
-            echo "No code-path changes; Linear issue not required."
+            echo "No code-path changes; issue reference not required."
             exit 0
           fi
-          if printf '%s\n%s' "$PR_TITLE" "$PR_BODY" | grep -Eq 'CIQ-[0-9]+'; then
-            echo "Linear issue referenced."
+          issue_ref_re='(CIQ-[0-9]+|(^|[^[:alnum:]_])#[0-9]+|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)'
+          if printf '%s\n%s' "$PR_TITLE" "$PR_BODY" | grep -Eq "$issue_ref_re"; then
+            echo "Issue referenced."
             exit 0
           fi
-          echo "::error::This PR changes apps/, scripts/, or manifests/ but names no Linear issue (CIQ-<n>) in its title or body."
+          echo "::error::This PR changes apps/, scripts/, or manifests/ but names no Linear issue (CIQ-<n>) or GitHub issue (#<n> or issue URL) in its title or body."
           exit 1
 
       # Runs on a pull request and on a push to master. A squash merge lands as a

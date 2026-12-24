@@ -3,7 +3,8 @@
 #
 # 0. Refuse placeholder and no-domain author identities.
 # 1. The owner's own commits: no bot identity, no assistant signatures.
-# 2. Require a Linear issue id (CIQ-<n>) when the commit changes code paths.
+# 2. Require an issue reference (Linear CIQ-<n> or GitHub #<n> / issue URL)
+#    when the commit changes code paths.
 # 3. Refuse an issue-tracked commit on master/main: issue work needs a branch.
 #
 # 1 is the owner's personal rule and applies only to the owner's commits. A
@@ -11,12 +12,15 @@
 # never blocked for using a tool.
 #
 # Exceptional commits can bypass once with:
-#   NEX_ALLOW_NO_LINEAR=1      git commit ...   (no Linear id)
+#   NEX_ALLOW_NO_ISSUE=1       git commit ...   (no issue reference)
+#   NEX_ALLOW_NO_LINEAR=1      git commit ...   (legacy alias)
 #   NEX_ALLOW_MASTER_COMMIT=1  git commit ...   (issue commit on master)
 #
 # NEX_OWNER_EMAIL overrides whose address counts as the owner's.
 
 msg_file="$1"
+issue_ref_re='(CIQ-[0-9]+|(^|[^[:alnum:]_])#[0-9]+|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)'
+issue_extract_re='(CIQ-[0-9]+|#[0-9]+|https://github\.com/[^[:space:]]+/issues/[0-9]+)'
 
 # --- 0. Commit identity -----------------------------------------------------
 # GitHub credits a commit to whoever owns the author EMAIL, so a placeholder
@@ -130,7 +134,7 @@ case "$subject" in
   Merge*|Revert*|fixup!*|squash!*) exit 0 ;;
 esac
 
-if grep -Eq 'CIQ-[0-9]+' "$msg_file"; then
+if grep -Eq "$issue_ref_re" "$msg_file"; then
   # --- 3. Issue work belongs on a branch, not on master ---------------------
   # A commit naming an issue is work somebody may review; it must not land on
   # master directly. Release and maintenance commits name no issue, so they
@@ -142,14 +146,14 @@ if grep -Eq 'CIQ-[0-9]+' "$msg_file"; then
         echo "commit-msg: master guard bypassed (NEX_ALLOW_MASTER_COMMIT=1)" >&2
         exit 0
       fi
-      id=$(grep -Eo 'CIQ-[0-9]+' "$msg_file" | head -n 1)
+      id=$(grep -Eo "$issue_extract_re" "$msg_file" | head -n 1)
       cat >&2 <<EOF
 commit-msg: refusing issue commit $id directly on $branch.
 
             Work on an issue goes on its own branch. Your staged changes are
             untouched; create the branch and commit again:
 
-              git switch -c <ciq-id>-short-description
+              git switch -c <issue-id>-short-description
               git commit ...
 
             If this really belongs on $branch, bypass once with:
@@ -164,18 +168,20 @@ fi
 # Only code and agent-tooling changes require tracking.
 staged=$(git diff --cached --name-only --diff-filter=ACMR)
 if printf '%s\n' "$staged" | grep -Eq '^(apps|scripts|manifests)/'; then
-  if [ "$NEX_ALLOW_NO_LINEAR" = "1" ]; then
-    echo "commit-msg: Linear check bypassed (NEX_ALLOW_NO_LINEAR=1)" >&2
+  if [ "$NEX_ALLOW_NO_ISSUE" = "1" ] || [ "$NEX_ALLOW_NO_LINEAR" = "1" ]; then
+    echo "commit-msg: issue check bypassed (NEX_ALLOW_NO_ISSUE=1)" >&2
     exit 0
   fi
   cat >&2 <<'EOF'
 commit-msg: this commit changes apps/, scripts/, or manifests/ but names no
-            Linear issue. Add the issue id to the message, for example:
+            issue. Add a Linear or GitHub issue reference to the message, for
+            example:
 
               Fix overlay focus race (CIQ-42)
+              Fix overlay focus race (#443)
 
-            If Linear genuinely does not apply, bypass once with:
-              NEX_ALLOW_NO_LINEAR=1 git commit ...
+            If no issue genuinely applies, bypass once with:
+              NEX_ALLOW_NO_ISSUE=1 git commit ...
 EOF
   exit 1
 fi

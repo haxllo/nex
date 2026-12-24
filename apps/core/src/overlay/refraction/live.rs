@@ -153,7 +153,7 @@ impl Geometry {
                 let top = other.y.max(sheet.y);
                 let right = (other.x + other.w).min(sheet.x + sheet.w);
                 let bottom = (other.y + other.h).min(sheet.y + sheet.h);
-                left <= right && top <= bottom
+                left < right && top < bottom
             }) {
                 return None;
             }

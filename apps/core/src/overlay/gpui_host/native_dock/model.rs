@@ -14,8 +14,8 @@ pub(super) const EMPTY_WIDTH: f32 = 96.;
 pub(super) const ROW: f32 = 32.;
 pub(super) const HEADER: f32 = 36.;
 pub(super) const PICKER_PADDING: f32 = 12.;
-pub(super) const PICKER_GAP: f32 = 8.;
-const PICKER_MIN: f32 = 256.;
+pub(super) const PICKER_GAP: f32 = 0.;
+pub(super) const LABEL_GAP: f32 = 8.;
 const MAX_WIDTH: f32 = 960.;
 
 pub(super) fn strip_width(groups: usize) -> f32 {
@@ -89,12 +89,19 @@ pub(super) fn is_foreground(foreground: Option<WindowOwner>, target: WindowOwner
     foreground == Some(target)
 }
 
+/// The right-click menu uses the width of a Dock holding two running apps
+/// plus the All apps control. A wider strip keeps its width and centers the
+/// menu above it; a narrower Dock grows around it.
+pub(super) fn picker_width() -> f32 {
+    strip_width(2)
+}
+
 pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32, f32) {
     let strip = strip_width(groups);
     let width = if rows == 0 {
         strip
     } else {
-        strip.max(PICKER_MIN)
+        strip.max(picker_width())
     };
     let popup = if rows == 0 {
         0.
@@ -238,7 +245,7 @@ mod tests {
     #[test]
     fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
         assert_eq!(size(100, 0, 900., 600.), (888., 56.));
-        assert_eq!(size(2, 100, 800., 400.), (256., 256.));
+        assert_eq!(size(2, 100, 800., 400.).0, 163.);
         assert_eq!(size(0, 0, 1280., 720.), (171., 56.));
     }
     #[test]
@@ -352,6 +359,7 @@ pub(super) struct HitArea {
     pub height: i32,
     pub strip_width: i32,
     pub strip_height: i32,
+    pub picker_width: i32,
     pub radius: i32,
     pub picker_gap: i32,
 }
@@ -372,7 +380,12 @@ impl HitArea {
                 self.height - strip_top,
             )
         } else {
-            (0, 0, self.width, self.picker_bottom())
+            (
+                strip_offset_px(self.width, self.picker_width),
+                0,
+                self.picker_width,
+                self.picker_bottom(),
+            )
         };
         let (x, y) = (x - left, y - top);
         if x < 0 || y < 0 || x >= w || y >= h {
@@ -423,10 +436,13 @@ mod handoff_tests {
             height: 130,
             strip_width: 62,
             strip_height: 60,
+            picker_width: 100,
             radius: 8,
             picker_gap: 8,
         };
-        assert!(hit.contains(6, 48));
+        assert!(!hit.contains(6, 48));
+        assert!(hit.contains(60, 48));
+        assert!(!hit.contains(50, 48));
         assert!(hit.contains(100, 100));
         assert!(!hit.contains(6, 100));
         assert!(!hit.contains(69, 70));
@@ -441,7 +457,7 @@ mod handoff_tests {
 
 pub(super) fn label_bounds(center: i32, top: i32, text: i32, scale: f32, left: i32, right: i32, work_top: i32) -> Option<(i32,i32,i32,i32)> {
     let dip = |v: f32| (v * scale).round() as i32;
-    let gap = dip(PICKER_GAP);
+    let gap = dip(LABEL_GAP);
     let width = (text + dip(22.)).max(dip(40.)).min(dip(232.)).min(right-left-2*gap);
     let height = dip(28.);
     let y = top-gap-height;

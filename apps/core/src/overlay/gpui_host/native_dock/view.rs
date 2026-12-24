@@ -923,7 +923,18 @@ impl Render for Dock {
         } else {
             Err(Declined::CONSENT_OFF)
         };
-        self.glass.select(plan.ok());
+        // A one-frame placement lag while the right-click menu grows the
+        // window must not tear down the already-live Dock show; keep it until
+        // the next frame settles the measured sheets.
+        let transient_placement = matches!(
+            &plan,
+            Err(Declined(why)) if *why == Declined::PLACEMENT.0 && self.glass.wants_lens()
+        );
+        if !transient_placement {
+            self.glass.select(plan.ok());
+        } else {
+            window.request_animation_frame();
+        }
         // A placement-only decline on the way back from hidden (the window is
         // not granted/visible yet) is a pending lens, never an Acrylic
         // fallback: requesting Acrylic there committed a clipped frost layer
@@ -1072,7 +1083,7 @@ impl Render for Dock {
             .font_family(LauncherType::family())
             .text_color(t.text)
             .opacity(
-                if !super::granted(epoch) || (strip_hidden && (self.menu.is_none() || picker_hidden)) {
+                if !super::granted(epoch) || strip_hidden {
                     0.
                 } else {
                     1.
@@ -1090,9 +1101,14 @@ impl Render for Dock {
                 .opacity(picker_progress)
                 .child(chooser)
                 .into_any_element();
+            let picker_px = ((model::picker_width() * scale).round() as i32)
+                .min(width)
+                .max(1);
+            let picker_left = model::strip_offset_px(width, picker_px);
             root = root.child(
                 div()
-                    .w_full()
+                    .w(px(picker_px as f32 / scale))
+                    .ml(px(picker_left as f32 / scale))
                     .mb(px(
                         model::PICKER_GAP.min((f32::from(viewport.height) - model::STRIP).max(0.))
                     ))

@@ -198,7 +198,10 @@ fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
         radius_dip: super::model::RADIUS as u16,
     };
     let picker = (area.picker_bottom() > 0).then_some(Sheet {
-        x: 0, y: 0, w, h: area.picker_bottom(),
+        x: super::model::strip_offset_px(w, area.picker_width),
+        y: 0,
+        w: area.picker_width,
+        h: area.picker_bottom(),
         radius_dip: super::model::RADIUS as u16,
     });
     MaterialSheets { w, h, dpi, strip, picker }
@@ -249,7 +252,16 @@ fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Co
         height,
     }, dpi)?;
     let picker = if area.picker_bottom() > 0 {
-        Some(Contour::measured(frame, Rect { height: area.picker_bottom(), ..frame }, dpi)?)
+        Some(Contour::measured(
+            frame,
+            Rect {
+                left: super::model::strip_offset_px(area.width, area.picker_width),
+                top: 0,
+                width: area.picker_width,
+                height: area.picker_bottom(),
+            },
+            dpi,
+        )?)
     } else {
         None
     };
@@ -280,6 +292,7 @@ fn gpui_dock_material_leaves_gap_and_exterior_clear() {
             height: px(184),
             strip_width: px(200),
             strip_height: px(56),
+            picker_width: px(160),
             radius: px(16),
             picker_gap: px(8),
         };
@@ -327,6 +340,7 @@ fn work_area_placement(
         height: h,
         strip_width: (strip_w * scale).round() as i32,
         strip_height: (strip_h * scale).round() as i32,
+        picker_width: ((super::model::picker_width() * scale).round() as i32).min(w),
         radius: (super::model::RADIUS * scale).round() as i32,
         picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
     };

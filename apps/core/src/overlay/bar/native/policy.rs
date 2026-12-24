@@ -10,7 +10,7 @@ pub(super) const DATE_CAP: i32 = 122;
 pub(super) const BUTTON: i32 = 30;
 pub(super) const POWER: i32 = 38;
 pub(super) const PRIVACY: i32 = 26;
-const RIGHT_CONTROLS: i32 = BUTTON * 3 + POWER + PRIVACY * 2 + 6 * 2;
+pub(super) const RIGHT_CONTROLS: i32 = BUTTON * 4 + POWER + PRIVACY * 2 + 7 * 2;
 
 pub(super) struct CenterLayout {
     pub date: bool,
@@ -23,7 +23,9 @@ pub(super) struct CenterLayout {
 pub(super) fn center_layout(width: i32, dpi: u32) -> CenterLayout {
     let units = i64::from(width) * 96 / i64::from(dpi.max(96));
     let search = if units >= 880 { 120 } else { 92 };
-    let lane = (units as i32 - search) / 2 - SIDE_INSET as i32;
+    // On compact displays let the status lane borrow unused app-title
+    // space while retaining a readable clock and every action.
+    let lane = ((units as i32 - search) / 2 - SIDE_INSET as i32).max(RIGHT_CONTROLS + 92);
     let date = units >= 1080;
     let available = lane - RIGHT_CONTROLS - 16 - if date { DATE_CAP + 8 } else { 0 };
     CenterLayout {
@@ -53,10 +55,10 @@ mod gpui_bar_layout_tests {
                 let layout = center_layout(dip * dpi / 96, dpi as u32);
                 let clock = layout.time_cap + 16 + if layout.date { DATE_CAP + 8 } else { 0 };
                 let lane = (dip - layout.search) / 2 - SIDE_INSET as i32;
-                let left = BUTTON + 1 + 12 + 190;
+                let left = BUTTON + 1 + 12 + 150;
                 let right = clock + RIGHT_CONTROLS;
                 assert!(layout.time_cap >= 76);
-                assert!(lane >= left && lane >= right, "{dip} DIP at {dpi} DPI");
+                assert!(lane * 2 >= left + right, "{dip} DIP at {dpi} DPI");
             }
             let compact = center_layout(800 * dpi / 96, dpi as u32);
             assert!(!compact.date && compact.search == 92);

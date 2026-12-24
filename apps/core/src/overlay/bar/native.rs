@@ -18,6 +18,7 @@ mod menu_policy;
 mod policy;
 mod render;
 mod sound;
+mod system_tray;
 mod window;
 use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::BarAction;
@@ -33,6 +34,7 @@ use window::Band;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Tray,
     Menu,
     Controls,
     Search,
@@ -49,6 +51,7 @@ impl Hit {
         matches!(
             self,
             Self::Menu
+                | Self::Tray
                 | Self::Controls
                 | Self::Network
                 | Self::Bluetooth
@@ -139,7 +142,7 @@ enum Reply {
     SetLevel(usize, u64, menu_model::Rail, u8),
     MenuDone(usize, u64, Option<menu_model::Choice>),
     AudioAction(usize, u64, menu_model::Choice),
-    HomeAction(usize, u64, menu_model::Choice),
+    HomeAction(usize, u64, menu_model::Choice, Option<[i32; 2]>),
     NotificationAction(usize, u64, menu_model::Choice),
     MenuFailed(usize),
 }
@@ -352,11 +355,19 @@ impl BarWindow {
                         }
                     }
                 }
-                Reply::HomeAction(t, revision, choice) => {
+                Reply::HomeAction(t, revision, choice, anchor) => {
                     if let Some(lease) = s.menu.as_mut().filter(|m| {
                         m.token() == t && m.offers(revision, choice)
                     }) {
                         match choice {
+                            menu_model::Choice::Tray(slot, context) => {
+                                if context == anchor.is_some() && let Some(session) = lease.tray.as_mut() {
+                                    session.act(slot, anchor);
+                                }
+                            }
+                            menu_model::Choice::Overflow(slot) => {
+                                if let Some(session) = lease.tray.as_mut() {session.act(slot,None);}
+                            }
                             menu_model::Choice::Radio { panel, on } => {
                                 if let Some(r) = menu_model::radio_action(panel,panel,on,lease.radio_receipt(panel),&self.machine) {
                                     crate::status::set_checked_radio(r,on);
@@ -398,6 +409,9 @@ impl BarWindow {
                             continue;
                         }
                         match choice {
+                            Some(menu_model::Choice::RestoreTaskbar) if lease.hit == Hit::Tray && crate::overlay::taskbar::primary_hidden() => {
+                                let _ = self.actions.send(crate::overlay::model::OverlayEvent::RestoreWindowsTaskbar);
+                            }
                             Some(menu_model::Choice::Quick(action)) => {
                                 use center::QuickAction;
                                 match action {

@@ -623,9 +623,6 @@ impl Menu {
             return;
         }
         self.done = true;
-        for (_, image) in self.tray_images.drain() {
-            crate::overlay::gpui_artwork::remove_icon_assets(image, cx);
-        }
         self.reveal = None;
         // Closing is immediate on purpose: Solid, clipped Acrylic and live
         // Glass each own a lower layer, so a fade that leaves that layer up
@@ -1946,6 +1943,12 @@ pub(super) fn open(req: Request, cx: &mut App) {
         },
         |w, cx| {
             cx.new(|cx| {
+                cx.on_release(|menu: &mut Menu, cx| {
+                    for (_, image) in menu.tray_images.drain() {
+                        crate::overlay::gpui_artwork::remove_icon_assets(image, cx);
+                    }
+                })
+                .detach();
                 cx.observe_window_activation(w, |v: &mut Menu, w, cx| {
                     if v.presented && !w.is_window_active() {
                         v.finish(None, false);
@@ -2308,6 +2311,29 @@ mod gpui_controls_lease_tests {
         Arc, AtomicBool, AtomicIsize, Choice, Hit, Instant, Lease, Lifetime, Page, Rail, center,
         menu_model,
     };
+
+    #[test]
+    fn tray_context_requires_a_live_app_slot_in_the_presented_revision() {
+        let (mut lease, _rx) = fixture(&Default::default());
+        lease.page = None;
+        lease.hit = Hit::Tray;
+        lease.due = None;
+        lease.projected.rows = vec![
+            menu_model::Row::new("App", "", Some(Choice::Tray(2, false))),
+            menu_model::Row::new("Hidden", "", Some(Choice::Overflow(3))),
+        ];
+        let revision = lease.revision;
+        assert!(lease.offers(revision, Choice::Tray(2, true)));
+        assert!(!lease.offers(revision, Choice::Tray(3, true)));
+        lease.revision += 1;
+        lease.projected.rows[0].choice = Some(Choice::Tray(98, false));
+        assert!(!lease.offers(revision, Choice::Tray(2, true)));
+        assert!(!lease.offers(lease.revision, Choice::Tray(2, false)));
+        assert!(
+            menu_model::next_focus(&lease.projected.rows, Some(Choice::Tray(2, false)), false)
+                .is_none()
+        );
+    }
 
     fn fixture(machine: &crate::status::Status) -> (Lease, async_channel::Receiver<super::View>) {
         let (tx, rx) = async_channel::bounded(1);

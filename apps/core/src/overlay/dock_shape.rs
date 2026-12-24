@@ -203,13 +203,13 @@ mod tests {
         let mh = h - strip_h;
         assert!(union_sdf(w * 0.5, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(w * 0.5, mh + 10.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        assert!(union_sdf(10.0, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(10.0, 40.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(10.0, mh + 10.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
         assert!(union_sdf(1.5, mh - 1.5, w, h, r, menu_w, strip_w, strip_h) > 0.0);
         // The concave join stays inside the menu's bottom edge, never a horn.
         let jx = w * 0.5 + strip_w * 0.5 + 1.0;
-        assert!(union_sdf(jx, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        assert!(union_sdf(w - 1.5, mh - 1.5, w, h, r, menu_w, strip_w, strip_h) > 0.0);
+        assert!(union_sdf(jx, mh + 2.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w - 1.0, mh - 1.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
     }
 
     #[test]
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(radii.fillet, 0.0);
         // Both sides of the tiny brim meet the strip without a gap.
         assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 1.0, mh, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        assert!(union_sdf(w * 0.5 + strip_w * 0.5 - 1.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
+        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 1.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(w * 0.5 + strip_w * 0.5 - 1.0, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
     }
 }

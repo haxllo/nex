@@ -476,7 +476,7 @@ pub(super) fn request(
         if page.is_some() {
             center::HOME_HEIGHT
         } else if hit == Hit::Tray {
-            184
+            140
         } else if hit == Hit::Clock {
             412
         } else if hit == Hit::Menu {
@@ -564,6 +564,9 @@ pub(super) fn request(
 }
 
 use menu_policy::TRAY_COLUMNS;
+const TRAY_TILE: f32 = 40.;
+const TRAY_CAPTION: f32 = 24.;
+const TRAY_GAP: f32 = 2.;
 struct Menu {
     hovered_tray: Option<usize>,
     tray_images: std::collections::HashMap<usize, Arc<gpui::Image>>,
@@ -723,10 +726,38 @@ impl Menu {
                     Choice::Radio { .. } | Choice::DockAutoHide(_) | Choice::Media(_)
                 )
         {
+            let anchor = if let Choice::Tray(slot, true) = choice {
+                let Some(i) = self
+                    .panel
+                    .rows
+                    .iter()
+                    .position(|r| r.choice == Some(Choice::Tray(slot, false)))
+                else {
+                    return;
+                };
+                let scale = self.band.dpi as f32 / 96.;
+                let pitch = (self.band.w as f32 / scale - 2. * rhythm::FRAME + TRAY_GAP)
+                    / TRAY_COLUMNS as f32;
+                let col = (i % TRAY_COLUMNS) as f32;
+                let line = (i / TRAY_COLUMNS) as f32;
+                let x = rhythm::FRAME + (col + 0.5) * pitch - TRAY_GAP * 0.5;
+                let y = rhythm::FRAME
+                    + TRAY_CAPTION
+                    + 8.
+                    + (line + 0.5) * TRAY_TILE
+                    + f32::from(self.scroll.offset().y);
+                Some([
+                    self.band.x + (x * scale).round() as i32,
+                    self.band.y + ((y * scale).round() as i32).clamp(0, self.band.h - 1),
+                ])
+            } else {
+                None
+            };
             let _ = self.events.send(Reply::HomeAction(
                 self.lifetime.token,
                 self.revision,
                 choice,
+                anchor,
             ));
         } else if matches!(choice, Choice::AudioMute { .. } | Choice::Device { .. }) {
             let _ = self.events.send(Reply::AudioAction(
@@ -844,6 +875,7 @@ impl Menu {
                         "up" | "down" => menu_policy::tray_vertical(i, apps, key == "down"),
                         _ => None,
                     })
+                    .map(|i| if i == self.panel.rows.len() { 0 } else { i })
                     .or_else(|| {
                         menu_model::selectable(
                             &self.panel.rows,
@@ -1126,6 +1158,7 @@ impl Menu {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, _, _, _| {
+                    v.keyboard_focus = false;
                     v.pressed = Some((revision, context));
                 }),
             )
@@ -1133,6 +1166,7 @@ impl Menu {
                 MouseButton::Right,
                 cx.listener(move |v, _, _, cx| {
                     if v.revision == revision && v.pressed.take() == Some((revision, context)) {
+                        v.selected = Some(i);
                         v.activate(context, cx);
                     }
                 }),
@@ -1267,7 +1301,7 @@ impl Menu {
             return div()
                 .px(px(4.))
                 .flex_none()
-                .h(px(24.))
+                .h(px(TRAY_CAPTION))
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
@@ -1605,7 +1639,12 @@ impl Render for Menu {
             .track_scroll(&self.scroll);
         let apps = self.tray_count();
         for (line, group) in self.panel.rows[..apps].chunks(TRAY_COLUMNS).enumerate() {
-            let mut grid = div().w_full().flex().items_center().h(px(40.)).gap(px(2.));
+            let mut grid = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .h(px(TRAY_TILE))
+                .gap(px(TRAY_GAP));
             for (column, row) in group.iter().enumerate() {
                 if let Some(Choice::Tray(slot, _)) = row.choice {
                     grid = grid.child(self.tray_tile(line * TRAY_COLUMNS + column, slot, row, cx));

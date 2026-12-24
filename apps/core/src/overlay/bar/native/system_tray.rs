@@ -1,9 +1,6 @@
 //! Explorer owns the notification area. Keep its UIA objects on a bounded
 //! MTA worker. Only display data and per-popup slots cross into GPUI.
-use super::{
-    Hit,
-    menu_model::{Choice, Panel, Row},
-};
+use super::menu_model::{Choice, Panel, Row};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,7 +17,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 mod artwork;
+mod context;
 mod discovery;
+mod labels;
+mod placement;
 static BUSY: AtomicBool = AtomicBool::new(false);
 const LIMIT: usize = 96;
 struct Worker;
@@ -31,7 +31,7 @@ impl Drop for Worker {
 }
 
 pub(super) struct Session {
-    send: mpsc::SyncSender<(usize, bool, Instant)>,
+    send: mpsc::SyncSender<(usize, Option<[i32; 2]>, Instant)>,
     receive: mpsc::Receiver<Panel>,
     deadline: Option<Instant>,
     pending: Option<Panel>,
@@ -41,11 +41,10 @@ pub(super) fn panel(message: &str) -> Panel {
     if !message.is_empty() {
         rows.push(Row::new(message, "", None));
     }
-    rows.push(Row {
-        separator: true,
-        ..Row::new("Taskbar settings", "", Some(Choice::Windows(Hit::Tray)))
-    });
-    if crate::overlay::taskbar::primary_hidden() && crate::overlay::gpui_host::native_dock::active()
+    if !message.is_empty()
+        && message != "Reading system tray…"
+        && crate::overlay::taskbar::primary_hidden()
+        && crate::overlay::gpui_host::native_dock::active()
     {
         rows.push(Row {
             meta: Some("Turns off the Nex Dock".into()),
@@ -90,7 +89,7 @@ impl Session {
             pending: None,
         }
     }
-    pub(super) fn act(&mut self, slot: usize, menu: bool) {
+    pub(super) fn act(&mut self, slot: usize, menu: Option<[i32; 2]>) {
         if self.deadline.is_some() {
             return;
         }
@@ -235,7 +234,7 @@ fn scan(ui: &IUIAutomation, diagnose: bool) -> Vec<Item> {
                     name = element.CurrentHelpText().unwrap_or_default().to_string();
                 }
                 if name.trim().is_empty() && !chevron {
-                    continue;
+                    name = "Tray app".into();
                 }
                 let item = Item {
                     element,
@@ -262,18 +261,24 @@ fn scan(ui: &IUIAutomation, diagnose: bool) -> Vec<Item> {
     items
 }
 
-fn invoke(item: &Item, context: bool) -> bool {
+fn invoke(item: &Item, anchor: Option<[i32; 2]>) -> bool {
     unsafe {
         if item.element.CurrentIsEnabled().is_ok_and(|v| !v.as_bool()) {
             return false;
         }
-        if context {
-            return !item.chevron
-                && item
-                    .element
-                    .cast::<IUIAutomationElement3>()
-                    .and_then(|e| e.ShowContextMenu())
-                    .is_ok();
+        if let Some(point) = anchor {
+            if item.chevron {
+                return false;
+            }
+            let Ok(provider) = item.element.cast::<IUIAutomationElement3>() else {
+                return false;
+            };
+            let watcher = context::watch(point);
+            let ok = provider.ShowContextMenu().is_ok();
+            if !ok && let Some(stop) = watcher {
+                let _ = stop.send(());
+            }
+            return ok;
         }
         if let Ok(pattern) = item
             .element
@@ -308,7 +313,7 @@ fn project(items: &[Item], base: usize) -> Panel {
             let name = lines.next().unwrap_or_default();
             let mut row = Row::new(name, "", Some(Choice::Tray(base + slot, false)));
             row.meta = lines.next().map(str::to_owned);
-            row.tray_icon = icons.get(&name.to_lowercase()).cloned();
+            row.tray_icon = icons.resolve(&item.name);
             rows.push(row);
         }
     }
@@ -334,7 +339,7 @@ fn same(ui: &IUIAutomation, a: &Item, b: &Item) -> bool {
 
 fn serve(
     ui: IUIAutomation,
-    commands: mpsc::Receiver<(usize, bool, Instant)>,
+    commands: mpsc::Receiver<(usize, Option<[i32; 2]>, Instant)>,
     publish: mpsc::Sender<Panel>,
 ) {
     let mut items = scan(&ui, true);

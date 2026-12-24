@@ -2021,7 +2021,7 @@ fn resolve_lnk_target(path: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn private_extract_icons_png(path: &str) -> Option<Vec<u8>> {
+pub(super) fn private_extract_icons_png(path: &str) -> Option<Vec<u8>> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();

@@ -749,24 +749,27 @@ mod tests {
             let plan = DockPlan::ReplaceNative;
             session.sync(plan, auto_hide, start, &mut host);
             assert_eq!(session.sync(plan, auto_hide, start, &mut host), "leased");
-            host.launcher = true; // All Apps conceals the Dock.
-            host.native_frame = false;
-            session.sync(plan, auto_hide, start, &mut host);
-            assert!(!session.shown());
+            host.launcher = true;
+            // Only auto-hide conceals the Dock. A pinned Dock keeps its
+            // painted frame and work area throughout the Launcher handoff.
+            host.native_frame = !auto_hide;
+            assert_eq!(session.sync(plan, auto_hide, start, &mut host), "leased");
+            assert_eq!(session.shown(), !auto_hide);
+            assert_eq!(session.keep_edge(), !auto_hide);
 
-            // Settings starts before the launcher is dismissed. Even after
-            // dismissal no frame can be requested during cold WebView creation.
             host.settings_opening = true;
             host.launcher = false;
             session.sync(plan, auto_hide, start + Duration::from_secs(1), &mut host);
-            assert!(!session.shown());
+            assert_eq!(session.shown(), !auto_hide);
             host.route = Access::Lost; // Coordinator watchdog fails open.
+            host.native_frame = false;
             let resumed = start + 2 * RECOVERY_TTL;
             assert_eq!(session.sync(plan, auto_hide, resumed, &mut host), "recoveryLost");
+            assert!(!session.shown());
             assert_eq!(host.changes.last(), Some(&false));
             host.route = Access::Ready;
-            session.sync(plan, auto_hide, resumed, &mut host);
-            assert!(!session.shown()); // Cannot re-acquire during opening.
+            assert_eq!(session.sync(plan, auto_hide, resumed, &mut host), "waitingNative");
+            assert_eq!(session.shown(), !auto_hide);
             assert_eq!(host.changes.last(), Some(&false));
 
             // Shown or failed to open ends the handoff; no process restart or
@@ -792,10 +795,11 @@ mod tests {
         let plan = DockPlan::ReplaceNative;
         session.sync(plan, false, t, &mut host);
         assert_eq!(session.sync(plan, false, t, &mut host), "leased");
-        host.launcher = true;
+        host.fullscreen = true;
         host.native_frame = false;
         session.sync(plan, false, t, &mut host);
-        host.launcher = false;
+        assert!(!session.shown());
+        host.fullscreen = false;
         assert_eq!(session.sync(plan, false, t, &mut host), "leased");
         assert_eq!(session.sync(plan, false, t + RECOVERY_TTL, &mut host), "waitingNative");
         assert_eq!(host.changes, [true, false]);

@@ -198,7 +198,10 @@ fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
         radius_dip: super::model::RADIUS as u16,
     };
     let picker = (area.picker_bottom() > 0).then_some(Sheet {
-        x: 0, y: 0, w, h: area.picker_bottom(),
+        x: super::model::strip_offset_px(w, area.picker_width),
+        y: 0,
+        w: area.picker_width,
+        h: area.picker_bottom(),
         radius_dip: super::model::RADIUS as u16,
     });
     MaterialSheets { w, h, dpi, strip, picker }
@@ -249,7 +252,16 @@ fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Co
         height,
     }, dpi)?;
     let picker = if area.picker_bottom() > 0 {
-        Some(Contour::measured(frame, Rect { height: area.picker_bottom(), ..frame }, dpi)?)
+        Some(Contour::measured(
+            frame,
+            Rect {
+                left: super::model::strip_offset_px(area.width, area.picker_width),
+                top: 0,
+                width: area.picker_width,
+                height: area.picker_bottom(),
+            },
+            dpi,
+        )?)
     } else {
         None
     };
@@ -280,6 +292,7 @@ fn gpui_dock_material_leaves_gap_and_exterior_clear() {
             height: px(184),
             strip_width: px(200),
             strip_height: px(56),
+            picker_width: px(160),
             radius: px(16),
             picker_gap: px(8),
         };
@@ -302,14 +315,14 @@ fn gpui_dock_material_leaves_gap_and_exterior_clear() {
 }
 
 fn work_area_placement(
-    r: RECT, dpi: u32, groups: usize, rows: usize, hold: Option<f32>,
+    r: RECT, dpi: u32, groups: usize, rows: usize, hold: Option<f32>, picker_scale: f32,
 ) -> Option<(i32, i32, super::model::HitArea)> {
     let scale = dpi as f32 / 96.;
     let work_w = r.right - r.left;
     let work_h = r.bottom - r.top;
     if dpi == 0 || work_w < 1 || work_h < 1 { return None; }
     let work_dip = (work_w as f32 / scale, work_h as f32 / scale);
-    let (mut w, h) = super::model::size(groups, rows, work_dip.0, work_dip.1);
+    let (mut w, h) = super::model::size_morph(groups, rows, work_dip.0, work_dip.1, picker_scale);
     let (mut strip_w, strip_h) = super::model::size(groups, 0, work_dip.0, work_dip.1);
     if let Some(hold) = hold {
         // Keep the larger pre-transition strip so an animated collapse is
@@ -327,6 +340,7 @@ fn work_area_placement(
         height: h,
         strip_width: (strip_w * scale).round() as i32,
         strip_height: (strip_h * scale).round() as i32,
+        picker_width: ((super::model::picker_width() * scale).round() as i32).min(w),
         radius: (super::model::RADIUS * scale).round() as i32,
         picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
     };
@@ -346,7 +360,7 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
             let work = RECT { left: -1920, top: px(30.), right: 0, bottom: 1080 - taskbar };
             let source = (work.left + 2, work.top + 2, work.right - 2, work.bottom - 2);
             for rows in [0, 1, 20] {
-                let (x, y, area) = work_area_placement(work, dpi, 5, rows, None).unwrap();
+                let (x, y, area) = work_area_placement(work, dpi, 5, rows, None, 1.).unwrap();
                 let layout = material_sheets(area, dpi);
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
@@ -365,6 +379,7 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
 
 pub(super) fn place(
     raw: isize, anchor: isize, groups: usize, rows: usize, hold: Option<f32>,
+    picker_scale: f32,
 ) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
@@ -387,7 +402,8 @@ pub(super) fn place(
         // margin rather than on top of maximized windows above it.
         let mut base = mi.rcWork;
         base.bottom += super::reserve::reserved_bottom_px();
-        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, hold) else {
+        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, hold, picker_scale)
+        else {
             return false;
         };
         let (w, h) = (area.width, area.height);

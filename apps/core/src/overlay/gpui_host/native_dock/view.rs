@@ -43,6 +43,7 @@ pub(super) struct Dock {
     motion: Option<Motion>,
     picker_open: Option<std::time::Instant>,
     picker_close: Option<std::time::Instant>,
+    picker_morph: f32,
 }
 
 /// Running-app strip transition. The window is held at the larger
@@ -83,9 +84,14 @@ impl Dock {
             motion: None,
             picker_open: None,
             picker_close: None,
+            picker_morph: 1.,
         }
     }
-    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, Option<f32>) {
+    pub(super) fn update(
+        &mut self,
+        f: Frame,
+        cx: &mut Context<Self>,
+    ) -> (usize, usize, Option<f32>, f32) {
         let old_epoch = self.frame.epoch;
         let old_style = self.frame.style_revision;
         let had_picker = self.menu.is_some();
@@ -191,7 +197,7 @@ impl Dock {
         let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
         cx.notify();
-        (count, rows, hold)
+        (count, rows, hold, self.picker_morph)
     }
 
     fn start_motion(
@@ -263,6 +269,7 @@ impl Dock {
         }
     }
     fn clear_picker(&mut self) {
+        self.picker_morph = 1.;
         self.label = None;
         self.hover_open = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
@@ -297,6 +304,7 @@ impl Dock {
             if self.menu != path {
                 self.picker_open = Some(std::time::Instant::now());
                 self.picker_close = None;
+                self.picker_morph = 0.;
             }
             self.menu = path;
             self.picker_id = super::new_picker();
@@ -923,7 +931,18 @@ impl Render for Dock {
         } else {
             Err(Declined::CONSENT_OFF)
         };
-        self.glass.select(plan.ok());
+        // A one-frame placement lag while the right-click menu grows the
+        // window must not tear down the already-live Dock show; keep it until
+        // the next frame settles the measured sheets.
+        let transient_placement = matches!(
+            &plan,
+            Err(Declined(why)) if *why == Declined::PLACEMENT.0 && self.glass.wants_lens()
+        );
+        if !transient_placement {
+            self.glass.select(plan.ok());
+        } else {
+            window.request_animation_frame();
+        }
         // A placement-only decline on the way back from hidden (the window is
         // not granted/visible yet) is a pending lens, never an Acrylic
         // fallback: requesting Acrylic there committed a clipped frost layer
@@ -964,6 +983,7 @@ impl Render for Dock {
         let now = std::time::Instant::now();
         let mut picker_progress = 1.0f32;
         let mut picker_slide = 0.0f32;
+        let mut picker_morph = if self.menu.is_some() { self.picker_morph } else { 1.0 };
         if self.menu.is_some() {
             if let Some(start) = self.picker_close {
                 let (t, done) = crate::overlay::gpui_host::motion::linear_progress(
@@ -972,13 +992,17 @@ impl Render for Dock {
                     crate::overlay::gpui_host::motion::PICKER,
                 );
                 if done {
+                    picker_morph = 0.0;
+                    self.picker_morph = 0.0;
                     self.clear_picker();
                     super::wake_if_open();
                 } else {
                     let eased = crate::overlay::gpui_host::motion::ease_out_cubic(t);
-                    picker_progress = 1.0 - eased;
+                    picker_morph = 1.0 - eased;
+                    picker_progress = picker_morph;
                     picker_slide = 4.0 * eased;
                     window.request_animation_frame();
+                    super::wake_if_open();
                 }
             } else if let Some(start) = self.picker_open {
                 let (t, done) = crate::overlay::gpui_host::motion::progress(
@@ -986,15 +1010,21 @@ impl Render for Dock {
                     now,
                     crate::overlay::gpui_host::motion::PICKER,
                 );
-                picker_progress = 0.25 + 0.75 * t;
-                picker_slide = 4.0 * (1.0 - t).powi(3);
+                picker_morph = crate::overlay::gpui_host::motion::ease_out_cubic(t);
+                picker_progress = (0.35 + 0.65 * picker_morph).clamp(0., 1.);
+                picker_slide = 3.0 * (1.0 - t).powi(3);
                 if done {
+                    picker_morph = 1.0;
                     self.picker_open = None;
                 } else {
                     window.request_animation_frame();
+                    super::wake_if_open();
                 }
+            } else {
+                picker_morph = 1.0;
             }
         }
+        self.picker_morph = picker_morph;
         let faces = self.glass.faces();
         let (strip_face, picker_face) = (faces[0], faces[1]);
         // The pending live sheet paints nothing in the top tree (no scrim, no
@@ -1072,7 +1102,7 @@ impl Render for Dock {
             .font_family(LauncherType::family())
             .text_color(t.text)
             .opacity(
-                if !super::granted(epoch) || (strip_hidden && (self.menu.is_none() || picker_hidden)) {
+                if !super::granted(epoch) || strip_hidden {
                     0.
                 } else {
                     1.
@@ -1090,9 +1120,14 @@ impl Render for Dock {
                 .opacity(picker_progress)
                 .child(chooser)
                 .into_any_element();
+            let picker_px = ((model::picker_width() * scale).round() as i32)
+                .min(width)
+                .max(1);
+            let picker_left = model::strip_offset_px(width, picker_px);
             root = root.child(
                 div()
-                    .w_full()
+                    .w(px(picker_px as f32 / scale))
+                    .ml(px(picker_left as f32 / scale))
                     .mb(px(
                         model::PICKER_GAP.min((f32::from(viewport.height) - model::STRIP).max(0.))
                     ))
@@ -1105,7 +1140,7 @@ impl Render for Dock {
                     .border_1()
                     .border_color(picker_theme.border)
                     .text_color(picker_theme.text)
-                    .opacity(if picker_hidden { 0. } else { 1. })
+                    .opacity(if picker_hidden { 0. } else { picker_progress })
                     .child(chooser),
             );
         }

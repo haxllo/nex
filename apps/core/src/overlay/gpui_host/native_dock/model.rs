@@ -15,7 +15,6 @@ pub(super) const ROW: f32 = 32.;
 pub(super) const HEADER: f32 = 36.;
 pub(super) const PICKER_PADDING: f32 = 12.;
 pub(super) const PICKER_GAP: f32 = 8.;
-const PICKER_MIN: f32 = 256.;
 const MAX_WIDTH: f32 = 960.;
 
 pub(super) fn strip_width(groups: usize) -> f32 {
@@ -89,12 +88,26 @@ pub(super) fn is_foreground(foreground: Option<WindowOwner>, target: WindowOwner
     foreground == Some(target)
 }
 
-pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32, f32) {
+/// The right-click menu uses the width of a Dock holding two running apps
+/// plus the All apps control. A wider strip keeps its width and centers the
+/// menu above it; a narrower Dock grows around it during the morph.
+pub(super) fn picker_width() -> f32 {
+    strip_width(2)
+}
+
+pub(super) fn size_morph(
+    groups: usize,
+    rows: usize,
+    work_w: f32,
+    work_h: f32,
+    picker_scale: f32,
+) -> (f32, f32) {
     let strip = strip_width(groups);
+    let scale = picker_scale.clamp(0., 1.);
     let width = if rows == 0 {
         strip
     } else {
-        strip.max(PICKER_MIN)
+        strip + (strip.max(picker_width()) - strip) * scale
     };
     let popup = if rows == 0 {
         0.
@@ -102,11 +115,16 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
         (HEADER + ROW * rows as f32 + PICKER_PADDING + PICKER_GAP + 2.)
             .min((work_h - STRIP - 12.).max(0.))
             .min(work_h / 2.)
+            * scale
     };
     (
         clamped_width(width, work_w),
         (STRIP + popup).min((work_h - 6.).max(1.)),
     )
+}
+
+pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32, f32) {
+    size_morph(groups, rows, work_w, work_h, 1.)
 }
 
 /// A delayed hover belongs to one icon and one visible Dock generation.
@@ -208,6 +226,9 @@ mod tests {
 
     #[test]
     fn native_dock_strip_width_and_bottom_margin_are_dpi_independent() {
+        assert_eq!(picker_width(), 163.);
+        assert_eq!(size_morph(1, 3, 1280., 720., 0.), (117., 56.));
+        assert_eq!(size_morph(1, 3, 1280., 720., 1.).0, 163.);
         assert_eq!(size(1, 0, 1280., 720.), (117., 56.));
         assert_eq!(size(3, 0, 1280., 720.), (209., 56.));
         for scale in [1., 1.25, 1.5] {
@@ -238,7 +259,7 @@ mod tests {
     #[test]
     fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
         assert_eq!(size(100, 0, 900., 600.), (888., 56.));
-        assert_eq!(size(2, 100, 800., 400.), (256., 256.));
+        assert_eq!(size(2, 100, 800., 400.).0, 163.);
         assert_eq!(size(0, 0, 1280., 720.), (171., 56.));
     }
     #[test]
@@ -352,6 +373,7 @@ pub(super) struct HitArea {
     pub height: i32,
     pub strip_width: i32,
     pub strip_height: i32,
+    pub picker_width: i32,
     pub radius: i32,
     pub picker_gap: i32,
 }
@@ -372,7 +394,12 @@ impl HitArea {
                 self.height - strip_top,
             )
         } else {
-            (0, 0, self.width, self.picker_bottom())
+            (
+                strip_offset_px(self.width, self.picker_width),
+                0,
+                self.picker_width,
+                self.picker_bottom(),
+            )
         };
         let (x, y) = (x - left, y - top);
         if x < 0 || y < 0 || x >= w || y >= h {
@@ -423,10 +450,13 @@ mod handoff_tests {
             height: 130,
             strip_width: 62,
             strip_height: 60,
+            picker_width: 100,
             radius: 8,
             picker_gap: 8,
         };
-        assert!(hit.contains(6, 48));
+        assert!(!hit.contains(6, 48));
+        assert!(hit.contains(60, 48));
+        assert!(!hit.contains(50, 48));
         assert!(hit.contains(100, 100));
         assert!(!hit.contains(6, 100));
         assert!(!hit.contains(69, 70));

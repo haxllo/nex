@@ -436,3 +436,26 @@ mod handoff_tests {
         assert!(!hit.contains(200, 59));
     }
 }
+
+pub(super) fn label_bounds(center: i32, top: i32, text: i32, scale: f32, left: i32, right: i32, work_top: i32) -> Option<(i32,i32,i32,i32)> {
+    let dip = |v: f32| (v * scale).round() as i32;
+    let gap = dip(PICKER_GAP);
+    let width = (text + dip(22.)).max(dip(40.)).min(dip(232.)).min(right-left-2*gap);
+    let height = dip(28.);
+    let y = top-gap-height;
+    if width < dip(40.) || height <= 0 || y < work_top { return None; }
+    Some(((center-width/2).clamp(left+gap, right-width-gap), y, width, height))
+}
+
+#[test]
+fn gpui_dock_label_clears_strip_and_stays_on_negative_monitor() {
+    for scale in [1.,1.25,1.5] {
+        for center in [-1919,-960,-1] {
+            let (x,y,w,h) = label_bounds(center,900,720,scale,-1920,0,0).unwrap();
+            assert!(x >= -1920 && x+w <= 0);
+            assert_eq!(900-y-h, (8.*scale) as i32);
+            if center == -960 { assert_eq!(x+w/2, center); }
+        }
+        assert!(label_bounds(12,20,120,scale,0,25,0).is_none());
+    }
+}

@@ -3,7 +3,7 @@
 use super::super::center::{self, HomeRow, TILE_COUNT, Tile};
 use super::{Menu, Page, Rail, rhythm};
 use crate::overlay::gpui_chrome::glyph;
-use crate::overlay::{gpui_theme::Theme, gpui_widgets::tooltip};
+use crate::overlay::gpui_theme::Theme;
 use gpui::{prelude::*, *};
 
 impl Menu {
@@ -18,8 +18,7 @@ impl Menu {
                     .justify_center()
                     .rounded(px(11.))
                     .bg(self.hover_fill())
-                    .child(glyph("power-back.svg", 15., self.body_ink()))
-                    .tooltip(tooltip(self.theme, "Back")),
+                    .child(glyph("power-back.svg", 15., self.body_ink())),
             )
             .child(div().min_w_0().flex_1().truncate().child(self.panel.title))
             .when(!self.panel.badge.is_empty(), |s| {
@@ -118,13 +117,6 @@ impl Menu {
             _ => super::Face::Plain,
         };
         let (hover, pressed) = super::feedback(theme, face);
-        let tooltip_text = if choice.is_some_and(|c| self.pending_change(c)) {
-            "Waiting for confirmation".to_owned()
-        } else if r.detail.is_empty() {
-            r.label.clone()
-        } else {
-            format!("{} — {}", r.label, r.detail)
-        };
         let content = div()
             .id(("center-control", i))
             .flex()
@@ -135,8 +127,7 @@ impl Menu {
             .border_color(transparent_black())
             .when(self.keyboard_focus && self.selected == Some(i), |d| {
                 d.border_color(theme.focus)
-            })
-            .tooltip(tooltip(theme, tooltip_text));
+            });
         let Some(choice) = choice else {
             return content.opacity(0.44);
         };

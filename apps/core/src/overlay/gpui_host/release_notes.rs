@@ -157,7 +157,6 @@ impl PanelSpike {
             .font_weight(FontWeight::MEDIUM)
             .child(glyph("release-notes.svg", 14., t.accent))
             .child("What's new")
-            .tooltip(tooltip(t, "See what's new"))
             .on_click(cx.listener(|this, _, window, cx| {
                 let allowed = this
                     .state

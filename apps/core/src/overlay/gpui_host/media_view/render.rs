@@ -342,7 +342,6 @@ impl PanelSpike {
             })
             .active(move |b| if primary { b.opacity(0.76) } else { b.bg(t.pressed) })
             .child(glyph(icon, 18., if primary { t.bg_opaque } else { t.text }))
-            .tooltip(tooltip(t, label))
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                 if let Some(i) = intent.clone() {

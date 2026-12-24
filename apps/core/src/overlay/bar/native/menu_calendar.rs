@@ -2,7 +2,7 @@
 //! keyboard, foreground restoration, clipping and DPI lifetime.
 use super::super::{calendar, menu_model::Row};
 use super::{Choice, Context, Menu, Ordering, div, px, rhythm};
-use crate::overlay::{gpui_chrome::glyph, gpui_widgets::tooltip};
+use crate::overlay::gpui_chrome::glyph;
 use gpui::{prelude::*, *};
 
 impl Menu {
@@ -124,11 +124,6 @@ impl Menu {
     ) -> impl IntoElement + use<> {
         let (hover, pressed) = super::feedback(self.theme, super::Face::Raised);
         let ink = self.body_ink();
-        let hint = match direction {
-            -1 => "Previous month",
-            1 => "Next month",
-            _ => "Return to today (T)",
-        };
         let button = div()
             .id(label)
             .flex_none()
@@ -156,7 +151,6 @@ impl Menu {
             .when(!enabled, |s| s.opacity(0.48))
             .when(enabled, |s| {
                 s.cursor_pointer()
-                    .tooltip(tooltip(self.theme, hint.to_owned()))
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(pressed))
                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -301,10 +295,7 @@ impl Menu {
                 s.text_color(self.theme.danger)
             })
             .when(clear, |s| s.child(label))
-            .when(!clear, |s| {
-                s.child(glyph("controls-close.svg", 13., quiet))
-                    .tooltip(tooltip(self.theme, "Dismiss"))
-            });
+            .when(!clear, |s| s.child(glyph("controls-close.svg", 13., quiet)));
         if clear {
             // Count heading and scoped batch action share a rail; confirmation
             // changes only the button ink/text, not the physical hit target.

@@ -1,4 +1,4 @@
-use super::super::{CachedIcon, LauncherType, Theme, ThemeMode, tooltip};
+use super::super::{CachedIcon, LauncherType, Theme, ThemeMode};
 use super::{Event, Frame, Proxy, model, send};
 use crate::config::PanelBackground;
 use crate::overlay::{
@@ -36,6 +36,7 @@ pub(super) struct Dock {
     menu_explicit: bool,
     picker_id: u64,
     pointer_watch: Option<Task<()>>,
+    label: Option<(Control, Task<()>)>,
     hover_open: Option<(String, Task<()>)>,
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
@@ -75,6 +76,7 @@ impl Dock {
             menu_explicit: false,
             picker_id: 0,
             pointer_watch: None,
+            label: None,
             hover_open: None,
             press: Default::default(),
             announced: None,
@@ -92,6 +94,7 @@ impl Dock {
             s.groups.iter().map(|g| g.path.clone()).collect()
         });
         if self.frame.style_revision != f.style_revision {
+            self.label = None;
             self.glass.stop();
             self.announced = None;
             self.finish_motion(cx);
@@ -129,6 +132,11 @@ impl Dock {
         };
         let mut leftovers: Vec<(String, CachedIcon)> = Vec::new();
         if !same_images {
+            if let Some((Control::Group(target), _)) = &self.label
+                && !groups.iter().any(|g| g.windows.len() == 1 && g.windows[0].target == *target)
+            {
+                self.label = None;
+            }
             self.announced = None;
             let mut old = std::mem::take(&mut self.icons);
             for group in groups {
@@ -243,7 +251,7 @@ impl Dock {
         }
     }
 
-    pub(super) fn stop_lens(&mut self) { self.glass.stop(); }
+    pub(super) fn stop_lens(&mut self) { self.label = None; self.glass.stop(); }
 
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
         self.glass.stop();
@@ -255,6 +263,7 @@ impl Dock {
         }
     }
     fn clear_picker(&mut self) {
+        self.label = None;
         self.hover_open = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
         self.menu = None;
@@ -264,6 +273,7 @@ impl Dock {
         self.picker_close = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.label = None;
         self.hover_open = None;
         if self.menu == path {
             return;
@@ -339,6 +349,7 @@ impl Dock {
             button,
             cx.listener(move |this, _, _, cx| {
                 if super::granted(epoch) {
+                    this.label = None;
                     this.hover_open = None;
                     this.press.start(epoch, code, control);
                 }
@@ -384,6 +395,67 @@ impl Dock {
             model::WindowOwner(target.hwnd, target.pid, target.thread),
         )
     }
+    fn labeled(
+        &self,
+        button: Stateful<Div>,
+        control: Control,
+        title: String,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let bounds = std::rc::Rc::new(std::cell::Cell::new((0f32, 0f32)));
+        let painted = bounds.clone();
+        let epoch = self.frame.epoch;
+        button.relative().child(gpui::canvas(
+            |_, _, _| (),
+            move |b, _, _, _| painted.set((f32::from(b.left()), f32::from(b.right()))),
+        ).absolute().inset_0()).on_hover(cx.listener(move |dock, over: &bool, _, cx| {
+            if !*over {
+                if dock.label.as_ref().is_some_and(|(target, _)| *target == control) {
+                    dock.label = None;
+                }
+                return;
+            }
+            if dock.menu_explicit || !super::granted(epoch) { return; }
+            dock.choose(None, cx);
+            let title = title.clone();
+            let (left, right) = bounds.get();
+            let raw = super::HWND_NATIVE.load(Ordering::Acquire);
+            let light = theme.mode == ThemeMode::Light;
+            let task = cx.spawn(async move |this, cx| {
+                use std::time::{Duration, Instant};
+                cx.background_executor().timer(Duration::from_millis(420)).await;
+                let current = || {
+                    if !super::granted(epoch) || super::HWND_NATIVE.load(Ordering::Acquire) != raw {
+                        return None;
+                    }
+                    super::label::anchor(raw, left, right)
+                };
+                let Some(anchor) = current() else { return; };
+                let valid = this.update(cx, |dock, _| {
+                    dock.frame.epoch == epoch && dock.menu.is_none() && dock.motion.is_none()
+                }).unwrap_or(false);
+                if !valid { return; }
+                let Some(label) = super::label::Label::new(raw, anchor, &title, light) else { return; };
+                let animate = crate::overlay::platform::animations_enabled();
+                let start = Instant::now();
+                loop {
+                    let t = if animate { (start.elapsed().as_secs_f32() / 0.12).min(1.) } else { 1. };
+                    label.show(model::motion_ease(t));
+                    if t >= 1. { break; }
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    if current() != Some(anchor) { return; }
+                }
+                // Win32 can miss a leave across the disjoint window region.
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(60)).await;
+                    if current() != Some(anchor) { return; }
+                }
+            });
+            dock.label = Some((control, task));
+        }))
+    }
+
     fn library(&self, t: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let library = div()
             .id("native-dock-all-apps")
@@ -397,7 +469,6 @@ impl Dock {
             .hover(|s| s.bg(t.hover_strong))
             .active(|s| s.bg(t.pressed))
             .cursor_pointer()
-            .tooltip(tooltip(t, "All apps"))
             .child(
                 div()
                     .flex()
@@ -409,6 +480,7 @@ impl Dock {
                         )
                     })),
             );
+        let library = self.labeled(library, Control::Library, "All apps".into(), t, cx);
         self.button(library, MouseButton::Left, Control::Library, cx)
     }
     fn slot(
@@ -440,14 +512,15 @@ impl Dock {
             .hover(|s| s.bg(t.hover_strong))
             .active(|s| s.bg(t.pressed))
             .when(active, |s| s.bg(t.hover))
-            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            .when(count > 1, |slot| slot.on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if !*over {
                     if this.hover_open.as_ref().is_some_and(|(path, _)| path == &hover_path) {
                         this.hover_open = None;
                     }
                 } else if !this.menu_explicit {
-                    if count <= 1 || this.menu.as_ref() == Some(&hover_path) {
-                        this.choose((count > 1).then(|| hover_path.clone()), cx);
+                    this.label = None;
+                    if this.menu.as_ref() == Some(&hover_path) {
+                        this.choose(Some(hover_path.clone()), cx);
                         return;
                     }
                     // Crossing a group on the way to another icon should
@@ -470,7 +543,7 @@ impl Dock {
                     });
                     this.hover_open = Some((hover_path.clone(), task));
                 }
-            }))
+            })))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
@@ -559,7 +632,8 @@ impl Dock {
                     }),
             );
         } else {
-            slot = slot.tooltip(tooltip(t, first.title.clone()));
+            let title = if g.app.trim().is_empty() { &first.title } else { &g.app };
+            slot = self.labeled(slot, Control::Group(target), title.clone(), t, cx);
         }
         slot.into_any_element()
     }
@@ -651,8 +725,7 @@ impl Dock {
                         .text_center()
                         .text_size(px(16.))
                         .child("×"),
-                )
-                .tooltip(tooltip(t, "Close window"));
+                );
             rows = rows.child(
                 div()
                     .group("dock-choice")

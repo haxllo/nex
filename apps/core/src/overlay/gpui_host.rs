@@ -2315,7 +2315,7 @@ impl PanelSpike {
             ));
         let label_width = (width - px(14.0)).max(px(1.0)); // 6px padding and 1px border per side
         let label = row.title.trim();
-        let first_break = {
+        let (first_break, clipped) = {
             let mut font = window.text_style().font();
             font.family = LauncherType::family().into();
             font.weight = gpui::FontWeight::MEDIUM;
@@ -2323,10 +2323,8 @@ impl PanelSpike {
                 .text_system()
                 .line_wrapper(font, px(LauncherType::TILE_SIZE));
             let fragments = [LineFragment::text(label)];
-            wrapper
-                .wrap_line(&fragments, label_width)
-                .next()
-                .map(|boundary| boundary.ix)
+            let mut lines = wrapper.wrap_line(&fragments, label_width);
+            (lines.next().map(|boundary| boundary.ix), lines.next().is_some())
         };
         let (first, second) = gpui_grid::tile_title_lines(label, first_break);
         let label_line = |line: &str| {
@@ -2362,7 +2360,7 @@ impl PanelSpike {
             // A tile uses the same validated selection as its row and Enter.
             .when(row.selected, |element| element.bg(theme.sel))
             .cursor_pointer()
-            .tooltip(tooltip(theme, row.title.clone()))
+            .when(clipped, |tile| tile.tooltip(tooltip(theme, row.title.clone())))
             .on_mouse_move(self.highlight_on_pointer_move(index, cx))
             .on_mouse_up(gpui::MouseButton::Right, self.result_menu_opener(index, cx))
             .on_click(self.activate_element(index, cx))

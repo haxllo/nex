@@ -2,8 +2,7 @@
 //! Sound and network have their own anchors for direct device access.
 use super::super::policy::{BUTTON, DATE_CAP, POWER, PRIVACY, SIDE_INSET, center_layout};
 use super::{Hit, Reply, STATUS_FONT, Strip, Tones, alpha, glyph};
-use crate::overlay::gpui_theme::{LauncherType, Theme, ThemeMode};
-use crate::overlay::gpui_widgets::tooltip;
+use crate::overlay::gpui_theme::LauncherType;
 use gpui::{prelude::*, *};
 use std::sync::atomic::Ordering;
 
@@ -12,7 +11,7 @@ fn divider(ink: Rgba) -> Div {
 }
 
 impl Strip {
-    pub(super) fn center_strip(&self, wallpaper: bool) -> Stateful<Div> {
+    pub(super) fn center_strip(&self, wallpaper: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let m = &self.model;
         let ink = rgb(m.ink);
         let glass_strip = matches!(
@@ -25,14 +24,9 @@ impl Strip {
             Tones::new(m.light_surface)
         };
         let accent = rgb(if m.light_surface { 0x5659ce } else { 0x9498ff });
-        let tip = Theme::for_mode(if m.light_surface {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        });
         let layout = center_layout(self.band.w, self.band.dpi);
         let brand = self
-            .button("bar-menu", Hit::Menu)
+            .button("bar-menu", Hit::Menu, cx)
             .w(px(BUTTON as f32))
             .child(glyph("bar-butterfly.svg", 19., ink))
             .when(m.update.is_some(), |s| {
@@ -45,10 +39,9 @@ impl Strip {
                         .rounded_full()
                         .bg(accent),
                 )
-            })
-            .tooltip(tooltip(tip, "Nex menu"));
+            });
         let search = self
-            .button("bar-search", Hit::Search)
+            .button("bar-search", Hit::Search, cx)
             .w(px(layout.search as f32))
             .bg(alpha(ink, 0.055))
             .rounded_full()
@@ -57,8 +50,7 @@ impl Strip {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .child(glyph("search.svg", 16., ink))
-            .child("Search")
-            .tooltip(tooltip(tip, "Search apps and files"));
+            .child("Search");
         let lane = || div().min_w_0().flex_1().flex().items_center().gap(px(6.));
         // Left carries the Nex menu followed by the foreground app name, like
         // the macOS menu bar; every status item lives in one consistent
@@ -74,13 +66,63 @@ impl Strip {
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(alpha(ink, 0.88))
-                    .child(app.clone())
-                    .tooltip(tooltip(tip, format!("Foreground app — {app}"))),
+                    .child(app.clone()),
             );
         }
 
+        // Only use spare space. Never shrink the app name or move Search.
+        if m.open.is_none()
+            && let Some(hit) = self.status_hit
+        {
+            let hint = match hit {
+                Hit::Menu => Some("Nex menu".to_owned()),
+                Hit::Controls => Some("Control Center".to_owned()),
+                Hit::Clock => Some("Calendar and notifications".to_owned()),
+                Hit::PrivacyCamera if m.privacy.camera => {
+                    Some("Camera in use · Privacy settings".to_owned())
+                }
+                Hit::PrivacyMic if m.privacy.microphone => {
+                    Some("Microphone in use · Privacy settings".to_owned())
+                }
+                Hit::Sound if m.muted => Some("Sound muted".to_owned()),
+                Hit::Sound => Some(m.mic_output.clone().unwrap_or_else(|| "Sound".to_owned())),
+                Hit::Network => Some(
+                    if !m.network {
+                        "Offline"
+                    } else if m.wired {
+                        "Ethernet"
+                    } else {
+                        "Wi-Fi"
+                    }
+                    .to_owned(),
+                ),
+                Hit::Display => m.battery.map(|b| {
+                    format!(
+                        "{}% · {}",
+                        b.percent.min(100),
+                        if b.charging {
+                            "Plugged in"
+                        } else {
+                            "On battery"
+                        }
+                    )
+                }),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                left = left.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(alpha(ink, 0.78))
+                        .child(hint),
+                );
+            }
+        }
         let clock = self
-            .button("bar-clock", Hit::Clock)
+            .button("bar-clock", Hit::Clock, cx)
             .px(px(8.))
             .gap(px(8.))
             .font(STATUS_FONT.clone())
@@ -102,18 +144,10 @@ impl Strip {
                     .max_w(px(layout.time_cap as f32))
                     .truncate()
                     .child(m.clock.time.clone()),
-            )
-            .tooltip(tooltip(tip, "Calendar and notifications"));
+            );
 
-        let sound_tip = if m.muted {
-            "Sound — Muted".to_owned()
-        } else if let Some(name) = m.mic_output.as_ref() {
-            format!("Sound — {name}")
-        } else {
-            "Sound".to_owned()
-        };
         let sound = self
-            .button("bar-sound", Hit::Sound)
+            .button("bar-sound", Hit::Sound, cx)
             .w(px(BUTTON as f32))
             .justify_center()
             .child(glyph(
@@ -124,11 +158,10 @@ impl Strip {
                 },
                 16.,
                 ink,
-            ))
-            .tooltip(tooltip(tip, sound_tip));
+            ));
 
         let network = self
-            .button("bar-network", Hit::Network)
+            .button("bar-network", Hit::Network, cx)
             .w(px(BUTTON as f32))
             .child(glyph(
                 if m.wired {
@@ -142,36 +175,14 @@ impl Strip {
                 } else {
                     alpha(ink, tones.off)
                 },
-            ))
-            .tooltip(tooltip(
-                tip,
-                if !m.network {
-                    "Network — Offline"
-                } else if m.wired {
-                    "Network — Wired"
-                } else {
-                    "Network — Wi‑Fi"
-                },
             ));
-        let controls_tip = m.battery.map_or_else(
-            || "Control Center".to_owned(),
-            |b| {
-                format!(
-                    "Control Center — Battery {}%{}",
-                    b.percent.min(100),
-                    if b.charging { " (plugged in)" } else { "" }
-                )
-            },
-        );
         let controls = self
-            .button("bar-controls", Hit::Controls)
+            .button("bar-controls", Hit::Controls, cx)
             .w(px(BUTTON as f32))
-            .child(glyph("controls-home.svg", 17., ink))
-            .tooltip(tooltip(tip, controls_tip));
+            .child(glyph("controls-home.svg", 17., ink));
         let mut power = self
-            .button("bar-battery", Hit::Display)
-            .w(px(POWER as f32))
-            .tooltip(tooltip(tip, "Display and power"));
+            .button("bar-battery", Hit::Display, cx)
+            .w(px(POWER as f32));
         if let Some(b) = m.battery {
             let color = tones
                 .battery_warning(b.percent, b.charging)
@@ -261,24 +272,22 @@ impl Strip {
                     .child(sound);
                 if m.privacy.camera {
                     right = right.child(
-                        self.button("bar-privacy-camera", Hit::PrivacyCamera)
+                        self.button("bar-privacy-camera", Hit::PrivacyCamera, cx)
                             .w(px(PRIVACY as f32))
                             .justify_center()
                             .gap(px(3.))
                             .child(div().size(px(5.)).rounded_full().bg(rgb(tones.camera)))
-                            .child(glyph("controls-camera.svg", 15., ink))
-                            .tooltip(tooltip(tip, "Camera in use — open privacy settings")),
+                            .child(glyph("controls-camera.svg", 15., ink)),
                     );
                 }
                 if m.privacy.microphone {
                     right = right.child(
-                        self.button("bar-privacy-mic", Hit::PrivacyMic)
+                        self.button("bar-privacy-mic", Hit::PrivacyMic, cx)
                             .w(px(PRIVACY as f32))
                             .justify_center()
                             .gap(px(3.))
                             .child(div().size(px(5.)).rounded_full().bg(rgb(tones.microphone)))
-                            .child(glyph("controls-mic.svg", 15., ink))
-                            .tooltip(tooltip(tip, "Microphone in use — open privacy settings")),
+                            .child(glyph("controls-mic.svg", 15., ink)),
                     );
                 }
                 right

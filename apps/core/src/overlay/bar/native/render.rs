@@ -25,6 +25,8 @@ static STATUS_FONT: LazyLock<Font> = LazyLock::new(|| Font {
 });
 
 struct Strip {
+    status_hover: Option<(Hit, gpui::Task<()>)>,
+    status_hit: Option<Hit>,
     surface: Surface,
     glass_policy: Option<(isize, usize, bool)>,
     wallpaper_active: bool,
@@ -76,6 +78,8 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
         },
         |_, cx| {
             cx.new(|_| Strip {
+                status_hover: None,
+                status_hit: None,
                 surface: Surface::default(),
                 glass_policy: None,
                 wallpaper_active: false,
@@ -134,6 +138,10 @@ pub(super) fn start(p: Prepare, cx: &mut App) {
             let Ok(redraw) = handle.update(cx, |v, w, cx| {
                 match msg {
                     Control::Model(m) => {
+                        if m.open.is_some() {
+                            v.status_hover = None;
+                            v.status_hit = None;
+                        }
                         v.model = m;
                         cx.notify();
                     }
@@ -195,7 +203,7 @@ fn alpha(mut c: Rgba, a: f32) -> Rgba {
     c
 }
 impl Strip {
-    fn button(&self, id: &'static str, hit: Hit) -> Stateful<Div> {
+    fn button(&self, id: &'static str, hit: Hit, cx: &mut Context<Self>) -> Stateful<Div> {
         let tx = self.events.clone();
         let live = self.alive.clone();
         let ink = rgb(self.model.ink);
@@ -219,6 +227,29 @@ impl Strip {
             .when(open, |s| s.bg(alpha(ink, PRESSED)))
             .when(!open, |s| s.hover(move |s| s.bg(alpha(ink, HOVER))))
             .active(move |s| s.bg(alpha(ink, PRESSED)))
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if !*over {
+                    if this.status_hover.as_ref().is_some_and(|(id, _)| *id == hit) {
+                        this.status_hover = None;
+                        this.status_hit = None;
+                        cx.notify();
+                    }
+                } else if this.model.open.is_none() && hit != Hit::Search {
+                    this.status_hit = None;
+                    let task = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+                        let _ = this.update(cx, |strip, cx| {
+                            if strip.model.open.is_none() && strip.alive.load(Ordering::Acquire)
+                                && strip.status_hover.as_ref().is_some_and(|(id, _)| *id == hit)
+                            {
+                                strip.status_hit = Some(hit);
+                                cx.notify();
+                            }
+                        });
+                    });
+                    this.status_hover = Some((hit, task));
+                }
+            }))
             // Keep button clicks from bubbling to the strip surface, which
             // dismisses an open dropdown on a background click.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -342,6 +373,6 @@ impl Render for Strip {
             } else { WindowBackgroundAppearance::Opaque });
             self.wallpaper_active = wallpaper;
         }
-        self.center_strip(wallpaper)
+        self.center_strip(wallpaper, cx)
     }
 }

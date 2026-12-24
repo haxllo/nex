@@ -416,6 +416,26 @@ impl Label {
             if hwnd.is_null() {
                 return None;
             }
+            // The pill draws its own hairline; disable DWM's system border
+            // which otherwise appears as a second line along the top edge.
+            use windows_sys::Win32::Graphics::Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+            };
+            let round = DWMWCP_DONOTROUND;
+            DwmSetWindowAttribute(
+                hwnd as _,
+                DWMWA_WINDOW_CORNER_PREFERENCE as _,
+                &round as *const _ as _,
+                4,
+            );
+            let none: u32 = DWMWA_COLOR_NONE;
+            DwmSetWindowAttribute(
+                hwnd as _,
+                DWMWA_BORDER_COLOR as _,
+                &none as *const _ as _,
+                4,
+            );
             let dc = CreateCompatibleDC(null_mut());
             if dc.is_null() {
                 DestroyWindow(hwnd);

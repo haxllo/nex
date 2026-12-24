@@ -328,7 +328,7 @@ fn gpui_dock_union_has_no_gap_and_clears_exterior_corners() {
         assert!(inner(px(104), area.height - px(28)));
         assert!(inner(px(104), 2));
         // Outside the narrowed menu above the strip and outside the corners.
-        assert!(!inner(2, area.height - px(28)));
+        assert!(!inner(2, px(60)));
         assert!(!inner(4, px(28)));
         assert!(!inner(0, 0));
         let single = super::model::HitArea {

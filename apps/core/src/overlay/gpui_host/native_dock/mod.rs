@@ -3,6 +3,7 @@
 //! presentation. The runtime owns Explorer and its independent recovery route.
 mod hwnd;
 mod label;
+mod reserve;
 mod model;
 pub(crate) use model::current_turn;
 mod view;
@@ -429,6 +430,12 @@ pub(crate) fn disable() {
         bus.tx.close();
     }
 }
+/// Reserve the bottom work-area edge while the Dock is always visible and the
+/// user has not enabled auto-hide. Called from the runtime UI thread.
+pub(crate) fn sync_work_area(on: bool) {
+    reserve::sync(HWND_NATIVE.load(Ordering::Acquire), on);
+}
+
 pub(crate) fn wake_if_open() {
     if active() {
         let _ = bridge().tx.try_send(());

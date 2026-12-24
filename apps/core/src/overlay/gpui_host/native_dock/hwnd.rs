@@ -331,7 +331,7 @@ fn work_area_placement(
         picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
     };
     let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
-    let y = (r.bottom - h - (6. * scale).round() as i32).max(r.top);
+    let y = (r.bottom - h - (super::model::BOTTOM_GAP * scale).round() as i32).max(r.top);
     Some((x, y, area))
 }
 

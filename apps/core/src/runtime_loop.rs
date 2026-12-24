@@ -1272,6 +1272,9 @@ impl RuntimeWorker {
                 worker: &mut self.taskbar,
             },
         );
+        crate::overlay::host::native_dock_sync_work_area(
+            self.dock.shown() && !self.runtime_config.dock_auto_hide,
+        );
         if self.settings_open {
             // A sent request is not a successful handoff. Read back Explorer
             // only for an open Settings page, never in the idle hot path.

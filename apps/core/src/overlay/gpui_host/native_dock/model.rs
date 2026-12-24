@@ -1,6 +1,7 @@
 //! Logical geometry shared by native Dock layout and its Win32 owner.
 //! Keep the All apps rail fixed; only the running-app row can scroll.
 pub(super) const STRIP: f32 = 56.;
+pub(super) const BOTTOM_GAP: f32 = 6.;
 pub(super) const BUTTON: f32 = 42.;
 pub(super) const GAP: f32 = 4.;
 pub(super) const ART: f32 = 28.;

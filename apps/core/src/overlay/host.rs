@@ -84,6 +84,16 @@ pub(super) fn native_dock_replacement_health(state: &SharedState, now: Instant) 
     { let _ = (state, now); super::shell_surface::recovery::Access::Lost }
 }
 
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn native_dock_sync_work_area(on: bool) {
+    native_dock::sync_work_area(on);
+}
+
+/// Whether the Dock owns the bottom edge and should reserve work-area space.
+#[allow(dead_code)]
+#[cfg(not(feature = "gpui-panel"))]
+pub(crate) fn native_dock_sync_work_area(_on: bool) {}
+
 pub(crate) fn native_dock_replacement_painted() -> bool {
     #[cfg(feature = "gpui-panel")]
     { native_dock::replacement_painted() }

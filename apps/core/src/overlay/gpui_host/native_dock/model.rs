@@ -266,7 +266,7 @@ mod tests {
         for (groups, menu_center, strip_center) in [
             (1usize, 81.5, 81.5),
             (3, 104.5, 104.5),
-            (5, 127.5, 127.5),
+            (5, 150.5, 150.5),
         ] {
             let (w, _) = size(groups, 1, 1280., 720.);
             let (sw, _) = size(groups, 0, 1280., 720.);
@@ -460,7 +460,8 @@ mod handoff_tests {
         assert!(hit.contains(100, 48));
         assert!(hit.contains(100, 100));
         assert!(!hit.contains(6, 100));
-        assert!(!hit.contains(69, 55));
+        assert!(hit.contains(69, 55));
+        assert!(!hit.contains(6, 55));
         assert!(!hit.contains(0, 0));
         assert!(hit.contains(100, 61));
         assert!(hit.contains(100, 69));

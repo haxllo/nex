@@ -188,8 +188,10 @@ impl DockSession {
             launcher,
             |revealed| host.near_edge(revealed),
         );
-        let show = show && (!native || !launcher);
-        let hidden = launcher || fullscreen || (auto_hide && !show);
+        // With auto-hide off the Dock stays visible even while the Launcher
+        // is open; auto-hide keeps its existing launcher-hide behaviour.
+        let show = show && (!native || !launcher || !auto_hide);
+        let hidden = (launcher && auto_hide) || fullscreen || (auto_hide && !show);
         // Keep the reserved bottom strip while the Launcher only hides the
         // Dock visually; releasing it would resize maximized windows on every
         // open/close. Fullscreen, auto-hide and disabling still release it.

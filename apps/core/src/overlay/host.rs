@@ -85,12 +85,28 @@ pub(super) fn native_dock_replacement_health(state: &SharedState, now: Instant) 
 }
 
 #[cfg(feature = "gpui-panel")]
+static NATIVE_DOCK_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the native Dock is pinned visible (auto-hide off), so opening the
+/// Launcher must not tear down the Dock presentation.
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn set_native_dock_pinned(on: bool) {
+    NATIVE_DOCK_PINNED.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "gpui-panel")]
+fn native_dock_pinned() -> bool {
+    NATIVE_DOCK_PINNED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn native_dock_sync_work_area(on: bool) {
     native_dock::sync_work_area(on);
 }
 
+#[cfg(not(feature = "gpui-panel"))]
+pub(crate) fn set_native_dock_pinned(_on: bool) {}
+
 /// Whether the Dock owns the bottom edge and should reserve work-area space.
-#[allow(dead_code)]
 #[cfg(not(feature = "gpui-panel"))]
 pub(crate) fn native_dock_sync_work_area(_on: bool) {}
 
@@ -1432,7 +1448,17 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         crate::overlay_state::OverlayState::notify_show_painted();
                         return;
                     }
-                    if dock_presentation.current().is_some() {
+                    let keep_pinned_dock = {
+                        #[cfg(feature = "gpui-panel")]
+                        {
+                            native_dock_replacement_requested() && native_dock_pinned()
+                        }
+                        #[cfg(not(feature = "gpui-panel"))]
+                        {
+                            false
+                        }
+                    };
+                    if !keep_pinned_dock && dock_presentation.current().is_some() {
                         if dock_presentation.recovery_button || native_dock_replacement_requested() {
                             set_dock_recovery(None);
                             let _ = event_tx.send(OverlayEvent::YieldDockTaskbar);

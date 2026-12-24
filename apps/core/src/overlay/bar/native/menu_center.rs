@@ -38,6 +38,10 @@ impl Menu {
     }
 }
 
+// Keep the icon faces aligned even when one sits inside a bordered target.
+const TILE_INSET: f32 = 10.;
+const RAIL_INSET: f32 = 12.;
+
 impl Menu {
     pub(super) fn bento(&self) -> Option<[Tile; TILE_COUNT]> {
         (self.page == Some(Page::Home))
@@ -166,7 +170,7 @@ impl Menu {
 
     fn rule(&self, theme: Theme) -> Div {
         div()
-            .mx(px(8.))
+            .mx(px(RAIL_INSET))
             .flex_none()
             .h(px(96. / self.band.dpi as f32))
             .bg(theme.divider)
@@ -190,7 +194,7 @@ impl Menu {
             .min_h_0()
             .flex()
             .items_center()
-            .px(px(8.))
+            .px(px(TILE_INSET))
             .gap(px(2.))
             .child(
                 self.home_button(toggle, theme, cx)
@@ -207,9 +211,9 @@ impl Menu {
                 self.home_button(route, theme, cx)
                     .flex_1()
                     .min_w_0()
-                    .h(px(42.))
-                    .px(px(4.))
-                    .rounded(px(10.))
+                    .h(px(38.))
+                    .px(px(3.))
+                    .rounded(px(13.))
                     .justify_start()
                     .child(
                         div()
@@ -318,18 +322,20 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_between()
-            // Inset the home card so its hover shape clears the tile's
-            // rounded corners and shares the 8 px content rail.
-            .px(px(8.))
+            .px(px(if detail {
+                rhythm::INSET
+            } else {
+                TILE_INSET - 2.
+            }))
             .py(px(8.));
         body = if detail {
             body.h(px(162.)).child(info)
         } else {
             body.size_full().child(
                 self.home_button(HomeRow::Playing, theme, cx)
-                    .rounded(px(12.))
-                    .px(px(4.))
-                    .h(px(43.))
+                    .rounded(px(15.))
+                    .px(px(1.))
+                    .h(px(38.))
                     .child(info),
             )
         };
@@ -337,7 +343,7 @@ impl Menu {
             .flex()
             .items_center()
             .justify_between()
-            .px(px(if detail { 20. } else { 2. }));
+            .px(px(if detail { 0. } else { 2. }));
         for (j, (row, icon)) in [
             (HomeRow::Previous, "media-prev.svg"),
             (
@@ -405,8 +411,8 @@ impl Menu {
         let header = div()
             .flex()
             .items_center()
-            .h(px(18.))
-            .gap(px(4.))
+            .h(px(22.))
+            .gap(px(8.))
             // 24 px shortcut + 4 px row gap keeps the value right-aligned
             // with the end of the slider track.
             .pr(px(28.))
@@ -421,15 +427,17 @@ impl Menu {
             .when(output, |d| {
                 d.child(
                     self.home_button(HomeRow::VolumeMute, theme, cx)
-                        .h(px(18.))
-                        .px(px(5.))
-                        .line_height(px(14.))
-                        .text_size(px(11.))
-                        .child(if self.panel.rows[HomeRow::VolumeMute.index()].checked {
-                            "Unmute"
-                        } else {
-                            "Mute"
-                        }),
+                        .w(px(26.))
+                        .h(px(22.))
+                        .child(glyph(
+                            if self.panel.rows[HomeRow::VolumeMute.index()].checked {
+                                "bar-muted.svg"
+                            } else {
+                                "bar-sound.svg"
+                            },
+                            15.,
+                            theme.text,
+                        )),
                 )
             })
             .child(
@@ -444,8 +452,8 @@ impl Menu {
             .flex()
             .flex_col()
             .justify_center()
-            .px(px(8.))
-            .gap(px(4.))
+            .px(px(RAIL_INSET))
+            .gap(px(2.))
             .child(header)
             .child(
                 div().flex().items_center().gap(px(4.)).child(track).child(
@@ -468,8 +476,8 @@ impl Menu {
             .flex()
             .min_h_0()
             .items_center()
-            .px(px(8.))
-            .py(px(3.))
+            .px(px(TILE_INSET))
+            .py(px(4.))
             .gap(px(2.));
         for (row, label, icon) in items {
             let r = &self.panel.rows[row.index()];
@@ -481,10 +489,15 @@ impl Menu {
             let on = r.checked && r.choice.is_some();
             let (hover, pressed) = super::feedback(
                 theme,
-                if on { super::Face::Accent } else { super::Face::Raised },
+                if on {
+                    super::Face::Accent
+                } else {
+                    super::Face::Raised
+                },
             );
             line = line.child(
                 self.home_button_icon(row, theme, cx)
+                    .group("utility-cell")
                     .rounded(px(13.))
                     .flex_1()
                     .min_w_0()
@@ -500,8 +513,10 @@ impl Menu {
                             .items_center()
                             .justify_center()
                             .when(on, |d| d.bg(super::blue(theme)))
-                            .hover(move |d| d.bg(hover))
-                            .active(move |d| d.bg(pressed))
+                            .when(r.choice.is_some_and(|c| !self.pending_change(c)), |d| {
+                                d.group_hover("utility-cell", move |s| s.bg(hover))
+                                    .group_active("utility-cell", move |s| s.bg(pressed))
+                            })
                             .child(glyph(
                                 icon,
                                 18.,

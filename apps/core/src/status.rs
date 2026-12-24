@@ -338,6 +338,8 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
 /// a remembered name nor a live device implies that a generic Connect API exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BluetoothDevice {
+    /// Windows Bluetooth Class of Device, independent of the user-editable name.
+    pub class: u32,
     pub name: String,
     pub connected: bool,
     pub paired: bool,
@@ -388,6 +390,7 @@ fn bluetooth_devices() -> Vec<BluetoothDevice> {
             let name = String::from_utf16_lossy(&info.szName[..end]);
             if !name.trim().is_empty() {
                 out.push(BluetoothDevice {
+                    class: info.ulClassofDevice,
                     name,
                     connected: info.fConnected != 0,
                     paired: info.fAuthenticated != 0,
@@ -1797,7 +1800,7 @@ mod tests {
                 },
             ],
             bluetooth_devices: vec![BluetoothDevice {
-                name: "Surface Headphones".into(), connected: true, paired: true,
+                class: 0x0418, name: "Surface Headphones".into(), connected: true, paired: true,
             }],
             ..Default::default()
         };

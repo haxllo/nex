@@ -825,6 +825,18 @@ impl Menu {
         cx.notify();
     }
 }
+// Bluetooth SIG major and minor class bits. Ignore service flags.
+fn bluetooth_icon(class: u32) -> &'static str {
+    match (class >> 8 & 31, class >> 2 & 63) {
+        (1, _) => "controls-monitor.svg",
+        (4, 1 | 2 | 6) => "bar-headset.svg",
+        (4, 5) => "controls-output.svg",
+        (5, 16..=31) => "bar-keyboard.svg",
+        (5, 32..=47) => "bar-pointer.svg",
+        _ => "bar-bluetooth.svg",
+    }
+}
+
 /// Shift reverses Tab; Ctrl/Alt/Windows chords still belong to the OS.
 fn tab_direction(key: &str, mut modifiers: Modifiers) -> Option<bool> {
     let forward = !modifiers.shift;
@@ -953,7 +965,10 @@ impl Menu {
             _ => Face::Plain,
         };
         let (mut hover, mut pressed) = feedback(self.theme, face);
-        if matches!(choice, Choice::Radio { .. } | Choice::Nex("game-mode")) {
+        if matches!(
+            choice,
+            Choice::Radio { .. } | Choice::Nex("game-mode") | Choice::DockAutoHide(_)
+        ) {
             // Keep the switch itself primary while the full row stays clickable.
             hover.a = 0.055;
             pressed.a = 0.10;
@@ -1046,7 +1061,7 @@ impl Menu {
                 "shutdown" => Some("power-shutdown.svg"),
                 "restart" => Some("power-restart.svg"),
                 "sign-out" => Some("power-signout.svg"),
-                "quit" => Some("power-button.svg"),
+                "quit" => Some("bar-quit.svg"),
                 _ => None,
             },
             Some(Choice::Quick(action)) => {
@@ -1070,10 +1085,12 @@ impl Menu {
             Some(Choice::DateTimeSettings) => Some("controls-clock.svg"),
             Some(Choice::Windows(Hit::Clock)) => Some("controls-bell.svg"),
             Some(Choice::Windows(Hit::Display)) => Some("controls-monitor.svg"),
-            Some(Choice::WifiSettings) => Some("bar-wifi.svg"),
+            Some(Choice::WifiSettings) => Some("command-settings.svg"),
             Some(Choice::Windows(_) | Choice::NotificationAccess) => Some("settings.svg"),
             _ if row.label == "Battery" => Some("controls-battery.svg"),
-            _ if self.page == Some(Page::Bluetooth) => Some("bar-bluetooth.svg"),
+            _ if self.page == Some(Page::Bluetooth) => {
+                Some(bluetooth_icon(row.bluetooth_class.unwrap_or_default()))
+            }
             _ if row.checked && row.choice.is_none() && self.page == Some(Page::Outputs) => {
                 Some("controls-output.svg")
             }
@@ -1515,12 +1532,22 @@ impl Render for Menu {
                 && matches!(self.page, Some(Page::Network | Page::Bluetooth));
             let connected =
                 status && matches!(r.detail.as_str(), "Connected" | "In use" | "Link up");
-            let secondary = if status && !r.detail.is_empty() {
+            let secondary = if r.bluetooth_class.is_some() {
+                // The section already names the state. Keep the live dot.
+                None
+            } else if status && !r.detail.is_empty() {
                 Some(match &r.meta {
                     Some(kind) => format!("{kind} · {}", r.detail),
                     None => r.detail.clone(),
                 })
-            } else if matches!(r.choice, Some(Choice::Radio { .. })) && r.meta.is_none() {
+            } else if matches!(
+                r.choice,
+                Some(Choice::Radio {
+                    panel: Hit::Network,
+                    ..
+                })
+            ) && r.meta.is_none()
+            {
                 Some(r.detail.clone())
             } else {
                 r.meta.clone()
@@ -1533,7 +1560,6 @@ impl Render for Menu {
             let row = self
                 .target(i, cx)
                 .h(px(rhythm::list_height(r, device, secondary.is_some())))
-                .when(current, |d| d.bg(self.hover_fill()))
                 .when(r.heading, |s| {
                     s.px(px(rhythm::TARGET_PAD))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1639,6 +1665,12 @@ impl Render for Menu {
                         )
                         .flex_none(),
                     ),
+                    Choice::Quick(action)
+                        if self.page == Some(Page::Tools)
+                            && action != center::QuickAction::Focus =>
+                    {
+                        row
+                    }
                     Choice::Windows(_)
                     | Choice::Quick(_)
                     | Choice::NotificationAccess
@@ -1990,6 +2022,14 @@ pub(super) fn open(req: Request, cx: &mut App) {
 mod gpui_native_menu_tests {
     use super::{Choice, Hit, Modifiers, allowed, menu_model, tab_direction, tray};
     use crate::overlay::model::OverlayEvent;
+
+    #[test]
+    fn bluetooth_icons_use_device_class_and_ignore_service_flags() {
+        assert_eq!(super::bluetooth_icon(0x240418), "bar-headset.svg");
+        assert_eq!(super::bluetooth_icon(0x0540), "bar-keyboard.svg");
+        assert_eq!(super::bluetooth_icon(0x0580), "bar-pointer.svg");
+        assert_eq!(super::bluetooth_icon(0), "bar-bluetooth.svg");
+    }
 
     #[test]
     fn tab_uses_popup_row_navigation_without_consuming_system_chords() {

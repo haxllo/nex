@@ -197,11 +197,24 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
     assert!(Geometry::measure(size, 96, [Some(strip), Some(picker)], (-300, 0), d, d).is_some());
     assert!(Geometry::measure(size, 96, [Some(strip), Some(picker)], (-301, 0), d, d).is_none());
     assert!(Geometry::measure(size, 96, [None, Some(picker)], (-300, 0), d, d).is_none());
+    // The right-click menu sits flush against the strip as one visual Dock
+    // extension, so edges may touch; overlap is still rejected.
     assert!(
         Geometry::measure(
             size,
             96,
             [Some(strip), Some(Sheet { h: 124, ..picker })],
+            (-300, 0),
+            d,
+            d
+        )
+        .is_some()
+    );
+    assert!(
+        Geometry::measure(
+            size,
+            96,
+            [Some(strip), Some(Sheet { h: 125, ..picker })],
             (-300, 0),
             d,
             d

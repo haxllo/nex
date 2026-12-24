@@ -1619,11 +1619,25 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         .unwrap_or(5_000)
                         .max(500) as u64;
                     if dock_mode {
-                        // The window is not going away: it goes back to being
-                        // the dock. Do not arm the teardown that would destroy
-                        // the page underneath it.
-                        begin_dock_presentation(&mut dock_presentation, &proxy, &window,
-                            webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                        let keep_pinned_dock = {
+                            #[cfg(feature = "gpui-panel")]
+                            {
+                                native_dock_replacement_requested()
+                                    && native_dock_pinned()
+                                    && dock_presentation.current().is_some()
+                            }
+                            #[cfg(not(feature = "gpui-panel"))]
+                            {
+                                false
+                            }
+                        };
+                        if !keep_pinned_dock {
+                            // The window is not going away: it goes back to being
+                            // the dock. Do not arm the teardown that would destroy
+                            // the page underneath it.
+                            begin_dock_presentation(&mut dock_presentation, &proxy, &window,
+                                webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                        }
                     } else {
                         // Re-arm the single warm-release timer thread.
                         let _ =
@@ -1683,11 +1697,25 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                     warm_gen = warm_gen.wrapping_add(1);
                     let generation = warm_gen;
                     if dock_mode {
-                        // The same resting mode as Hide: a launch or a settings
-                        // open must leave the dock behind, not delete it. The
-                        // teardown is not armed while the dock owns the page.
-                        begin_dock_presentation(&mut dock_presentation, &proxy, &window,
-                            webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                        let keep_pinned_dock = {
+                            #[cfg(feature = "gpui-panel")]
+                            {
+                                native_dock_replacement_requested()
+                                    && native_dock_pinned()
+                                    && dock_presentation.current().is_some()
+                            }
+                            #[cfg(not(feature = "gpui-panel"))]
+                            {
+                                false
+                            }
+                        };
+                        if !keep_pinned_dock {
+                            // The same resting mode as Hide: a launch or a settings
+                            // open must leave the dock behind, not delete it. The
+                            // teardown is not armed while the dock owns the page.
+                            begin_dock_presentation(&mut dock_presentation, &proxy, &window,
+                                webview.as_ref(), &mut glass_layer, &state, dock_size.0);
+                        }
                     } else {
                         let delay = state
                             .lock()

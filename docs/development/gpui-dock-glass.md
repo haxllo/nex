@@ -10,7 +10,7 @@ on the GPU; an all-black placeholder frame from a freshly started capture is
 discarded and the source refreshed (up to twice) instead of painting a black
 Glass sheet until the desktop next changes. While the Glass Dock is visible,
 Windows Graphics Capture samples the display on which the Dock is placed. Nex asks Windows for borderless capture,
-disables cursor capture, processes padded Dock/picker crops on the local GPU,
+disables cursor capture, processes the padded Dock surface crop on the local GPU,
 and does not record or send frames. The Dock excludes itself from capture,
 and the worker declines overlapping Nex windows unless Windows confirms
 their exclusion. Other applications' exclusions and protected content are
@@ -42,28 +42,41 @@ and short sheets keep a flat middle, so corners carry one continuous curve
 with no straight seam inside them and no horizontal divide across a short
 strip; the rim sheen fades over a few pixels instead of a hard hairline.
 
+The open right-click menu and the Dock strip are one silhouette, not two
+touching sheets: a single union-shaped sheet spans the window, with the menu
+at the fixed width of a Dock holding two running apps plus All apps (163 DIP
+at 100%, derived from `model::strip_width(2)`) centered above the strip and no
+gap between them. The Dock stem meets the wider strip with concave fillets
+(top-hat outline) and one shared outer border/rim; when the strip is narrower
+than the menu the fixed-width menu overhangs and centers above it. Independent
+sheets still may not touch or overlap. The GPUI content path, Win32 hit region,
+Acrylic clip, exterior shadow and Glass shader all read the same union
+geometry, so the Dock strip keeps its width, position and icon layout while
+the menu opens or is promoted in place.
+
 A geometry change while the surface is live does not stop the capture or the
 composition target. The Dock publishes the new plan and pokes the worker, the
 same worker builds new crops and resizes its swapchain, and the acknowledged
-strip receipt stays live throughout, so a resize or a picker no longer falls
-back to solid while the lens re-clips. The worker keeps a GPU copy of the last
-accepted desktop frame, because Windows emits no new captured frame while the
-desktop is static and the hovering Dock is excluded from capture: a picker
-opening or closing on a still desktop is re-clipped and presented from that
-retained image right away instead of waiting for an unrelated screen change.
-While the replacement is composed the finished frame stays registered to the
-same screen pixels (a temporary DirectComposition visual offset equal to the
-window's move), so a window that grew upward for a picker never shows the old
-frame in the wrong place. A picker plane that just appeared gets its own
-receipt; a pending live sheet (first reveal, picker plane just appeared)
-paints nothing until its verified frame and scene-voted ink land together, so
-there is no scrim flash, guessed foreground ink or Acrylic flash while a
-worker restarts. On reveal a placement-only decline (window not yet granted)
-is treated as pending Glass rather than an Acrylic fallback, so no clipped
-Acrylic layer or exterior shadow commits on the way back from hidden, and the
-worker starts in the same draw when no Acrylic layer holds the lower target.
-Changing display, DPI, consent, capture exclusion or window identity still
-retires the whole show.
+strip receipt stays live throughout, so a resize, menu open, close or
+hover-picker-to-action-menu promotion never falls back to solid while the lens
+re-clips. A placement-only decline during a transient window resize keeps the
+existing live show rather than stopping it; only a change of display, DPI,
+consent, capture exclusion or window identity retires the whole show. The
+worker keeps a GPU copy of the last accepted desktop frame, because Windows
+emits no new captured frame while the desktop is static and the hovering Dock
+is excluded from capture: a menu opening, closing or growing on a still
+desktop is re-clipped and presented from that retained image right away
+instead of waiting for an unrelated screen change. While the replacement is
+composed the finished frame stays registered to the same screen pixels (a
+temporary DirectComposition visual offset equal to the window's move), so a
+window that grew upward for a menu never shows the old frame in the wrong
+place. A pending live sheet (first reveal) paints nothing until its verified
+frame and scene-voted ink land together, so there is no scrim flash, guessed
+foreground ink or Acrylic flash while a worker restarts. On reveal a
+placement-only decline (window not yet granted) is treated as pending Glass
+rather than an Acrylic fallback, so no clipped Acrylic layer or exterior
+shadow commits on the way back from hidden, and the worker starts in the same
+draw when no Acrylic layer holds the lower target.
 
 Opening or closing an app animates the strip width and its app slots over a
 160 ms ease-out transition, and a closed app's icon fades out where it was —
@@ -71,17 +84,17 @@ on Solid, clipped Acrylic and live optical Glass alike. The window holds the
 larger pre-transition strip until the transition settles; the clipped Acrylic
 sheet follows the drawn strip on every frame, while live Glass re-clips its
 sheet in place on each sampled width from the retained backdrop frame so no
-fallback frame appears. The picker content settles over 160 ms ease-out on
+fallback frame appears. The menu content settles over 160 ms ease-out on
 open and group switches, and dock button presses get a short active fade. The
 transitions honour the Windows "Show animations in Windows" setting and are
 skipped when it is off.
 
-Right-clicking a running app opens the same panel promoted to its action menu:
-the window list gains hover-revealed close buttons, followed by **Minimize**
-and **Close window** for a single-window app, or **Minimize all** and **Close
-all windows** for a group. Hovering a grouped icon keeps the
+Right-clicking a running app opens the same unified panel promoted to its
+action menu: the window list gains hover-revealed close buttons, followed by
+**Minimize** and **Close window** for a single-window app, or **Minimize all**
+and **Close all windows** for a group. Hovering a grouped icon keeps the
 lighter window picker; right-click on the already-open hover panel promotes it
-in place and grows the sheet for the action rows.
+in place and grows the combined sheet for the action rows.
 
 ## Verification
 
@@ -91,17 +104,21 @@ in place and grows the sheet for the action rows.
   scaling, and moving across display geometries where Dock is supported.
 - Turn the setting off or switch materials; no new optical frame should
   present, and any visible capture indicator must stop after the window is hidden.
-- Verify the Dock, picker gap, taskbar restoration shortcut, and Aero
-  transparency behavior still work. Comparison mode retains Explorer and
-  is for testing, not required to use Glass.
+- Verify the Dock, the unified right-click menu silhouette, taskbar
+  restoration shortcut, and Aero transparency behavior still work. Comparison
+  mode retains Explorer and is for testing, not required to use Glass.
+- Right-click with 0, 1, 2 and 4+ running apps, on Glass, Acrylic and Solid,
+  with auto-hide on and off: the menu keeps one shared outline with no gap or
+  flash, centers above the strip, and the strip does not move.
 - Open and close an app with Acrylic selected: the strip resizes smoothly and
 the closed icon fades out; the background must stay frosted throughout, with
 no opaque frame.
-- Hover a grouped app and right-click a single app: the picker opens and
-closes without the Dock flashing black or the solid fill; the strip keeps its
-live lens and stays in the same screen position across an app opening or
-closing and across a picker opening or closing, including on a still desktop
-where no new display frame arrives.
+- Hover a grouped app and right-click a single app, then close the menu: the
+  unified Dock+menu opens and closes without flashing black or the solid fill,
+  including on promotion from the hover picker; the strip keeps its live lens
+  and stays in the same screen position across an app opening or closing and
+  across a menu opening or closing, including on a still desktop where no new
+  display frame arrives.
 - With the setting on, open and close an app and watch the log: it should not
 report `face=solid` for those updates, only for a fresh reveal or a settings
 or display change.

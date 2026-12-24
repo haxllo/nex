@@ -593,6 +593,7 @@ impl BarWindow {
 pub(in crate::overlay) fn test_home_sheets(w:i32,h:i32,dpi:u32)->Option<[crate::overlay::refraction::live::Sheet;crate::overlay::refraction::live::MAX_SHEETS]> {
     center::home_tiles(w,h,dpi).map(|tiles|tiles.map(|t|crate::overlay::refraction::live::Sheet {
         x:t.x,y:t.y,w:t.w,h:t.h,radius_dip:t.radius,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
     }))
 }
 #[cfg(test)]

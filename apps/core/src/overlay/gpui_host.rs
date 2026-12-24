@@ -2768,6 +2768,7 @@ impl Client for PanelSpike {
             if let (Some((w, h, dpi)), Some(s)) = (Layout::measured(window, raw), owned_window::sheet()) {
                 Layout::sheets(w, h, dpi, super::gpui_acrylic::Sheet {
                     x: s.left, y: s.top, w: s.width, h: s.height, radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
                 }, None)
             } else {
                 Layout::single(window, raw, 16)

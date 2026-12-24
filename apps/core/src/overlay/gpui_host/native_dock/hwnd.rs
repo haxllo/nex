@@ -185,48 +185,63 @@ fn measured_sheets(window: &gpui::Window, raw: isize) -> Option<MaterialSheets> 
 }
 
 fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
+    use crate::overlay::dock_shape::SheetShape;
     use crate::overlay::gpui_acrylic::Sheet;
     let (w, h) = (area.width, area.height);
     let strip_w = DRAWN_STRIP
         .with(|cell| cell.get())
         .map_or(area.strip_width, |drawn| drawn.clamp(0, area.width));
-    let strip = Sheet {
-        x: super::model::strip_offset_px(w, strip_w),
-        y: h - area.strip_height,
-        w: strip_w,
-        h: area.strip_height,
-        radius_dip: super::model::RADIUS as u16,
+    let shape = if area.picker_bottom() > 0 {
+        SheetShape::DockUnion {
+            menu_w: area.menu_width.clamp(0, w) as u32,
+            strip_w: strip_w.max(0) as u32,
+            strip_h: area.strip_height.clamp(0, h) as u32,
+        }
+    } else {
+        SheetShape::Rounded
     };
-    let picker = (area.picker_bottom() > 0).then_some(Sheet {
-        x: 0, y: 0, w, h: area.picker_bottom(),
-        radius_dip: super::model::RADIUS as u16,
-    });
-    MaterialSheets { w, h, dpi, strip, picker }
+    let sheet = if shape.is_union() {
+        Sheet {
+            x: 0, y: 0, w, h,
+            radius_dip: super::model::RADIUS as u16,
+            shape,
+        }
+    } else {
+        Sheet {
+            x: super::model::strip_offset_px(w, strip_w),
+            y: h - area.strip_height,
+            w: strip_w,
+            h: area.strip_height,
+            radius_dip: super::model::RADIUS as u16,
+            shape,
+        }
+    };
+    MaterialSheets { w, h, dpi, sheet }
 }
 
 struct MaterialSheets {
     w: i32,
     h: i32,
     dpi: u32,
-    strip: crate::overlay::gpui_acrylic::Sheet,
-    picker: Option<crate::overlay::gpui_acrylic::Sheet>,
+    sheet: crate::overlay::gpui_acrylic::Sheet,
 }
 
 impl MaterialSheets {
     fn optical(&self) -> [Option<crate::overlay::refraction::dock::Sheet>; 2] {
         use crate::overlay::refraction::dock::Sheet as Lens;
-        let lens = |a: crate::overlay::gpui_acrylic::Sheet| Lens {
+        let a = self.sheet;
+        [Some(Lens {
             x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32,
             radius_dip: a.radius_dip,
-        };
-        [Some(lens(self.strip)), self.picker.map(lens)]
+            shape: a.shape,
+        }), None]
     }
 }
 
 pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
     use crate::overlay::gpui_acrylic::Layout;
     let Some(s) = measured_sheets(window, raw) else { return Layout::Waiting };
-    Layout::sheets(s.w, s.h, s.dpi, s.strip, s.picker)
+    Layout::sheets(s.w, s.h, s.dpi, s.sheet, None)
 }
 
 pub(super) fn optical_plan(
@@ -234,26 +249,8 @@ pub(super) fn optical_plan(
 ) -> Result<crate::overlay::refraction::dock::Plan, crate::overlay::refraction::dock::Declined> {
     use crate::overlay::refraction::dock::{Declined, Plan};
     let s = measured_sheets(window, raw).ok_or(Declined::PLACEMENT)?;
-    if s.picker.is_some() != has_picker { return Err(Declined::PLACEMENT); }
+    if s.sheet.shape.is_union() != has_picker { return Err(Declined::PLACEMENT); }
     Plan::dock_measure(raw, epoch, (s.w as u32, s.h as u32), s.dpi, s.optical())
-}
-
-fn contours(area: super::model::HitArea, dpi: u32) -> Option<(Contour, Option<Contour>)> {
-    let frame = Rect { left: 0, top: 0, width: area.width, height: area.height };
-    let width = area.strip_width.min(area.width);
-    let height = area.strip_height.min(area.height);
-    let strip = Contour::measured(frame, Rect {
-        left: super::model::strip_offset_px(area.width, width),
-        top: area.height - height,
-        width,
-        height,
-    }, dpi)?;
-    let picker = if area.picker_bottom() > 0 {
-        Some(Contour::measured(frame, Rect { height: area.picker_bottom(), ..frame }, dpi)?)
-    } else {
-        None
-    };
-    Some((strip, picker))
 }
 
 /// HTTRANSPARENT alone cannot pass clicks reliably across input threads.
@@ -263,8 +260,40 @@ fn apply_input_region(raw: isize, area: super::model::HitArea, dpi: u32) -> bool
     if HIT.get() == Some(area) {
         return true;
     }
-    let Some((strip, picker)) = contours(area, dpi) else { return false };
-    if !owned_contour::install(raw as _, std::iter::once(strip).chain(picker)) {
+    let installed = if area.picker_bottom() > 0 {
+        use crate::overlay::dock_shape::union_right_edge;
+        let (w, h) = (area.width as f32, area.height as f32);
+        let (menu_w, strip_w, strip_h) = (
+            area.menu_width as f32,
+            area.strip_width as f32,
+            area.strip_height as f32,
+        );
+        let radius = area.radius as f32;
+        owned_contour::install_bands(raw as _, |push| {
+            for y in 0..area.height {
+                let yc = y as f32 + 0.5;
+                let right = union_right_edge(yc, w, h, radius, menu_w, strip_w, strip_h) + 2.0;
+                let right = right.min(w).ceil() as i32;
+                let left = (area.width - right).max(0);
+                if right > left && !push(left, y, right, y + 1) {
+                    return false;
+                }
+            }
+            true
+        })
+    } else {
+        let frame = Rect { left: 0, top: 0, width: area.width, height: area.height };
+        let width = area.strip_width.min(area.width);
+        let height = area.strip_height.min(area.height);
+        let Some(strip) = Contour::measured(frame, Rect {
+            left: super::model::strip_offset_px(area.width, width),
+            top: area.height - height,
+            width,
+            height,
+        }, dpi) else { return false };
+        owned_contour::install(raw as _, [strip])
+    };
+    if !installed {
         return false;
     }
     HIT.set(Some(area));
@@ -272,32 +301,41 @@ fn apply_input_region(raw: isize, area: super::model::HitArea, dpi: u32) -> bool
     true
 }
 #[test]
-fn gpui_dock_material_leaves_gap_and_exterior_clear() {
+fn gpui_dock_union_has_no_gap_and_clears_exterior_corners() {
+    use crate::overlay::dock_shape::union_sdf;
     for dpi in [96, 120, 144] {
         let px = |n: i32| n * dpi as i32 / 96;
         let area = super::model::HitArea {
-            width: px(320),
+            width: px(209),
             height: px(184),
-            strip_width: px(200),
+            strip_width: px(209),
             strip_height: px(56),
+            menu_width: px(163),
             radius: px(16),
-            picker_gap: px(8),
         };
-        let (strip, picker) = contours(area, dpi).unwrap();
-        let contains = |c: Contour, x, y| !c.bands(|l, t, r, b| !(l <= x && x < r && t <= y && y < b));
-        assert!(contains(strip, px(160), area.height - 1));
-        assert!(!contains(strip, px(60), px(128)));
-        let picker = picker.unwrap();
-        assert!(contains(picker, px(160), 0));
-        assert!(!contains(picker, 0, 0));
-        for y in area.picker_bottom()..area.height - area.strip_height {
-            assert!(!contains(picker, px(160), y));
-            assert!(!contains(strip, px(160), y));
+        let shape = material_sheets(area, dpi);
+        assert!(shape.sheet.shape.is_union());
+        assert_eq!((shape.sheet.w, shape.sheet.h), (area.width, area.height));
+        let inner = |x, y| union_sdf(
+            x as f32, y as f32, area.width as f32, area.height as f32,
+            area.radius as f32, area.menu_width as f32, area.strip_width as f32,
+            area.strip_height as f32,
+        ) <= 0.0;
+        // Midline has no gap between menu and strip.
+        for y in 0..area.height {
+            assert!(inner(area.width / 2, y));
         }
-        let single = super::model::HitArea { width: px(200), height: px(56), ..area };
-        let (strip, picker) = contours(single, dpi).unwrap();
-        assert!(picker.is_none());
-        assert!(!contains(strip, 0, 0));
+        assert!(inner(px(104), area.height - px(28)));
+        assert!(inner(px(104), 2));
+        // Outside the narrowed menu above the strip and outside the corners.
+        assert!(!inner(2, area.height - px(28)));
+        assert!(!inner(4, px(28)));
+        assert!(!inner(0, 0));
+        let single = super::model::HitArea {
+            width: px(117), height: px(56), strip_width: px(117), menu_width: px(117),
+            strip_height: px(56), ..area
+        };
+        assert!(!material_sheets(single, dpi).sheet.shape.is_union());
     }
 }
 
@@ -321,14 +359,15 @@ fn work_area_placement(
             w = w.max(strip_w);
         }
     }
+    let menu_w = super::model::menu_width().min(w).max(0.);
     let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
     let area = super::model::HitArea {
         width: w,
         height: h,
         strip_width: (strip_w * scale).round() as i32,
         strip_height: (strip_h * scale).round() as i32,
+        menu_width: (menu_w * scale).round() as i32,
         radius: (super::model::RADIUS * scale).round() as i32,
-        picker_gap: (super::model::PICKER_GAP * scale).round() as i32,
     };
     let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
     let y = (r.bottom - h - (super::model::BOTTOM_GAP * scale).round() as i32).max(r.top);
@@ -350,7 +389,8 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
                 let layout = material_sheets(area, dpi);
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
-                assert_eq!(crops[1].is_some(), rows != 0);
+                assert!(crops[0].is_some());
+                assert!(crops[1].is_none());
                 for (l, t, r, b) in crops.into_iter().flatten() {
                     assert!(l >= source.0 && t >= source.1 && r <= source.2 && b <= source.3);
                 }

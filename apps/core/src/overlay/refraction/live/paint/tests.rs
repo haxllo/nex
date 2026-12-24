@@ -94,6 +94,7 @@ fn gpui_dock_classic_warp_composes_two_rounded_faces_with_clear_gap_and_independ
             w: px(210),
             h: px(56),
             radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
         };
         let picker = Sheet {
             x: 0,
@@ -101,6 +102,7 @@ fn gpui_dock_classic_warp_composes_two_rounded_faces_with_clear_gap_and_independ
             w: size.0,
             h: px(130),
             radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
         };
         let src = Rect {
             l: -1200,
@@ -180,6 +182,7 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
         w: 300,
         h: 116,
         radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
     };
     let strip = Sheet {
         x: 40,
@@ -187,6 +190,7 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
         w: 220,
         h: 56,
         radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
     };
     let d = Rect {
         l: -300,
@@ -247,7 +251,7 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
         for (frame, width) in [160, 180, 200, 220, 240].into_iter().enumerate() {
             let size = (px(width), cell.1);
             let origin = ((source_bounds.r - size.0 as i32) / 2, px(100) as i32);
-            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16 };
+            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
             let source = refracted_boundary_fixture(&dev, source_size, dpi as f32 / 96.0, frame);
             let geo = Geometry::measure(size, dpi, [Some(strip), None], origin, source_bounds, source_bounds).unwrap();
             let mut lens = Composite::new(&dev, &ctx, geo).unwrap();
@@ -442,7 +446,7 @@ fn gpui_launcher_warp_reuses_the_crop_and_samples_the_moving_sheet() {
     let size = (320, 192);
     let source = sample_fixture(&dev, size, 96);
     let bounds = Rect { l: 0, t: 0, r: 320, b: 192 };
-    let full = Sheet { x: 0, y: 0, w: 320, h: 192, radius_dip: 16 };
+    let full = Sheet { x: 0, y: 0, w: 320, h: 192, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
     let geometry = Geometry::measure(size, 96, [Some(full), None], (0, 0), bounds, bounds).unwrap();
     let mut lens = Composite::new(&dev, &ctx, geometry).unwrap();
     let output = surface(&dev, size).unwrap();
@@ -452,7 +456,7 @@ fn gpui_launcher_warp_reuses_the_crop_and_samples_the_moving_sheet() {
     // from accidentally sampling the top left of the retained crop.
     for (y, fade) in [(0, 0.), (0, 0.5), (144, 0.5), (144, 0.)] {
         let mut frame = geometry;
-        frame.planes[0].as_mut().unwrap().sheet = Sheet { x: 96, y, w: 128, h: 48, radius_dip: 16 };
+        frame.planes[0].as_mut().unwrap().sheet = Sheet { x: 96, y, w: 128, h: 48, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
         lens.retarget(frame, fade).unwrap();
         lens.draw(&source).unwrap();
         lens.compose(&output, &target);

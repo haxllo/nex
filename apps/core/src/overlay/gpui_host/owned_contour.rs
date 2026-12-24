@@ -84,6 +84,16 @@ pub(in crate::overlay) fn install(
     hwnd: windows_sys::Win32::Foundation::HWND,
     shapes: impl IntoIterator<Item = Contour>,
 ) -> bool {
+    install_bands(hwnd, |push| {
+        shapes.into_iter().all(|shape| shape.bands(|l, t, r, b| push(l, t, r, b)))
+    })
+}
+
+#[cfg(windows)]
+pub(in crate::overlay) fn install_bands(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    build: impl FnOnce(&mut dyn FnMut(i32, i32, i32, i32) -> bool) -> bool,
+) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, DeleteObject, RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
     };
@@ -94,10 +104,11 @@ pub(in crate::overlay) fn install(
         }
         let band = CreateRectRgn(0, 0, 0, 0);
         if !band.is_null() {
-            let built = shapes.into_iter().all(|shape| shape.bands(|l, t, r, b| {
+            let mut push = |l: i32, t: i32, r: i32, b: i32| {
                 SetRectRgn(band, l, t, r, b) != 0
                     && CombineRgn(region, region, band, RGN_OR) != RGN_ERROR
-            }));
+            };
+            let built = build(&mut push);
             DeleteObject(band);
             if built && SetWindowRgn(hwnd, region, 1) != 0 {
                 return true; // The HWND owns it only on success.

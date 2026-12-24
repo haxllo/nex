@@ -1239,6 +1239,7 @@ impl Client for Menu {
                         w: t.w as i32,
                         h: t.h as i32,
                         radius_dip: t.radius,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
                     })
                 }),
             )

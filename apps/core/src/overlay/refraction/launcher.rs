@@ -188,6 +188,7 @@ fn measure(
         x: u32::try_from(sx).ok()?, y: u32::try_from(sy).ok()?,
         w: u32::try_from(sw).ok()?, h: u32::try_from(sh).ok()?,
         radius_dip: RADIUS_DIP,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
     };
     let display = source::Display {
         monitor,
@@ -198,7 +199,7 @@ fn measure(
     // than asking to sample an overlapping, potentially non-excluded shell
     // surface. Normal settled Launcher optics keep their original bounds.
     let plan = if let Some((l, t, r, b)) = clip {
-        let client = Sheet { x: 0, y: 0, w, h, radius_dip: RADIUS_DIP };
+        let client = Sheet { x: 0, y: 0, w, h, radius_dip: RADIUS_DIP, shape: crate::overlay::dock_shape::SheetShape::Rounded };
         Plan::measure_within(
             hwnd, EPOCH.get(), (w, h), dpi, [Some(client), None], (x, y),
             Backdrop::Display(display), Rect { l, t, r, b },
@@ -394,7 +395,7 @@ mod tests {
                 // at every scale: the tall library at 150% nearly fills it.
                 let top = 270.min(1080 - size.1 as i32 - px(BLUR_PAD) as i32);
                 let origin = (-1920 + (1920 - size.0 as i32) / 2, top);
-                let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP };
+                let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP, shape: crate::overlay::dock_shape::SheetShape::Rounded };
                 let display = source::Display {
                     monitor: 7,
                     rect: Rect { l: monitor.0, t: monitor.1, r: monitor.2, b: monitor.3 },
@@ -412,7 +413,7 @@ mod tests {
             // A launcher at the very top of its monitor loses the top pad
             // instead of moving the desktop or sampling outside.
             let size = (px(760), px(60));
-            let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP };
+            let sheet = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: RADIUS_DIP, shape: crate::overlay::dock_shape::SheetShape::Rounded };
             let display = source::Display {
                 monitor: 7,
                 rect: Rect { l: 0, t: 0, r: 1920, b: 1080 },

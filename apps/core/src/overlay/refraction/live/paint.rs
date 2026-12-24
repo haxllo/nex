@@ -94,6 +94,19 @@ impl Lens {
         if output != crop.panel {
             look.sample_offset = (sheet.x, sheet.y);
         }
+        if let crate::overlay::dock_shape::SheetShape::DockUnion {
+            menu_w, strip_w, strip_h,
+        } = sheet.shape
+        {
+            let scale = dpi as f32 / 96.0;
+            look.union_shape = [
+                menu_w as f32 / (2.0 * scale),
+                strip_w as f32 / (2.0 * scale),
+                (sheet.h.saturating_sub(strip_h)) as f32 / scale,
+                1.0,
+            ];
+            look.union_fillet = sheet.radius_dip as f32;
+        }
         let result = self.shader.draw_with_surface_ink(
             source,
             Some(&region),

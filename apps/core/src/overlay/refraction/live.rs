@@ -64,6 +64,7 @@ pub(crate) struct Sheet {
     pub(crate) w: u32,
     pub(crate) h: u32,
     pub(crate) radius_dip: u16,
+    pub(crate) shape: crate::overlay::dock_shape::SheetShape,
 }
 
 impl Sheet {
@@ -140,14 +141,16 @@ impl Geometry {
     ) -> Option<Self> {
         let sheets = sheets.into().0;
         let first = sheets[0]?;
-        if dpi == 0 || !first.inside(size) {
+        if dpi == 0 || !first.inside(size) || !first.shape.valid(first.w, first.h) {
             return None;
         }
         let mut present = Vec::with_capacity(MAX_SHEETS);
         for sheet in sheets.iter().flatten() {
-            if !sheet.inside(size) {
+            if !sheet.inside(size) || !sheet.shape.valid(sheet.w, sheet.h) {
                 return None;
             }
+            // Independent sheets must stay strictly disjoint. A Dock + menu
+            // silhouette is one union-shaped sheet, never two touching ones.
             if present.iter().any(|other: &Sheet| {
                 let left = other.x.max(sheet.x);
                 let top = other.y.max(sheet.y);
@@ -205,6 +208,7 @@ impl Geometry {
                         w,
                         h,
                         radius_dip: 0,
+                        shape: crate::overlay::dock_shape::SheetShape::Rounded,
                     }
                     .at((source.l, source.t))?,
                 );
@@ -562,6 +566,16 @@ impl Glass {
         } else {
             // Still starting or waiting to retry on this geometry.
             self.unavailable = false;
+        }
+    }
+
+    /// Keep a live optical show across a transient placement decline (the
+    /// window is between resize frames). Only a policy/consent change retires it.
+    pub(crate) fn select_result(&mut self, result: Result<Plan, Declined>) {
+        match result {
+            Ok(plan) => self.select(Some(plan)),
+            Err(Declined(why)) if why == Declined::PLACEMENT.0 => {}
+            Err(_) => self.select(None),
         }
     }
 
@@ -1270,8 +1284,8 @@ mod in_place_tests {
 
     fn plan(epoch: u32, with_picker: bool) -> Plan {
         let source = Rect { l: 0, t: 0, r: 1920, b: 1080 };
-        let strip = Sheet { x: 20, y: 128, w: 200, h: 56, radius_dip: 16 };
-        let picker = with_picker.then_some(Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16 });
+        let strip = Sheet { x: 20, y: 128, w: 200, h: 56, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
+        let picker = with_picker.then_some(Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded });
         let origin = (200, 400);
         let display = Display { monitor: 7, rect: source };
         Plan::measure(
@@ -1446,4 +1460,70 @@ mod in_place_tests {
         show.first.fail();
         assert!(show.failed());
     }
+    #[test]
+    fn touching_or_overlapping_sheets_still_reject_while_union_sheet_is_valid() {
+        let source = Rect { l: 0, t: 0, r: 1920, b: 1080 };
+        let display = Display { monitor: 7, rect: source };
+        let strip = Sheet {
+            x: 20, y: 128, w: 200, h: 56, radius_dip: 16,
+            shape: crate::overlay::dock_shape::SheetShape::Rounded,
+        };
+        let touching = Sheet { x: 20, y: 72, w: 200, h: 56, ..strip };
+        assert!(Plan::measure(
+            11, 2, (320, 184), 96, [Some(strip), Some(touching)], (200, 400),
+            Backdrop::Display(display),
+        ).is_none());
+        let overlapping = Sheet { x: 180, y: 100, w: 120, h: 80, ..strip };
+        assert!(Plan::measure(
+            11, 2, (320, 184), 96, [Some(strip), Some(overlapping)], (200, 400),
+            Backdrop::Display(display),
+        ).is_none());
+        let union = Sheet {
+            x: 0, y: 0, w: 209, h: 184, radius_dip: 16,
+            shape: crate::overlay::dock_shape::SheetShape::DockUnion {
+                menu_w: 163, strip_w: 209, strip_h: 56,
+            },
+        };
+        let plan = Plan::measure(
+            11, 2, (209, 184), 96, [Some(union), None], (200, 400),
+            Backdrop::Display(display),
+        ).expect("one union sheet is accepted");
+        assert_eq!(plan.geometry.planes[0].unwrap().sheet, union);
+    }
+
+    #[test]
+    fn transient_placement_decline_does_not_tear_down_the_live_glass_show() {
+        let policy = Policy {
+            valid: Arc::new(|_: &Plan| true),
+            wake: Arc::new(|| {}),
+            role: "Test",
+            source: "display-backdrop",
+            second: Some("picker"),
+        };
+        let strip = plan(2, false);
+        let combined = plan(2, true);
+        let mut glass = Glass::new(policy.clone());
+        glass.plan = Some(strip);
+        glass.current = Some(Arc::new(Show {
+            plan: Mutex::new(strip),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            presented: std::sync::atomic::AtomicU64::new(u64::MAX),
+            repaint_on_present: AtomicBool::new(false),
+            first: Ticket::new(100),
+            rest: Mutex::new(std::array::from_fn(|_| None)),
+            wake: bounded(1).0,
+            policy,
+            pending_teardown: Arc::new(AtomicBool::new(false)),
+        }));
+        glass.select_result(Err(Declined::PLACEMENT));
+        assert!(glass.current.is_some());
+        assert_eq!(glass.plan, Some(strip));
+        glass.select_result(Ok(combined));
+        assert!(glass.current.is_some());
+        assert_eq!(glass.plan, Some(combined));
+        glass.select_result(Err(Declined::CONSENT_OFF));
+        assert!(glass.current.is_none());
+        assert_eq!(glass.plan, None);
+    }
+
 }

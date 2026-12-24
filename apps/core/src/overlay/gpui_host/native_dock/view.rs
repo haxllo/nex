@@ -421,7 +421,6 @@ impl Dock {
             let title = title.clone();
             let (left, right) = bounds.get();
             let raw = super::HWND_NATIVE.load(Ordering::Acquire);
-            let light = theme.mode == ThemeMode::Light;
             let task = cx.spawn(async move |this, cx| {
                 use std::time::{Duration, Instant};
                 cx.background_executor().timer(Duration::from_millis(420)).await;
@@ -436,7 +435,7 @@ impl Dock {
                     dock.frame.epoch == epoch && dock.menu.is_none() && dock.motion.is_none()
                 }).unwrap_or(false);
                 if !valid { return; }
-                let Some(label) = super::label::Label::new(raw, anchor, &title, light) else { return; };
+                let Some(label) = super::label::Label::new(raw, anchor, &title, theme) else { return; };
                 let animate = crate::overlay::platform::animations_enabled();
                 let start = Instant::now();
                 loop {

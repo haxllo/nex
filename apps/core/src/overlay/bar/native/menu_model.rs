@@ -44,6 +44,7 @@ pub(super) enum Choice {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Row {
+    pub bluetooth_class: Option<u32>,
     pub meta: Option<String>,
     pub label: String,
     pub detail: String,
@@ -60,6 +61,7 @@ impl Row {
         choice: Option<Choice>,
     ) -> Self {
         Self {
+            bluetooth_class: None,
             meta: None,
             label: label.into(),
             detail: detail.into(),
@@ -141,13 +143,12 @@ pub(super) fn capture_with_settings(
         }
         rows.push(Row {
             separator: true,
-            ..Row::heading("Display")
+            ..Row::new(
+                "Night light",
+                "",
+                Some(Choice::Quick(super::center::QuickAction::NightLight)),
+            )
         });
-        rows.push(Row::new(
-            "Night light",
-            "",
-            Some(Choice::Quick(super::center::QuickAction::NightLight)),
-        ));
         rows.push(Row::new("Display settings", "", Some(Choice::Windows(hit))));
         rows.push(Row::new(
             "Advanced display",
@@ -341,7 +342,10 @@ pub(super) fn capture_with_settings(
                         rows.push(Row::heading(status));
                         heading = true;
                     }
-                    rows.push(Row::new(shown(&d.name), state, None));
+                    rows.push(Row {
+                        bluetooth_class: Some(d.class),
+                        ..Row::new(shown(&d.name), state, None)
+                    });
                 }
             }
             if machine.bluetooth_devices.len() > MAX {
@@ -500,6 +504,7 @@ mod gpui_native_connectivity_tests {
     fn read_only_rows_are_not_clickable_and_keyboard_skips_them() {
         let mut s = Status::default();
         s.bluetooth_devices = vec![crate::status::BluetoothDevice {
+            class: 0,
             name: "paired speaker".into(),
             connected: false,
             paired: true,
@@ -594,16 +599,19 @@ mod gpui_native_connectivity_tests {
         }];
         s.bluetooth_devices = vec![
             crate::status::BluetoothDevice {
+                class: 0x0414,
                 name: "Speaker".into(),
                 connected: true,
                 paired: true,
             },
             crate::status::BluetoothDevice {
+                class: 0x0540,
                 name: "Keyboard".into(),
                 connected: false,
                 paired: true,
             },
             crate::status::BluetoothDevice {
+                class: 0,
                 name: "Unknown device".into(),
                 connected: false,
                 paired: false,
@@ -611,6 +619,13 @@ mod gpui_native_connectivity_tests {
         ];
         let p = capture(Hit::Bluetooth, false, &s);
         assert!(p.rows[0].checked);
+        assert_eq!(
+            p.rows
+                .iter()
+                .filter_map(|r| r.bluetooth_class)
+                .collect::<Vec<_>>(),
+            [0x0414, 0x0540, 0]
+        );
         for (label, detail) in [
             ("Speaker", "Connected"),
             ("Keyboard", "Paired"),

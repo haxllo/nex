@@ -188,11 +188,6 @@ impl Menu {
     }
 
     fn capsule(&self, rail: Rail, value: u8, theme: crate::overlay::gpui_theme::Theme) -> Div {
-        let icon = match rail {
-            Rail::Input => "controls-mic.svg",
-            Rail::Brightness => "controls-sun.svg",
-            _ => "bar-sound.svg",
-        };
         let mut track = rgb(0x091420);
         track.a = if theme.text.r > 0.5 { 0.32 } else { 0.14 };
         let ink = if value >= 10 || theme.text.r < 0.5 {
@@ -215,14 +210,20 @@ impl Menu {
                     .rounded_full()
                     .bg(rgb(0xf6f9ff)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(6.))
-                    .top(px(4.))
-                    .size(px(14.))
-                    .child(crate::overlay::gpui_chrome::glyph(icon, 14., ink)),
-            )
+            .when(rail == Rail::Brightness, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(6.))
+                        .top(px(4.))
+                        .size(px(14.))
+                        .child(crate::overlay::gpui_chrome::glyph(
+                            "controls-sun.svg",
+                            14.,
+                            ink,
+                        )),
+                )
+            })
     }
 
     pub(super) fn level_track(

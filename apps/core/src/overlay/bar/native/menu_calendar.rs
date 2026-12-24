@@ -216,9 +216,7 @@ impl Menu {
         let width = self.band.w as f32 * 96. / self.band.dpi as f32;
         let day_size = ((width - 40.) / 7.).clamp(12., 26.);
         let mut grid = div()
-            .mx(px(2.))
             .rounded(px(rhythm::CARD_RADIUS))
-            .px(px(rhythm::SMALL_GAP))
             .pb(px(6.))
             .child(header);
         let col = |i: usize| if locale.rtl { 6 - i } else { i };
@@ -254,7 +252,6 @@ impl Menu {
                     cell().child(
                         div()
                             .size(px(day_size))
-                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -262,7 +259,8 @@ impl Menu {
                             .text_size(px(if narrow { 11. } else { 13. }))
                             .when(!d.current, |s| s.text_color(quiet))
                             .when(d.today, |s| {
-                                s.bg(accent)
+                                s.rounded_full()
+                                    .bg(accent)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(accent_fg)
                             })
@@ -364,9 +362,8 @@ impl Menu {
                 .mx(px(2.))
                 .my(px(2.))
                 .rounded(px(rhythm::CARD_RADIUS))
-                .bg(self.hover_fill())
                 .pl(px(rhythm::INSET + 2.))
-                .pr(px(2.))
+                .pr(px(rhythm::INSET + 2.))
                 .py(px(rhythm::SMALL_GAP + 2.))
                 .flex()
                 .gap(px(rhythm::GAP))

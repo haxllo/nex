@@ -53,7 +53,7 @@ impl Strip {
             .bg(alpha(ink, 0.055))
             .rounded_full()
             .px(px(8.))
-            .gap(px(7.))
+            .gap(px(5.))
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .child(glyph("search.svg", 16., ink))
@@ -201,9 +201,7 @@ impl Strip {
                     .flex()
                     .items_center()
                     .text_color(color)
-                    .when(b.charging, |s| {
-                        s.child(glyph("command-generic.svg", 11., color))
-                    })
+                    .relative()
                     .child(meter)
                     .child(
                         div()
@@ -212,7 +210,14 @@ impl Strip {
                             .h(px(4.))
                             .rounded_full()
                             .bg(alpha(color, 0.78)),
-                    ),
+                    )
+                    .when(b.charging, |s| {
+                        s.child(div().absolute().left(px(22.)).top(px(1.)).child(glyph(
+                            "bar-bolt.svg",
+                            8.,
+                            color,
+                        )))
+                    }),
             );
         }
         let dismiss_events = self.events.clone();
@@ -259,7 +264,9 @@ impl Strip {
                         self.button("bar-privacy-camera", Hit::PrivacyCamera)
                             .w(px(PRIVACY as f32))
                             .justify_center()
-                            .child(glyph("controls-camera.svg", 16., rgb(tones.camera)))
+                            .gap(px(3.))
+                            .child(div().size(px(5.)).rounded_full().bg(rgb(tones.camera)))
+                            .child(glyph("controls-camera.svg", 15., ink))
                             .tooltip(tooltip(tip, "Camera in use — open privacy settings")),
                     );
                 }

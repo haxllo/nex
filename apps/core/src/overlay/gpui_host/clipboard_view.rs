@@ -75,16 +75,11 @@ impl Page {
         })
     }
 
-    pub fn reveal(&self, index: usize) {
+    pub fn reveal(&self, index: usize, cx: &mut Context<PanelSpike>) {
         if let Some(tile) = self.layout.tiles.get(index) {
-            if self.scroll.bounds_for_item(tile.band).is_some() {
-                self.scroll.scroll_to_reveal_item(tile.band);
-            } else {
-                self.scroll.scroll_to(ListOffset {
-                    item_ix: tile.band,
-                    offset_in_item: px(0.),
-                });
-            }
+            self.bar.update(cx, |bar, cx| {
+                bar.reveal_band(tile.band, std::time::Instant::now(), cx)
+            });
         }
     }
 }
@@ -292,7 +287,19 @@ impl PanelSpike {
         });
     }
 
-    pub(super) fn render_clipboard(&mut self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_clipboard(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = std::time::Instant::now();
+        if self
+            .clipboard
+            .bar
+            .update(cx, |bar, _| bar.advance_scroll(now))
+        {
+            w.request_animation_frame();
+        }
         let t = self.theme;
         let preview = self.clipboard.preview.is_some();
         let revision = self.rows_revision;
@@ -509,6 +516,7 @@ impl PanelSpike {
                             true,
                         )),
                 )
+                .child(ResultsScrollbar::wheel_capture(self.clipboard.bar.clone()))
                 .into_any_element()
         };
         let body = if crate::overlay::platform::animations_enabled() {

@@ -37,6 +37,22 @@ fn capacity(panel: (u32, u32)) -> (u32, u32) {
     )
 }
 
+// Compare menu bounds in backdrop pixels, not the enclosing union. Strip
+// width animations don't need to requalify an unmoved, fixed-width menu.
+fn menu_bounds(plane: Plane) -> Option<(u64, u32, u32, u32)> {
+    let sheet = plane.sheet;
+    let crate::overlay::dock_shape::SheetShape::DockUnion { menu_w, strip_h, .. } = sheet.shape else {
+        return None;
+    };
+    let crop = plane.crop;
+    Some((
+        2 * u64::from(crop.left + crop.pad) + u64::from(sheet.w - menu_w),
+        crop.top + crop.pad,
+        menu_w,
+        sheet.h - strip_h,
+    ))
+}
+
 impl Lens {
     fn new(
         device: &ID3D11Device,
@@ -78,7 +94,12 @@ impl Lens {
         // to compile a pixel shader and block on a GPU readback each frame.
         if !plane.sheet.shape.is_union() {
             self.menu = None;
-        } else if self.menu.is_none() {
+        } else if let Some((ink, watch)) = &mut self.menu {
+            if menu_bounds(self.plane) != menu_bounds(plane) {
+                ink.requalify_placement();
+                *watch = Watch::default();
+            }
+        } else {
             self.menu = Some((self.shader.dock_menu_ink()?, Watch::default()));
         }
         self.plane = plane;
@@ -292,6 +313,11 @@ impl Composite {
         destination.present()
     }
 
+    pub(super) fn menu_needs_ink(&self) -> bool {
+        self.lenses[0].as_ref().and_then(|lens| lens.menu.as_ref())
+            .is_some_and(|(ink, _)| ink.needs_qualification())
+    }
+
     pub(super) fn acknowledge(&self, tickets: &[Option<Ticket>]) -> Result<(), String> {
         for (lens, ticket) in self.lenses.iter().zip(tickets) {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
@@ -301,9 +327,14 @@ impl Composite {
         }
         if let (Some(lens), Some(ticket)) = (&self.lenses[0], &tickets[1])
             && let Some((ink, _)) = &lens.menu
-            && ticket.pending()
+            && (ticket.pending() || ink.needs_qualification())
         {
-            ticket.acknowledge(lens.shader.qualify_dock_menu_ink(ink)?);
+            let tone = lens.shader.qualify_dock_menu_ink(ink)?;
+            if let Some(held) = ticket.ink() {
+                ticket.switch_ink(held, tone);
+            } else {
+                ticket.acknowledge(tone);
+            }
         }
         Ok(())
     }
@@ -331,6 +362,7 @@ impl Composite {
         if let (Some(lens), Some(ticket)) = (&mut self.lenses[0], &tickets[1])
             && let Some((ink, watch)) = &mut lens.menu
             && ticket.ink().is_some()
+            && !ink.needs_qualification()
             && watch.update_liquid(&lens.shader, ink, ticket, now)?
         {
             wake();

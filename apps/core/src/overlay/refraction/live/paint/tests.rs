@@ -129,6 +129,41 @@ fn gpui_dock_union_votes_menu_and_strip_ink_independently() {
 }
 
 #[test]
+fn gpui_dock_expanding_menu_requalifies_ink_on_a_retained_frame() {
+    use crate::overlay::dock_shape::SheetShape;
+
+    let (dev, ctx) = warp();
+    let size = (301, 240);
+    let bounds = Rect { l: 0, t: 0, r: 301, b: 240 };
+    let source = sample_fixture(&dev, size, 132);
+    let geometry = |y| {
+        let sheet = Sheet {
+            x: 0, y, w: size.0, h: size.1 - y, radius_dip: 16,
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56 },
+        };
+        Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap()
+    };
+    let mut lens = Composite::new(&dev, &ctx, geometry(132)).unwrap();
+    let tickets = [Some(Ticket::new(0)), Some(Ticket::new(0)), None, None];
+    let strip = tickets[0].as_ref().unwrap();
+    let menu = tickets[1].as_ref().unwrap();
+    lens.draw(&source).unwrap();
+    lens.acknowledge(&tickets).unwrap();
+    assert_eq!(strip.ink(), Some(InkTone::White));
+    assert_eq!(menu.ink(), Some(InkTone::White));
+    assert!(!lens.menu_needs_ink());
+
+    lens.retarget(geometry(0), 1.0).unwrap();
+    assert_eq!(menu.ink(), Some(InkTone::White));
+    lens.draw(&source).unwrap();
+    assert!(lens.menu_needs_ink());
+    lens.acknowledge(&tickets).unwrap();
+    assert_eq!(menu.ink(), Some(InkTone::Black));
+    assert_eq!(strip.ink(), Some(InkTone::White));
+    assert!(!lens.menu_needs_ink());
+}
+
+#[test]
 fn gpui_dock_union_warp_matches_the_outer_contour() {
     use crate::overlay::dock_shape::{SheetShape, union_sdf};
 

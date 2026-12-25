@@ -986,7 +986,8 @@ fn retarget(
 }
 
 /// Present the composed frame and acknowledge any receipt that was waiting
-/// for it. Returns whether a receipt was acknowledged.
+/// for it, or refresh the menu ink for changed bounds. Returns whether
+/// a receipt was acknowledged or refreshed.
 fn render(
     presenter: &Presenter,
     show: &Show,
@@ -1003,17 +1004,18 @@ fn render(
         (*latest == *applied, show.tickets())
     };
     let pending = tickets.iter().flatten().any(Ticket::pending);
-    // Do not present/acknowledge a first receipt for an intermediate plan
+    let vote_menu = tickets[1].is_some() && paint.menu_needs_ink();
+    // Do not present/acknowledge a receipt for an intermediate plan
     // that the owner has already superseded. The next accepted image or
     // retained-image reclip can satisfy the current exact placement.
-    if pending && (!matches || show.plan() != *applied || !applied.valid(&show.policy)) {
+    if (pending || vote_menu) && (!matches || show.plan() != *applied || !applied.valid(&show.policy)) {
         return Ok(false);
     }
     if held || pending {
         presenter.offset(0., 0.)?;
     }
     paint.present(presenter)?;
-    if !tickets.iter().flatten().any(Ticket::pending) {
+    if !pending && !vote_menu {
         show.mark_presented(applied);
         return Ok(false);
     }
@@ -1221,7 +1223,9 @@ fn run(
                 // An accepted WGC frame may have been superseded while
                 // its first commit was in flight. Recheck this exact plan,
                 // even if the captured desktop stopped emitting frames.
-                if !reclipped && (morph.is_some() || show.tickets().iter().flatten().any(Ticket::pending)) {
+                if !reclipped && (morph.is_some() || paint.menu_needs_ink()
+                    || show.tickets().iter().flatten().any(Ticket::pending))
+                {
                     advance_morph(&mut paint, &mut morph, Instant::now());
                     paint.draw(&retained)?;
                     if render(&presenter, show, &paint, &applied, size, false)? {

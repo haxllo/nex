@@ -419,6 +419,10 @@ impl SurfaceInk {
     pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
     pub(crate) fn set_tone(&self, next: InkTone) { self.tone.set(Some(next)); }
     pub(crate) fn requalify_placement(&self) { self.requalify_placement.set(true); }
+
+    pub(super) fn needs_qualification(&self) -> bool {
+        self.requalify_placement.get() || self.tone().is_none()
+    }
 }
 
 pub struct GlassPs {
@@ -611,10 +615,11 @@ impl GlassPs {
         let slot = self.region.borrow();
         let region = slot.as_ref().ok_or("no optical crop for Dock menu vote")?;
         let mut cb = self.retained_glass.get().ok_or("no retained Dock menu placement")?;
-        cb.opt[2] = 0.0;
+        cb.opt[2] = ink.tone().map_or(0.0, |tone| tone as u8 as f32);
         self.stage_ink(ink, &region.full, &cb);
         let tone = self.read_ink(ink, true)?.ok_or("missing Dock menu ink vote")?;
         ink.set_tone(tone);
+        ink.requalify_placement.set(false);
         Ok(tone)
     }
 

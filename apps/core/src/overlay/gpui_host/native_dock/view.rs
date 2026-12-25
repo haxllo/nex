@@ -159,12 +159,15 @@ impl Dock {
             leftovers = old.into_iter().collect();
         }
         let count = groups.len();
-        let max_rows = groups.iter().map(|g| g.windows.len() + 2).max().unwrap_or(0);
-        let windows = groups
+        let max_rows = groups
+            .iter()
+            .map(|g| g.windows.len() + g.menu_actions(true).count())
+            .max()
+            .unwrap_or(0);
+        let rows = groups
             .iter()
             .find(|g| Some(&g.path) == self.menu.as_ref())
-            .map_or(0, |g| g.windows.len());
-        let rows = windows + if self.menu_explicit && self.menu.is_some() { 2 } else { 0 };
+            .map_or(0, |g| g.windows.len() + g.menu_actions(self.menu_explicit).count());
         let new_paths: Vec<String> = groups.iter().map(|g| g.path.clone()).collect();
         let changed = old_paths != new_paths;
         // Every face follows the animated strip: Solid and clipped Acrylic
@@ -672,10 +675,11 @@ impl Dock {
         node.into_any_element()
     }
     fn chooser(&self, g: &DockGroup, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let single = g.windows.len() == 1;
         let mut rows = div()
             .id("native-dock-choices")
             .flex_1()
-            .min_h_0()
+            .min_h(px(model::ROW))
             .overflow_y_scroll()
             .flex()
             .flex_col();
@@ -703,7 +707,11 @@ impl Dock {
                     div().size(px(4.)).flex_none().rounded_full()
                         .when(self.is_active(target), |dot| dot.bg(t.accent)),
                 )
-                .child(div().min_w_0().flex_1().truncate().child(w.title.clone()));
+                .child(
+                    div().min_w_0().flex_1().truncate()
+                        .when(w.state.minimized, |s| s.text_color(t.text_dim))
+                        .child(w.title.clone()),
+                );
             let close = div()
                 .id(SharedString::from(format!(
                     "close:{}:{}",
@@ -739,33 +747,25 @@ impl Dock {
                     .items_center()
                     .gap(px(2.))
                     .child(self.button(open, MouseButton::Left, Control::Open(target), cx))
-                    .child(
-                        self.button(close, MouseButton::Left, Control::Close(target), cx)
-                            .opacity(0.55)
-                            .group_hover("dock-choice", |s| s.opacity(1.0)),
-                    ),
+                    .when(!single || !self.menu_explicit, |row| {
+                        row.child(
+                            self.button(close, MouseButton::Left, Control::Close(target), cx)
+                                .opacity(0.55)
+                                .group_hover("dock-choice", |s| s.opacity(1.0)),
+                        )
+                    }),
             );
         }
+        let mut commands = div().flex().flex_col().flex_none();
         if self.menu_explicit {
-            let targets: Vec<DockTarget> = g.windows.iter().map(|w| w.target).collect();
             let epoch = self.frame.epoch;
-            let single = g.windows.len() == 1;
-            let actions = [
-                (
-                    "dock-minimize-all",
-                    if single { "Minimize" } else { "Minimize all" },
-                    DockAction::Minimize,
-                ),
-                (
-                    "dock-close-all",
-                    if single { "Close window" } else { "Close all windows" },
-                    DockAction::Close,
-                ),
-            ];
-            for (index, (id, label, action)) in actions.into_iter().enumerate() {
-                let targets = targets.clone();
+            for (index, (action, label)) in g.menu_actions(true).enumerate() {
+                let targets: Vec<_> = g.windows.iter()
+                    .filter(|w| w.state.allows(action))
+                    .map(|w| w.target)
+                    .collect();
                 let mut row = div()
-                    .id(id)
+                    .id(label)
                     .flex_none()
                     .w_full()
                     .h(px(model::ROW))
@@ -782,7 +782,7 @@ impl Dock {
                 if index == 0 {
                     row = row.border_t_1().border_color(t.divider);
                 }
-                rows = rows.child(row.on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                commands = commands.child(row.on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     if super::granted(epoch) {
                         for target in &targets {
                             send(&this.proxy, Event::Action(epoch, *target, action));
@@ -793,12 +793,13 @@ impl Dock {
             }
         }
         div()
+            .id("native-dock-menu")
             .flex()
             .flex_col()
             .w_full()
             .flex_1()
             .min_h_0()
-            .overflow_hidden()
+            .overflow_y_scroll()
             .p(px(model::PICKER_PADDING / 2.))
             .text_size(px(12.))
             .child(
@@ -809,6 +810,9 @@ impl Dock {
                     .items_center()
                     .px(px(8.))
                     .gap(px(8.))
+                    .when_some(self.icons.get(&g.path), |header, icon| {
+                        header.child(img(icon.image_for(t.mode).image.clone()).size(px(18.)).flex_none())
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -818,19 +822,15 @@ impl Dock {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(g.app.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(t.text_dim)
-                            .child(if g.windows.len() == 1 {
-                                "1 window".into()
-                            } else {
-                                format!("{} windows", g.windows.len())
-                            }),
-                    ),
+                    .when(!single, |header| {
+                        header.child(
+                            div().flex_none().text_size(px(11.)).text_color(t.text_dim)
+                                .child(g.windows.len().to_string()),
+                        )
+                    }),
             )
             .child(rows)
+            .child(commands)
             .into_any_element()
     }
 }

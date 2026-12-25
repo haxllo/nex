@@ -116,8 +116,6 @@ pub struct Look {
     /// Dock + menu union sheet parameters: menu half width, strip half width,
     /// menu height (CSS px) and 1 when active. Zero for ordinary rounded sheets.
     pub union_shape: [f32; 4],
-    /// Concave fillet radius (CSS px), zero when derived from the sheet radius.
-    pub union_fillet: f32,
 }
 
 impl Look {
@@ -151,7 +149,6 @@ impl Look {
             fade: 1.0,
             sample_offset: (0, 0),
             union_shape: [0.0; 4],
-            union_fillet: 0.0,
         }
     }
 
@@ -215,7 +212,6 @@ impl Look {
             fade: 1.0,
             sample_offset: (0, 0),
             union_shape: [0.0; 4],
-            union_fillet: 0.0,
         }
     }
 }
@@ -278,7 +274,6 @@ impl Look {
             fade: 1.0,
             sample_offset: (0, 0),
             union_shape: [0.0; 4],
-            union_fillet: 0.0,
         }
     }
 }
@@ -308,7 +303,6 @@ struct Cb {
     liquid: [f32; 4],
     fade: [f32; 4],
     union: [f32; 4],
-    union_b: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -833,7 +827,6 @@ impl GlassPs {
             liquid: [look.liquid_width, look.liquid_radius, 0.0, 0.0],
             fade: [look.fade.clamp(0.0, 1.0); 4],
             union: look.union_shape,
-            union_b: [look.union_fillet, 0.0, 0.0, 0.0],
             ..Cb::default()
         }
     }

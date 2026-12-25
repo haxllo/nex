@@ -54,6 +54,13 @@ Acrylic clip, exterior shadow and Glass shader all read the same union
 geometry, so the Dock strip keeps its width, position and icon layout while
 the menu opens or is promoted in place.
 
+The signed distance comes from the exposed contour, not the minimum of
+two touching rounded boxes (which would drop to zero across the neck).
+Each shoulder splits its available width evenly between the inward and
+outward arcs, up to the Dock radius. Glass coverage, subpixel samples and
+rim lighting use this same contour. The bend stays bounded by strip height
+and the local turn radius rather than growing with the menu height.
+
 A geometry change while the surface is live does not stop the capture or the
 composition target. The Dock publishes the new plan and pokes the worker, the
 same worker builds new crops and resizes its swapchain, and the acknowledged

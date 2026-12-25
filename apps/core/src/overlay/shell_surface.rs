@@ -176,7 +176,8 @@ impl DockSession {
         let fullscreen = active && host.fullscreen();
         // Constructing Settings runs synchronously on the Tao coordinator.
         // Don't start a first-frame deadline that it cannot service.
-        let launcher = host.launcher_open() || (native && host.settings_opening());
+        let settings_opening = native && host.settings_opening();
+        let launcher = host.launcher_open() || settings_opening;
         // A new native lease must prove a real painted, usable dock once.
         // Present it normally on enable even with Auto-hide on; never pop it
         // over Search or a fullscreen app just to acquire the lease.
@@ -190,12 +191,12 @@ impl DockSession {
         );
         // With auto-hide off the Dock stays visible even while the Launcher
         // is open; auto-hide keeps its existing launcher-hide behaviour.
-        let show = show && (!native || !launcher || !auto_hide);
-        let hidden = (launcher && auto_hide) || fullscreen || (auto_hide && !show);
+        let show = show && !settings_opening && (!native || !launcher || !auto_hide);
+        let hidden = settings_opening || (launcher && auto_hide) || fullscreen || (auto_hide && !show);
         // Keep the reserved bottom strip while the Launcher only hides the
         // Dock visually; releasing it would resize maximized windows on every
         // open/close. Fullscreen, auto-hide and disabling still release it.
-        self.keep_edge = !auto_hide && active && !fullscreen && (show || host.launcher_open());
+        self.keep_edge = !auto_hide && active && !fullscreen && (show || launcher);
         let painted = show
             && self.shown()
             && if native { host.native_painted() } else { host.recovery_fresh() };
@@ -749,16 +750,19 @@ mod tests {
             let plan = DockPlan::ReplaceNative;
             session.sync(plan, auto_hide, start, &mut host);
             assert_eq!(session.sync(plan, auto_hide, start, &mut host), "leased");
-            host.launcher = true; // All Apps conceals the Dock.
-            host.native_frame = false;
-            session.sync(plan, auto_hide, start, &mut host);
-            assert!(!session.shown());
+            host.launcher = true;
+            host.native_frame = !auto_hide;
+            assert_eq!(session.sync(plan, auto_hide, start, &mut host), "leased");
+            assert_eq!(session.shown(), !auto_hide);
+            assert_eq!(session.keep_edge(), !auto_hide);
 
             // Settings starts before the launcher is dismissed. Even after
             // dismissal no frame can be requested during cold WebView creation.
             host.settings_opening = true;
+            host.native_frame = false;
             host.launcher = false;
-            session.sync(plan, auto_hide, start + Duration::from_secs(1), &mut host);
+            assert_eq!(session.sync(plan, auto_hide, start + Duration::from_secs(1), &mut host), "leased");
+            assert_eq!(session.keep_edge(), !auto_hide);
             assert!(!session.shown());
             host.route = Access::Lost; // Coordinator watchdog fails open.
             let resumed = start + 2 * RECOVERY_TTL;
@@ -790,14 +794,16 @@ mod tests {
         };
         let t = Instant::now();
         let plan = DockPlan::ReplaceNative;
-        session.sync(plan, false, t, &mut host);
-        assert_eq!(session.sync(plan, false, t, &mut host), "leased");
+        session.sync(plan, true, t, &mut host);
+        assert_eq!(session.sync(plan, true, t, &mut host), "leased");
         host.launcher = true;
         host.native_frame = false;
-        session.sync(plan, false, t, &mut host);
+        session.sync(plan, true, t, &mut host);
+        assert!(!session.shown());
         host.launcher = false;
-        assert_eq!(session.sync(plan, false, t, &mut host), "leased");
-        assert_eq!(session.sync(plan, false, t + RECOVERY_TTL, &mut host), "waitingNative");
+        host.edge = true;
+        assert_eq!(session.sync(plan, true, t, &mut host), "leased");
+        assert_eq!(session.sync(plan, true, t + RECOVERY_TTL, &mut host), "waitingNative");
         assert_eq!(host.changes, [true, false]);
     }
 

@@ -105,7 +105,6 @@ impl Lens {
                 (sheet.h.saturating_sub(strip_h)) as f32 / scale,
                 1.0,
             ];
-            look.union_fillet = sheet.radius_dip as f32;
         }
         let result = self.shader.draw_with_surface_ink(
             source,

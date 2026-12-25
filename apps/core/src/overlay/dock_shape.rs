@@ -21,7 +21,11 @@ impl SheetShape {
     pub(crate) fn valid(self, w: u32, h: u32) -> bool {
         match self {
             Self::Rounded => true,
-            Self::DockUnion { menu_w, strip_w, strip_h } => {
+            Self::DockUnion {
+                menu_w,
+                strip_w,
+                strip_h,
+            } => {
                 menu_w != 0
                     && menu_w <= w
                     && strip_w != 0
@@ -49,18 +53,19 @@ pub(crate) struct UnionRadii {
 }
 
 pub(crate) fn union_radii(radius: f32, menu_w: f32, strip_w: f32) -> UnionRadii {
-    let diff = ((strip_w - menu_w).abs() * 0.5).max(0.0);
-    if strip_w > menu_w {
-        let strip_top = radius.min(diff);
-        let fillet = radius.min((diff - strip_top).max(0.0));
-        UnionRadii { menu_bottom: 0.0, strip_top, fillet }
-    } else if strip_w < menu_w {
-        let menu_bottom = radius.min(diff);
-        let fillet = radius.min((diff - menu_bottom).max(0.0));
-        UnionRadii { menu_bottom, strip_top: 0.0, fillet }
-    } else {
-        UnionRadii { menu_bottom: 0.0, strip_top: 0.0, fillet: 0.0 }
+    // Split the ledge evenly so neither turn consumes the other's radius.
+    let fillet = radius.min((strip_w - menu_w).abs() * 0.25);
+    UnionRadii {
+        menu_bottom: if menu_w > strip_w { fillet } else { 0.0 },
+        strip_top: if strip_w > menu_w { fillet } else { 0.0 },
+        fillet,
     }
+}
+
+/// Rounded intersection of two perpendicular half planes, negative inside.
+fn corner(x: f32, y: f32, r: f32) -> f32 {
+    let (a, b) = (x + r, y + r);
+    (a.max(0.0).powi(2) + b.max(0.0).powi(2)).sqrt() + a.max(b).min(0.0) - r
 }
 
 /// Signed distance to a rounded box with different top and bottom radii.
@@ -97,49 +102,33 @@ pub(crate) fn union_sdf(
     strip_w: f32,
     strip_h: f32,
 ) -> f32 {
-    let menu_h = (h - strip_h).max(0.0);
-    let r = radius.min(w * 0.5).min(h * 0.5);
+    let x = (x - w * 0.5).abs();
     let m = menu_w.min(w) * 0.5;
     let s = strip_w.min(w) * 0.5;
-    let radii = union_radii(r, menu_w.min(w), strip_w.min(w));
-    // Center coordinates, y down, matching the Glass shader.
-    let p = (x - w * 0.5, y - h * 0.5);
-    let top = -h * 0.5;
-    let joint = top + menu_h;
-    let d_menu = vertical_box(
-        p,
-        (0.0, top + menu_h * 0.5),
-        (m, menu_h * 0.5),
-        r,
-        radii.menu_bottom,
-    );
-    let sh = (h - menu_h).max(0.0);
-    let d_strip = vertical_box(
-        p,
-        (0.0, joint + sh * 0.5),
-        (s, sh * 0.5),
-        radii.strip_top,
-        r,
-    );
-    let mut d = d_menu.min(d_strip);
-    let f = radii.fillet;
-    if f > 0.001 {
-        let q = (p.0.abs(), p.1);
-        let (corner_x, cy) = if s > m {
-            (m, joint - f)
-        } else {
-            (s, joint + f)
-        };
-        let center = (corner_x + f, cy);
-        let sq_center = (corner_x + f * 0.5, (joint + cy) * 0.5);
-        let sq_half = (f * 0.5, f * 0.5);
-        let dsq = vertical_box(q, sq_center, sq_half, 0.0, 0.0);
-        let dx = q.0 - center.0;
-        let dy = q.1 - center.1;
-        let dfil = dsq.max(f - (dx * dx + dy * dy).sqrt());
-        d = d.min(dfil);
+    let r = radius.min(m).min(s).min(h * 0.5);
+    if m == s {
+        return corner(x - m, (y - h * 0.5).abs() - h * 0.5, r);
     }
-    d
+
+    // Orient the step with the narrow end above the wide end. The two
+    // caps extend indefinitely towards each other: neither ends at the
+    // join. Mirror this construction in UnionDistOnly in glass_ps.hlsl.
+    let (y, joint) = if m < s {
+        (y, h - strip_h)
+    } else {
+        (h - y, strip_h)
+    };
+    let narrow = corner(x - m.min(s), -y, r);
+    let wide = corner(x - m.max(s), y - h, r);
+    let f = union_radii(r, menu_w, strip_w).fillet;
+    let v = y - joint;
+    // At the ledge midpoint the inward and outward arcs share a
+    // horizontal tangent. Past the turns the opposite side can be nearer.
+    if x <= (m + s) * 0.5 {
+        wide.max(-corner(-narrow, v, f))
+    } else {
+        narrow.min(corner(wide, -v, f))
+    }
 }
 
 /// Rightmost inside x for a row, used to build the Win32 input region.
@@ -169,12 +158,13 @@ pub(crate) fn union_right_edge(
 }
 
 /// Rounded rectangle interior test used for the Dock when no menu is open.
-pub(crate) fn rounded_contains(
-    x: f32, y: f32, w: f32, h: f32, radius: f32,
-) -> bool {
+pub(crate) fn rounded_contains(x: f32, y: f32, w: f32, h: f32, radius: f32) -> bool {
     let r = radius.min(w * 0.5).min(h * 0.5);
-    let p = (x - w * 0.5, y - h * 0.5);
-    vertical_box(p, (0.0, 0.0), (w * 0.5, h * 0.5), r, r) <= 0.0
+    corner(
+        (x - w * 0.5).abs() - w * 0.5,
+        (y - h * 0.5).abs() - h * 0.5,
+        r,
+    ) <= 0.0
 }
 
 #[cfg(test)]
@@ -218,11 +208,60 @@ mod tests {
         let (menu_w, strip_w, strip_h) = (163.0, 171.0, 56.0);
         let mh = h - strip_h;
         let radii = union_radii(r, menu_w, strip_w);
-        assert_eq!(radii.strip_top, 4.0);
-        assert_eq!(radii.fillet, 0.0);
+        assert_eq!(radii.strip_top, 2.0);
+        assert_eq!(radii.fillet, 2.0);
         // Both sides of the tiny brim meet the strip without a gap.
-        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 2.0, mh - 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 2.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
-        assert!(union_sdf(w * 0.5 + strip_w * 0.5 - 1.0, mh - 10.0, w, h, r, menu_w, strip_w, strip_h) > 0.0);
+        assert!(
+            union_sdf(
+                w * 0.5 + menu_w * 0.5 - 2.0,
+                mh - 1.0,
+                w,
+                h,
+                r,
+                menu_w,
+                strip_w,
+                strip_h
+            ) < 0.0
+        );
+        assert!(
+            union_sdf(
+                w * 0.5 + menu_w * 0.5 - 2.0,
+                mh + 1.0,
+                w,
+                h,
+                r,
+                menu_w,
+                strip_w,
+                strip_h
+            ) < 0.0
+        );
+        assert!(
+            union_sdf(
+                w * 0.5 + strip_w * 0.5 - 1.0,
+                mh - 10.0,
+                w,
+                h,
+                r,
+                menu_w,
+                strip_w,
+                strip_h
+            ) > 0.0
+        );
+    }
+
+    #[test]
+    fn neck_has_depth_not_an_internal_edge() {
+        for strip in [117.0_f32, 163.0, 171.0, 209.0, 301.0] {
+            let w = strip.max(163.0);
+            for dy in -5..=5 {
+                let y = 144.0 + dy as f32;
+                let d = union_sdf(w * 0.5, y, w, 200.0, 16.0, 163.0, strip, 56.0);
+                assert!(d < -45.0, "strip={strip} y={y} depth={d}");
+            }
+            let edge = union_right_edge(144.0, w, 200.0, 16.0, 163.0, strip, 56.0);
+            let expected =
+                w * 0.5 + strip.min(163.0) * 0.5 + union_radii(16.0, 163.0, strip).fillet;
+            assert!((edge - expected).abs() < 0.01);
+        }
     }
 }

@@ -49,7 +49,6 @@ cbuffer CB : register(b0)
     float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
     float4 uFade;    // x = whole-surface opacity (directional reveal/reverse fade)
     float4 uUnion;   // xy = menu/strip half widths CSS px, z = menu height CSS px, w = 1 for Dock+menu union
-    float4 uUnionB;  // x = concave fillet radius CSS px
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -205,69 +204,32 @@ float ShapeDist(float2 p, float2 h, float r, out float2 n)
     return max(q.x, q.y) - r;
 }
 
-float BoxDistOnly(float2 p, float2 center, float2 half, float r)
+// Rounded intersection of half planes. See dock_shape::union_sdf.
+float DockCorner(float x, float y, float r)
 {
-    float2 n;
-    return ShapeDist(p - center, half, r, n);
+    float2 q = float2(x, y) + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// Rounded box with independent top/bottom corner radii (used where the
-// Dock shoulder consumes part of the available brim).
-float BoxDistV(float2 p, float2 center, float2 half, float rTop, float rBottom)
-{
-    float2 d = p - center;
-    float r = min(min((d.y < 0.0) ? rTop : rBottom, half.x), half.y);
-    float2 q = abs(d) - half + r;
-    if (q.x > 0.0 && q.y > 0.0)
-        return length(q) - r;
-    return max(q.x, q.y) - r;
-}
-
-// One silhouette for the Dock strip plus its centered upper menu. The two
-// rounded boxes meet at the joint; the exposed shoulder radius and the
-// concave fillet share the available half width difference so a narrow brim
-// still connects and never makes a horn outside the menu.
 float UnionDistOnly(float2 p, float2 h, float r)
 {
     float m = uUnion.x;
     float s = uUnion.y;
-    float mh = uUnion.z;
-    float top = -h.y;
-    float joint = top + mh;
-    float diff = max(0.0, abs(s - m));
-    float menuBottom = 0.0;
-    float stripTop = 0.0;
-    float fillet = 0.0;
-    if (s > m)
-    {
-        stripTop = min(r, diff);
-        fillet = min(r, max(0.0, diff - stripTop));
-    }
-    else if (s < m)
-    {
-        menuBottom = min(r, diff);
-        fillet = min(r, max(0.0, diff - menuBottom));
-    }
-    float d = BoxDistV(
-        p, float2(0.0, top + mh * 0.5), float2(m, mh * 0.5), r, menuBottom);
-    float sh = 2.0 * h.y - mh;
-    float ds = BoxDistV(
-        p, float2(0.0, joint + sh * 0.5), float2(s, sh * 0.5), stripTop, r);
-    d = min(d, ds);
-    if (fillet > 0.001)
-    {
-        float cornerX = min(s, m);
-        float cy = (s > m) ? joint - fillet : joint + fillet;
-        float2 q = float2(abs(p.x), p.y);
-        float2 c = float2(cornerX + fillet, cy);
-        float2 sqCenter = float2(cornerX + fillet * 0.5, (joint + cy) * 0.5);
-        float dsq = BoxDistOnly(q, sqCenter, float2(fillet * 0.5, fillet * 0.5), 0.0);
-        float dx = q.x - c.x;
-        float dy = q.y - c.y;
-        float dfil = max(dsq, fillet - sqrt(dx * dx + dy * dy));
-        d = min(d, dfil);
-    }
-    return d;
+    float x = abs(p.x);
+    r = min(r, min(m, s));
+    if (m == s)
+        return DockCorner(x - m, abs(p.y) - h.y, r);
+
+    // Reflect an overhang into a top hat. Only the exposed ledge has a
+    // horizontal edge; the entire throat retains its full optical depth.
+    float y = m < s ? p.y : -p.y;
+    float v = (p.y + h.y - uUnion.z) * (m < s ? 1.0 : -1.0);
+    float narrow = DockCorner(x - min(m, s), -h.y - y, r);
+    float wide = DockCorner(x - max(m, s), y - h.y, r);
+    float f = min(r, abs(m - s) * 0.5);
+    return x <= (m + s) * 0.5
+        ? max(wide, -DockCorner(-narrow, v, f))
+        : min(narrow, DockCorner(wide, -v, f));
 }
 
 float PanelShapeDist(float2 p, float2 h, float r, out float2 n)
@@ -637,6 +599,21 @@ float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
         rO = min(uLiquid.y > 0.0 ? uLiquid.y : rB, half);
         width = min(uLiquid.x, min(0.98 * half, 1.32 * rO));
     }
+    // The added height is not extra lens thickness. Keep opposing bends
+    // apart on the strip and limit travel around the tighter shoulder.
+    if (uUnion.w > 0.5)
+    {
+        float stripH = 2.0 * h.y - uUnion.z;
+        width = min(width, 0.36 * stripH);
+        float stepRadius = abs(uUnion.x - uUnion.y) * 0.5;
+        if (stepRadius > 0.0)
+        {
+            float2 shoulder = float2(max(uUnion.x, uUnion.y), uUnion.z - h.y);
+            float away = length(float2(abs(p.x), p.y) - shoulder);
+            float local = max(1.0, min(r, stepRadius));
+            width = lerp(min(width, local), width, smoothstep(local, local + width, away));
+        }
+    }
     float2 bendN;
     float depth = -PanelShapeDist(p, h, rO, bendN);
     float t = saturate(depth / width);
@@ -659,19 +636,6 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     float2 p = pw / s;                              // CSS px
     float2 h = uShape.xy;
     float r = min(uShape.z, min(h.x, h.y));
-    // Fade the bright rim through the Dock/menu neck so the shared outline
-    // still reads as one continuous pane instead of a border across the join.
-    float rimFade = 1.0;
-    if (uUnion.w > 0.5)
-    {
-        float diff = abs(uUnion.y - uUnion.x);
-        float zone = max(6.0, min(18.0, diff));
-        float joint = -h.y + uUnion.z;
-        float inY = 1.0 - smoothstep(zone, zone + 8.0, abs(p.y - joint));
-        float minHalf = min(uUnion.x, uUnion.y);
-        float inX = smoothstep(minHalf - 10.0, minHalf + 6.0, abs(p.x));
-        rimFade = 1.0 - 0.85 * inY * inX;
-    }
     // Rim width B (CSS px). Needed before the optics now, see the next comment.
     float B = max(4.0, min(uA.z, min(2.0 * h.x, 2.0 * h.y) * uA.y));
     // DEPTH AND DIRECTION. A window's corner radius (8 px) is far smaller than the rim width B (about 30 px).
@@ -714,7 +678,9 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
                 [loop] for (int sx = 0; sx < 8; ++sx) {
                     float2 offset = (float2(sx, sy) + 0.5) / 8.0 - 0.5;
                     float2 ignore;
-                    float depth = -ShapeDist(pE + offset / s, h, r, ignore);
+                    float2 sampleP = pE + offset / s;
+                    float depth = uUnion.w > 0.5 ? -UnionDistOnly(sampleP, h, r)
+                                                 : -ShapeDist(sampleP, h, r, ignore);
                     acc += saturate(depth * s * 8.0 + 0.5);
                 }
             }
@@ -912,8 +878,6 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             shade = 0.19 * (1.0 - glint) * lineWeight;
             alpha = soft * aa * uC.y;
         }
-        alpha *= rimFade;
-        shade *= rimFade;
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
         [branch] if (uOpt.z > 0.5 && uClassic.w <= 0.5)
@@ -951,7 +915,7 @@ float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
     float r = min(uShape.z, min(h.x, h.y));
     float B = max(4.0, min(uA.z, min(2.0 * h.x, 2.0 * h.y) * uA.y));
     float2 ignore;
-    float D = -ShapeDist(p, h, r, ignore);
+    float D = -PanelShapeDist(p, h, r, ignore);
     float2 n = ClassicWindowNormal(p, h, r, B);
     float2 v = LensOffset(p, h, r, n, WindowRimShift(saturate(D / B), B, uA.x));
     if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);

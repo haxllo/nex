@@ -80,6 +80,11 @@ pub(crate) fn picker_open() -> bool {
     OPEN_PICKER.load(Ordering::Acquire) != 0
 }
 
+pub(crate) fn outside_visible_shape(raw: isize, x: i32, y: i32) -> bool {
+    visible_hwnd() == Some(raw)
+        && hwnd::screen_click_outside(raw, windows_sys::Win32::Foundation::POINT { x, y })
+}
+
 /// Reuse the launcher mouse-down observation without consuming or replaying it.
 pub(crate) fn observe_pointer_down(point: windows_sys::Win32::Foundation::POINT) {
     let id = OPEN_PICKER.load(Ordering::Acquire);

@@ -446,6 +446,18 @@ mod handoff_tests {
         }
     }
     #[test]
+    fn tall_menu_keeps_the_pointer_only_over_its_visible_width() {
+        let hit = HitArea {
+            width: 301, height: 300, strip_width: 301, strip_height: 56,
+            menu_width: 163, radius: 16,
+        };
+        assert!(!hit.contains(30, 80));
+        assert!(hit.contains(150, 80));
+        assert!(!hit.contains(270, 80));
+        assert!(hit.contains(30, 270));
+    }
+
+    #[test]
     fn widened_chooser_never_intercepts_unpainted_dock_margins_or_corners() {
         let hit = HitArea {
             width: 200,

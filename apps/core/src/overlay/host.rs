@@ -58,6 +58,8 @@ pub(crate) fn dock_hwnd() -> isize {
 
 #[cfg(feature = "gpui-panel")]
 use super::gpui_host::native_dock;
+#[cfg(feature = "gpui-panel")]
+pub(crate) use native_dock::outside_visible_shape as outside_native_dock;
 fn native_dock_candidate(state: &SharedState) -> bool {
     #[cfg(feature = "gpui-panel")]
     { native_dock::candidate(state) }

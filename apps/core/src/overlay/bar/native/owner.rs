@@ -1,6 +1,6 @@
 //! The Win32 shell owner is a message target, never a painter. Its region
 //! is empty even while the independent GPUI tool window is visible.
-use super::super::{
+use crate::overlay::bar::{
     self as bar, BAR_AVAILABLE, BAR_HEARTBEAT_MS, BAR_SHOWN, DISPLAY_DIRTY, FULLSCREEN_POLL_MS,
     STATUS_POLL, VISIBLE_POLL_MS, refresh, region, reservation,
 };

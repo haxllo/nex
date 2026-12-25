@@ -923,7 +923,9 @@ impl Render for Dock {
         } else {
             Err(Declined::CONSENT_OFF)
         };
-        self.glass.select(plan.ok());
+        // A placement-only decline is a transient resize frame while the
+        // window settles; the live glass keeps its retained frame.
+        self.glass.select_result(plan);
         // A placement-only decline on the way back from hidden (the window is
         // not granted/visible yet) is a pending lens, never an Acrylic
         // fallback: requesting Acrylic there committed a clipped frost layer
@@ -996,7 +998,11 @@ impl Render for Dock {
             }
         }
         let faces = self.glass.faces();
-        let (strip_face, picker_face) = (faces[0], faces[1]);
+        // Dock + menu is one union sheet, so both regions share its receipt
+        // and ink. That keeps the menu from being hidden while the combined
+        // sheet is accepted or when a hover picker is promoted in place.
+        let strip_face = faces[0];
+        let picker_face = strip_face;
         // The pending live sheet paints nothing in the top tree (no scrim, no
         // guessed ink), but icons are images and would otherwise float over
         // the desktop before the glass lands. Hide each sheet's content until
@@ -1023,7 +1029,7 @@ impl Render for Dock {
             }
         }
         let (mut t, fill) = optical_appearance(fallback, &strip_face);
-        let (mut picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
+        let (mut picker_theme, _picker_fill) = optical_appearance(fallback, &picker_face);
         let strip = self.ink_transitions[0].sample(&mut t, strip_face.live.is_some(), now);
         let picker = self.ink_transitions[1].sample(&mut picker_theme, picker_face.live.is_some(), now);
         if strip || picker {
@@ -1063,8 +1069,15 @@ impl Render for Dock {
             });
             window.request_animation_frame();
         }
+        let menu_open = self.menu.is_some();
+        let view_w = f32::from(viewport.width);
+        let view_h = f32::from(viewport.height);
+        let shown_strip = strip_dip.min(view_w).max(0.);
+        let shown_menu = model::menu_width().min(view_w).max(0.);
+        let menu_h = (view_h - model::STRIP).max(0.);
         let mut root = div()
             .id("native-dock")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1078,6 +1091,27 @@ impl Render for Dock {
                     1.
                 },
             );
+        if menu_open {
+            let border = t.border;
+            root = root.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if let Some(path) = dock_surface_path(
+                            view_w, view_h, shown_strip, shown_menu, menu_h,
+                            model::RADIUS, Some((fill, border)),
+                        ) {
+                            window.paint_path(path.0, fill);
+                            if let Some(stroke) = path.1 {
+                                window.paint_path(stroke, border);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
         if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             let chooser = self.chooser(g, picker_theme, cx);
             let chooser = div()
@@ -1090,20 +1124,15 @@ impl Render for Dock {
                 .opacity(picker_progress)
                 .child(chooser)
                 .into_any_element();
+            let menu_left = ((view_w - shown_menu) * 0.5).max(0.);
             root = root.child(
                 div()
-                    .w_full()
-                    .mb(px(
-                        model::PICKER_GAP.min((f32::from(viewport.height) - model::STRIP).max(0.))
-                    ))
+                    .w(px(shown_menu))
+                    .ml(px(menu_left))
                     .flex()
                     .flex_col()
                     .min_h_0()
                     .flex_1()
-                    .rounded(px(model::RADIUS))
-                    .bg(picker_fill)
-                    .border_1()
-                    .border_color(picker_theme.border)
                     .text_color(picker_theme.text)
                     .opacity(if picker_hidden { 0. } else { 1. })
                     .child(chooser),
@@ -1164,8 +1193,8 @@ impl Render for Dock {
             .px(px(model::PAD))
             .rounded(px(model::RADIUS))
             .border_1()
-            .border_color(t.border)
-            .bg(fill)
+            .border_color(if menu_open { gpui::rgba(0) } else { t.border })
+            .when(!menu_open, |strip| strip.bg(fill))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),
@@ -1203,6 +1232,196 @@ impl Render for Dock {
             );
         root.child(div().w_full().flex().child(strip))
     }
+}
+
+fn arc_quarter(
+    b: &mut gpui::PathBuilder,
+    from: (f32, f32),
+    to: (f32, f32),
+    center: (f32, f32),
+    clockwise: bool,
+) {
+    let k = 0.5522848;
+    let r = ((from.0 - center.0).powi(2) + (from.1 - center.1).powi(2)).sqrt();
+    if r <= 0.001 {
+        b.line_to(gpui::point(px(to.0), px(to.1)));
+        return;
+    }
+    let sign = if clockwise { 1.0 } else { -1.0 };
+    let tan = |(x, y): (f32, f32)| {
+        (
+            -(y - center.1) / r * sign,
+            (x - center.0) / r * sign,
+        )
+    };
+    let (tx0, ty0) = tan(from);
+    let (tx1, ty1) = tan(to);
+    let c1 = gpui::point(px(from.0 + tx0 * k * r), px(from.1 + ty0 * k * r));
+    let c2 = gpui::point(px(to.0 - tx1 * k * r), px(to.1 - ty1 * k * r));
+    b.cubic_bezier_to(gpui::point(px(to.0), px(to.1)), c1, c2);
+}
+
+fn dock_outline_path(
+    width: f32,
+    height: f32,
+    strip_w: f32,
+    menu_w: f32,
+    menu_h: f32,
+    radius: f32,
+    stroke: Option<f32>,
+) -> Option<gpui::Path<gpui::Pixels>> {
+    if width <= 0. || height <= 0. || menu_h <= 0. {
+        return None;
+    }
+    let r = radius.min(width * 0.5).min(height * 0.5);
+    let m = menu_w.clamp(0., width);
+    let s = strip_w.clamp(0., width);
+    let mx = (width - m) * 0.5;
+    let sx = (width - s) * 0.5;
+    let radii = crate::overlay::dock_shape::union_radii(r, m, s);
+    let menu_rb = radii.menu_bottom;
+    let strip_rt = radii.strip_top;
+    let f = radii.fillet;
+    let mut b = match stroke {
+        Some(w) => gpui::PathBuilder::stroke(px(w)),
+        None => gpui::PathBuilder::fill(),
+    };
+    let pt = |x: f32, y: f32| gpui::point(px(x), px(y));
+    if (s - m).abs() <= 0.01 {
+        b.move_to(pt(r, 0.));
+        b.line_to(pt(width - r, 0.));
+        arc_quarter(&mut b, (width - r, 0.), (width, r), (width - r, r), true);
+        b.line_to(pt(width, height - r));
+        arc_quarter(&mut b, (width, height - r), (width - r, height), (width - r, height - r), true);
+        b.line_to(pt(r, height));
+        arc_quarter(&mut b, (r, height), (0., height - r), (r, height - r), true);
+        b.line_to(pt(0., r));
+        arc_quarter(&mut b, (0., r), (r, 0.), (r, r), true);
+        b.close();
+        return b.build().ok();
+    }
+    if s > m {
+        // Top-hat: narrower menu, wider strip beneath. The strip's exposed
+        // top corner radius and the concave fillet share the brim width.
+        b.move_to(pt(mx + r, 0.));
+        b.line_to(pt(mx + m - r, 0.));
+        arc_quarter(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
+        b.line_to(pt(mx + m, menu_h - f));
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx + m, menu_h - f),
+                (mx + m + f, menu_h),
+                (mx + m + f, menu_h - f),
+                false,
+            );
+        }
+        b.line_to(pt(sx + s - strip_rt, menu_h));
+        if strip_rt > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx + s - strip_rt, menu_h),
+                (sx + s, menu_h + strip_rt),
+                (sx + s - strip_rt, menu_h + strip_rt),
+                true,
+            );
+        }
+        b.line_to(pt(sx + s, height - r));
+        arc_quarter(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
+        b.line_to(pt(sx + r, height));
+        arc_quarter(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
+        b.line_to(pt(sx, menu_h + strip_rt));
+        if strip_rt > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx, menu_h + strip_rt),
+                (sx + strip_rt, menu_h),
+                (sx + strip_rt, menu_h + strip_rt),
+                true,
+            );
+        }
+        b.line_to(pt(mx - f, menu_h));
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx - f, menu_h),
+                (mx, menu_h - f),
+                (mx - f, menu_h - f),
+                false,
+            );
+        }
+        b.line_to(pt(mx, r));
+        arc_quarter(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
+        b.close();
+    } else {
+        // Wider menu overhanging a narrower strip. The menu bottom corner
+        // and the concave join sit inside the overhang, never forming a horn.
+        b.move_to(pt(mx + r, 0.));
+        b.line_to(pt(mx + m - r, 0.));
+        arc_quarter(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
+        b.line_to(pt(mx + m, menu_h - menu_rb));
+        if menu_rb > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx + m, menu_h - menu_rb),
+                (mx + m - menu_rb, menu_h),
+                (mx + m - menu_rb, menu_h - menu_rb),
+                true,
+            );
+        }
+        b.line_to(pt(sx + s + f, menu_h));
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx + s + f, menu_h),
+                (sx + s, menu_h + f),
+                (sx + s + f, menu_h + f),
+                false,
+            );
+        }
+        b.line_to(pt(sx + s, height - r));
+        arc_quarter(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
+        b.line_to(pt(sx + r, height));
+        arc_quarter(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
+        b.line_to(pt(sx, menu_h + f));
+        if f > 0.05 {
+            arc_quarter(
+                &mut b,
+                (sx, menu_h + f),
+                (sx - f, menu_h),
+                (sx - f, menu_h + f),
+                false,
+            );
+        }
+        b.line_to(pt(mx + menu_rb, menu_h));
+        if menu_rb > 0.05 {
+            arc_quarter(
+                &mut b,
+                (mx + menu_rb, menu_h),
+                (mx, menu_h - menu_rb),
+                (mx + menu_rb, menu_h - menu_rb),
+                true,
+            );
+        }
+        b.line_to(pt(mx, r));
+        arc_quarter(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
+        b.close();
+    }
+    b.build().ok()
+}
+
+fn dock_surface_path(
+    width: f32,
+    height: f32,
+    strip_w: f32,
+    menu_w: f32,
+    menu_h: f32,
+    radius: f32,
+    _colors: Option<(gpui::Rgba, gpui::Rgba)>,
+) -> Option<(gpui::Path<gpui::Pixels>, Option<gpui::Path<gpui::Pixels>>)> {
+    let fill = dock_outline_path(width, height, strip_w, menu_w, menu_h, radius, None)?;
+    let stroke = dock_outline_path(width, height, strip_w, menu_w, menu_h, radius, Some(1.))?;
+    Some((fill, Some(stroke)))
 }
 
 #[cfg(test)]

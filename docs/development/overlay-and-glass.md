@@ -685,10 +685,11 @@ if a second GPUI window still exists.
 
 The Dock, the Launcher and AppBar dropdowns all run on `refraction/live.rs`.
 One surface is one non-activating HWND whose lower DirectComposition tree
-carries one or two sheets (the Dock strip and its picker; the Launcher; a
-dropdown) over a display or external-window backdrop. Each sheet has its own
-geometry and DIP corner radius (16 for the Launcher, the Dock strip and the
-picker; 16 for a dropdown, matching the Launcher), its own adaptive ink, and the same Liquid lens
+carries one or two sheets (a Dock strip or its combined strip+menu union
+sheet; the Launcher; a dropdown) over a display or external-window backdrop.
+Each sheet has its own geometry and DIP corner radius (16 for the Launcher, the
+Dock strip and its union menu; 16 for a dropdown, matching the Launcher), its
+own adaptive ink, and the same Liquid lens
 zoom (`LIQUID_ZOOM`, 1.05) and subtle uniform blur (`LIQUID_BLUR`, 2 CSS px
 sigma, even to the edge), so every glass window matches; each surface supplies its own consent, ownership,
 capture-exclusion and refusal policy plus its log names. Geometry changes on
@@ -711,6 +712,12 @@ the AppBar strip background also dismisses an open dropdown; button clicks
 stop propagation so they keep their own toggle/switch behaviour. All of this honours Windows "Show animations in Windows"; a new
 window, display, epoch or policy retires the show.
 
+The Dock's combined sheet passes its strip/menu silhouette through
+`uUnion` / `uUnionB`: the shader evaluates one union SDF (menu box, strip box
+and concave quarter-circle fillets) for coverage, depth, rim normal and
+shadow, so the open menu and Dock share a single outer rim instead of two
+touching rounded rectangles. Independent sheets remain strictly disjoint.
+
 Directional Launcher reveals and reverse dismissals also fade the whole
 surface: `Look.fade` multiplies the final premultiplied shader output
 (`uFade`) while GPUI content opacity follows the same smoothstep clock. Mid-show
@@ -732,10 +739,11 @@ cannot consume the new frame's wake.
 
 The native Dock and its grouped-window picker use the Liquid
 profile without changing the Launcher or the taskbar lease. Each face has its
-own circular-corner optical geometry and adaptive foreground ink, but both
-are composited into the same transparent lower tree. The strip's placement
-and the input-free gap are unchanged; there is no extra capture or input
-window.
+own optical geometry and adaptive foreground ink, but when the menu opens
+they are one union-shaped sheet and receipt in the same transparent lower
+tree. The fixed-width menu centers above the strip with no gap and concave
+fillets, while the strip's placement and icon layout are unchanged; there is
+no extra capture or input window.
 
 Dock no longer relies on a foreground-window environment flag. **Allow display
 capture for Dock Glass**, off by default, permits local sampling of the Dock's

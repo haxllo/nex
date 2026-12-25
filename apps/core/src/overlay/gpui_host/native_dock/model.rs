@@ -14,8 +14,8 @@ pub(super) const EMPTY_WIDTH: f32 = 96.;
 pub(super) const ROW: f32 = 32.;
 pub(super) const HEADER: f32 = 36.;
 pub(super) const PICKER_PADDING: f32 = 12.;
+/// Hover label gap above the strip; the open menu itself has no gap.
 pub(super) const PICKER_GAP: f32 = 8.;
-const PICKER_MIN: f32 = 256.;
 const MAX_WIDTH: f32 = 960.;
 
 pub(super) fn strip_width(groups: usize) -> f32 {
@@ -30,6 +30,12 @@ pub(super) fn strip_width(groups: usize) -> f32 {
 /// Width a strip can actually occupy in the work area, in DIP.
 pub(super) fn clamped_width(width: f32, work_w: f32) -> f32 {
     width.min(MAX_WIDTH).min((work_w - 12.).max(1.))
+}
+
+/// Fixed menu width: the Dock with exactly two running apps + All apps
+/// (three slots total). Derived from the strip formula, never hard-coded.
+pub(super) fn menu_width() -> f32 {
+    strip_width(2)
 }
 
 /// Running-app strip width transition, in seconds.
@@ -94,12 +100,12 @@ pub(super) fn size(groups: usize, rows: usize, work_w: f32, work_h: f32) -> (f32
     let width = if rows == 0 {
         strip
     } else {
-        strip.max(PICKER_MIN)
+        strip.max(menu_width())
     };
     let popup = if rows == 0 {
         0.
     } else {
-        (HEADER + ROW * rows as f32 + PICKER_PADDING + PICKER_GAP + 2.)
+        (HEADER + ROW * rows as f32 + PICKER_PADDING + 2.)
             .min((work_h - STRIP - 12.).max(0.))
             .min(work_h / 2.)
     };
@@ -238,7 +244,7 @@ mod tests {
     #[test]
     fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
         assert_eq!(size(100, 0, 900., 600.), (888., 56.));
-        assert_eq!(size(2, 100, 800., 400.), (256., 256.));
+        assert_eq!(size(2, 100, 800., 400.), (163., 256.));
         assert_eq!(size(0, 0, 1280., 720.), (171., 56.));
     }
     #[test]
@@ -246,8 +252,28 @@ mod tests {
         assert_eq!(strip_width(2) - strip_width(1), BUTTON + GAP);
         assert_eq!(size(100, 0, 1280. / 1.5, 720. / 1.5).0, 1280. / 1.5 - 12.);
         let (w, h) = size(3, 1, 800., 600.);
-        assert_eq!(w, 256.);
-        assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + PICKER_GAP + 2.);
+        assert_eq!(w, 209.);
+        assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + 2.);
+        assert_eq!(menu_width(), 163.);
+        assert_eq!(size(2, 1, 800., 600.).0, 163.);
+        assert_eq!(size(1, 1, 800., 600.).0, 163.);
+        assert_eq!(size(4, 1, 800., 600.).0, 255.);
+    }
+
+    #[test]
+    fn menu_width_is_fixed_and_centered_for_wider_and_narrower_strips() {
+        assert_eq!(menu_width(), 163.);
+        for (groups, menu_center, strip_center) in [
+            (1usize, 81.5, 81.5),
+            (3, 104.5, 104.5),
+            (5, 150.5, 150.5),
+        ] {
+            let (w, _) = size(groups, 1, 1280., 720.);
+            let (sw, _) = size(groups, 0, 1280., 720.);
+            assert_eq!((w - menu_width()) * 0.5 + menu_width() * 0.5, menu_center);
+            assert_eq!(strip_offset_px(w as i32, sw as i32) as f32 + sw * 0.5, strip_center);
+            assert_eq!(menu_center, w * 0.5);
+        }
     }
     #[test]
     fn delayed_hover_cannot_resize_a_replaced_or_clicked_dock() {
@@ -352,36 +378,39 @@ pub(super) struct HitArea {
     pub height: i32,
     pub strip_width: i32,
     pub strip_height: i32,
+    pub menu_width: i32,
     pub radius: i32,
-    pub picker_gap: i32,
 }
 impl HitArea {
     pub fn picker_bottom(self) -> i32 {
-        (self.height - self.strip_height - self.picker_gap).max(0)
+        (self.height - self.strip_height).max(0)
     }
     pub fn contains(self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return false;
         }
-        let strip_top = (self.height - self.strip_height).max(0);
-        let (left, top, w, h) = if y >= strip_top {
-            (
-                strip_offset_px(self.width, self.strip_width),
-                strip_top,
-                self.strip_width,
-                self.height - strip_top,
-            )
+        let px = x as f32 + 0.5;
+        let py = y as f32 + 0.5;
+        if self.picker_bottom() > 0 {
+            crate::overlay::dock_shape::union_sdf(
+                px,
+                py,
+                self.width as f32,
+                self.height as f32,
+                self.radius as f32,
+                self.menu_width as f32,
+                self.strip_width as f32,
+                self.strip_height as f32,
+            ) <= 0.0
         } else {
-            (0, 0, self.width, self.picker_bottom())
-        };
-        let (x, y) = (x - left, y - top);
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return false;
+            crate::overlay::dock_shape::rounded_contains(
+                px,
+                py,
+                self.width as f32,
+                self.height as f32,
+                self.radius as f32,
+            )
         }
-        let r = self.radius.min(w / 2).min(h / 2);
-        let dx = (r - x).max(x - (w - 1 - r)).max(0);
-        let dy = (r - y).max(y - (h - 1 - r)).max(0);
-        dx * dx + dy * dy <= r * r
     }
 }
 #[cfg(test)]
@@ -423,18 +452,19 @@ mod handoff_tests {
             height: 130,
             strip_width: 62,
             strip_height: 60,
+            menu_width: 120,
             radius: 8,
-            picker_gap: 8,
         };
-        assert!(hit.contains(6, 48));
+        assert!(!hit.contains(6, 48));
+        assert!(hit.contains(50, 48));
+        assert!(hit.contains(100, 48));
         assert!(hit.contains(100, 100));
         assert!(!hit.contains(6, 100));
-        assert!(!hit.contains(69, 70));
+        assert!(hit.contains(69, 55));
+        assert!(!hit.contains(6, 55));
         assert!(!hit.contains(0, 0));
         assert!(hit.contains(100, 61));
-        assert!(!hit.contains(100, 62));
-        assert!(!hit.contains(100, 69));
-        assert!(hit.contains(100, 70));
+        assert!(hit.contains(100, 69));
         assert!(!hit.contains(200, 59));
     }
 }

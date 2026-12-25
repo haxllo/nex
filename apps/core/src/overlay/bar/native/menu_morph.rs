@@ -53,6 +53,7 @@ fn optics(tiles: [center::Tile; MAX_SHEETS]) -> [Sheet; MAX_SHEETS] {
         w: t.w,
         h: t.h,
         radius_dip: t.radius,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
     })
 }
 

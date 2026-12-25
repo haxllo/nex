@@ -129,6 +129,7 @@ mod tests {
                         w: c.width,
                         h: c.height,
                         radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
                     },
                     None,
                 ));

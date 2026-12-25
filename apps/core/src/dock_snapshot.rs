@@ -18,11 +18,32 @@ impl DockTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DockAction {
     Activate,
     Minimize,
+    Maximize,
+    Restore,
     Close,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WindowState {
+    pub minimized: bool,
+    pub maximized: bool,
+    pub can_maximize: bool,
+    pub can_minimize: bool,
+}
+
+impl WindowState {
+    pub(crate) fn allows(self, action: DockAction) -> bool {
+        match action {
+            DockAction::Minimize => self.can_minimize && !self.minimized,
+            DockAction::Maximize => self.can_maximize && !self.maximized && !self.minimized,
+            DockAction::Restore => self.minimized || self.maximized,
+            DockAction::Activate | DockAction::Close => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,6 +51,8 @@ pub struct DockWindow {
     pub target: DockTarget,
     pub title: String,
     pub active: bool,
+    #[serde(skip)]
+    pub state: WindowState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,6 +66,35 @@ pub struct DockGroup {
     #[serde(skip)]
     pub(crate) artwork_light: Option<Arc<Vec<u8>>>,
     pub windows: Vec<DockWindow>,
+}
+
+impl DockGroup {
+    pub(crate) fn menu_actions(
+        &self,
+        explicit: bool,
+    ) -> impl Iterator<Item = (DockAction, &'static str)> + '_ {
+        use DockAction::*;
+        let single = self.windows.len() == 1;
+        [
+            (Restore, if single { "Restore" } else { "Restore all" }),
+            (Minimize, if single { "Minimize" } else { "Minimize all" }),
+            (Maximize, "Maximize"),
+            (
+                Close,
+                if single {
+                    "Close window"
+                } else {
+                    "Close all windows"
+                },
+            ),
+        ]
+        .into_iter()
+        .filter(move |&(action, _)| {
+            explicit
+                && (single || action != Maximize)
+                && self.windows.iter().any(|w| w.state.allows(action))
+        })
+    }
 }
 
 /// Native artwork belongs to the running group, not the launcher's shared
@@ -190,9 +242,60 @@ mod tests {
                     target: target(*h),
                     title: format!("Title {h}"),
                     active: Some(*h) == active,
+                    state: WindowState::default(),
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn menu_tracks_window_capabilities_and_never_adds_actions_on_hover() {
+        let mut app = group("Editor", &[1], None);
+        let labels = |g: &DockGroup| {
+            g.menu_actions(true)
+                .map(|(_, label)| label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&app), ["Close window"]);
+        app.windows[0].state = WindowState {
+            can_minimize: true,
+            can_maximize: true,
+            ..Default::default()
+        };
+        assert_eq!(labels(&app), ["Minimize", "Maximize", "Close window"]);
+        app.windows[0].state.maximized = true;
+        assert_eq!(labels(&app), ["Restore", "Minimize", "Close window"]);
+        app.windows[0].state.minimized = true;
+        assert_eq!(labels(&app), ["Restore", "Close window"]);
+        assert_eq!(app.menu_actions(false).count(), 0);
+    }
+
+    #[test]
+    fn mixed_group_only_sends_commands_to_eligible_windows() {
+        let mut app = group("Editor", &[1, 2], None);
+        app.windows[0].state.minimized = true;
+        app.windows[1].state.can_minimize = true;
+        app.windows[1].state.can_maximize = true;
+        let commands: Vec<_> = app
+            .menu_actions(true)
+            .map(|(action, label)| {
+                let handles = app
+                    .windows
+                    .iter()
+                    .filter(|w| w.state.allows(action))
+                    .map(|w| w.target.hwnd)
+                    .collect::<Vec<_>>();
+                (label, handles)
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                ("Restore all", vec![1]),
+                ("Minimize all", vec![2]),
+                ("Close all windows", vec![1, 2]),
+            ]
+        );
     }
 
     #[cfg(feature = "gpui-panel")]

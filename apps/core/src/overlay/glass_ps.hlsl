@@ -240,12 +240,12 @@ float UnionDistOnly(float2 p, float2 h, float r)
     float fillet = 0.0;
     if (s > m)
     {
-        stripTop = min(r, diff);
+        stripTop = min(r, diff * 0.5);
         fillet = min(r, max(0.0, diff - stripTop));
     }
     else if (s < m)
     {
-        menuBottom = min(r, diff);
+        menuBottom = min(r, diff * 0.5);
         fillet = min(r, max(0.0, diff - menuBottom));
     }
     float d = BoxDistV(
@@ -274,10 +274,14 @@ float PanelShapeDist(float2 p, float2 h, float r, out float2 n)
 {
     if (uUnion.w <= 0.5)
         return ShapeDist(p, h, r, n);
-    float d = UnionDistOnly(p, h, r);
+    // The union silhouette always follows its true contour radius. Using the
+    // larger optical radius here changed which fillet existed and made the
+    // neck refract as if the menu and Dock were separate outlines.
+    float ur = min(uShape.z, min(h.x, h.y));
+    float d = UnionDistOnly(p, h, ur);
     const float e = 0.02;
-    float dx = UnionDistOnly(p + float2(e, 0.0), h, r) - UnionDistOnly(p - float2(e, 0.0), h, r);
-    float dy = UnionDistOnly(p + float2(0.0, e), h, r) - UnionDistOnly(p - float2(0.0, e), h, r);
+    float dx = UnionDistOnly(p + float2(e, 0.0), h, ur) - UnionDistOnly(p - float2(e, 0.0), h, ur);
+    float dy = UnionDistOnly(p + float2(0.0, e), h, ur) - UnionDistOnly(p - float2(0.0, e), h, ur);
     float len = length(float2(dx, dy));
     n = len > 0.00001 ? float2(dx, dy) / len : float2(0.0, -1.0);
     return d;

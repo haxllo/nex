@@ -168,9 +168,13 @@ unsafe fn read_window(hwnd: HWND, path_for: fn(u32) -> Option<String>) -> Option
 
 fn window_state(hwnd: HWND) -> WindowState {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
+        GWL_STYLE, WS_DISABLED, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
     };
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    // A modal dialog can disable its owner without removing its caption buttons.
+    if style & WS_DISABLED.0 != 0 {
+        return WindowState::default();
+    }
     WindowState {
         minimized: style & WS_MINIMIZE.0 != 0,
         maximized: style & WS_MAXIMIZE.0 != 0,

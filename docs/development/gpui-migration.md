@@ -138,9 +138,13 @@ The opt-in, opaque GPUI comparison and the recovery-capable WebView Dock are
 separate. The GPUI comparison has a fixed **All apps** rail and a horizontally
 scrollable track for running groups. A wider marker identifies the foreground
 group; dots mark other running groups. The window picker adds readable titles
-and separate close controls without moving the bottom strip. An 8-DIP gap
-passes input through to the desktop; a short dismissal grace lets the pointer
-cross it. Right-click keeps that group selected while passing other icons.
+and separate close controls without moving the bottom strip. The open menu and
+strip form one top-hat union silhouette with no gap and one shared rim; its
+fixed width matches a three-slot Dock (163 DIP at 100%), centered above the
+strip for every group count, and the Dock strip itself keeps its width and
+position. Areas outside the union stay click-through; a short dismissal grace
+lets the pointer leave safely. Right-click keeps that group selected while
+passing other icons.
 A right-click picker closes on an outside mouse-down or a foreground change.
 The existing click-away observer does not consume the click. Hover-only pickers
 also close after 250 ms outside. The close target and glyph stay fixed.

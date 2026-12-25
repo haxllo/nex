@@ -113,6 +113,9 @@ pub struct Look {
     pub fade: f32,
     /// Output sheet origin within a larger, already validated client crop.
     pub sample_offset: (u32, u32),
+    /// Dock + menu union sheet parameters: menu half width, strip half width,
+    /// menu height (CSS px) and 1 when active. Zero for ordinary rounded sheets.
+    pub union_shape: [f32; 4],
 }
 
 impl Look {
@@ -145,6 +148,7 @@ impl Look {
             shadow: [0.16, 2.0, 30.0],
             fade: 1.0,
             sample_offset: (0, 0),
+            union_shape: [0.0; 4],
         }
     }
 
@@ -207,6 +211,7 @@ impl Look {
             shadow: [0.16, 2.0, 30.0],
             fade: 1.0,
             sample_offset: (0, 0),
+            union_shape: [0.0; 4],
         }
     }
 }
@@ -268,6 +273,7 @@ impl Look {
             shadow: [0.0, 0.0, 0.0],
             fade: 1.0,
             sample_offset: (0, 0),
+            union_shape: [0.0; 4],
         }
     }
 }
@@ -296,6 +302,7 @@ struct Cb {
     classic: [f32; 4],
     liquid: [f32; 4],
     fade: [f32; 4],
+    union: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -405,12 +412,17 @@ pub(crate) struct SurfaceInk {
     staging: ID3D11Texture2D,
     tone: Cell<Option<InkTone>>,
     requalify_placement: Cell<bool>,
+    dock_menu: bool,
 }
 
 impl SurfaceInk {
     pub(crate) fn tone(&self) -> Option<InkTone> { self.tone.get() }
     pub(crate) fn set_tone(&self, next: InkTone) { self.tone.set(Some(next)); }
     pub(crate) fn requalify_placement(&self) { self.requalify_placement.set(true); }
+
+    pub(super) fn needs_qualification(&self) -> bool {
+        self.requalify_placement.get() || self.tone().is_none()
+    }
 }
 
 pub struct GlassPs {
@@ -508,6 +520,14 @@ impl GlassPs {
     /// Only the native optical launcher creates this classifier, after the
     /// scope/visibility/exclusion checks for the already authorized session.
     pub(crate) fn surface_ink(&self, held: Option<InkTone>) -> Result<SurfaceInk, String> {
+        self.make_ink(held, false)
+    }
+
+    pub(super) fn dock_menu_ink(&self) -> Result<SurfaceInk, String> {
+        self.make_ink(None, true)
+    }
+
+    fn make_ink(&self, held: Option<InkTone>, dock_menu: bool) -> Result<SurfaceInk, String> {
         let ps = unsafe { shader_ps(&self.dev, embedded::PS_INK, "PSSurfaceInk")? };
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 1, Height: 1, MipLevels: 1, ArraySize: 1,
@@ -533,13 +553,26 @@ impl GlassPs {
             .map_err(|e| format!("ink target: {e}"))?;
         Ok(SurfaceInk {
             ps, result, target: target.ok_or("missing ink target")?,
-            staging, tone: Cell::new(held), requalify_placement: Cell::new(false),
+            staging, tone: Cell::new(held), requalify_placement: Cell::new(false), dock_menu,
         })
     }
 
     fn stage_ink(&self, ink: &SurfaceInk, srv: &ID3D11ShaderResourceView, cb: &Cb) {
+        let mut vote = *cb;
+        if cb.union[3] > 0.5 {
+            // Vote in either the centered menu or the bottom strip. Change
+            // only the ink pass's bounds, not the lens or source texture.
+            let half_row = cb.union[if ink.dock_menu { 0 } else { 1 }];
+            let menu_h = cb.union[2];
+            vote.reg[0] += (cb.shape[0] - half_row) * cb.shape[3];
+            vote.shape[0] = half_row;
+            vote.shape[1] = if ink.dock_menu { menu_h * 0.5 } else { cb.shape[1] - menu_h * 0.5 };
+            if !ink.dock_menu {
+                vote.reg[1] += menu_h * cb.shape[3];
+            }
+        }
         unsafe {
-            self.pass(&ink.ps, &ink.target, 1, 1, srv, cb);
+            self.pass(&ink.ps, &ink.target, 1, 1, srv, &vote);
             self.unbind();
             self.ctx.CopyResource(&ink.staging, &ink.result);
             // This tiny copy can be the only command queued on a still
@@ -576,6 +609,18 @@ impl GlassPs {
         cb.opt[2] = ink.tone().ok_or("no current optical ink")? as u8 as f32;
         self.stage_ink(ink, &region.full, &cb);
         Ok(())
+    }
+
+    pub(super) fn qualify_dock_menu_ink(&self, ink: &SurfaceInk) -> Result<InkTone, String> {
+        let slot = self.region.borrow();
+        let region = slot.as_ref().ok_or("no optical crop for Dock menu vote")?;
+        let mut cb = self.retained_glass.get().ok_or("no retained Dock menu placement")?;
+        cb.opt[2] = ink.tone().map_or(0.0, |tone| tone as u8 as f32);
+        self.stage_ink(ink, &region.full, &cb);
+        let tone = self.read_ink(ink, true)?.ok_or("missing Dock menu ink vote")?;
+        ink.set_tone(tone);
+        ink.requalify_placement.set(false);
+        Ok(tone)
     }
 
     pub(crate) fn poll_ink_probe(&self, ink: &SurfaceInk) -> Result<Option<InkTone>, String> {
@@ -819,6 +864,7 @@ impl GlassPs {
             ],
             liquid: [look.liquid_width, look.liquid_radius, 0.0, 0.0],
             fade: [look.fade.clamp(0.0, 1.0); 4],
+            union: look.union_shape,
             ..Cb::default()
         }
     }

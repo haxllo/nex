@@ -1,9 +1,9 @@
 //! Shared live optical Glass surface.
 //!
 //! One nonactivating HWND whose lower DirectComposition tree carries up to
-//! four independent rounded sheets over a captured backdrop: the Dock strip
-//! and picker, the Launcher panel, an AppBar dropdown or the Control Center
-//! bento tiles. Display or window capture is
+//! four sheets over a captured backdrop: the Dock (including its menu), the
+//! Launcher panel, an AppBar dropdown or the Control Center bento tiles.
+//! Display or window capture is
 //! separately authorized in Settings. All frames stay on the local GPU; only
 //! checked, padded sheet crops reach the lens shader.
 //!
@@ -49,8 +49,8 @@ use windows_sys::Win32::{
 
 const WAIT: Duration = Duration::from_secs(2);
 
-/// Maximum independent rounded sheets composited into one surface. The Dock
-/// uses two (strip + picker), Control Center Home uses one per bento tile.
+/// Maximum sheets composited into one surface. The Dock uses one, while
+/// Control Center Home uses one per bento tile.
 pub(crate) const MAX_SHEETS: usize = 4;
 
 /// One optical sheet inside the owner window, in physical pixels. `radius_dip`
@@ -64,6 +64,7 @@ pub(crate) struct Sheet {
     pub(crate) w: u32,
     pub(crate) h: u32,
     pub(crate) radius_dip: u16,
+    pub(crate) shape: crate::overlay::dock_shape::SheetShape,
 }
 
 impl Sheet {
@@ -140,14 +141,23 @@ impl Geometry {
     ) -> Option<Self> {
         let sheets = sheets.into().0;
         let first = sheets[0]?;
-        if dpi == 0 || !first.inside(size) {
+        // A union uses a single optical plane; receipt 1 is reserved for
+        // the menu's independent ink on that same plane.
+        if sheets.iter().flatten().any(|s| s.shape.is_union())
+            && (!first.shape.is_union() || sheets[1..].iter().any(Option::is_some))
+        {
+            return None;
+        }
+        if dpi == 0 || !first.inside(size) || !first.shape.valid(first.w, first.h) {
             return None;
         }
         let mut present = Vec::with_capacity(MAX_SHEETS);
         for sheet in sheets.iter().flatten() {
-            if !sheet.inside(size) {
+            if !sheet.inside(size) || !sheet.shape.valid(sheet.w, sheet.h) {
                 return None;
             }
+            // Independent sheets must stay strictly disjoint. A Dock + menu
+            // silhouette is one union-shaped sheet, never two touching ones.
             if present.iter().any(|other: &Sheet| {
                 let left = other.x.max(sheet.x);
                 let top = other.y.max(sheet.y);
@@ -193,6 +203,11 @@ impl Geometry {
         Some(Self { size, dpi, planes })
     }
 
+    fn has_ink(&self, index: usize) -> bool {
+        self.planes[index].is_some()
+            || (index == 1 && self.planes[0].is_some_and(|p| p.sheet.shape.is_union()))
+    }
+
     fn source_areas(self, source: Rect) -> Option<[Option<Rect>; MAX_SHEETS]> {
         let mut areas = [None; MAX_SHEETS];
         for (i, plane) in self.planes.into_iter().enumerate() {
@@ -205,6 +220,7 @@ impl Geometry {
                         w,
                         h,
                         radius_dip: 0,
+                        shape: crate::overlay::dock_shape::SheetShape::Rounded,
                     }
                     .at((source.l, source.t))?,
                 );
@@ -485,18 +501,19 @@ impl Show {
         true
     }
 
-    /// Publish a new geometry for the same surface. Every new sheet gets its
-    /// own receipt; an already-live first receipt stays live throughout.
+    /// Publish a new geometry for the same surface. Every new foreground
+    /// region gets a receipt; an already-live first receipt stays live.
     fn update(&self, next: Plan) {
         let mut plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
         *plan = next;
         self.revision.fetch_add(1, Ordering::AcqRel);
-        drop(plan);
         let mut rest = self.rest.lock().unwrap_or_else(|p| p.into_inner());
         let stamp = launcher::now_qpc();
         for i in 0..MAX_SHEETS - 1 {
-            if next.geometry.planes[i + 1].is_none() {
-                rest[i] = None;
+            if !next.geometry.has_ink(i + 1) {
+                if let Some(ticket) = rest[i].take() {
+                    ticket.retire();
+                }
             } else if rest[i].is_none()
                 && let Some(stamp) = stamp
             {
@@ -504,6 +521,7 @@ impl Show {
             }
         }
         drop(rest);
+        drop(plan);
         // A full channel already holds a wake, which reads this latest plan.
         let _ = self.wake.try_send(());
     }
@@ -562,6 +580,16 @@ impl Glass {
         } else {
             // Still starting or waiting to retry on this geometry.
             self.unavailable = false;
+        }
+    }
+
+    /// Keep a live optical show across a transient placement decline (the
+    /// window is between resize frames). Only a policy/consent change retires it.
+    pub(crate) fn select_result(&mut self, result: Result<Plan, Declined>) {
+        match result {
+            Ok(plan) => self.select(Some(plan)),
+            Err(Declined(why)) if why == Declined::PLACEMENT.0 => {}
+            Err(_) => self.select(None),
         }
     }
 
@@ -670,7 +698,7 @@ impl Glass {
             repaint_on_present: AtomicBool::new(false),
             first: Ticket::new(stamp),
             rest: Mutex::new(std::array::from_fn(|i| {
-                plan.geometry.planes[i + 1].map(|_| Ticket::new(stamp))
+                plan.geometry.has_ink(i + 1).then(|| Ticket::new(stamp))
             })),
             wake: self.wake.clone().expect("wake sender exists with the worker"),
             policy: self.policy.clone(),
@@ -958,7 +986,8 @@ fn retarget(
 }
 
 /// Present the composed frame and acknowledge any receipt that was waiting
-/// for it. Returns whether a receipt was acknowledged.
+/// for it, or refresh the menu ink for changed bounds. Returns whether
+/// a receipt was acknowledged or refreshed.
 fn render(
     presenter: &Presenter,
     show: &Show,
@@ -970,19 +999,23 @@ fn render(
     if !show.first.current() {
         return Err("source changed during draw".into());
     }
-    let tickets = show.tickets();
+    let (matches, tickets) = {
+        let latest = show.plan.lock().unwrap_or_else(|p| p.into_inner());
+        (*latest == *applied, show.tickets())
+    };
     let pending = tickets.iter().flatten().any(Ticket::pending);
-    // Do not present/acknowledge a first receipt for an intermediate plan
+    let vote_menu = tickets[1].is_some() && paint.menu_needs_ink();
+    // Do not present/acknowledge a receipt for an intermediate plan
     // that the owner has already superseded. The next accepted image or
     // retained-image reclip can satisfy the current exact placement.
-    if pending && (show.plan() != *applied || !applied.valid(&show.policy)) {
+    if (pending || vote_menu) && (!matches || show.plan() != *applied || !applied.valid(&show.policy)) {
         return Ok(false);
     }
     if held || pending {
         presenter.offset(0., 0.)?;
     }
     paint.present(presenter)?;
-    if !tickets.iter().flatten().any(Ticket::pending) {
+    if !pending && !vote_menu {
         show.mark_presented(applied);
         return Ok(false);
     }
@@ -1007,7 +1040,7 @@ fn render(
     show.policy.poke();
     let (w, h) = size;
     let second = match show.policy.second {
-        Some(name) => format!(" {name}={}", applied.geometry.planes[1].is_some()),
+        Some(name) => format!(" {name}={}", applied.geometry.has_ink(1)),
         None => String::new(),
     };
     crate::logging::info(&format!(
@@ -1190,7 +1223,9 @@ fn run(
                 // An accepted WGC frame may have been superseded while
                 // its first commit was in flight. Recheck this exact plan,
                 // even if the captured desktop stopped emitting frames.
-                if !reclipped && (morph.is_some() || show.first.pending()) {
+                if !reclipped && (morph.is_some() || paint.menu_needs_ink()
+                    || show.tickets().iter().flatten().any(Ticket::pending))
+                {
                     advance_morph(&mut paint, &mut morph, Instant::now());
                     paint.draw(&retained)?;
                     if render(&presenter, show, &paint, &applied, size, false)? {
@@ -1270,8 +1305,8 @@ mod in_place_tests {
 
     fn plan(epoch: u32, with_picker: bool) -> Plan {
         let source = Rect { l: 0, t: 0, r: 1920, b: 1080 };
-        let strip = Sheet { x: 20, y: 128, w: 200, h: 56, radius_dip: 16 };
-        let picker = with_picker.then_some(Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16 });
+        let strip = Sheet { x: 20, y: 128, w: 200, h: 56, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
+        let picker = with_picker.then_some(Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded });
         let origin = (200, 400);
         let display = Display { monitor: 7, rect: source };
         Plan::measure(
@@ -1446,4 +1481,120 @@ mod in_place_tests {
         show.first.fail();
         assert!(show.failed());
     }
+    #[test]
+    fn gpui_dock_union_keeps_the_strip_live_and_retires_only_the_closed_menu() {
+        use crate::overlay::dock_shape::SheetShape;
+
+        let strip = plan(2, false);
+        let union = Plan::measure(
+            strip.hwnd, strip.epoch, strip.geometry.size, 96,
+            [Some(Sheet {
+                x: 20, y: 0, w: 200, h: 184, radius_dip: 16,
+                shape: SheetShape::DockUnion { menu_w: 163, strip_w: 200, strip_h: 56 },
+            }), None],
+            strip.origin, strip.backdrop,
+        ).unwrap();
+        let mut glass = Glass::new(Policy {
+            valid: Arc::new(|_: &Plan| true),
+            wake: Arc::new(|| {}),
+            role: "Test",
+            source: "display-backdrop",
+            second: Some("picker"),
+        });
+        let show = Arc::new(Show {
+            plan: Mutex::new(strip),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            presented: std::sync::atomic::AtomicU64::new(0),
+            repaint_on_present: AtomicBool::new(false),
+            first: Ticket::new(0),
+            rest: Mutex::new(std::array::from_fn(|_| None)),
+            wake: bounded(1).0,
+            policy: glass.policy.clone(),
+            pending_teardown: Arc::new(AtomicBool::new(false)),
+        });
+        glass.current = Some(show.clone());
+        assert!(show.first.acknowledge(InkTone::White));
+        show.update(union);
+        let menu = show.tickets()[1].clone().unwrap();
+        assert!(menu.pending());
+        assert!(union.geometry.planes[1].is_none());
+        assert!(menu.acknowledge(InkTone::Black));
+        assert_eq!(glass.faces()[0].live, Some(InkTone::White));
+        assert_eq!(glass.faces()[1].live, Some(InkTone::Black));
+
+        show.update(strip);
+        assert!(!menu.current());
+        assert_eq!(glass.faces()[0].live, Some(InkTone::White));
+        assert_eq!(glass.faces()[1].live, None);
+
+        show.update(union);
+        assert!(show.tickets()[1].as_ref().unwrap().pending());
+    }
+
+    #[test]
+    fn touching_or_overlapping_sheets_still_reject_while_union_sheet_is_valid() {
+        let source = Rect { l: 0, t: 0, r: 1920, b: 1080 };
+        let display = Display { monitor: 7, rect: source };
+        let strip = Sheet {
+            x: 20, y: 128, w: 200, h: 56, radius_dip: 16,
+            shape: crate::overlay::dock_shape::SheetShape::Rounded,
+        };
+        let touching = Sheet { x: 20, y: 72, w: 200, h: 56, ..strip };
+        assert!(Plan::measure(
+            11, 2, (320, 184), 96, [Some(strip), Some(touching)], (200, 400),
+            Backdrop::Display(display),
+        ).is_none());
+        let overlapping = Sheet { x: 180, y: 100, w: 120, h: 80, ..strip };
+        assert!(Plan::measure(
+            11, 2, (320, 184), 96, [Some(strip), Some(overlapping)], (200, 400),
+            Backdrop::Display(display),
+        ).is_none());
+        let union = Sheet {
+            x: 0, y: 0, w: 209, h: 184, radius_dip: 16,
+            shape: crate::overlay::dock_shape::SheetShape::DockUnion {
+                menu_w: 163, strip_w: 209, strip_h: 56,
+            },
+        };
+        let plan = Plan::measure(
+            11, 2, (209, 184), 96, [Some(union), None], (200, 400),
+            Backdrop::Display(display),
+        ).expect("one union sheet is accepted");
+        assert_eq!(plan.geometry.planes[0].unwrap().sheet, union);
+    }
+
+    #[test]
+    fn transient_placement_decline_does_not_tear_down_the_live_glass_show() {
+        let policy = Policy {
+            valid: Arc::new(|_: &Plan| true),
+            wake: Arc::new(|| {}),
+            role: "Test",
+            source: "display-backdrop",
+            second: Some("picker"),
+        };
+        let strip = plan(2, false);
+        let combined = plan(2, true);
+        let mut glass = Glass::new(policy.clone());
+        glass.plan = Some(strip);
+        glass.current = Some(Arc::new(Show {
+            plan: Mutex::new(strip),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            presented: std::sync::atomic::AtomicU64::new(u64::MAX),
+            repaint_on_present: AtomicBool::new(false),
+            first: Ticket::new(100),
+            rest: Mutex::new(std::array::from_fn(|_| None)),
+            wake: bounded(1).0,
+            policy,
+            pending_teardown: Arc::new(AtomicBool::new(false)),
+        }));
+        glass.select_result(Err(Declined::PLACEMENT));
+        assert!(glass.current.is_some());
+        assert_eq!(glass.plan, Some(strip));
+        glass.select_result(Ok(combined));
+        assert!(glass.current.is_some());
+        assert_eq!(glass.plan, Some(combined));
+        glass.select_result(Err(Declined::CONSENT_OFF));
+        assert!(glass.current.is_none());
+        assert_eq!(glass.plan, None);
+    }
+
 }

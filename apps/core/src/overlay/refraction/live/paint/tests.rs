@@ -83,6 +83,161 @@ fn readback(
 }
 
 #[test]
+fn gpui_dock_union_votes_menu_and_strip_ink_independently() {
+    use crate::overlay::dock_shape::SheetShape;
+
+    let (dev, ctx) = warp();
+    let size = (600, 240);
+    let bounds = Rect { l: 0, t: 0, r: 600, b: 240 };
+    for strip_w in [117, 600] {
+        let w = strip_w.max(163);
+        let sheet = Sheet {
+            x: (size.0 - w) / 2, y: 0, w, h: size.1, radius_dip: 16,
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56 },
+        };
+        let geometry = Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap();
+        for menu_bright in [false, true] {
+            let menu = if menu_bright { 255u8 } else { 0 };
+            let strip = 255 - menu;
+            let menu_pixel = [menu, menu, menu, 255];
+            let strip_pixel = [strip, strip, strip, 255];
+            let mut pixels = vec![strip_pixel; 600 * 240];
+            // Keep the shoulders opposite the visible region on both rows.
+            for row in pixels.chunks_exact_mut(600).take(184) {
+                row[219..381].fill(menu_pixel);
+            }
+            for row in pixels.chunks_exact_mut(600).skip(184) {
+                row.fill(menu_pixel);
+                let left = (600 - strip_w as usize) / 2;
+                row[left..left + strip_w as usize].fill(strip_pixel);
+            }
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(), SysMemPitch: 600 * 4, SysMemSlicePitch: 0,
+            };
+            let mut source = None;
+            unsafe { dev.CreateTexture2D(&descriptor(size), Some(&data), Some(&mut source)) }.unwrap();
+            let lens = Composite::new(&dev, &ctx, geometry).unwrap();
+            let tickets = [Some(Ticket::new(0)), Some(Ticket::new(0)), None, None];
+            lens.draw(&source.unwrap()).unwrap();
+            lens.acknowledge(&tickets).unwrap();
+            let expected_menu = if menu_bright { InkTone::Black } else { InkTone::White };
+            let expected_strip = if menu_bright { InkTone::White } else { InkTone::Black };
+            assert_eq!(tickets[0].as_ref().unwrap().ink(), Some(expected_strip), "strip={strip_w}");
+            assert_eq!(tickets[1].as_ref().unwrap().ink(), Some(expected_menu), "strip={strip_w}");
+        }
+    }
+}
+
+#[test]
+fn gpui_dock_expanding_menu_requalifies_ink_on_a_retained_frame() {
+    use crate::overlay::dock_shape::SheetShape;
+
+    let (dev, ctx) = warp();
+    let size = (301, 240);
+    let bounds = Rect { l: 0, t: 0, r: 301, b: 240 };
+    let source = sample_fixture(&dev, size, 132);
+    let geometry = |y| {
+        let sheet = Sheet {
+            x: 0, y, w: size.0, h: size.1 - y, radius_dip: 16,
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56 },
+        };
+        Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap()
+    };
+    let mut lens = Composite::new(&dev, &ctx, geometry(132)).unwrap();
+    let tickets = [Some(Ticket::new(0)), Some(Ticket::new(0)), None, None];
+    let strip = tickets[0].as_ref().unwrap();
+    let menu = tickets[1].as_ref().unwrap();
+    lens.draw(&source).unwrap();
+    lens.acknowledge(&tickets).unwrap();
+    assert_eq!(strip.ink(), Some(InkTone::White));
+    assert_eq!(menu.ink(), Some(InkTone::White));
+    assert!(!lens.menu_needs_ink());
+
+    lens.retarget(geometry(0), 1.0).unwrap();
+    assert_eq!(menu.ink(), Some(InkTone::White));
+    lens.draw(&source).unwrap();
+    assert!(lens.menu_needs_ink());
+    lens.acknowledge(&tickets).unwrap();
+    assert_eq!(menu.ink(), Some(InkTone::Black));
+    assert_eq!(strip.ink(), Some(InkTone::White));
+    assert!(!lens.menu_needs_ink());
+}
+
+#[test]
+fn gpui_dock_menu_morph_keeps_the_strip_on_a_retained_frame() {
+    use crate::overlay::dock_shape::SheetShape;
+
+    let (dev, ctx) = warp();
+    let size = (209, 240);
+    let bounds = Rect { l: 0, t: 0, r: 209, b: 240 };
+    let source = sample_fixture(&dev, size, 132);
+    let output = surface(&dev, size).unwrap();
+    let target = rtv(&dev, &output).unwrap();
+    let geometry = |y| {
+        let shape = if y == 184 {
+            SheetShape::Rounded
+        } else {
+            SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56 }
+        };
+        let sheet = Sheet { x: 0, y, w: size.0, h: size.1 - y, radius_dip: 16, shape };
+        Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap()
+    };
+    let mut lens = Composite::new(&dev, &ctx, geometry(184)).unwrap();
+    for y in [184, 88, 80, 76, 0, 8, 12, 184] {
+        lens.retarget(geometry(y), 1.).unwrap();
+        lens.draw(&source).unwrap();
+        lens.compose(&output, &target);
+        let pixels = readback(&dev, &ctx, &output, size);
+        for row in 0..size.1 {
+            if row == y || row == size.1 - 1 { continue; } // Antialiased rim.
+            let alpha = pixels[(row * size.0 + 104) as usize][3];
+            assert_eq!(alpha, if row < y { 0 } else { 255 }, "top={y} row={row}");
+        }
+    }
+}
+
+#[test]
+fn gpui_dock_union_warp_matches_the_outer_contour() {
+    use crate::overlay::dock_shape::{SheetShape, union_sdf};
+
+    let (dev, ctx) = warp();
+    let bounds = Rect { l: 0, t: 0, r: 640, b: 400 };
+    let source = sample_fixture(&dev, (640, 400), 180);
+    for strip_w in [117, 163, 209, 301] {
+        let size = (strip_w.max(163), 200);
+        let sheet = Sheet {
+            x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16,
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56 },
+        };
+        let geometry = Geometry::measure(
+            size, 96, [Some(sheet), None], (100, 100), bounds, bounds,
+        ).unwrap();
+        let lens = Composite::new(&dev, &ctx, geometry).unwrap();
+        let output = surface(&dev, size).unwrap();
+        lens.draw(&source).unwrap();
+        lens.compose(&output, &rtv(&dev, &output).unwrap());
+        let pixels = readback(&dev, &ctx, &output, size);
+        let mut preview = image::RgbaImage::new(size.0, size.1);
+        for (x, y, pixel) in preview.enumerate_pixels_mut() {
+            let [b, g, r, a] = pixels[(y * size.0 + x) as usize];
+            let d = union_sdf(
+                x as f32 + 0.5, y as f32 + 0.5, size.0 as f32, 200., 16.,
+                163., strip_w as f32, 56.,
+            );
+            if d.abs() > 0.8 {
+                assert_eq!(a, if d < 0. { 255 } else { 0 }, "strip={strip_w} ({x},{y})");
+            }
+            *pixel = image::Rgba([r, g, b, a]);
+        }
+        if let Some(dir) = std::env::var_os("NEX_TEST_DOCK_GLASS_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            preview.save(dir.join(format!("dock-union-{strip_w}.png"))).unwrap();
+        }
+    }
+}
+
+#[test]
 fn gpui_dock_classic_warp_composes_two_rounded_faces_with_clear_gap_and_independent_ink() {
     let (dev, ctx) = warp();
     for dpi in [96u32, 120, 144] {
@@ -94,6 +249,7 @@ fn gpui_dock_classic_warp_composes_two_rounded_faces_with_clear_gap_and_independ
             w: px(210),
             h: px(56),
             radius_dip: 16,
+            shape: crate::overlay::dock_shape::SheetShape::Rounded,
         };
         let picker = Sheet {
             x: 0,
@@ -101,6 +257,7 @@ fn gpui_dock_classic_warp_composes_two_rounded_faces_with_clear_gap_and_independ
             w: size.0,
             h: px(130),
             radius_dip: 16,
+            shape: crate::overlay::dock_shape::SheetShape::Rounded,
         };
         let src = Rect {
             l: -1200,
@@ -180,6 +337,7 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
         w: 300,
         h: 116,
         radius_dip: 16,
+        shape: crate::overlay::dock_shape::SheetShape::Rounded,
     };
     let strip = Sheet {
         x: 40,
@@ -187,6 +345,7 @@ fn gpui_dock_classic_warp_geometry_rejects_missing_partial_or_touching_sheets() 
         w: 220,
         h: 56,
         radius_dip: 16,
+        shape: crate::overlay::dock_shape::SheetShape::Rounded,
     };
     let d = Rect {
         l: -300,
@@ -247,7 +406,7 @@ fn gpui_dock_strip_lens_warp_sweeps_width_with_a_clear_center() {
         for (frame, width) in [160, 180, 200, 220, 240].into_iter().enumerate() {
             let size = (px(width), cell.1);
             let origin = ((source_bounds.r - size.0 as i32) / 2, px(100) as i32);
-            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16 };
+            let strip = Sheet { x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
             let source = refracted_boundary_fixture(&dev, source_size, dpi as f32 / 96.0, frame);
             let geo = Geometry::measure(size, dpi, [Some(strip), None], origin, source_bounds, source_bounds).unwrap();
             let mut lens = Composite::new(&dev, &ctx, geo).unwrap();
@@ -442,7 +601,7 @@ fn gpui_launcher_warp_reuses_the_crop_and_samples_the_moving_sheet() {
     let size = (320, 192);
     let source = sample_fixture(&dev, size, 96);
     let bounds = Rect { l: 0, t: 0, r: 320, b: 192 };
-    let full = Sheet { x: 0, y: 0, w: 320, h: 192, radius_dip: 16 };
+    let full = Sheet { x: 0, y: 0, w: 320, h: 192, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
     let geometry = Geometry::measure(size, 96, [Some(full), None], (0, 0), bounds, bounds).unwrap();
     let mut lens = Composite::new(&dev, &ctx, geometry).unwrap();
     let output = surface(&dev, size).unwrap();
@@ -452,7 +611,7 @@ fn gpui_launcher_warp_reuses_the_crop_and_samples_the_moving_sheet() {
     // from accidentally sampling the top left of the retained crop.
     for (y, fade) in [(0, 0.), (0, 0.5), (144, 0.5), (144, 0.)] {
         let mut frame = geometry;
-        frame.planes[0].as_mut().unwrap().sheet = Sheet { x: 96, y, w: 128, h: 48, radius_dip: 16 };
+        frame.planes[0].as_mut().unwrap().sheet = Sheet { x: 96, y, w: 128, h: 48, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
         lens.retarget(frame, fade).unwrap();
         lens.draw(&source).unwrap();
         lens.compose(&output, &target);

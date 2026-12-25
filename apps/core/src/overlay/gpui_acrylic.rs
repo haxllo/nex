@@ -111,6 +111,7 @@ pub(super) struct Sheet {
     pub(super) w: i32,
     pub(super) h: i32,
     pub(super) radius_dip: u16,
+    pub(super) shape: crate::overlay::dock_shape::SheetShape,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Geometry {
@@ -129,7 +130,8 @@ impl Geometry {
     fn many(w: i32, h: i32, dpi: u32, sheets: [Option<Sheet>; MAX_SHEETS]) -> Option<Self> {
         let inside = |s: Sheet| s.x >= 0 && s.y >= 0 && s.w > 0 && s.h > 0
             && s.x.checked_add(s.w).is_some_and(|right| right <= w)
-            && s.y.checked_add(s.h).is_some_and(|bottom| bottom <= h);
+            && s.y.checked_add(s.h).is_some_and(|bottom| bottom <= h)
+            && s.shape.valid(s.w as u32, s.h as u32);
         if dpi == 0 || sheets[0].is_none() { return None; }
         for (i, a) in sheets.iter().enumerate().filter_map(|(i,s)| s.map(|s|(i,s))) {
             if !inside(a) || sheets[..i].iter().flatten().any(|b|
@@ -159,7 +161,7 @@ impl Layout {
     }
     pub(super) fn single(window: &Window, raw: isize, radius_dip: u16) -> Self {
         let Some((w, h, dpi)) = Self::measured(window, raw) else { return Self::Waiting };
-        Self::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip }, None)
+        Self::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip, shape: crate::overlay::dock_shape::SheetShape::Rounded }, None)
     }
     pub(super) fn sheets(w: i32, h: i32, dpi: u32, a: Sheet, b: Option<Sheet>) -> Self {
         Geometry::new(w, h, dpi, a, b).map_or(Self::Waiting, Self::Overlay)
@@ -405,7 +407,7 @@ mod gpui_desktop_surface_tests {
 
     #[test]
     fn compact_to_expanded_cannot_reuse_a_material_receipt() {
-        let full = |w, h, dpi| Layout::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip: 16 }, None);
+        let full = |w, h, dpi| Layout::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded }, None);
         let compact = Request { layout: full(760, 60, 96), ..Request::new(Some(5), Acrylic, Light) };
         let big = Request { layout: full(760, 417, 96), ..compact };
         let scaled = Request { layout: full(1_140, 90, 144), ..compact };
@@ -426,7 +428,7 @@ mod gpui_desktop_surface_tests {
 
     #[test]
     fn geometry_only_keeps_the_clip_for_a_resize_but_not_another_window_or_policy() {
-        let full = |w, h, dpi| Layout::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip: 16 }, None);
+        let full = |w, h, dpi| Layout::sheets(w, h, dpi, Sheet { x: 0, y: 0, w, h, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded }, None);
         let strip = Request { layout: full(209, 56, 96), ..Request::new(Some(7), Acrylic, Dark) };
         let wider = Request { layout: full(255, 56, 96), ..strip };
         let waiting = Request { layout: Layout::Waiting, ..strip };
@@ -442,8 +444,8 @@ mod gpui_desktop_surface_tests {
 
     #[test]
     fn picker_has_exactly_two_non_overlapping_material_clips() {
-        let strip = Sheet { x: 60, y: 128, w: 200, h: 56, radius_dip: 16 };
-        let picker = Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16 };
+        let strip = Sheet { x: 60, y: 128, w: 200, h: 56, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
+        let picker = Sheet { x: 0, y: 0, w: 320, h: 120, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
         let Layout::Overlay(g) = Layout::sheets(320, 184, 96, strip, Some(picker)) else {
             panic!("valid Dock layout")
         };

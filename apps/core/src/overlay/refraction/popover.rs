@@ -358,6 +358,7 @@ fn plan(
             w,
             h,
             radius_dip: DROPDOWN_RADIUS_DIP,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
         });
     }
     let (backdrop, within) = match scope {
@@ -405,6 +406,7 @@ mod tests {
                 w,
                 h,
                 radius_dip: DROPDOWN_RADIUS_DIP,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
             })
         };
         for dpi in [96, 120, 144] {

@@ -74,19 +74,20 @@ impl Layer {
         for sheet in layout.sheets() {
             // Keep the host sampling origin fixed. Offset the clip geometry,
             // not the brush or its visual. Host backdrops reject transforms.
-            let shape = self.c.CreateRoundedRectangleGeometry()?;
-            shape.SetOffset(Vector2 { X: sheet.x as _, Y: sheet.y as _ })?;
-            shape.SetSize(Vector2 { X: sheet.w as _, Y: sheet.h as _ })?;
-            let radius = (sheet.radius_dip as f32 * layout.dpi() as f32 / 96.)
-                .min(sheet.w.min(sheet.h) as f32 / 2.);
-            shape.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
-            let vis = self.c.CreateSpriteVisual()?;
-            vis.SetSize(size)?;
-            let clip = self.c.CreateGeometricClip()?;
-            clip.SetGeometry(&shape)?;
-            vis.SetClip(&clip)?;
-            vis.SetBrush(&brush)?;
-            children.InsertAtTop(&vis)?;
+            for (x, y, w, h, radius) in clip_rects(sheet, layout.dpi()) {
+                let shape = self.c.CreateRoundedRectangleGeometry()?;
+                shape.SetOffset(Vector2 { X: x as _, Y: y as _ })?;
+                shape.SetSize(Vector2 { X: w as _, Y: h as _ })?;
+                let radius = radius.min(w.min(h) as f32 / 2.);
+                shape.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+                let vis = self.c.CreateSpriteVisual()?;
+                vis.SetSize(size)?;
+                let clip = self.c.CreateGeometricClip()?;
+                clip.SetGeometry(&shape)?;
+                vis.SetClip(&clip)?;
+                vis.SetBrush(&brush)?;
+                children.InsertAtTop(&vis)?;
+            }
         }
         self.target.SetRoot(&root)?;
         self.pending = Some((Instant::now(), factory, self.c.RequestCommitAsync()?));
@@ -106,6 +107,47 @@ impl Layer {
             _ => Err(E_FAIL.into()),
         }
     }
+}
+
+/// Split a sheet into DirectComposition rounded rectangles. An ordinary sheet
+/// is one primitive; a Dock union sheet is coalesced row bands of its exact
+/// silhouette so the Acrylic frost follows the same concave join as Glass.
+fn clip_rects(sheet: crate::overlay::gpui_acrylic::Sheet, dpi: u32) -> Vec<(i32, i32, i32, i32, f32)> {
+    use crate::overlay::dock_shape::{SheetShape, union_right_edge};
+    let scale = dpi as f32 / 96.;
+    let radius = (sheet.radius_dip as f32 * scale).min(sheet.w.min(sheet.h) as f32 / 2.);
+    let SheetShape::DockUnion { menu_w, strip_w, strip_h } = sheet.shape else {
+        return vec![(sheet.x, sheet.y, sheet.w, sheet.h, radius)];
+    };
+    let (w, h) = (sheet.w as f32, sheet.h as f32);
+    let (menu_w, strip_w, strip_h) = (menu_w as f32, strip_w as f32, strip_h as f32);
+    let mut out: Vec<(i32, i32, i32, i32, f32)> = Vec::new();
+    let mut run: Option<(i32, i32, i32)> = None; // (left, right, first_y)
+    for y in 0..sheet.h {
+        let yc = y as f32 + 0.5;
+        let right = (union_right_edge(yc, w, h, radius, menu_w, strip_w, strip_h) + 0.5)
+            .ceil()
+            .clamp(0., w) as i32;
+        let left = (sheet.w - right).max(0);
+        match run {
+            Some((l, r, first)) if l == left && r == right => {
+                let _ = first;
+            }
+            Some((l, r, first)) => {
+                if r > l {
+                    out.push((sheet.x + l, sheet.y + first, r - l, y - first, 0.));
+                }
+                run = Some((left, right, y));
+            }
+            None => run = Some((left, right, y)),
+        }
+    }
+    if let Some((l, r, first)) = run {
+        if r > l {
+            out.push((sheet.x + l, sheet.y + first, r - l, sheet.h - first, 0.));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -142,7 +184,7 @@ mod gpui_overlay_compositor_tests {
                             wm::SetWindowPos(hwnd, None, 0, 0, 760, h,
                                 wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE).unwrap()
                         };
-                        let full = Sheet { x: 0, y: 0, w: 760, h, radius_dip: 16 };
+                        let full = Sheet { x: 0, y: 0, w: 760, h, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded };
                         let geometry = Geometry::new(760, h, 96, full, None).unwrap();
                         lower.place(geometry).unwrap();
                         assert!(!unsafe { wm::IsWindowVisible(hwnd) }.as_bool());

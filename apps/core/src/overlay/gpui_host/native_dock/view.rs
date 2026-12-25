@@ -34,6 +34,8 @@ pub(super) struct Dock {
     acrylic_background: PanelBackground,
     material_status: Option<(&'static str, &'static str)>,
     menu: Option<String>,
+    cycle: Option<super::switcher::Cycle>,
+    thumbnail: super::thumbnail::Preview,
     menu_explicit: bool,
     picker_id: u64,
     pointer_watch: Option<Task<()>>,
@@ -73,6 +75,8 @@ impl Dock {
             acrylic_background: PanelBackground::Black,
             material_status: None,
             menu: None,
+            cycle: None,
+            thumbnail: Default::default(),
             menu_explicit: false,
             picker_id: 0,
             pointer_watch: None,
@@ -84,7 +88,7 @@ impl Dock {
             picker_motion: None,
         }
     }
-    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, usize, Option<f32>) {
+    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, usize, Option<f32>, bool) {
         let old_epoch = self.frame.epoch;
         let old_style = self.frame.style_revision;
         let had_picker = self.menu.is_some();
@@ -159,15 +163,20 @@ impl Dock {
             leftovers = old.into_iter().collect();
         }
         let count = groups.len();
+        self.update_cycle(groups, f.epoch);
         let max_rows = groups
             .iter()
             .map(|g| g.windows.len() + g.menu_actions(true).count())
             .max()
             .unwrap_or(0);
-        let rows = groups
-            .iter()
-            .find(|g| Some(&g.path) == self.menu.as_ref())
-            .map_or(0, |g| g.windows.len() + g.menu_actions(self.menu_explicit).count());
+        let rows = if self.cycle.is_some() {
+            super::thumbnail::ROWS
+        } else {
+            groups
+                .iter()
+                .find(|g| Some(&g.path) == self.menu.as_ref())
+                .map_or(0, |g| g.windows.len() + g.menu_actions(self.menu_explicit).count())
+        };
         let new_paths: Vec<String> = groups.iter().map(|g| g.path.clone()).collect();
         let changed = old_paths != new_paths;
         // Every face follows the animated strip: Solid and clipped Acrylic
@@ -198,7 +207,7 @@ impl Dock {
         let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
         cx.notify();
-        (count, rows, max_rows, hold)
+        (count, rows, max_rows, hold, self.cycle.is_some())
     }
 
     fn start_motion(
@@ -258,7 +267,48 @@ impl Dock {
         }
     }
 
-    pub(super) fn stop_lens(&mut self) { self.label = None; self.glass.stop(); }
+    pub(super) fn stop_lens(&mut self) { self.clear_picker(); self.glass.stop(); }
+
+    fn update_cycle(&mut self, groups: &[DockGroup], epoch: u32) {
+        use super::switcher::{self, Cycle, Input};
+        let group_for = |target| groups.iter().find(|g| g.windows.iter().any(|w| w.target == target));
+        for input in switcher::pending(epoch) {
+            match input {
+                Input::Start(reverse) => {
+                    self.clear_picker();
+                    let Some(cycle) = Cycle::start(groups, reverse) else { continue };
+                    self.cycle = Some(cycle);
+                    self.picker_motion = crate::overlay::platform::animations_enabled()
+                        .then(|| Tween::new(0., 1., std::time::Instant::now(), PICKER));
+                    self.menu_explicit = true;
+                    self.picker_id = super::new_picker();
+                }
+                Input::Step(reverse) => {
+                    if let Some(cycle) = &mut self.cycle {
+                        cycle.advance(reverse, |target| group_for(target).is_some());
+                    }
+                }
+                Input::Finish(commit) => {
+                    if let Some(cycle) = &self.cycle {
+                        let target = cycle.selected();
+                        if commit && group_for(target).is_some() {
+                            send(&self.proxy, Event::Action(epoch, target, DockAction::Activate));
+                        }
+                        self.clear_picker();
+                    }
+                }
+            }
+        }
+        if let Some(cycle) = &self.cycle {
+            let target = cycle.selected();
+            if let Some(group) = group_for(target) {
+                self.menu = Some(group.path.clone());
+                self.thumbnail.select(target);
+            } else {
+                self.clear_picker();
+            }
+        }
+    }
 
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
         self.glass.stop();
@@ -270,6 +320,8 @@ impl Dock {
         }
     }
     fn clear_picker(&mut self) {
+        self.cycle = None;
+        self.thumbnail = Default::default();
         self.label = None;
         self.hover_open = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
@@ -279,6 +331,10 @@ impl Dock {
         self.picker_motion = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if self.cycle.is_some() {
+            self.clear_picker();
+            super::wake_if_open();
+        }
         self.label = None;
         self.hover_open = None;
         let closing = self.picker_motion.is_some_and(|m| m.to == 0.);
@@ -1050,7 +1106,12 @@ impl Render for Dock {
         let view_w = f32::from(viewport.width);
         let view_h = f32::from(viewport.height);
         let shown_strip = strip_dip.min(view_w).max(0.);
-        let shown_menu = model::menu_width().min(view_w).max(0.);
+        let chooser_width = if self.cycle.is_some() {
+            super::thumbnail::WIDTH
+        } else {
+            model::menu_width()
+        };
+        let shown_menu = chooser_width.min(view_w).max(0.);
 
         let mut root = div()
             .id("native-dock")
@@ -1090,7 +1151,13 @@ impl Render for Dock {
             );
         }
         if menu_open && let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
-            let chooser = self.chooser(g, picker_theme, cx);
+            let chooser = if let Some(cycle) = &self.cycle {
+                let title = g.windows.iter().find(|w| w.target == cycle.selected())
+                    .map_or_else(|| g.app.clone(), |w| w.title.clone());
+                self.thumbnail.render(title, cycle.position(), picker_theme, picker_hidden, picker_progress)
+            } else {
+                self.chooser(g, picker_theme, cx)
+            };
             let chooser = div()
                 .flex()
                 .flex_col()

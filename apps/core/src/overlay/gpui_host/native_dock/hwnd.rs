@@ -352,7 +352,7 @@ fn gpui_dock_union_has_no_gap_and_clears_exterior_corners() {
 }
 
 fn work_area_placement(
-    r: RECT, dpi: u32, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>,
+    r: RECT, dpi: u32, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool,
 ) -> Option<(i32, i32, super::model::HitArea)> {
     let scale = dpi as f32 / 96.;
     let work_w = r.right - r.left;
@@ -363,6 +363,9 @@ fn work_area_placement(
     // either swap chain. Reserve enough for the largest current group.
     let (mut w, h) = super::model::size(groups, max_rows.max(rows), work_dip.0, work_dip.1);
     let (_, visible_h) = super::model::size(groups, rows, work_dip.0, work_dip.1);
+    if preview {
+        w = w.max(super::model::clamped_width(super::thumbnail::WIDTH, work_dip.0));
+    }
     let (mut strip_w, strip_h) = super::model::size(groups, 0, work_dip.0, work_dip.1);
     if let Some(hold) = hold {
         // Keep the larger pre-transition strip so an animated collapse is
@@ -374,7 +377,12 @@ fn work_area_placement(
             w = w.max(strip_w);
         }
     }
-    let menu_w = super::model::menu_width().min(w).max(0.);
+    let chooser_w = if preview {
+        super::thumbnail::WIDTH
+    } else {
+        super::model::menu_width()
+    };
+    let menu_w = chooser_w.min(w).max(0.);
     let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
     let area = super::model::HitArea {
         width: w,
@@ -395,10 +403,10 @@ fn gpui_dock_open_promote_and_close_never_resize_the_client() {
     let work = RECT { left: -1919, top: 30, right: 0, bottom: 1080 };
     for dpi in [96, 120, 144, 168] {
         for groups in [1, 2, 3, 5] {
-            let (x, y, closed) = work_area_placement(work, dpi, groups, 0, 6, None).unwrap();
+            let (x, y, closed) = work_area_placement(work, dpi, groups, 0, 6, None, false).unwrap();
             let strip = material_sheets(closed, dpi).sheet;
             for rows in [1, 3, 6, 0] {
-                let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None).unwrap();
+                let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None, false).unwrap();
                 assert_eq!((left, top, area.width, area.height), (x, y, closed.width, closed.height));
                 assert_eq!(area.strip_width, strip.w);
                 assert_eq!(area.top() + area.menu_height, strip.y);
@@ -421,7 +429,7 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
             let work = RECT { left: -1920, top: px(30.), right: 0, bottom: 1080 - taskbar };
             let source = (work.left + 2, work.top + 2, work.right - 2, work.bottom - 2);
             for rows in [0, 1, 20] {
-                let (x, y, area) = work_area_placement(work, dpi, 5, rows, 20, None).unwrap();
+                let (x, y, area) = work_area_placement(work, dpi, 5, rows, 20, None, false).unwrap();
                 let layout = material_sheets(area, dpi);
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
@@ -439,8 +447,25 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
     }
 }
 
+#[test]
+fn preview_expands_only_the_picker_and_respects_work_area() {
+    for dpi in [96, 120, 144, 192] {
+        for width in [320, 1920] {
+            let work = RECT { left: 0, top: 0, right: width, bottom: 720 };
+            let rows = super::thumbnail::ROWS;
+            let (_, _, strip) = work_area_placement(work, dpi, 1, 0, 0, None, false).unwrap();
+            let (_, _, area) = work_area_placement(work, dpi, 1, rows, rows, None, true).unwrap();
+            assert_eq!(strip.strip_width, area.strip_width);
+            assert!(area.width > strip.width && area.width <= width);
+            assert!(area.menu_height > 0 && area.height <= 720);
+            let preview_px = (super::thumbnail::WIDTH * dpi as f32 / 96.).round() as i32;
+            assert_eq!(area.menu_width, preview_px.min(area.width));
+        }
+    }
+}
+
 pub(super) fn place(
-    raw: isize, anchor: isize, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>,
+    raw: isize, anchor: isize, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool,
 ) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
@@ -463,7 +488,7 @@ pub(super) fn place(
         // margin rather than on top of maximized windows above it.
         let mut base = mi.rcWork;
         base.bottom += super::reserve::reserved_bottom_px();
-        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, max_rows, hold) else {
+        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, max_rows, hold, preview) else {
             return false;
         };
         let (w, h) = (area.width, area.height);
@@ -595,7 +620,7 @@ mod desktop_tests {
         let _guard = TestWindow(hwnd);
         let raw = hwnd as isize;
         assert!(configure(raw));
-        assert!(place(raw, raw, 3, 0, 3, None));
+        assert!(place(raw, raw, 3, 0, 3, None, false));
         assert!(revealable(raw)); // correct real client bounds and nonactivating style
         assert_ne!(crate::overlay::probe::cloaked(hwnd), 0);
         unsafe {

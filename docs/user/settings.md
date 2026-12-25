@@ -80,6 +80,13 @@ taskbar. Loss of that Dock or its recovery route restores the taskbar.
 Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
 is visible; revealing it at the edge does not bring back the Windows taskbar.
 
+Hold **Alt** and press **Tab** to preview the next window in the native Dock.
+Use **Shift+Tab** while holding Alt to go back, release Alt to switch, or press
+**Esc** to cancel. With auto-hide, hold Alt to reveal the Dock first. If the
+Dock is off, not ready, or has fewer than two windows, Windows handles the
+whole shortcut. The preview uses Windows compositor thumbnails, not display
+capture; a protected window may show only its title.
+
 In GPUI builds the native Dock stays active when you switch between Black,
 White, Acrylic and Liquid Glass. Changing the theme does not hand the
 taskbar back to Windows.

@@ -54,6 +54,10 @@ Acrylic clip, exterior shadow and Glass shader all read the same union
 geometry, so the Dock strip keeps its width, position and icon layout while
 the menu opens or is promoted in place.
 
+The menu and strip vote separately for foreground ink, sampling only their
+own visible bounds. The same glass pixels and outer rim are rendered once:
+neither vote splits or recolors the glass at the junction.
+
 The signed distance comes from the exposed contour, not the minimum of
 two touching rounded boxes (which would drop to zero across the neck).
 Each shoulder splits its available width evenly between the inward and

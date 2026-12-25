@@ -27,6 +27,7 @@ struct Lens {
     plane: Plane,
     ink: SurfaceInk,
     watch: Watch,
+    menu: Option<(SurfaceInk, Watch)>,
 }
 
 fn capacity(panel: (u32, u32)) -> (u32, u32) {
@@ -47,6 +48,7 @@ impl Lens {
         let pixels = surface(device, capacity)?;
         let target = rtv(device, &pixels)?;
         let ink = shader.surface_ink(None)?;
+        let menu = plane.sheet.shape.is_union().then(|| shader.dock_menu_ink()).transpose()?;
         Ok(Self {
             shader,
             pixels,
@@ -55,6 +57,7 @@ impl Lens {
             plane,
             ink,
             watch: Watch::default(),
+            menu: menu.map(|ink| (ink, Watch::default())),
         })
     }
 
@@ -73,6 +76,11 @@ impl Lens {
         // Reuse the compiled shader, samplers, ink classifier and palette
         // watch across every morph frame. Recreating the ink classifier used
         // to compile a pixel shader and block on a GPU readback each frame.
+        if !plane.sheet.shape.is_union() {
+            self.menu = None;
+        } else if self.menu.is_none() {
+            self.menu = Some((self.shader.dock_menu_ink()?, Watch::default()));
+        }
         self.plane = plane;
         Ok(())
     }
@@ -291,12 +299,21 @@ impl Composite {
                 ticket.acknowledge(tone);
             }
         }
+        if let (Some(lens), Some(ticket)) = (&self.lenses[0], &tickets[1])
+            && let Some((ink, _)) = &lens.menu
+            && ticket.pending()
+        {
+            ticket.acknowledge(lens.shader.qualify_dock_menu_ink(ink)?);
+        }
         Ok(())
     }
 
     pub(super) fn note_frame(&mut self, stamp: i64, now: Instant) {
         for lens in self.lenses.iter_mut().flatten() {
             lens.watch.note_frame(stamp, now);
+            if let Some((_, watch)) = &mut lens.menu {
+                watch.note_frame(stamp, now);
+            }
         }
     }
 
@@ -310,6 +327,13 @@ impl Composite {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
                 lens.vote(ticket, now, wake)?;
             }
+        }
+        if let (Some(lens), Some(ticket)) = (&mut self.lenses[0], &tickets[1])
+            && let Some((ink, watch)) = &mut lens.menu
+            && ticket.ink().is_some()
+            && watch.update_liquid(&lens.shader, ink, ticket, now)?
+        {
+            wake();
         }
         Ok(())
     }

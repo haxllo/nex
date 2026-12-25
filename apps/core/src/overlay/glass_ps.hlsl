@@ -501,13 +501,6 @@ float PSSurfaceInk(float4 pos : SV_Position) : SV_Target
         [loop] for (int x = 0; x < 8; ++x)
         {
             float2 t = 0.06 + 0.88 * (float2(x, y) + 0.5) / 8.0;
-            if (uUnion.w > 0.5)
-            {
-                // Vote within each visible row, not the rectangular HWND.
-                // Keep all 64 votes even for a tiny menu on a long strip.
-                float halfRow = t.y * 2.0 * uShape.y < uUnion.z ? uUnion.x : uUnion.y;
-                t.x = 0.5 + (t.x - 0.5) * halfRow / uShape.x;
-            }
             float3 rgb = tA.SampleLevel(sLin, (t * size + uReg.xy + uExt.z) / uWin.zw, 2.5).rgb;
             if (uClassic.w > 0.5) rgb += 0.12 * rgb * (1.0 - rgb);
             float lit = dot(LinearRgb(rgb), LUMA_W);

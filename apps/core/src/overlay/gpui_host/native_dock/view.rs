@@ -998,15 +998,8 @@ impl Render for Dock {
             }
         }
         let faces = self.glass.faces();
-        // Dock + menu is one union sheet, so both regions share its receipt
-        // and ink. That keeps the menu from being hidden while the combined
-        // sheet is accepted or when a hover picker is promoted in place.
-        let strip_face = faces[0];
-        let picker_face = strip_face;
-        // The pending live sheet paints nothing in the top tree (no scrim, no
-        // guessed ink), but icons are images and would otherwise float over
-        // the desktop before the glass lands. Hide each sheet's content until
-        // its own verified frame and ink are live.
+        // One optical plane, with independently voted foreground colors.
+        let [strip_face, picker_face, ..] = faces;
         let strip_hidden = optical && lens_pending && strip_face.live.is_none();
         let picker_hidden = optical && lens_pending && picker_face.live.is_none();
         let status = if background == PanelBackground::Glass && super::granted(epoch) {

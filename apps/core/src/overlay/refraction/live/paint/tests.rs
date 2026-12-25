@@ -83,29 +83,49 @@ fn readback(
 }
 
 #[test]
-fn gpui_dock_ink_excludes_desktop_beside_the_menu() {
+fn gpui_dock_union_votes_menu_and_strip_ink_independently() {
     use crate::overlay::dock_shape::SheetShape;
 
     let (dev, ctx) = warp();
     let size = (600, 240);
     let bounds = Rect { l: 0, t: 0, r: 600, b: 240 };
-    let sheet = Sheet {
-        x: 0, y: 0, w: 600, h: 240, radius_dip: 16,
-        shape: SheetShape::DockUnion { menu_w: 163, strip_w: 600, strip_h: 56 },
-    };
-    let geometry = Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap();
-    let mut pixels = vec![[0u8, 0, 0, 255]; 600 * 240];
-    for row in pixels.chunks_exact_mut(600).take(184) {
-        row[219..381].fill([255; 4]);
+    for strip_w in [117, 600] {
+        let w = strip_w.max(163);
+        let sheet = Sheet {
+            x: (size.0 - w) / 2, y: 0, w, h: size.1, radius_dip: 16,
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56 },
+        };
+        let geometry = Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap();
+        for menu_bright in [false, true] {
+            let menu = if menu_bright { 255u8 } else { 0 };
+            let strip = 255 - menu;
+            let menu_pixel = [menu, menu, menu, 255];
+            let strip_pixel = [strip, strip, strip, 255];
+            let mut pixels = vec![strip_pixel; 600 * 240];
+            // Keep the shoulders opposite the visible region on both rows.
+            for row in pixels.chunks_exact_mut(600).take(184) {
+                row[219..381].fill(menu_pixel);
+            }
+            for row in pixels.chunks_exact_mut(600).skip(184) {
+                row.fill(menu_pixel);
+                let left = (600 - strip_w as usize) / 2;
+                row[left..left + strip_w as usize].fill(strip_pixel);
+            }
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(), SysMemPitch: 600 * 4, SysMemSlicePitch: 0,
+            };
+            let mut source = None;
+            unsafe { dev.CreateTexture2D(&descriptor(size), Some(&data), Some(&mut source)) }.unwrap();
+            let lens = Composite::new(&dev, &ctx, geometry).unwrap();
+            let tickets = [Some(Ticket::new(0)), Some(Ticket::new(0)), None, None];
+            lens.draw(&source.unwrap()).unwrap();
+            lens.acknowledge(&tickets).unwrap();
+            let expected_menu = if menu_bright { InkTone::Black } else { InkTone::White };
+            let expected_strip = if menu_bright { InkTone::White } else { InkTone::Black };
+            assert_eq!(tickets[0].as_ref().unwrap().ink(), Some(expected_strip), "strip={strip_w}");
+            assert_eq!(tickets[1].as_ref().unwrap().ink(), Some(expected_menu), "strip={strip_w}");
+        }
     }
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: pixels.as_ptr().cast(), SysMemPitch: 600 * 4, SysMemSlicePitch: 0,
-    };
-    let mut source = None;
-    unsafe { dev.CreateTexture2D(&descriptor(size), Some(&data), Some(&mut source)) }.unwrap();
-    let lens = Composite::new(&dev, &ctx, geometry).unwrap();
-    lens.draw(&source.unwrap()).unwrap();
-    assert_eq!(lens.lenses[0].as_ref().unwrap().ink.tone(), Some(InkTone::Black));
 }
 
 #[test]

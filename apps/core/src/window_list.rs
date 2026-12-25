@@ -1,7 +1,7 @@
 //! The running application windows a dock lists.
 //!
 //! One group per executable, one row per window. This is the model; the dock
-//! page draws it, and the three actions at the bottom are what a click can do.
+//! page draws it, and the actions at the bottom are what a click can do.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
-pub use crate::dock_snapshot::{DockGroup, DockTarget, DockWindow};
+pub use crate::dock_snapshot::{DockGroup, DockTarget, DockWindow, WindowState};
 use std::sync::Arc;
 
 /// One top-level window, before grouping.
@@ -26,6 +26,7 @@ pub struct RawWindow {
     pub process: String,
     pub title: String,
     pub active: bool,
+    pub state: WindowState,
 }
 
 /// The running windows, grouped by executable, in z-order.
@@ -63,6 +64,7 @@ pub fn group(raw: Vec<RawWindow>, icon: &dyn Fn(&str) -> Option<Arc<str>>) -> Ve
             target: window.target,
             title: window.title,
             active: window.active,
+            state: window.state,
         });
     }
     groups
@@ -160,7 +162,21 @@ unsafe fn read_window(hwnd: HWND, path_for: fn(u32) -> Option<String>) -> Option
         process,
         title,
         active: unsafe { GetForegroundWindow() } == hwnd,
+        state: window_state(hwnd),
     })
+}
+
+fn window_state(hwnd: HWND) -> WindowState {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX,
+    };
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    WindowState {
+        minimized: style & WS_MINIMIZE.0 != 0,
+        maximized: style & WS_MAXIMIZE.0 != 0,
+        can_maximize: style & WS_MAXIMIZEBOX.0 != 0,
+        can_minimize: style & WS_MINIMIZEBOX.0 != 0,
+    }
 }
 
 /// Does this window rect cover the whole monitor?
@@ -388,6 +404,20 @@ pub(crate) fn apply_dock_action(
     match action {
         DockAction::Activate => activate(target.hwnd),
         DockAction::Minimize => minimize(target.hwnd),
+        DockAction::Restore | DockAction::Maximize => {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+            };
+            let hwnd = HWND(target.hwnd as _);
+            if window_state(hwnd).allows(action) {
+                let command = if action == DockAction::Restore {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = unsafe { ShowWindowAsync(hwnd, command) };
+            }
+        }
         DockAction::Close => close(target.hwnd),
     }
 }
@@ -447,6 +477,7 @@ mod tests {
             process: process.to_string(),
             title: title.to_string(),
             active,
+            state: Default::default(),
         }
     }
 

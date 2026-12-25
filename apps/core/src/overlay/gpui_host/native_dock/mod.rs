@@ -567,18 +567,21 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
             if crate::overlay::refraction::launcher::capture_excluded(raw) != exclude {
                 crate::overlay::refraction::set_capture_exclusion(raw, exclude);
             }
-            let Ok((groups, rows, hold)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
+            let Ok((groups, rows, max_rows, hold)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             };
             if !owns(epoch) {
                 continue;
             }
-            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, hold) {
+            let previous_height = hwnd::menu_height();
+            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, max_rows, hold) {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             }
-            if owns(epoch) && PLACED.swap(epoch, Ordering::AcqRel) != epoch {
+            if owns(epoch) && (PLACED.swap(epoch, Ordering::AcqRel) != epoch
+                || previous_height != hwnd::menu_height())
+            {
                 let _ = handle.update(cx, |_, _, cx| cx.notify());
             }
         }

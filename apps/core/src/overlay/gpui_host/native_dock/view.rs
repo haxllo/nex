@@ -1,3 +1,4 @@
+use super::super::motion::{PICKER, Tween};
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode};
 use super::{Event, Frame, Proxy, model, send};
 use crate::config::PanelBackground;
@@ -41,8 +42,7 @@ pub(super) struct Dock {
     press: model::Press<Control>,
     announced: Option<(u32, i32, i32)>,
     motion: Option<Motion>,
-    picker_open: Option<std::time::Instant>,
-    picker_close: Option<std::time::Instant>,
+    picker_motion: Option<Tween>,
 }
 
 /// Running-app strip transition. The window is held at the larger
@@ -81,11 +81,10 @@ impl Dock {
             press: Default::default(),
             announced: None,
             motion: None,
-            picker_open: None,
-            picker_close: None,
+            picker_motion: None,
         }
     }
-    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, Option<f32>) {
+    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, usize, Option<f32>) {
         let old_epoch = self.frame.epoch;
         let old_style = self.frame.style_revision;
         let had_picker = self.menu.is_some();
@@ -112,7 +111,11 @@ impl Dock {
             self.finish_motion(cx);
         }
         if new_epoch || new_foreground || clicked_outside {
-            self.clear_picker();
+            if new_epoch {
+                self.clear_picker();
+            } else {
+                self.choose(None, cx);
+            }
             self.press = Default::default();
             self.announced = None;
         }
@@ -156,6 +159,7 @@ impl Dock {
             leftovers = old.into_iter().collect();
         }
         let count = groups.len();
+        let max_rows = groups.iter().map(|g| g.windows.len() + 2).max().unwrap_or(0);
         let windows = groups
             .iter()
             .find(|g| Some(&g.path) == self.menu.as_ref())
@@ -191,7 +195,7 @@ impl Dock {
         let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
         cx.notify();
-        (count, rows, hold)
+        (count, rows, max_rows, hold)
     }
 
     fn start_motion(
@@ -269,24 +273,23 @@ impl Dock {
         self.menu = None;
         self.menu_explicit = false;
         self.pointer_watch = None;
-        self.picker_open = None;
-        self.picker_close = None;
+        self.picker_motion = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         self.label = None;
         self.hover_open = None;
-        if self.menu == path {
+        let closing = self.picker_motion.is_some_and(|m| m.to == 0.);
+        if (self.menu == path && !closing) || (path.is_none() && closing) {
             return;
         }
+        let now = std::time::Instant::now();
+        let current = self.picker_motion.map_or(if self.menu.is_some() { 1. } else { 0. }, |m| m.sample(now).0);
         if path.is_none() {
-            if self.picker_close.is_some() {
-                return;
-            }
             if crate::overlay::platform::animations_enabled()
                 && self.menu.is_some()
                 && super::granted(self.frame.epoch)
             {
-                self.picker_close = Some(std::time::Instant::now());
+                self.picker_motion = Some(Tween::new(current, 0., now, PICKER));
                 self.pointer_watch = None;
                 self.press = Default::default();
                 cx.notify();
@@ -294,10 +297,8 @@ impl Dock {
             }
             self.clear_picker();
         } else {
-            if self.menu != path {
-                self.picker_open = Some(std::time::Instant::now());
-                self.picker_close = None;
-            }
+            self.picker_motion = (crate::overlay::platform::animations_enabled() && current < 1.)
+                .then(|| Tween::new(current, 1., now, PICKER));
             self.menu = path;
             self.picker_id = super::new_picker();
             if !self.menu_explicit && self.pointer_watch.is_none() {
@@ -547,13 +548,15 @@ impl Dock {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
                     if super::granted(this.frame.epoch) {
-                        if this.menu_explicit && this.menu.as_ref() == Some(&right_path) {
+                        if this.menu_explicit && this.menu.as_ref() == Some(&right_path)
+                            && !this.picker_motion.is_some_and(|m| m.to == 0.)
+                        {
                             this.choose(None, cx);
                         } else {
                             let already_open = this.menu.as_ref() == Some(&right_path);
                             this.menu_explicit = true;
                             this.pointer_watch = None;
-                            if already_open {
+                            if already_open && !this.picker_motion.is_some_and(|m| m.to == 0.) {
                                 // Promote the hover window picker to the action
                                 // menu in place, growing the sheet for its rows.
                                 super::wake_if_open();
@@ -916,6 +919,21 @@ impl Render for Dock {
         let strip_px = ((strip_dip * scale).round() as i32).min(width);
         // The clipped Acrylic sheet and optical plan follow the drawn strip.
         super::hwnd::set_drawn_strip(Some(strip_px));
+        let mut picker_progress = 1.;
+        if let Some(motion) = self.picker_motion {
+            let (progress, done) = motion.sample(now);
+            picker_progress = progress;
+            if !done {
+                window.request_animation_frame();
+            } else if motion.to == 0. {
+                self.clear_picker();
+                super::wake_if_open();
+            } else {
+                self.picker_motion = None;
+            }
+        }
+        let menu_h = super::hwnd::draw_menu(picker_progress, scale) as f32 / scale;
+        let picker_slide = 4. * (1. - picker_progress);
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
         let optical = background == PanelBackground::Glass && dock::explicitly_enabled();
         let plan = if optical {
@@ -961,40 +979,6 @@ impl Render for Dock {
                     });
                 });
                 window.request_animation_frame();
-            }
-        }
-        let now = std::time::Instant::now();
-        let mut picker_progress = 1.0f32;
-        let mut picker_slide = 0.0f32;
-        if self.menu.is_some() {
-            if let Some(start) = self.picker_close {
-                let (t, done) = crate::overlay::gpui_host::motion::linear_progress(
-                    start,
-                    now,
-                    crate::overlay::gpui_host::motion::PICKER,
-                );
-                if done {
-                    self.clear_picker();
-                    super::wake_if_open();
-                } else {
-                    let eased = crate::overlay::gpui_host::motion::ease_out_cubic(t);
-                    picker_progress = 1.0 - eased;
-                    picker_slide = 4.0 * eased;
-                    window.request_animation_frame();
-                }
-            } else if let Some(start) = self.picker_open {
-                let (t, done) = crate::overlay::gpui_host::motion::progress(
-                    start,
-                    now,
-                    crate::overlay::gpui_host::motion::PICKER,
-                );
-                picker_progress = 0.25 + 0.75 * t;
-                picker_slide = 4.0 * (1.0 - t).powi(3);
-                if done {
-                    self.picker_open = None;
-                } else {
-                    window.request_animation_frame();
-                }
             }
         }
         let faces = self.glass.faces();
@@ -1062,12 +1046,12 @@ impl Render for Dock {
             });
             window.request_animation_frame();
         }
-        let menu_open = self.menu.is_some();
+        let menu_open = self.menu.is_some() && menu_h > 0.;
         let view_w = f32::from(viewport.width);
         let view_h = f32::from(viewport.height);
         let shown_strip = strip_dip.min(view_w).max(0.);
         let shown_menu = model::menu_width().min(view_w).max(0.);
-        let menu_h = (view_h - model::STRIP).max(0.);
+
         let mut root = div()
             .id("native-dock")
             .relative()
@@ -1105,7 +1089,7 @@ impl Render for Dock {
                 .inset_0(),
             );
         }
-        if let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
+        if menu_open && let Some(g) = groups.iter().find(|g| Some(&g.path) == self.menu.as_ref()) {
             let chooser = self.chooser(g, picker_theme, cx);
             let chooser = div()
                 .flex()
@@ -1125,7 +1109,9 @@ impl Render for Dock {
                     .flex()
                     .flex_col()
                     .min_h_0()
-                    .flex_1()
+                    .flex_none()
+                    .h(px(menu_h))
+                    .overflow_hidden()
                     .text_color(picker_theme.text)
                     .opacity(if picker_hidden { 0. } else { 1. })
                     .child(chooser),
@@ -1266,6 +1252,8 @@ fn dock_outline_path(
     if width <= 0. || height <= 0. || menu_h <= 0. {
         return None;
     }
+    let top = (height - model::STRIP - menu_h).max(0.);
+    let height = height - top;
     let r = radius.min(width * 0.5).min(height * 0.5);
     let m = menu_w.clamp(0., width);
     let s = strip_w.clamp(0., width);
@@ -1279,17 +1267,21 @@ fn dock_outline_path(
         Some(w) => gpui::PathBuilder::stroke(px(w)),
         None => gpui::PathBuilder::fill(),
     };
-    let pt = |x: f32, y: f32| gpui::point(px(x), px(y));
+    let pt = |x: f32, y: f32| gpui::point(px(x), px(top + y));
+    let offset = |(x, y): (f32, f32)| (x, top + y);
+    let arc = |b: &mut gpui::PathBuilder, from, to, center, clockwise| {
+        arc_quarter(b, offset(from), offset(to), offset(center), clockwise);
+    };
     if (s - m).abs() <= 0.01 {
         b.move_to(pt(r, 0.));
         b.line_to(pt(width - r, 0.));
-        arc_quarter(&mut b, (width - r, 0.), (width, r), (width - r, r), true);
+        arc(&mut b, (width - r, 0.), (width, r), (width - r, r), true);
         b.line_to(pt(width, height - r));
-        arc_quarter(&mut b, (width, height - r), (width - r, height), (width - r, height - r), true);
+        arc(&mut b, (width, height - r), (width - r, height), (width - r, height - r), true);
         b.line_to(pt(r, height));
-        arc_quarter(&mut b, (r, height), (0., height - r), (r, height - r), true);
+        arc(&mut b, (r, height), (0., height - r), (r, height - r), true);
         b.line_to(pt(0., r));
-        arc_quarter(&mut b, (0., r), (r, 0.), (r, r), true);
+        arc(&mut b, (0., r), (r, 0.), (r, r), true);
         b.close();
         return b.build().ok();
     }
@@ -1298,10 +1290,10 @@ fn dock_outline_path(
         // top corner radius and the concave fillet share the brim width.
         b.move_to(pt(mx + r, 0.));
         b.line_to(pt(mx + m - r, 0.));
-        arc_quarter(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
+        arc(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
         b.line_to(pt(mx + m, menu_h - f));
         if f > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (mx + m, menu_h - f),
                 (mx + m + f, menu_h),
@@ -1311,7 +1303,7 @@ fn dock_outline_path(
         }
         b.line_to(pt(sx + s - strip_rt, menu_h));
         if strip_rt > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (sx + s - strip_rt, menu_h),
                 (sx + s, menu_h + strip_rt),
@@ -1320,12 +1312,12 @@ fn dock_outline_path(
             );
         }
         b.line_to(pt(sx + s, height - r));
-        arc_quarter(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
+        arc(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
         b.line_to(pt(sx + r, height));
-        arc_quarter(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
+        arc(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
         b.line_to(pt(sx, menu_h + strip_rt));
         if strip_rt > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (sx, menu_h + strip_rt),
                 (sx + strip_rt, menu_h),
@@ -1335,7 +1327,7 @@ fn dock_outline_path(
         }
         b.line_to(pt(mx - f, menu_h));
         if f > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (mx - f, menu_h),
                 (mx, menu_h - f),
@@ -1344,17 +1336,17 @@ fn dock_outline_path(
             );
         }
         b.line_to(pt(mx, r));
-        arc_quarter(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
+        arc(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
         b.close();
     } else {
         // Wider menu overhanging a narrower strip. The menu bottom corner
         // and the concave join sit inside the overhang, never forming a horn.
         b.move_to(pt(mx + r, 0.));
         b.line_to(pt(mx + m - r, 0.));
-        arc_quarter(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
+        arc(&mut b, (mx + m - r, 0.), (mx + m, r), (mx + m - r, r), true);
         b.line_to(pt(mx + m, menu_h - menu_rb));
         if menu_rb > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (mx + m, menu_h - menu_rb),
                 (mx + m - menu_rb, menu_h),
@@ -1364,7 +1356,7 @@ fn dock_outline_path(
         }
         b.line_to(pt(sx + s + f, menu_h));
         if f > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (sx + s + f, menu_h),
                 (sx + s, menu_h + f),
@@ -1373,12 +1365,12 @@ fn dock_outline_path(
             );
         }
         b.line_to(pt(sx + s, height - r));
-        arc_quarter(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
+        arc(&mut b, (sx + s, height - r), (sx + s - r, height), (sx + s - r, height - r), true);
         b.line_to(pt(sx + r, height));
-        arc_quarter(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
+        arc(&mut b, (sx + r, height), (sx, height - r), (sx + r, height - r), true);
         b.line_to(pt(sx, menu_h + f));
         if f > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (sx, menu_h + f),
                 (sx - f, menu_h),
@@ -1388,7 +1380,7 @@ fn dock_outline_path(
         }
         b.line_to(pt(mx + menu_rb, menu_h));
         if menu_rb > 0.05 {
-            arc_quarter(
+            arc(
                 &mut b,
                 (mx + menu_rb, menu_h),
                 (mx, menu_h - menu_rb),
@@ -1397,7 +1389,7 @@ fn dock_outline_path(
             );
         }
         b.line_to(pt(mx, r));
-        arc_quarter(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
+        arc(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
         b.close();
     }
     b.build().ok()

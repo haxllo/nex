@@ -379,11 +379,17 @@ pub(super) struct HitArea {
     pub strip_width: i32,
     pub strip_height: i32,
     pub menu_width: i32,
+    pub menu_height: i32,
     pub radius: i32,
 }
 impl HitArea {
-    pub fn picker_bottom(self) -> i32 {
-        (self.height - self.strip_height).max(0)
+    pub fn drawn_menu_height(self, progress: f32, scale: f32) -> i32 {
+        let travel = (12. * scale).min(self.menu_height as f32 * 0.15);
+        self.menu_height - (travel * (1. - progress.clamp(0., 1.))).round() as i32
+    }
+
+    pub fn top(self) -> i32 {
+        self.height - self.strip_height - self.menu_height
     }
     pub fn contains(self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
@@ -391,12 +397,12 @@ impl HitArea {
         }
         let px = x as f32 + 0.5;
         let py = y as f32 + 0.5;
-        if self.picker_bottom() > 0 {
+        if self.menu_height > 0 {
             crate::overlay::dock_shape::union_sdf(
                 px,
-                py,
+                py - self.top() as f32,
                 self.width as f32,
-                self.height as f32,
+                (self.height - self.top()) as f32,
                 self.radius as f32,
                 self.menu_width as f32,
                 self.strip_width as f32,
@@ -404,10 +410,10 @@ impl HitArea {
             ) <= 0.0
         } else {
             crate::overlay::dock_shape::rounded_contains(
-                px,
-                py,
-                self.width as f32,
-                self.height as f32,
+                px - strip_offset_px(self.width, self.strip_width) as f32,
+                py - self.top() as f32,
+                self.strip_width as f32,
+                self.strip_height as f32,
                 self.radius as f32,
             )
         }
@@ -446,10 +452,41 @@ mod handoff_tests {
         }
     }
     #[test]
+    fn gpui_dock_envelope_only_intercepts_visible_rows() {
+        let strip = HitArea {
+            width: 163, height: 266, strip_width: 117, strip_height: 56,
+            menu_width: 163, menu_height: 0, radius: 16,
+        };
+        let picker = HitArea { menu_height: 82, ..strip };
+        let menu = HitArea { menu_height: 146, ..strip };
+        for area in [strip, picker, menu] {
+            assert!(area.contains(81, 232));
+            assert!(!area.contains(4, 232));
+            assert!(!area.contains(81, area.top() - 1));
+            assert!(area.contains(81, area.top()));
+        }
+        for area in [strip, picker, menu] {
+            let mut previous = 0;
+            for step in 0..=16 {
+                let drawn = area.drawn_menu_height(step as f32 / 16., 1.);
+                assert!((previous..=area.menu_height).contains(&drawn));
+                assert!(area.menu_height - drawn <= 12);
+                previous = drawn;
+            }
+            assert_eq!(previous, area.menu_height);
+        }
+        assert_eq!(menu.drawn_menu_height(0., 1.), 134);
+        assert!(!strip.contains(81, 170));
+        assert!(picker.contains(81, 170));
+        assert!(!picker.contains(81, 92));
+        assert!(menu.contains(81, 92));
+    }
+
+    #[test]
     fn tall_menu_keeps_the_pointer_only_over_its_visible_width() {
         let hit = HitArea {
             width: 301, height: 300, strip_width: 301, strip_height: 56,
-            menu_width: 163, radius: 16,
+            menu_width: 163, menu_height: 244, radius: 16,
         };
         assert!(!hit.contains(30, 80));
         assert!(hit.contains(150, 80));
@@ -465,6 +502,7 @@ mod handoff_tests {
             strip_width: 62,
             strip_height: 60,
             menu_width: 120,
+            menu_height: 70,
             radius: 8,
         };
         assert!(!hit.contains(6, 48));

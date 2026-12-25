@@ -164,6 +164,39 @@ fn gpui_dock_expanding_menu_requalifies_ink_on_a_retained_frame() {
 }
 
 #[test]
+fn gpui_dock_menu_morph_keeps_the_strip_on_a_retained_frame() {
+    use crate::overlay::dock_shape::SheetShape;
+
+    let (dev, ctx) = warp();
+    let size = (209, 240);
+    let bounds = Rect { l: 0, t: 0, r: 209, b: 240 };
+    let source = sample_fixture(&dev, size, 132);
+    let output = surface(&dev, size).unwrap();
+    let target = rtv(&dev, &output).unwrap();
+    let geometry = |y| {
+        let shape = if y == 184 {
+            SheetShape::Rounded
+        } else {
+            SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56 }
+        };
+        let sheet = Sheet { x: 0, y, w: size.0, h: size.1 - y, radius_dip: 16, shape };
+        Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap()
+    };
+    let mut lens = Composite::new(&dev, &ctx, geometry(184)).unwrap();
+    for y in [184, 88, 80, 76, 0, 8, 12, 184] {
+        lens.retarget(geometry(y), 1.).unwrap();
+        lens.draw(&source).unwrap();
+        lens.compose(&output, &target);
+        let pixels = readback(&dev, &ctx, &output, size);
+        for row in 0..size.1 {
+            if row == y || row == size.1 - 1 { continue; } // Antialiased rim.
+            let alpha = pixels[(row * size.0 + 104) as usize][3];
+            assert_eq!(alpha, if row < y { 0 } else { 255 }, "top={y} row={row}");
+        }
+    }
+}
+
+#[test]
 fn gpui_dock_union_warp_matches_the_outer_contour() {
     use crate::overlay::dock_shape::{SheetShape, union_sdf};
 

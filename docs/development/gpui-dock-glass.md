@@ -66,11 +66,12 @@ rim lighting use this same contour. The bend stays bounded by strip height
 and the local turn radius rather than growing with the menu height.
 
 A geometry change while the surface is live does not stop the capture or the
-composition target. The Dock publishes the new plan and pokes the worker, the
-same worker builds new crops and resizes its swapchain, and the acknowledged
-strip receipt stays live throughout, so a resize, menu open, close or
-hover-picker-to-action-menu promotion never falls back to solid while the lens
-re-clips. A placement-only decline during a transient window resize keeps the
+composition target. The client fits the largest current group plus its action
+rows, with the unused space excluded from the window region. Opening, closing
+and promoting a picker change the crop without moving the HWND or resizing
+either swap chain. With animations enabled the top edge travels up to 12 DIP
+over 160 ms while the strip stays pinned; reversing samples the current height.
+The worker retains the strip receipt as it re-clips. A placement-only decline during a transient window resize keeps the
 existing live show rather than stopping it; only a change of display, DPI,
 consent, capture exclusion or window identity retires the whole show. The
 worker keeps a GPU copy of the last accepted desktop frame, because Windows

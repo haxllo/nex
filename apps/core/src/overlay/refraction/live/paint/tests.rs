@@ -83,6 +83,32 @@ fn readback(
 }
 
 #[test]
+fn gpui_dock_ink_excludes_desktop_beside_the_menu() {
+    use crate::overlay::dock_shape::SheetShape;
+
+    let (dev, ctx) = warp();
+    let size = (600, 240);
+    let bounds = Rect { l: 0, t: 0, r: 600, b: 240 };
+    let sheet = Sheet {
+        x: 0, y: 0, w: 600, h: 240, radius_dip: 16,
+        shape: SheetShape::DockUnion { menu_w: 163, strip_w: 600, strip_h: 56 },
+    };
+    let geometry = Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap();
+    let mut pixels = vec![[0u8, 0, 0, 255]; 600 * 240];
+    for row in pixels.chunks_exact_mut(600).take(184) {
+        row[219..381].fill([255; 4]);
+    }
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(), SysMemPitch: 600 * 4, SysMemSlicePitch: 0,
+    };
+    let mut source = None;
+    unsafe { dev.CreateTexture2D(&descriptor(size), Some(&data), Some(&mut source)) }.unwrap();
+    let lens = Composite::new(&dev, &ctx, geometry).unwrap();
+    lens.draw(&source.unwrap()).unwrap();
+    assert_eq!(lens.lenses[0].as_ref().unwrap().ink.tone(), Some(InkTone::Black));
+}
+
+#[test]
 fn gpui_dock_union_warp_matches_the_outer_contour() {
     use crate::overlay::dock_shape::{SheetShape, union_sdf};
 

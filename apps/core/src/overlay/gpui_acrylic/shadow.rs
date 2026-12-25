@@ -303,7 +303,11 @@ impl Halo {
                     let t = (1. - shifted.max(0.) / (FEATHER_DIP * scale)).clamp(0., 1.);
                     ((65. * t * t).round() as u32) << 24
                 };
-                let ranges = if inside { [lo..center, far..hi] } else { [lo..hi, hi..hi] };
+                let ranges = if inside && !face.shape.is_union() {
+                    [lo..center, far..hi]
+                } else {
+                    [lo..hi, hi..hi]
+                };
                 for range in ranges {
                     for i in range { row[i] = row[i].max(alpha(i)); }
                 }
@@ -375,8 +379,9 @@ mod gpui_shadow_tests {
         let (w, h) = (px(if picker { 280 } else { 200 }), px(if picker { 184 } else { 56 }));
         let strip = Sheet {
             x: (w - px(200)) / 2, y: h - px(56), w: px(200), h: px(56), radius_dip: 16,
+    shape: crate::overlay::dock_shape::SheetShape::Rounded,
         };
-        let menu = picker.then_some(Sheet { x: 0, y: 0, w, h: px(120), radius_dip: 16 });
+        let menu = picker.then_some(Sheet { x: 0, y: 0, w, h: px(120), radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded });
         Geometry::new(w, h, dpi, strip, menu).unwrap()
     }
 
@@ -422,7 +427,7 @@ mod gpui_shadow_tests {
         let edge = Halo::new(-900, 90, work, geometry).unwrap();
         assert_eq!(edge.bounds.left, work.left);
         assert!(!a.same_mask(edge));
-        let huge = Geometry::new(4_000, 4_000, 96, Sheet { x: 0, y: 0, w: 4_000, h: 4_000, radius_dip: 16 }, None).unwrap();
+        let huge = Geometry::new(4_000, 4_000, 96, Sheet { x: 0, y: 0, w: 4_000, h: 4_000, radius_dip: 16, shape: crate::overlay::dock_shape::SheetShape::Rounded }, None).unwrap();
         assert!(Halo::new(0, 0, RECT { right: 4_000, bottom: 4_000, ..RECT::default() }, huge).is_none());
     }
 
@@ -457,6 +462,15 @@ fn distance(s: Sheet, scale: f32, x: f32, y: f32) -> f32 {
     let r = radius(s, scale);
     let x = x - s.x as f32;
     let y = y - s.y as f32;
+    if let crate::overlay::dock_shape::SheetShape::DockUnion {
+        menu_w, strip_w, strip_h,
+    } = s.shape
+    {
+        return crate::overlay::dock_shape::union_sdf(
+            x, y, s.w as f32, s.h as f32, r,
+            menu_w as f32, strip_w as f32, strip_h as f32,
+        );
+    }
     let dx = (r - x.min(s.w as f32 - x)).max(0.);
     let dy = (r - y.min(s.h as f32 - y)).max(0.);
     (dx * dx + dy * dy).sqrt() - r

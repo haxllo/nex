@@ -78,6 +78,7 @@ pub(crate) mod bar;
 pub(crate) mod taskbar;
 pub(crate) mod refraction;
 pub(crate) mod glass_ps;
+pub(crate) mod dock_shape;
 
 #[cfg(target_os = "windows")]
 pub use model::{OverlayEvent, OverlayRow, OverlayRowRole};

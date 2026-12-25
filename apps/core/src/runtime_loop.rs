@@ -999,6 +999,11 @@ fn pointer_near_dock(hwnd: isize, revealed: bool) -> bool {
             if !IsWindowVisible(hwnd).as_bool() || crate::overlay::probe::cloaked(hwnd.0) != 0 {
                 return None;
             }
+            // Transparent menu shoulders do not extend the keep zone.
+            #[cfg(feature = "gpui-panel")]
+            if crate::overlay::host::outside_native_dock(hwnd.0 as isize, point.x, point.y) {
+                return None;
+            }
             let mut bounds = RECT::default();
             GetWindowRect(hwnd, &mut bounds).ok()?;
             Some([bounds.left, bounds.top, bounds.right, bounds.bottom])

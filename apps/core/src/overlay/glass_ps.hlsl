@@ -48,6 +48,7 @@ cbuffer CB : register(b0)
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
     float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
     float4 uFade;    // x = whole-surface opacity (directional reveal/reverse fade)
+    float4 uUnion;   // xy = menu/strip half widths CSS px, z = menu height CSS px, w = 1 for Dock+menu union
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -203,6 +204,47 @@ float ShapeDist(float2 p, float2 h, float r, out float2 n)
     return max(q.x, q.y) - r;
 }
 
+// Rounded intersection of half planes. See dock_shape::union_sdf.
+float DockCorner(float x, float y, float r)
+{
+    float2 q = float2(x, y) + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float UnionDistOnly(float2 p, float2 h, float r)
+{
+    float m = uUnion.x;
+    float s = uUnion.y;
+    float x = abs(p.x);
+    r = min(r, min(m, s));
+    if (m == s)
+        return DockCorner(x - m, abs(p.y) - h.y, r);
+
+    // Reflect an overhang into a top hat. Only the exposed ledge has a
+    // horizontal edge; the entire throat retains its full optical depth.
+    float y = m < s ? p.y : -p.y;
+    float v = (p.y + h.y - uUnion.z) * (m < s ? 1.0 : -1.0);
+    float narrow = DockCorner(x - min(m, s), -h.y - y, r);
+    float wide = DockCorner(x - max(m, s), y - h.y, r);
+    float f = min(r, abs(m - s) * 0.5);
+    return x <= (m + s) * 0.5
+        ? max(wide, -DockCorner(-narrow, v, f))
+        : min(narrow, DockCorner(wide, -v, f));
+}
+
+float PanelShapeDist(float2 p, float2 h, float r, out float2 n)
+{
+    if (uUnion.w <= 0.5)
+        return ShapeDist(p, h, r, n);
+    float d = UnionDistOnly(p, h, r);
+    const float e = 0.02;
+    float dx = UnionDistOnly(p + float2(e, 0.0), h, r) - UnionDistOnly(p - float2(e, 0.0), h, r);
+    float dy = UnionDistOnly(p + float2(0.0, e), h, r) - UnionDistOnly(p - float2(0.0, e), h, r);
+    float len = length(float2(dx, dy));
+    n = len > 0.00001 ? float2(dx, dy) / len : float2(0.0, -1.0);
+    return d;
+}
+
 // Compact C2 positive part: exact max(x, 0) outside the join. Applied
 // only to the curve direction; it does not touch silhouette or distance.
 float ClassicPositive(float x, float k)
@@ -214,6 +256,12 @@ float ClassicPositive(float x, float k)
 float2 ClassicWindowNormal(float2 p, float2 h, float r, float B)
 {
     float rO = min(max(r, B), min(h.x, h.y));
+    if (uUnion.w > 0.5)
+    {
+        float2 n;
+        PanelShapeDist(p, h, rO, n);
+        return n;
+    }
     if (uClassic.x <= 0.5)
     {
         float2 n;
@@ -551,8 +599,23 @@ float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
         rO = min(uLiquid.y > 0.0 ? uLiquid.y : rB, half);
         width = min(uLiquid.x, min(0.98 * half, 1.32 * rO));
     }
+    // The added height is not extra lens thickness. Keep opposing bends
+    // apart on the strip and limit travel around the tighter shoulder.
+    if (uUnion.w > 0.5)
+    {
+        float stripH = 2.0 * h.y - uUnion.z;
+        width = min(width, 0.36 * stripH);
+        float stepRadius = abs(uUnion.x - uUnion.y) * 0.5;
+        if (stepRadius > 0.0)
+        {
+            float2 shoulder = float2(max(uUnion.x, uUnion.y), uUnion.z - h.y);
+            float away = length(float2(abs(p.x), p.y) - shoulder);
+            float local = max(1.0, min(r, stepRadius));
+            width = lerp(min(width, local), width, smoothstep(local, local + width, away));
+        }
+    }
     float2 bendN;
-    float depth = -ShapeDist(p, h, rO, bendN);
+    float depth = -PanelShapeDist(p, h, rO, bendN);
     float t = saturate(depth / width);
     // Snell at the lip sets the ray travel. Ease the transmitted
     // ray through zero to an opposing shoulder, then back to flat.
@@ -587,10 +650,10 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     // showed a faint 45 degree line in the corners it does not face.
     float2 n = ClassicWindowNormal(p, h, r, B);
     float2 nTrue;
-    float D = -ShapeDist(p, h, r, nTrue);           // depth into the glass, CSS px
+    float D = -PanelShapeDist(p, h, r, nTrue);      // depth into the glass, CSS px
     float2 nE;                                      // outline: coverage, rim light and shadow use the outline's own centre (uSub.zw, zero in normal use); its normal is not used
     float2 pE = (pw - uSub.zw) / s;
-    float DE = -ShapeDist(pE, h, r, nE);
+    float DE = -PanelShapeDist(pE, h, r, nE);
     // STEP 7: edge coverage. Point mode: crisp, a pixel whose centre is 0.5 px or more inside is fully covered (the screenshot's clip).
     // Smooth mode: a ramp one pixel wide centred on the contour. The Liquid
     // live silhouette supersamples the band (8x8 sub-pixel area coverage) so
@@ -615,7 +678,9 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
                 [loop] for (int sx = 0; sx < 8; ++sx) {
                     float2 offset = (float2(sx, sy) + 0.5) / 8.0 - 0.5;
                     float2 ignore;
-                    float depth = -ShapeDist(pE + offset / s, h, r, ignore);
+                    float2 sampleP = pE + offset / s;
+                    float depth = uUnion.w > 0.5 ? -UnionDistOnly(sampleP, h, r)
+                                                 : -ShapeDist(sampleP, h, r, ignore);
                     acc += saturate(depth * s * 8.0 + 0.5);
                 }
             }
@@ -649,7 +714,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     [branch] if (uD.y > 0.0)
     {
         float2 n2;
-        float d2 = ShapeDist(pE - float2(0.0, uD.z), h, r, n2);
+        float d2 = PanelShapeDist(pE - float2(0.0, uD.z), h, r, n2);
         float t = saturate(d2 / max(uD.w, 0.01));
         sh = uD.y * (1.0 - t * t * (3.0 - 2.0 * t)) * (1.0 - cov);
     }
@@ -850,7 +915,7 @@ float4 PSClassicCornerMap(float4 pos : SV_Position) : SV_Target
     float r = min(uShape.z, min(h.x, h.y));
     float B = max(4.0, min(uA.z, min(2.0 * h.x, 2.0 * h.y) * uA.y));
     float2 ignore;
-    float D = -ShapeDist(p, h, r, ignore);
+    float D = -PanelShapeDist(p, h, r, ignore);
     float2 n = ClassicWindowNormal(p, h, r, B);
     float2 v = LensOffset(p, h, r, n, WindowRimShift(saturate(D / B), B, uA.x));
     if (uA.w != 1.0) v += -p * (1.0 - 1.0 / uA.w);

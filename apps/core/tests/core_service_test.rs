@@ -691,7 +691,17 @@ fn maintenance_repairs_index_drift_from_store() {
     // First pass records the store count; second confirms it is stable.
     service.maintain_search_index();
     service.maintain_search_index();
-    assert_eq!(service.search_index_doc_count(), Some(6));
+    // A Windows reader can still see the previous generation immediately
+    // after commit. Wait for visibility without running a third repair.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let count = service.search_index_doc_count();
+        if count == Some(6) || std::time::Instant::now() >= deadline {
+            assert_eq!(count, Some(6));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]

@@ -27,6 +27,7 @@ struct Lens {
     plane: Plane,
     ink: SurfaceInk,
     watch: Watch,
+    menu: Option<(SurfaceInk, Watch)>,
 }
 
 fn capacity(panel: (u32, u32)) -> (u32, u32) {
@@ -34,6 +35,22 @@ fn capacity(panel: (u32, u32)) -> (u32, u32) {
         panel.0.max(1).next_power_of_two(),
         panel.1.max(1).next_power_of_two(),
     )
+}
+
+// Compare menu bounds in backdrop pixels, not the enclosing union. Strip
+// width animations don't need to requalify an unmoved, fixed-width menu.
+fn menu_bounds(plane: Plane) -> Option<(u64, u32, u32, u32)> {
+    let sheet = plane.sheet;
+    let crate::overlay::dock_shape::SheetShape::DockUnion { menu_w, strip_h, .. } = sheet.shape else {
+        return None;
+    };
+    let crop = plane.crop;
+    Some((
+        2 * u64::from(crop.left + crop.pad) + u64::from(sheet.w - menu_w),
+        crop.top + crop.pad,
+        menu_w,
+        sheet.h - strip_h,
+    ))
 }
 
 impl Lens {
@@ -47,6 +64,7 @@ impl Lens {
         let pixels = surface(device, capacity)?;
         let target = rtv(device, &pixels)?;
         let ink = shader.surface_ink(None)?;
+        let menu = plane.sheet.shape.is_union().then(|| shader.dock_menu_ink()).transpose()?;
         Ok(Self {
             shader,
             pixels,
@@ -55,6 +73,7 @@ impl Lens {
             plane,
             ink,
             watch: Watch::default(),
+            menu: menu.map(|ink| (ink, Watch::default())),
         })
     }
 
@@ -73,6 +92,16 @@ impl Lens {
         // Reuse the compiled shader, samplers, ink classifier and palette
         // watch across every morph frame. Recreating the ink classifier used
         // to compile a pixel shader and block on a GPU readback each frame.
+        if !plane.sheet.shape.is_union() {
+            self.menu = None;
+        } else if let Some((ink, watch)) = &mut self.menu {
+            if menu_bounds(self.plane) != menu_bounds(plane) {
+                ink.requalify_placement();
+                *watch = Watch::default();
+            }
+        } else {
+            self.menu = Some((self.shader.dock_menu_ink()?, Watch::default()));
+        }
         self.plane = plane;
         Ok(())
     }
@@ -93,6 +122,18 @@ impl Lens {
         let mut look = *look;
         if output != crop.panel {
             look.sample_offset = (sheet.x, sheet.y);
+        }
+        if let crate::overlay::dock_shape::SheetShape::DockUnion {
+            menu_w, strip_w, strip_h,
+        } = sheet.shape
+        {
+            let scale = dpi as f32 / 96.0;
+            look.union_shape = [
+                menu_w as f32 / (2.0 * scale),
+                strip_w as f32 / (2.0 * scale),
+                (sheet.h.saturating_sub(strip_h)) as f32 / scale,
+                1.0,
+            ];
         }
         let result = self.shader.draw_with_surface_ink(
             source,
@@ -272,10 +313,26 @@ impl Composite {
         destination.present()
     }
 
+    pub(super) fn menu_needs_ink(&self) -> bool {
+        self.lenses[0].as_ref().and_then(|lens| lens.menu.as_ref())
+            .is_some_and(|(ink, _)| ink.needs_qualification())
+    }
+
     pub(super) fn acknowledge(&self, tickets: &[Option<Ticket>]) -> Result<(), String> {
         for (lens, ticket) in self.lenses.iter().zip(tickets) {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
                 let tone = lens.ink.tone().ok_or("missing glass ink")?;
+                ticket.acknowledge(tone);
+            }
+        }
+        if let (Some(lens), Some(ticket)) = (&self.lenses[0], &tickets[1])
+            && let Some((ink, _)) = &lens.menu
+            && (ticket.pending() || ink.needs_qualification())
+        {
+            let tone = lens.shader.qualify_dock_menu_ink(ink)?;
+            if let Some(held) = ticket.ink() {
+                ticket.switch_ink(held, tone);
+            } else {
                 ticket.acknowledge(tone);
             }
         }
@@ -285,6 +342,9 @@ impl Composite {
     pub(super) fn note_frame(&mut self, stamp: i64, now: Instant) {
         for lens in self.lenses.iter_mut().flatten() {
             lens.watch.note_frame(stamp, now);
+            if let Some((_, watch)) = &mut lens.menu {
+                watch.note_frame(stamp, now);
+            }
         }
     }
 
@@ -298,6 +358,14 @@ impl Composite {
             if let (Some(lens), Some(ticket)) = (lens, ticket) {
                 lens.vote(ticket, now, wake)?;
             }
+        }
+        if let (Some(lens), Some(ticket)) = (&mut self.lenses[0], &tickets[1])
+            && let Some((ink, watch)) = &mut lens.menu
+            && ticket.ink().is_some()
+            && !ink.needs_qualification()
+            && watch.update_liquid(&lens.shader, ink, ticket, now)?
+        {
+            wake();
         }
         Ok(())
     }

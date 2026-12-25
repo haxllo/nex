@@ -458,6 +458,19 @@ const VK_RSHIFT: u32 = 0xA1;
 // GetAsyncKeyState reports false once the WebView consumes Ctrl-down.
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "gpui-panel")]
+static NATIVE_ALT_TAB: AtomicBool = AtomicBool::new(false);
+
+/// Prime auto-hide through the normal reveal policy. Once Windows gets the
+/// first Tab it owns the entire chord, even if the Dock paints mid-cycle.
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn dock_reveal_requested() -> bool {
+    ALT_DOWN.load(Ordering::Acquire)
+        && !CTRL_DOWN.load(Ordering::Acquire)
+        && !NATIVE_ALT_TAB.load(Ordering::Acquire)
+        && !super::host::RECORDING_HOTKEY.load(Ordering::Acquire)
+        && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_ALT as i32) < 0 }
+}
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 
 
@@ -682,6 +695,33 @@ unsafe fn keyboard_hook_proc_inner(
             VK_LSHIFT | VK_RSHIFT => SHIFT_DOWN.store(is_keydown, Ordering::SeqCst),
             _ => {}
         }
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    if !injected && (is_keydown || is_keyup) {
+        use super::gpui_host::native_dock::switcher;
+        let handled = match vk {
+            0x09 if is_keydown
+                && ALT_DOWN.load(Ordering::SeqCst)
+                && !CTRL_DOWN.load(Ordering::SeqCst)
+                && !WIN_PRESS_ACTIVE.load(Ordering::SeqCst)
+                && !OVERLAY_VISIBLE.load(Ordering::SeqCst)
+                && !super::host::RECORDING_HOTKEY.load(Ordering::SeqCst)
+                && !NATIVE_ALT_TAB.load(Ordering::Acquire)
+                && ctx.target_key != vk => {
+                    let taken = switcher::step(SHIFT_DOWN.load(Ordering::SeqCst));
+                    NATIVE_ALT_TAB.store(!taken, Ordering::Release);
+                    taken
+                }
+            VK_LMENU | VK_RMENU if is_keyup => {
+                NATIVE_ALT_TAB.store(false, Ordering::Release);
+                switcher::finish(true);
+                false
+            }
+            0x1B if is_keydown => switcher::finish(false),
+            _ => false,
+        };
+        if handled { return 1; }
     }
 
     // Recording a hotkey in Settings: a bare Win tap must not open Start.

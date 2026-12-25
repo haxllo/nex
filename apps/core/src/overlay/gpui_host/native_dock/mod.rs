@@ -3,6 +3,8 @@
 //! presentation. The runtime owns Explorer and its independent recovery route.
 mod hwnd;
 mod label;
+pub(crate) mod switcher;
+mod thumbnail;
 mod reserve;
 mod model;
 pub(crate) use model::current_turn;
@@ -381,6 +383,7 @@ pub(crate) fn expired() -> Option<u32> {
         .then_some(epoch)
 }
 pub(crate) fn cancel() {
+    switcher::finish(false);
     OPEN_PICKER.store(0, Ordering::Release);
     let previous = DESIRED.swap(0, Ordering::AcqRel);
     PLACED.store(0, Ordering::Release);
@@ -562,14 +565,14 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
             if crate::overlay::refraction::launcher::capture_excluded(raw) != exclude {
                 crate::overlay::refraction::set_capture_exclusion(raw, exclude);
             }
-            let Ok((groups, rows, hold)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
+            let Ok((groups, rows, hold, preview)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             };
             if !owns(epoch) {
                 continue;
             }
-            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, hold) {
+            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, hold, preview) {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             }

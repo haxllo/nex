@@ -816,6 +816,10 @@ impl crate::overlay::shell_surface::DockHost for DesktopHost<'_> {
         self.settings_opening
     }
     fn near_edge(&self, revealed: bool) -> bool {
+        #[cfg(feature = "gpui-panel")]
+        if crate::overlay::hotkey::dock_reveal_requested() {
+            return true;
+        }
         pointer_near_dock(crate::overlay::host::dock_hwnd(), revealed)
     }
     fn recovery_fresh(&self) -> bool {

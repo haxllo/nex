@@ -51,13 +51,11 @@ pub(crate) struct UnionRadii {
 pub(crate) fn union_radii(radius: f32, menu_w: f32, strip_w: f32) -> UnionRadii {
     let diff = ((strip_w - menu_w).abs() * 0.5).max(0.0);
     if strip_w > menu_w {
-        // Split a narrow brim evenly between the exposed shoulder and the
-        // concave join so the two curves form one smooth S-bend.
-        let strip_top = radius.min(diff * 0.5);
+        let strip_top = radius.min(diff);
         let fillet = radius.min((diff - strip_top).max(0.0));
         UnionRadii { menu_bottom: 0.0, strip_top, fillet }
     } else if strip_w < menu_w {
-        let menu_bottom = radius.min(diff * 0.5);
+        let menu_bottom = radius.min(diff);
         let fillet = radius.min((diff - menu_bottom).max(0.0));
         UnionRadii { menu_bottom, strip_top: 0.0, fillet }
     } else {
@@ -220,8 +218,8 @@ mod tests {
         let (menu_w, strip_w, strip_h) = (163.0, 171.0, 56.0);
         let mh = h - strip_h;
         let radii = union_radii(r, menu_w, strip_w);
-        assert_eq!(radii.strip_top, 2.0);
-        assert_eq!(radii.fillet, 2.0);
+        assert_eq!(radii.strip_top, 4.0);
+        assert_eq!(radii.fillet, 0.0);
         // Both sides of the tiny brim meet the strip without a gap.
         assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 2.0, mh - 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);
         assert!(union_sdf(w * 0.5 + menu_w * 0.5 - 2.0, mh + 1.0, w, h, r, menu_w, strip_w, strip_h) < 0.0);

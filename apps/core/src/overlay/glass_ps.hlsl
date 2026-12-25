@@ -240,12 +240,12 @@ float UnionDistOnly(float2 p, float2 h, float r)
     float fillet = 0.0;
     if (s > m)
     {
-        stripTop = min(r, diff * 0.5);
+        stripTop = min(r, diff);
         fillet = min(r, max(0.0, diff - stripTop));
     }
     else if (s < m)
     {
-        menuBottom = min(r, diff * 0.5);
+        menuBottom = min(r, diff);
         fillet = min(r, max(0.0, diff - menuBottom));
     }
     float d = BoxDistV(
@@ -274,14 +274,10 @@ float PanelShapeDist(float2 p, float2 h, float r, out float2 n)
 {
     if (uUnion.w <= 0.5)
         return ShapeDist(p, h, r, n);
-    // The union silhouette always follows its true contour radius. Using the
-    // larger optical radius here changed which fillet existed and made the
-    // neck refract as if the menu and Dock were separate outlines.
-    float ur = min(uShape.z, min(h.x, h.y));
-    float d = UnionDistOnly(p, h, ur);
+    float d = UnionDistOnly(p, h, r);
     const float e = 0.02;
-    float dx = UnionDistOnly(p + float2(e, 0.0), h, ur) - UnionDistOnly(p - float2(e, 0.0), h, ur);
-    float dy = UnionDistOnly(p + float2(0.0, e), h, ur) - UnionDistOnly(p - float2(0.0, e), h, ur);
+    float dx = UnionDistOnly(p + float2(e, 0.0), h, r) - UnionDistOnly(p - float2(e, 0.0), h, r);
+    float dy = UnionDistOnly(p + float2(0.0, e), h, r) - UnionDistOnly(p - float2(0.0, e), h, r);
     float len = length(float2(dx, dy));
     n = len > 0.00001 ? float2(dx, dy) / len : float2(0.0, -1.0);
     return d;
@@ -663,6 +659,19 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     float2 p = pw / s;                              // CSS px
     float2 h = uShape.xy;
     float r = min(uShape.z, min(h.x, h.y));
+    // Fade the bright rim through the Dock/menu neck so the shared outline
+    // still reads as one continuous pane instead of a border across the join.
+    float rimFade = 1.0;
+    if (uUnion.w > 0.5)
+    {
+        float diff = abs(uUnion.y - uUnion.x);
+        float zone = max(6.0, min(18.0, diff));
+        float joint = -h.y + uUnion.z;
+        float inY = 1.0 - smoothstep(zone, zone + 8.0, abs(p.y - joint));
+        float minHalf = min(uUnion.x, uUnion.y);
+        float inX = smoothstep(minHalf - 10.0, minHalf + 6.0, abs(p.x));
+        rimFade = 1.0 - 0.85 * inY * inX;
+    }
     // Rim width B (CSS px). Needed before the optics now, see the next comment.
     float B = max(4.0, min(uA.z, min(2.0 * h.x, 2.0 * h.y) * uA.y));
     // DEPTH AND DIRECTION. A window's corner radius (8 px) is far smaller than the rim width B (about 30 px).
@@ -903,6 +912,8 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             shade = 0.19 * (1.0 - glint) * lineWeight;
             alpha = soft * aa * uC.y;
         }
+        alpha *= rimFade;
+        shade *= rimFade;
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
         [branch] if (uOpt.z > 0.5 && uClassic.w <= 0.5)

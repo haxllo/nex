@@ -1829,6 +1829,93 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                 crate::window_list::apply_dock_action(update, target, action);
                             }
                         }
+                        Event::Quick(epoch, request) => {
+                            use native_dock::quick::Request;
+                            if dock_mode && !launcher_active && native_dock::can_dispatch(epoch)
+                                && dock_presentation.accepts_input(DockRenderer::NativeGpui, epoch)
+                                && state.lock().is_ok_and(|s| !s.visible)
+                            {
+                                match request {
+                                    Request::OpenSettings => {
+                                        let _ = event_tx.send(OverlayEvent::OpenSettings);
+                                    }
+                                    Request::DockAutoHide(on) => {
+                                        let _ = event_tx.send(OverlayEvent::SetDockAutoHide(on));
+                                    }
+                                    Request::TrayMenu(id) => {
+                                        if let Some(event) = crate::overlay::tray::menu_event(id) {
+                                            let _ = event_tx.send(event());
+                                        }
+                                    }
+                                    Request::Uri(uri) => {
+                                        std::thread::spawn(move || {
+                                            if let Err(error) =
+                                                crate::action_executor::launch_open_target(uri)
+                                            {
+                                                crate::logging::warn(
+                                                    &format!("[nex][dock] quick action open failed: {error:?}"),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    Request::ShellShortcut { key, fallback } => {
+                                        std::thread::spawn(move || {
+                                            crate::overlay::bar::native::center::open_shell_shortcut(
+                                                key,
+                                                fallback,
+                                                "quick shortcut",
+                                            );
+                                        });
+                                    }
+                                    Request::Radio { panel, on, device_id } => {
+                                        std::thread::spawn(move || {
+                                            let fresh = crate::status::read();
+                                            if let Some(radio) =
+                                                crate::overlay::bar::native::menu_model::radio_action(
+                                                    panel,
+                                                    panel,
+                                                    on,
+                                                    Some(&device_id),
+                                                    &fresh,
+                                                )
+                                            {
+                                                crate::status::set_checked_radio(radio, on);
+                                            }
+                                        });
+                                    }
+                                    Request::Audio(action) => {
+                                        std::thread::spawn(move || {
+                                            if let Err(error) =
+                                                crate::audio_mixer::checked::apply(action)
+                                            {
+                                                crate::logging::warn(
+                                                    &format!("[nex][dock] quick audio action: {error}"),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    Request::ConnectWifi(ssid) => {
+                                        std::thread::spawn(move || {
+                                            match crate::status::connect_wifi(&ssid) {
+                                                Ok(crate::status::WifiConnect::NeedsPassword) => {
+                                                    if let Err(error) = crate::action_executor::launch_open_target("ms-availablenetworks:") {
+                                                        crate::logging::warn(
+                                                            &format!("[nex][dock] available networks: {error:?}"),
+                                                        );
+                                                    }
+                                                }
+                                                Ok(_) => {}
+                                                Err(error) => {
+                                                    crate::logging::warn(
+                                                        &format!("[nex][dock] Wi-Fi connect: {error}"),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         Event::Painted(proof) => {
                             let epoch = proof.epoch;
                             if !native_dock::owns(epoch)

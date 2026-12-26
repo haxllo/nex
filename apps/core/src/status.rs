@@ -334,6 +334,233 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
     out
 }
 
+/// One scanned Wi-Fi network. `profile` is Windows' saved-profile name for a
+/// known network, empty when there is none; it is never sent to a renderer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// 0-100 as reported by WLAN.
+    pub signal: u8,
+    pub secure: bool,
+    pub known: bool,
+    pub connected: bool,
+    pub profile: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiConnect {
+    Connected,
+    /// Secured and unknown: joining needs a password prompt, which belongs
+    /// to Windows Settings, not a silent retry here.
+    NeedsPassword,
+}
+
+fn dedupe_wifi(mut found: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
+    let mut out: Vec<WifiNetwork> = Vec::new();
+    for w in found.drain(..) {
+        match out.iter_mut().find(|o| o.ssid == w.ssid) {
+            Some(o) => {
+                o.signal = o.signal.max(w.signal);
+                o.known |= w.known;
+                o.secure |= w.secure;
+                o.connected |= w.connected;
+                if o.profile.is_empty() {
+                    o.profile = w.profile;
+                }
+            }
+            None => out.push(w),
+        }
+    }
+    out.sort_by_key(|w| (!w.connected, !w.known, std::cmp::Reverse(w.signal)));
+    out.truncate(32);
+    out
+}
+
+#[cfg(windows)]
+struct Wlan {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    interface: windows_sys::core::GUID,
+}
+
+#[cfg(windows)]
+impl Wlan {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::NetworkManagement::WiFi::{
+            WLAN_INTERFACE_INFO_LIST, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+        };
+        unsafe {
+            let (mut version, mut handle) = (0u32, std::ptr::null_mut());
+            if WlanOpenHandle(2, std::ptr::null_mut(), &mut version, &mut handle) != 0 {
+                return None;
+            }
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            let mut w = Wlan { handle, interface: windows_sys::core::GUID::default() };
+            if WlanEnumInterfaces(handle, std::ptr::null_mut(), &mut list) != 0 || list.is_null() {
+                return None;
+            }
+            let found = (*list).dwNumberOfItems > 0;
+            if found {
+                w.interface = (*list).InterfaceInfo[0].InterfaceGuid;
+            }
+            WlanFreeMemory(list.cast());
+            found.then_some(w)
+        }
+    }
+
+    fn list(&self) -> Result<Vec<WifiNetwork>, String> {
+        use windows_sys::Win32::NetworkManagement::WiFi::{
+            WLAN_AVAILABLE_NETWORK_LIST, WlanFreeMemory, WlanGetAvailableNetworkList,
+        };
+        unsafe {
+            let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+            let code = WlanGetAvailableNetworkList(
+                self.handle,
+                &self.interface,
+                0,
+                std::ptr::null_mut(),
+                &mut list,
+            );
+            if code != 0 || list.is_null() {
+                return Err(format!("available networks unavailable ({code})"));
+            }
+            let items =
+                std::slice::from_raw_parts((*list).Network.as_ptr(), (*list).dwNumberOfItems as usize);
+            let out: Vec<WifiNetwork> = items
+                .iter()
+                .filter_map(|n| {
+                    let s = &n.dot11Ssid;
+                    let len = (s.uSSIDLength as usize).min(32);
+                    let ssid = String::from_utf8_lossy(&s.ucSSID[..len]).into_owned();
+                    (!ssid.is_empty()).then(|| WifiNetwork {
+                        ssid,
+                        signal: n.wlanSignalQuality.min(100) as u8,
+                        secure: n.bSecurityEnabled != 0,
+                        known: n.dwFlags & 2 != 0,
+                        connected: n.dwFlags & 1 != 0,
+                        profile: wide_string(n.strProfileName.as_ptr()),
+                    })
+                })
+                .collect();
+            WlanFreeMemory(list.cast());
+            Ok(dedupe_wifi(out))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Wlan {
+    fn drop(&mut self) {
+        use windows_sys::Win32::NetworkManagement::WiFi::WlanCloseHandle;
+        unsafe {
+            let _ = WlanCloseHandle(self.handle, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wifi_networks_fresh() -> Vec<WifiNetwork> {
+    Wlan::open().and_then(|w| w.list().ok()).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn wifi_networks_fresh() -> Vec<WifiNetwork> {
+    Vec::new()
+}
+
+/// Scanned networks, cached briefly: a WLAN scan is a radio operation and
+/// the status poll must not run one on every read.
+pub fn wifi_networks() -> Vec<WifiNetwork> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<WifiNetwork>)>> =
+        std::sync::Mutex::new(None);
+    let mut slot = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, list)) = slot.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(15)
+    {
+        return list.clone();
+    }
+    let list = wifi_networks_fresh();
+    *slot = Some((std::time::Instant::now(), list.clone()));
+    list
+}
+
+#[cfg(windows)]
+fn open_wifi_profile(ssid: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let s = esc(ssid);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{s}</name><SSIDConfig><SSID><name>{s}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><MSM><security><authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption></security></MSM></WLANProfile>"
+    )
+}
+
+/// Join a scanned network when Windows can do it without asking us for a
+/// password: already-connected, a saved profile, or an open network. A
+/// secured unknown network is reported, never guessed at. Re-lists first so
+/// a stale row cannot join a network that has gone or changed kind.
+pub fn connect_wifi(ssid: &str) -> Result<WifiConnect, String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::WiFi::{
+            WLAN_CONNECTION_PARAMETERS, WlanConnect, WlanSetProfile, dot11_BSS_type_any,
+            wlan_connection_mode_profile,
+        };
+        let wlan = Wlan::open().ok_or("no Wi-Fi interface available")?;
+        let found = wlan
+            .list()?
+            .into_iter()
+            .find(|w| w.ssid == ssid)
+            .ok_or("network is no longer available")?;
+        if found.connected {
+            return Ok(WifiConnect::Connected);
+        }
+        let profile = if found.known && !found.profile.is_empty() {
+            found.profile.clone()
+        } else if !found.secure {
+            let xml: Vec<u16> = open_wifi_profile(&found.ssid)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut reason = 0u32;
+            let code = unsafe {
+                WlanSetProfile(
+                    wlan.handle,
+                    &wlan.interface,
+                    0,
+                    xml.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut reason,
+                )
+            };
+            if code != 0 {
+                return Err(format!("could not save Wi-Fi profile ({code})"));
+            }
+            found.ssid.clone()
+        } else {
+            return Ok(WifiConnect::NeedsPassword);
+        };
+        let name: Vec<u16> = profile.encode_utf16().chain(std::iter::once(0)).collect();
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: name.as_ptr(),
+            dot11BssType: dot11_BSS_type_any,
+            ..Default::default()
+        };
+        let code = unsafe {
+            WlanConnect(wlan.handle, &wlan.interface, &params, std::ptr::null_mut())
+        };
+        if code != 0 {
+            return Err(format!("could not join Wi-Fi network ({code})"));
+        }
+        Ok(WifiConnect::Connected)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ssid;
+        Err("Wi-Fi is unavailable".into())
+    }
+}
+
 /// Classic Bluetooth devices Windows reports without doing an inquiry. Neither
 /// a remembered name nor a live device implies that a generic Connect API exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -502,6 +729,11 @@ pub struct Status {
     /// answer to "can this machine reach the network", and a list that showed every
     /// adapter would make the panel a device manager rather than a status.
     pub networks: Vec<NetworkAdapter>,
+    /// Scanned Wi-Fi networks from the first WLAN interface. Skipped on the
+    /// wire: the list is a panel input, not strip state, and rescanning is
+    /// cached in `wifi_networks` rather than serialized every poll.
+    #[serde(skip)]
+    pub wifi_networks: Vec<WifiNetwork>,
     /// Whether a Bluetooth radio is present and switched on.
     pub bluetooth: bool,
     /// Remembered/connected classic devices as reported by Windows.
@@ -565,6 +797,7 @@ pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status
         battery: battery(),
         network: network(),
         networks: networks(),
+        wifi_networks: wifi_networks(),
         bluetooth: bluetooth(),
         bluetooth_devices: bluetooth_devices(),
         audio: audio(),
@@ -1760,6 +1993,29 @@ mod tests {
         radio.device_id = "first".into();
         let failure = &status.radio_failures[0];
         assert!(!failure.matches(&radio, failure.at + std::time::Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn wifi_scan_dedupes_by_ssid_keeping_strongest_signal_first() {
+        let net = |ssid: &str, signal: u8, connected: bool, known: bool| WifiNetwork {
+            ssid: ssid.into(),
+            signal,
+            secure: true,
+            known,
+            connected,
+            profile: String::new(),
+        };
+        let out = dedupe_wifi(vec![
+            net("far", 20, false, false),
+            net("home", 40, false, true),
+            net("home", 85, false, true),
+            net("phone", 90, true, true),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].ssid, "phone");
+        assert_eq!(out[1].ssid, "home");
+        assert_eq!(out[1].signal, 85);
+        assert_eq!(out[2].ssid, "far");
     }
 
     #[test]

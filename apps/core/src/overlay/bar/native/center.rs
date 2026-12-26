@@ -8,7 +8,7 @@ use super::{
 use crate::status::Status;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Page {
+pub(crate) enum Page {
     Home,
     Outputs,
     Mixer,
@@ -34,7 +34,7 @@ pub(super) fn mic_output(machine: &Status) -> Option<String> {
 }
 
 impl Page {
-    pub(super) fn source(self) -> Hit {
+    pub(crate) fn source(self) -> Hit {
         match self {
             Self::Home | Self::Tools => Hit::Controls,
             Self::Outputs | Self::Mixer | Self::Playing => Hit::Sound,
@@ -61,7 +61,7 @@ impl Page {
         usize::from(self != Self::Home)
     }
 
-    pub(super) fn panel(self, machine: &Status, dock_auto_hide: bool) -> Panel {
+    pub(crate) fn panel(self, machine: &Status, dock_auto_hide: bool) -> Panel {
         let mut detail = match self {
             Self::Home => return home_panel(machine, dock_auto_hide, &HomeMedia::default()),
             Self::Playing => return playing_panel(machine, &HomeMedia::default()),
@@ -181,14 +181,14 @@ impl HomeRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MediaButton {
+pub(crate) enum MediaButton {
     Previous,
     PlayPause,
     Next,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum QuickAction {
+pub(crate) enum QuickAction {
     Focus,
     Cast,
     NightLight,
@@ -545,7 +545,7 @@ pub(super) fn playing_panel(machine: &Status, media: &HomeMedia) -> Panel {
 /// Invoke documented Windows shortcuts only from a validated explicit tile
 /// click, after the popup has relinquished focus. Never release a modifier
 /// that the user actually holds; the equivalent settings route is a fallback.
-pub(super) fn open_shell_shortcut(key: u16, fallback: &'static str, what: &'static str) {
+pub(crate) fn open_shell_shortcut(key: u16, fallback: &'static str, what: &'static str) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,

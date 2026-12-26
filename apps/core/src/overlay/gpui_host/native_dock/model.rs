@@ -16,6 +16,14 @@ pub(super) const HEADER: f32 = 36.;
 pub(super) const PICKER_PADDING: f32 = 12.;
 /// Hover label gap above the strip; the open menu itself has no gap.
 pub(super) const PICKER_GAP: f32 = 8.;
+/// The quick-settings pill is its own island right of the strip, never part
+/// of it: same height, separated by one gap, panel anchored to its edge.
+pub(super) const PILL_W: f32 = 148.;
+pub(super) const PILL_GAP: f32 = 8.;
+pub(super) const PANEL_W: f32 = 384.;
+/// Rows of popup height always reserved for the quick panel, so opening it
+/// never resizes the client (the same rule as the app menu reservation).
+pub(super) const QUICK_RESERVE_ROWS: usize = 16;
 const MAX_WIDTH: f32 = 960.;
 
 pub(super) fn strip_width(groups: usize) -> f32 {
@@ -381,6 +389,28 @@ pub(super) struct HitArea {
     pub menu_width: i32,
     pub menu_height: i32,
     pub radius: i32,
+    pub pill_width: i32,
+    pub pill_gap: i32,
+    /// Quick panel height in px; 0 when closed. Mutually exclusive with the
+    /// app menu (`menu_height`), which keeps the centered union shape.
+    pub quick_h: i32,
+}
+
+impl HitArea {
+    pub fn pill_left(self) -> i32 {
+        strip_offset_px(self.width, self.strip_width) + self.strip_width + self.pill_gap
+    }
+
+    /// `(left, top, width, height)` of the quick panel, above the pill.
+    pub fn panel_rect(self) -> (i32, i32, i32, i32) {
+        let right = self.pill_left() + self.pill_width;
+        (
+            (right - self.menu_width).max(0),
+            (self.height - self.strip_height - self.pill_gap - self.quick_h).max(0),
+            self.menu_width,
+            self.quick_h,
+        )
+    }
 }
 impl HitArea {
     pub fn drawn_menu_height(self, progress: f32, scale: f32) -> i32 {
@@ -409,13 +439,37 @@ impl HitArea {
                 self.strip_height as f32,
             ) <= 0.0
         } else {
-            crate::overlay::dock_shape::rounded_contains(
+            let in_strip = crate::overlay::dock_shape::rounded_contains(
                 px - strip_offset_px(self.width, self.strip_width) as f32,
                 py - self.top() as f32,
                 self.strip_width as f32,
                 self.strip_height as f32,
                 self.radius as f32,
-            )
+            );
+            let (pill_l, panel_l, panel_t, panel_w, _panel_h) = (
+                self.pill_left(),
+                self.panel_rect().0,
+                self.panel_rect().1,
+                self.panel_rect().2,
+                self.panel_rect().3,
+            );
+            let in_pill = self.pill_width > 0
+                && crate::overlay::dock_shape::rounded_contains(
+                    px - pill_l as f32,
+                    py - self.top() as f32,
+                    self.pill_width as f32,
+                    self.strip_height as f32,
+                    self.radius as f32,
+                );
+            let in_panel = self.quick_h > 0
+                && crate::overlay::dock_shape::rounded_contains(
+                    px - panel_l as f32,
+                    py - panel_t as f32,
+                    panel_w as f32,
+                    self.quick_h as f32,
+                    self.radius as f32,
+                );
+            in_strip || in_pill || in_panel
         }
     }
 }
@@ -456,6 +510,7 @@ mod handoff_tests {
         let strip = HitArea {
             width: 163, height: 266, strip_width: 117, strip_height: 56,
             menu_width: 163, menu_height: 0, radius: 16,
+            pill_width: 0, pill_gap: 0, quick_h: 0,
         };
         let picker = HitArea { menu_height: 82, ..strip };
         let menu = HitArea { menu_height: 146, ..strip };
@@ -487,6 +542,7 @@ mod handoff_tests {
         let hit = HitArea {
             width: 301, height: 300, strip_width: 301, strip_height: 56,
             menu_width: 163, menu_height: 244, radius: 16,
+            pill_width: 0, pill_gap: 0, quick_h: 0,
         };
         assert!(!hit.contains(30, 80));
         assert!(hit.contains(150, 80));
@@ -504,6 +560,7 @@ mod handoff_tests {
             menu_width: 120,
             menu_height: 70,
             radius: 8,
+            pill_width: 0, pill_gap: 0, quick_h: 0,
         };
         assert!(!hit.contains(6, 48));
         assert!(hit.contains(50, 48));
@@ -516,6 +573,31 @@ mod handoff_tests {
         assert!(hit.contains(100, 61));
         assert!(hit.contains(100, 69));
         assert!(!hit.contains(200, 59));
+    }
+
+    #[test]
+    fn pill_and_panel_are_separate_islands_from_the_strip() {
+        // Window 521 wide * 560 tall: strip 209 centered (offset 156), pill
+        // 148 at x=373, panel 384 right-aligned to the pill (right edge 521),
+        // 300 tall above it with an 8px gap.
+        let hit = HitArea {
+            width: 521, height: 560, strip_width: 209, strip_height: 56,
+            menu_width: 384, menu_height: 0, radius: 16,
+            pill_width: 148, pill_gap: 8, quick_h: 300,
+        };
+        assert_eq!(hit.pill_left(), 373);
+        assert_eq!(hit.panel_rect(), (137, 196, 384, 300));
+        assert!(hit.contains(200, 530)); // strip
+        assert!(hit.contains(440, 530)); // pill
+        assert!(!hit.contains(368, 530)); // the gap between strip and pill
+        assert!(hit.contains(440, 300)); // panel
+        assert!(hit.contains(150, 300)); // panel left edge overhangs the strip
+        assert!(!hit.contains(130, 300)); // outside the panel
+        assert!(!hit.contains(440, 190)); // above the panel
+        assert!(!hit.contains(440, 500)); // the gap between panel and pill
+        let closed = HitArea { quick_h: 0, ..hit };
+        assert!(!closed.contains(440, 300));
+        assert!(closed.contains(440, 530));
     }
 }
 

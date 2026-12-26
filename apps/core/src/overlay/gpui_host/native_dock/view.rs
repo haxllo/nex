@@ -1,5 +1,9 @@
 use super::super::motion::{PICKER, Tween};
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode};
+use crate::overlay::bar::native::{
+    center::Page,
+    menu_model::{Choice, Panel, Rail},
+};
 use super::{Event, Frame, Proxy, model, send};
 use crate::config::PanelBackground;
 use crate::overlay::{
@@ -45,6 +49,14 @@ pub(super) struct Dock {
     announced: Option<(u32, i32, i32)>,
     motion: Option<Motion>,
     picker_motion: Option<Tween>,
+    quick_open: bool,
+    quick_page: Page,
+    quick_machine: Option<crate::status::Status>,
+    quick_auto_hide: bool,
+    quick_binding: Option<super::quick::Binding>,
+    quick_motion: Option<Tween>,
+    quick_task: Option<Task<()>>,
+    brightness: crate::overlay::bar::brightness::Worker,
 }
 
 /// Running-app strip transition. The window is held at the larger
@@ -86,9 +98,17 @@ impl Dock {
             announced: None,
             motion: None,
             picker_motion: None,
+            quick_open: false,
+            quick_page: Page::Home,
+            quick_machine: None,
+            quick_auto_hide: false,
+            quick_binding: None,
+            quick_motion: None,
+            quick_task: None,
+            brightness: crate::overlay::bar::brightness::Worker::new(),
         }
     }
-    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, usize, Option<f32>, bool) {
+    pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, usize, Option<f32>, bool, usize) {
         let old_epoch = self.frame.epoch;
         let old_style = self.frame.style_revision;
         let had_picker = self.menu.is_some();
@@ -206,8 +226,25 @@ impl Dock {
         }
         let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
+        // The pill's brightness worker owns its ticket; the periodic machine
+        // read reports the primary display with generation 0, so re-apply
+        // the verified reading the slider actually controls.
+        let quick_rows = if self.quick_open {
+            self.brightness.update(super::HWND_NATIVE.load(Ordering::Acquire), true, false);
+            let reading = self.brightness.reading();
+            if reading.token != 0
+                && let Some(machine) = &mut self.quick_machine
+                && (machine.brightness != reading.level || machine.brightness_generation != reading.token)
+            {
+                machine.brightness = reading.level;
+                machine.brightness_generation = reading.token;
+            }
+            self.quick_panel_rows()
+        } else {
+            0
+        };
         cx.notify();
-        (count, rows, max_rows, hold, self.cycle.is_some())
+        (count, rows, max_rows, hold, self.cycle.is_some(), quick_rows)
     }
 
     fn start_motion(
@@ -329,10 +366,19 @@ impl Dock {
         self.menu_explicit = false;
         self.pointer_watch = None;
         self.picker_motion = None;
+        self.quick_open = false;
+        self.quick_machine = None;
+        self.quick_binding = None;
+        self.quick_motion = None;
+        self.quick_task = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if self.cycle.is_some() {
             self.clear_picker();
+            super::wake_if_open();
+        }
+        if self.quick_open {
+            self.finish_quick_close();
             super::wake_if_open();
         }
         self.label = None;
@@ -395,6 +441,416 @@ impl Dock {
         super::wake_if_open();
         cx.notify();
     }
+    fn quick_panel_rows(&self) -> usize {
+        match &self.quick_machine {
+            Some(machine) => {
+                super::quick::panel(self.quick_page, machine, self.quick_auto_hide)
+                    .rows
+                    .len()
+            }
+            None => 8,
+        }
+    }
+
+    fn toggle_quick(&mut self, cx: &mut Context<Self>) {
+        if self.quick_open {
+            self.close_quick(cx);
+        } else {
+            self.open_quick(cx);
+        }
+    }
+
+    fn open_quick(&mut self, cx: &mut Context<Self>) {
+        self.clear_picker();
+        self.quick_open = true;
+        self.quick_page = Page::Home;
+        let now = std::time::Instant::now();
+        self.quick_motion = crate::overlay::platform::animations_enabled()
+            .then(|| Tween::new(0., 1., now, PICKER));
+        self.picker_id = super::new_picker();
+        self.press = Default::default();
+        self.spawn_quick_refresh(cx);
+        cx.notify();
+    }
+
+    fn close_quick(&mut self, cx: &mut Context<Self>) {
+        if !self.quick_open {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let current = self.quick_motion.map_or(1., |m| m.sample(now).0);
+        if crate::overlay::platform::animations_enabled() && super::granted(self.frame.epoch) {
+            self.quick_motion = Some(Tween::new(current, 0., now, PICKER));
+            cx.notify();
+        } else {
+            self.finish_quick_close();
+            super::wake_if_open();
+        }
+    }
+
+    fn finish_quick_close(&mut self) {
+        self.quick_open = false;
+        self.quick_machine = None;
+        self.quick_binding = None;
+        self.quick_motion = None;
+        self.quick_task = None;
+        super::forget_picker(std::mem::take(&mut self.picker_id));
+    }
+
+    /// Machine reads stay off the GPUI thread and only run while the panel
+    /// is open; closing drops the task and the reads with it.
+    fn spawn_quick_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.quick_task.is_some() {
+            return;
+        }
+        self.quick_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (machine, auto_hide) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let machine = crate::status::read();
+                        let auto_hide = crate::config::load(None)
+                            .map(|c| c.dock_auto_hide)
+                            .unwrap_or(false);
+                        (machine, auto_hide)
+                    })
+                    .await;
+                let binding = super::quick::Binding::new(&machine);
+                let keep = this
+                    .update(cx, |dock, cx| {
+                        if !dock.quick_open {
+                            return false;
+                        }
+                        dock.quick_machine = Some(machine);
+                        dock.quick_auto_hide = auto_hide;
+                        dock.quick_binding = Some(binding);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+            }
+        }));
+    }
+
+    fn quick_choose(&mut self, choice: Option<Choice>, label: &str, cx: &mut Context<Self>) {
+        let epoch = self.frame.epoch;
+        if !super::granted(epoch) {
+            return;
+        }
+        match choice {
+            Some(Choice::Navigate(page)) => {
+                self.quick_page = page;
+                let now = std::time::Instant::now();
+                self.quick_motion = crate::overlay::platform::animations_enabled()
+                    .then(|| Tween::new(0., 1., now, PICKER));
+                cx.notify();
+            }
+            Some(Choice::Level(_)) => {}
+            Some(choice) => {
+                let (Some(machine), Some(binding)) =
+                    (self.quick_machine.clone(), self.quick_binding.clone())
+                else {
+                    return;
+                };
+                if let Some(req) = super::quick::request_for(choice, &machine, &binding) {
+                    let external = req.external();
+                    send(&self.proxy, Event::Quick(epoch, req));
+                    if external {
+                        self.close_quick(cx);
+                    }
+                }
+            }
+            None => {
+                // A network row carries no choice; its label is the SSID the
+                // panel listed. The host re-lists before joining anything.
+                if self.quick_page == Page::Network
+                    && let Some(machine) = &self.quick_machine
+                    && let Some(ssid) = machine
+                        .wifi_networks
+                        .iter()
+                        .find(|n| n.ssid == label && !n.connected)
+                        .map(|n| n.ssid.clone())
+                {
+                    send(&self.proxy, Event::Quick(epoch, super::quick::Request::ConnectWifi(ssid)));
+                }
+            }
+        }
+    }
+
+    fn quick_slider(
+        &self,
+        index: usize,
+        label: &str,
+        level: u8,
+        rail: Rail,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bounds = std::rc::Rc::new(std::cell::Cell::new((0f32, 0f32)));
+        let painted = bounds.clone();
+        let epoch = self.frame.epoch;
+        div()
+            .id(SharedString::from(format!("quick-slider-{index}")))
+            .flex_none()
+            .w_full()
+            .h(px(model::ROW))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .child(
+                div()
+                    .w(px(104.))
+                    .flex_none()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(t.divider)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(level as f32 / 100.))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |b, _, _, _| {
+                                painted.set((f32::from(b.left()), f32::from(b.right())));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(30.))
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .text_right()
+                    .child(format!("{level}%")),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    if !super::granted(epoch) {
+                        return;
+                    }
+                    let (left, right) = bounds.get();
+                    if right <= left {
+                        return;
+                    }
+                    let value = (((f32::from(event.position.x) - left) / (right - left)) * 100.)
+                        .round()
+                        .clamp(0., 100.) as u8;
+                    if rail == Rail::Brightness {
+                        let token = this
+                            .quick_machine
+                            .as_ref()
+                            .map_or(0, |m| m.brightness_generation);
+                        this.brightness
+                            .set(super::HWND_NATIVE.load(Ordering::Acquire), token, value);
+                    } else if let (Some(machine), Some(binding)) =
+                        (this.quick_machine.clone(), this.quick_binding.clone())
+                        && let Some(req) =
+                            super::quick::level_request(&machine, &binding, rail, value)
+                    {
+                        send(&this.proxy, Event::Quick(epoch, req));
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn quick_rows(&self, panel: &Panel, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let epoch = self.frame.epoch;
+        let mut rows = div()
+            .id("native-dock-quick-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(6.))
+            .py(px(6.));
+        for (index, row) in panel.rows.iter().enumerate() {
+            if row.heading {
+                rows = rows.child(
+                    div()
+                        .flex_none()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .text_size(px(11.))
+                        .text_color(t.text_dim)
+                        .when(row.separator, |s| s.border_t_1().border_color(t.divider))
+                        .child(row.label.clone()),
+                );
+                continue;
+            }
+            if let (Some(level), Some(Choice::Level(rail))) = (row.level, row.choice) {
+                rows = rows.child(self.quick_slider(index, &row.label, level, rail, t, cx));
+                continue;
+            }
+            let back = index == 0
+                && self.quick_page != Page::Home
+                && matches!(row.choice, Some(Choice::Navigate(Page::Home)));
+            let label = if back {
+                format!("‹ {}", row.label)
+            } else {
+                row.label.clone()
+            };
+            let choice = row.choice;
+            let click_label = row.label.clone();
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("quick:{}:{index}", panel.title)))
+                    .flex_none()
+                    .w_full()
+                    .h(px(model::ROW))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .when(row.separator, |s| s.border_t_1().border_color(t.divider))
+                    .when(choice.is_some(), |s| {
+                        s.cursor_pointer()
+                            .hover(|s| s.bg(t.hover_strong))
+                            .active(|s| s.bg(t.pressed))
+                    })
+                    .child(
+                        div()
+                            .w(px(4.))
+                            .h(px(4.))
+                            .flex_none()
+                            .rounded_full()
+                            .when(row.checked, |s| s.bg(t.accent)),
+                    )
+                    .child(div().min_w_0().flex_1().truncate().child(label))
+                    .when(!row.detail.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(t.text_dim)
+                                .child(row.detail.clone()),
+                        )
+                    })
+                    .when_some(row.meta.clone(), |s, meta| {
+                        s.child(div().flex_none().text_size(px(11.)).text_color(t.text_dim).child(meta))
+                    })
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                        if super::granted(epoch) {
+                            this.quick_choose(choice, &click_label, cx);
+                        }
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .text_size(px(12.))
+            .child(
+                div()
+                    .h(px(model::HEADER))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(panel.title),
+                    )
+                    .when(!panel.badge.is_empty(), |header| {
+                        header.child(
+                            div().flex_none().text_size(px(11.)).text_color(t.text_dim).child(panel.badge),
+                        )
+                    }),
+            )
+            .child(rows)
+            .into_any_element()
+    }
+
+    fn quick_pill(&self, t: Theme, fill: gpui::Rgba, cx: &mut Context<Self>) -> AnyElement {
+        let machine = self.quick_machine.as_ref();
+        let on = |kind: &str| {
+            machine.is_some_and(|m| m.radios.iter().any(|r| r.kind == kind && r.on))
+        };
+        let muted = machine.is_some_and(|m| m.audio.is_some_and(|a| a.muted));
+        let glyph = |path: &'static str, lit: bool| {
+            crate::overlay::gpui_chrome::glyph(path, 16., if lit { t.text } else { t.text_dim })
+        };
+        let mut pill = div()
+            .id("native-dock-quick-pill")
+            .flex_none()
+            .ml(px(model::PILL_GAP))
+            .w(px(model::PILL_W))
+            .h(px(model::STRIP))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .rounded(px(model::RADIUS))
+            .bg(fill)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.hover_strong))
+            .active(|s| s.bg(t.pressed))
+            .child(glyph("bar-wifi.svg", on("wifi")))
+            .child(glyph("bar-bluetooth.svg", on("bluetooth")))
+            .child(glyph(if muted { "bar-muted.svg" } else { "bar-sound.svg" }, true));
+        if let Some(battery) = machine.and_then(|m| m.battery) {
+            pill = pill.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .child(format!("{}%", battery.percent)),
+            );
+        }
+        pill.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if super::granted(this.frame.epoch) {
+                    this.toggle_quick(cx);
+                }
+                cx.stop_propagation();
+            }),
+        )
+        .into_any_element()
+    }
+
     fn button(
         &self,
         node: Stateful<Div>,
@@ -990,6 +1446,19 @@ impl Render for Dock {
         }
         let menu_h = super::hwnd::draw_menu(picker_progress, scale) as f32 / scale;
         let picker_slide = 4. * (1. - picker_progress);
+        let mut quick_progress = 1.;
+        if let Some(motion) = self.quick_motion {
+            let (progress, done) = motion.sample(now);
+            quick_progress = progress;
+            if !done {
+                window.request_animation_frame();
+            } else if motion.to == 0. {
+                self.finish_quick_close();
+                super::wake_if_open();
+            } else {
+                self.quick_motion = None;
+            }
+        }
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
         let optical = background == PanelBackground::Glass && dock::explicitly_enabled();
         let plan = if optical {
@@ -1184,6 +1653,42 @@ impl Render for Dock {
                     .child(chooser),
             );
         }
+        // The quick panel grows out of the pill: its bottom edge stays fixed
+        // above the pill while the height animates in. It is a separate
+        // island from the strip, so it draws its own fill and border.
+        if self.quick_open
+            && let Some(machine) = &self.quick_machine
+        {
+            let panel = super::quick::panel(self.quick_page, machine, self.quick_auto_hide);
+            let content_h = (model::HEADER + model::ROW * panel.rows.len() as f32 + model::PICKER_PADDING + 2.)
+                .min((view_h - model::STRIP - model::PILL_GAP - 6.).max(model::ROW));
+            let strip_left = model::strip_offset_px(width, strip_px) as f32 / scale;
+            let pill_right = strip_left + shown_strip + model::PILL_GAP + model::PILL_W;
+            let panel_left = (pill_right - model::PANEL_W).max(0.);
+            let body = self.quick_rows(&panel, picker_theme, cx);
+            root = root.child(
+                div()
+                    .w(px(model::PANEL_W))
+                    .ml(px(panel_left))
+                    .mb(px(model::PILL_GAP))
+                    .flex_none()
+                    .child(
+                        div()
+                            .h(px((content_h * quick_progress).max(0.)))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .overflow_hidden()
+                            .rounded(px(model::RADIUS))
+                            .bg(fill)
+                            .border_1()
+                            .border_color(t.border)
+                            .opacity(quick_progress.clamp(0., 1.))
+                            .child(div().h(px(content_h)).flex_none().flex().child(body)),
+                    ),
+            );
+        }
         let eased = animated.map(|(_, e)| e);
         let slip = |path: &str, index: usize| -> (f32, f32) {
             match (&self.motion, eased) {
@@ -1276,7 +1781,13 @@ impl Render for Dock {
                 },
                 |s| s.child(items),
             );
-        root.child(div().w_full().flex().child(strip))
+        root.child(
+            div()
+                .w_full()
+                .flex()
+                .child(strip)
+                .child(self.quick_pill(t, fill, cx)),
+        )
     }
 }
 

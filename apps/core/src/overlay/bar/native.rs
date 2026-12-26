@@ -9,11 +9,11 @@ pub(super) use owner::run;
 mod acrylic;
 pub(in crate::overlay) use acrylic::{acrylic_allowed, acrylic_refusal, set_desktop_acrylic};
 mod calendar;
-mod center;
+pub(in crate::overlay) mod center;
 mod clock;
 mod level_policy;
 mod menu;
-mod menu_model;
+pub(in crate::overlay) mod menu_model;
 mod menu_policy;
 mod policy;
 mod render;
@@ -32,7 +32,7 @@ use std::{
 use window::Band;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hit {
+pub(crate) enum Hit {
     Menu,
     Controls,
     Search,

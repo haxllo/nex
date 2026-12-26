@@ -53,7 +53,7 @@ These are the keys people change first.
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
 | `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
-| `dock_enabled` | `false` | **Dock** shows running apps and keeps the Windows taskbar hidden while Nex runs, including during search, auto-hide and fullscreen. Requires one display. AppBar is optional. |
+| `dock_enabled` | `false` | **Dock** shows running apps and keeps the Windows taskbar hidden while Nex runs, including during search, auto-hide and fullscreen. Requires one display. AppBar is optional. A separate pill to the right of the Dock opens quick settings: Wi-Fi (scan and join saved or open networks; secured unknown networks open Windows), Bluetooth, sound output and mixer, brightness/display, and Windows quick actions. |
 | `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
 | `launcher_glass_display_capture` | `false` | Allow local display capture while the Glass Launcher is visible. |
 | `dock_glass_display_capture` | `false` | Allow local display capture for the Glass Dock and its picker. |

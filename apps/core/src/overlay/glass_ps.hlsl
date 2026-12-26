@@ -48,7 +48,9 @@ cbuffer CB : register(b0)
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
     float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
     float4 uFade;    // x = whole-surface opacity (directional reveal/reverse fade)
-    float4 uUnion;   // xy = menu/strip half widths CSS px, z = menu height CSS px, w = 1 for Dock+menu union
+    float4 uUnion;   // xy = menu/strip half widths CSS px, z = menu height CSS px, w = 1 for Dock+menu union, 2 for the offset strip+pill+panel silhouette (then x = strip half width, z = strip height)
+    float4 uPanel;   // offset mode only: xy = panel centre offset from sheet centre, zw = panel half extents (CSS px)
+    float4 uPill;    // offset mode only: xy = pill centre offset from sheet centre, zw = pill half extents (CSS px)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -232,8 +234,36 @@ float UnionDistOnly(float2 p, float2 h, float r)
         : min(narrow, DockCorner(wide, -v, f));
 }
 
+// Rounded box at an explicit centre. Mirrors dock_shape::union_sdf_offset.
+float BoxDistC(float2 p, float2 c, float2 halfExt, float r)
+{
+    float2 q = abs(p - c) - (halfExt - r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float OffsetDistOnly(float2 p, float2 h, float r)
+{
+    float stripHalfY = uUnion.z * 0.5;
+    float d = BoxDistC(p, float2(0.0, h.y - stripHalfY), float2(uUnion.x, stripHalfY), r);
+    if (uPanel.w > 0.0)
+        d = min(d, BoxDistC(p, uPanel.xy, uPanel.zw, r));
+    if (uPill.w > 0.0)
+        d = min(d, BoxDistC(p, uPill.xy, uPill.zw, r));
+    return d;
+}
+
 float PanelShapeDist(float2 p, float2 h, float r, out float2 n)
 {
+    if (uUnion.w > 1.5)
+    {
+        float d = OffsetDistOnly(p, h, r);
+        const float e = 0.02;
+        float dx = OffsetDistOnly(p + float2(e, 0.0), h, r) - OffsetDistOnly(p - float2(e, 0.0), h, r);
+        float dy = OffsetDistOnly(p + float2(0.0, e), h, r) - OffsetDistOnly(p - float2(0.0, e), h, r);
+        float len = length(float2(dx, dy));
+        n = len > 0.00001 ? float2(dx, dy) / len : float2(0.0, -1.0);
+        return d;
+    }
     if (uUnion.w <= 0.5)
         return ShapeDist(p, h, r, n);
     float d = UnionDistOnly(p, h, r);
@@ -601,7 +631,7 @@ float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
     }
     // The added height is not extra lens thickness. Keep opposing bends
     // apart on the strip and limit travel around the tighter shoulder.
-    if (uUnion.w > 0.5)
+    if (uUnion.w > 0.5 && uUnion.w < 1.5)
     {
         float stripH = 2.0 * h.y - uUnion.z;
         width = min(width, 0.36 * stripH);
@@ -679,7 +709,8 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
                     float2 offset = (float2(sx, sy) + 0.5) / 8.0 - 0.5;
                     float2 ignore;
                     float2 sampleP = pE + offset / s;
-                    float depth = uUnion.w > 0.5 ? -UnionDistOnly(sampleP, h, r)
+                    float depth = uUnion.w > 1.5 ? -OffsetDistOnly(sampleP, h, r)
+                                : uUnion.w > 0.5 ? -UnionDistOnly(sampleP, h, r)
                                                  : -ShapeDist(sampleP, h, r, ignore);
                     acc += saturate(depth * s * 8.0 + 0.5);
                 }

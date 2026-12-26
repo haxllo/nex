@@ -116,9 +116,65 @@ fn clip_rects(sheet: crate::overlay::gpui_acrylic::Sheet, dpi: u32) -> Vec<(i32,
     use crate::overlay::dock_shape::{SheetShape, union_right_edge};
     let scale = dpi as f32 / 96.;
     let radius = (sheet.radius_dip as f32 * scale).min(sheet.w.min(sheet.h) as f32 / 2.);
-    let SheetShape::DockUnion { menu_w, strip_w, strip_h } = sheet.shape else {
+    let SheetShape::DockUnion {
+        menu_w,
+        strip_w,
+        strip_h,
+        box_x,
+        box_y,
+        box_w,
+        box_h,
+    } = sheet.shape
+    else {
         return vec![(sheet.x, sheet.y, sheet.w, sheet.h, radius)];
     };
+    if box_w > 0 {
+        // Strip + morphing box: coalesced scanline spans of the offset SDF
+        // keep the frost off the gap between strip and pill.
+        use crate::overlay::dock_shape::union_sdf_offset;
+        let sdf = |x: f32, y: f32| {
+            union_sdf_offset(
+                x, y, sheet.w as f32, sheet.h as f32, radius,
+                strip_w as f32, strip_h as f32, box_x as f32, box_y as f32, box_w as f32, box_h as f32,
+            )
+        };
+        let mut out: Vec<(i32, i32, i32, i32, f32)> = Vec::new();
+        let mut run: Option<(Vec<(i32, i32)>, i32)> = None;
+        for y in 0..sheet.h {
+            let yc = y as f32 + 0.5;
+            let mut spans: Vec<(i32, i32)> = Vec::new();
+            let mut x = 0;
+            while x < sheet.w {
+                if sdf(x as f32 + 0.5, yc) < 0.0 {
+                    let left = x;
+                    while x < sheet.w && sdf(x as f32 + 0.5, yc) < 0.0 {
+                        x += 1;
+                    }
+                    spans.push((left, x));
+                } else {
+                    x += 1;
+                }
+            }
+            match &run {
+                Some((held, first)) if *held == spans => {
+                    let _ = first;
+                }
+                Some((held, first)) => {
+                    for &(l, r) in held {
+                        out.push((sheet.x + l, sheet.y + first, r - l, y - first, 0.));
+                    }
+                    run = Some((spans, y));
+                }
+                None => run = Some((spans, y)),
+            }
+        }
+        if let Some((held, first)) = run {
+            for (l, r) in held {
+                out.push((sheet.x + l, sheet.y + first, r - l, sheet.h - first, 0.));
+            }
+        }
+        return out;
+    }
     let (w, h) = (sheet.w as f32, sheet.h as f32);
     let (menu_w, strip_w, strip_h) = (menu_w as f32, strip_w as f32, strip_h as f32);
     let mut out: Vec<(i32, i32, i32, i32, f32)> = Vec::new();

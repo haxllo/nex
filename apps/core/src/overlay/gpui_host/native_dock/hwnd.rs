@@ -202,11 +202,43 @@ fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
     let strip_w = DRAWN_STRIP
         .with(|cell| cell.get())
         .map_or(area.strip_width, |drawn| drawn.clamp(0, area.width));
-    let shape = if area.menu_height > 0 {
-        SheetShape::DockUnion {
-            menu_w: area.menu_width.clamp(0, w) as u32,
-            strip_w: strip_w.max(0) as u32,
-            strip_h: area.strip_height.clamp(0, h) as u32,
+    let shape = if area.menu_height > 0 || area.pill_width > 0 {
+        if area.quick_h > 0 || area.menu_height == 0 {
+            // One unified sheet for strip + morphing box, the same way the
+            // app menu shares its sheet with the strip. The box interpolates
+            // from the pill rect (closed) to the panel rect (open) with the
+            // picker's own morph progress, so the pill surface itself grows.
+            let (panel_x, _, panel_w, _) = area.panel_rect();
+            let t = if area.quick_h > 0 {
+                MENU_PROGRESS.get().clamp(0., 1.)
+            } else {
+                0.
+            };
+            let sheet_h = (h - area.top()) as f32;
+            let lerp = |a: f32, b: f32| a + (b - a) * t;
+            let box_x = lerp(area.pill_left() as f32, panel_x as f32);
+            let box_w = lerp(area.pill_width as f32, panel_w as f32);
+            let box_y = lerp(sheet_h - area.strip_height as f32, 0.);
+            let box_bottom = lerp(sheet_h, area.quick_h as f32);
+            SheetShape::DockUnion {
+                menu_w: area.menu_width.clamp(0, w) as u32,
+                strip_w: strip_w.max(0) as u32,
+                strip_h: area.strip_height.clamp(0, h) as u32,
+                box_x: box_x.round().clamp(0., w as f32) as u32,
+                box_y: box_y.round().clamp(0., h as f32) as u32,
+                box_w: box_w.round().clamp(0., w as f32) as u32,
+                box_h: (box_bottom - box_y).round().clamp(0., h as f32) as u32,
+            }
+        } else {
+            SheetShape::DockUnion {
+                menu_w: area.menu_width.clamp(0, w) as u32,
+                strip_w: strip_w.max(0) as u32,
+                strip_h: area.strip_height.clamp(0, h) as u32,
+                box_x: 0,
+                box_y: 0,
+                box_w: 0,
+                box_h: 0,
+            }
         }
     } else {
         SheetShape::Rounded
@@ -227,35 +259,7 @@ fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
             shape,
         }
     };
-    // The pill is a second glass sheet (the picker face), never part of the
-    // strip sheet: closed it is the pill rect alone; open, one column from
-    // the panel top down through the pill, so the panel and pill share one
-    // growing sheet like Smooth's island. The app menu keeps the unified
-    // sheet and no second sheet, exactly as before.
-    let second = if area.menu_height > 0 || area.pill_width <= 0 {
-        None
-    } else {
-        let (x, y, pw, ph) = if area.quick_h > 0 {
-            let (left, top, width, _) = area.panel_rect();
-            (left, top, width, h - top)
-        } else {
-            (
-                area.pill_left(),
-                h - area.strip_height,
-                area.pill_width,
-                area.strip_height,
-            )
-        };
-        (x >= 0 && y >= 0 && pw > 0 && ph > 0 && x + pw <= w).then(|| Sheet {
-            x,
-            y,
-            w: pw,
-            h: ph,
-            radius_dip: super::model::RADIUS as u16,
-            shape: SheetShape::Rounded,
-        })
-    };
-    MaterialSheets { w, h, dpi, sheet, second }
+    MaterialSheets { w, h, dpi, sheet }
 }
 
 struct MaterialSheets {
@@ -263,25 +267,24 @@ struct MaterialSheets {
     h: i32,
     dpi: u32,
     sheet: crate::overlay::gpui_acrylic::Sheet,
-    second: Option<crate::overlay::gpui_acrylic::Sheet>,
 }
 
 impl MaterialSheets {
     fn optical(&self) -> [Option<crate::overlay::refraction::dock::Sheet>; 2] {
         use crate::overlay::refraction::dock::Sheet as Lens;
-        let lens = |a: crate::overlay::gpui_acrylic::Sheet| Lens {
+        let a = self.sheet;
+        [Some(Lens {
             x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32,
             radius_dip: a.radius_dip,
             shape: a.shape,
-        };
-        [Some(lens(self.sheet)), self.second.map(lens)]
+        }), None]
     }
 }
 
 pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
     use crate::overlay::gpui_acrylic::Layout;
     let Some(s) = measured_sheets(window, raw) else { return Layout::Waiting };
-    Layout::sheets(s.w, s.h, s.dpi, s.sheet, s.second)
+    Layout::sheets(s.w, s.h, s.dpi, s.sheet, None)
 }
 
 pub(super) fn optical_plan(
@@ -300,7 +303,7 @@ fn apply_input_region(raw: isize, area: super::model::HitArea, dpi: u32) -> bool
     if HIT.get() == Some(area) {
         return true;
     }
-    let installed = if area.menu_height > 0 {
+    let installed = if area.menu_height > 0 && area.quick_h == 0 {
         use crate::overlay::dock_shape::union_right_edge;
         let (w, h) = (area.width as f32, (area.height - area.top()) as f32);
         let (menu_w, strip_w, strip_h) = (
@@ -462,7 +465,11 @@ fn work_area_placement(
         strip_width: (strip_w * scale).round() as i32,
         strip_height: (strip_h * scale).round() as i32,
         menu_width: (menu_w * scale).round() as i32,
-        menu_height: (visible_h * scale).round() as i32 - (strip_h * scale).round() as i32,
+        menu_height: if quick_h > 0. {
+            ((quick_h + super::model::PILL_GAP) * scale).round() as i32
+        } else {
+            (visible_h * scale).round() as i32 - (strip_h * scale).round() as i32
+        },
         radius: (super::model::RADIUS * scale).round() as i32,
         pill_width: (super::model::PILL_W * scale).round() as i32,
         pill_gap: (super::model::PILL_GAP * scale).round() as i32,
@@ -483,11 +490,12 @@ fn gpui_dock_open_promote_and_close_never_resize_the_client() {
             for rows in [1, 3, 6, 0] {
                 let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None, false, 0.).unwrap();
                 assert_eq!((left, top, area.width, area.height), (x, y, closed.width, closed.height));
-                assert_eq!(area.strip_width, strip.w);
+                assert_eq!(area.strip_width, closed.strip_width);
                 assert_eq!(area.top() + area.menu_height, strip.y);
                 let sheet = material_sheets(area, dpi).sheet;
                 assert_eq!(sheet.y + sheet.h, area.height);
-                assert_eq!(sheet.shape.is_union(), rows > 0);
+                // Strip and pill share one sheet now, open or closed.
+                assert!(sheet.shape.is_union());
             }
         }
     }
@@ -509,8 +517,7 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
                 assert!(crops[0].is_some());
-                // The pill sheet exists only without the app menu.
-                assert_eq!(crops[1].is_some(), rows == 0);
+                assert!(crops[1].is_none());
                 for (l, t, r, b) in crops.into_iter().flatten() {
                     assert!(l >= source.0 && t >= source.1 && r <= source.2 && b <= source.3);
                 }
@@ -534,7 +541,7 @@ fn preview_never_resizes_the_client_and_respects_work_area() {
             let (qx, qy, quick) = work_area_placement(work, dpi, 1, 0, rows, None, false, 300.).unwrap();
             // The quick panel repaints inside the same reserved client too.
             assert_eq!((qx, qy, quick.width, quick.height), (px, py, plain.width, plain.height));
-            assert!(quick.quick_h > 0 && quick.menu_height == 0);
+            assert!(quick.quick_h > 0 && quick.menu_height > 0);
             // On a work area wide enough for the reservation the pill sits
             // fully inside the client; tiny monitors clamp and scroll.
             if width == 1920 {

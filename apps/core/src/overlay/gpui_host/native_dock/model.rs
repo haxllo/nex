@@ -427,7 +427,7 @@ impl HitArea {
         }
         let px = x as f32 + 0.5;
         let py = y as f32 + 0.5;
-        if self.menu_height > 0 {
+        if self.menu_height > 0 && self.quick_h == 0 {
             crate::overlay::dock_shape::union_sdf(
                 px,
                 py - self.top() as f32,

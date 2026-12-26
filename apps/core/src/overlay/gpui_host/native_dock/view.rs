@@ -55,7 +55,6 @@ pub(super) struct Dock {
     quick_machine: Option<crate::status::Status>,
     quick_auto_hide: bool,
     quick_binding: Option<super::quick::Binding>,
-    quick_motion: Option<Tween>,
     quick_task: Option<Task<()>>,
     quick_mixer: bool,
     brightness: crate::overlay::bar::brightness::Worker,
@@ -105,7 +104,6 @@ impl Dock {
             quick_machine: None,
             quick_auto_hide: false,
             quick_binding: None,
-            quick_motion: None,
             quick_task: None,
             quick_mixer: false,
             brightness: crate::overlay::bar::brightness::Worker::new(),
@@ -247,7 +245,14 @@ impl Dock {
             0.
         };
         cx.notify();
-        (count, rows, max_rows, hold, self.cycle.is_some(), quick_rows)
+        (
+            count,
+            if self.quick_open { 1 } else { rows },
+            max_rows,
+            hold,
+            self.cycle.is_some(),
+            quick_rows,
+        )
     }
 
     fn start_motion(
@@ -372,7 +377,7 @@ impl Dock {
         self.quick_open = false;
         self.quick_machine = None;
         self.quick_binding = None;
-        self.quick_motion = None;
+        self.picker_motion = None;
         self.quick_task = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
@@ -381,8 +386,12 @@ impl Dock {
             super::wake_if_open();
         }
         if self.quick_open {
-            self.finish_quick_close();
-            super::wake_if_open();
+            if path.is_none() {
+                self.close_quick(cx);
+            } else {
+                self.finish_quick_close();
+                super::wake_if_open();
+            }
         }
         self.label = None;
         self.hover_open = None;
@@ -458,7 +467,7 @@ impl Dock {
         self.quick_page = Page::Home;
         self.quick_mixer = false;
         let now = std::time::Instant::now();
-        self.quick_motion = crate::overlay::platform::animations_enabled()
+        self.picker_motion = crate::overlay::platform::animations_enabled()
             .then(|| Tween::new(0., 1., now, PICKER));
         self.picker_id = super::new_picker();
         self.press = Default::default();
@@ -471,9 +480,9 @@ impl Dock {
             return;
         }
         let now = std::time::Instant::now();
-        let current = self.quick_motion.map_or(1., |m| m.sample(now).0);
+        let current = self.picker_motion.map_or(1., |m| m.sample(now).0);
         if crate::overlay::platform::animations_enabled() && super::granted(self.frame.epoch) {
-            self.quick_motion = Some(Tween::new(current, 0., now, PICKER));
+            self.picker_motion = Some(Tween::new(current, 0., now, PICKER));
             cx.notify();
         } else {
             self.finish_quick_close();
@@ -485,7 +494,7 @@ impl Dock {
         self.quick_open = false;
         self.quick_machine = None;
         self.quick_binding = None;
-        self.quick_motion = None;
+        self.picker_motion = None;
         self.quick_task = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
     }
@@ -540,7 +549,7 @@ impl Dock {
             Some(Choice::Navigate(page)) => {
                 self.quick_page = page;
                 let now = std::time::Instant::now();
-                self.quick_motion = crate::overlay::platform::animations_enabled()
+                self.picker_motion = crate::overlay::platform::animations_enabled()
                     .then(|| Tween::new(0., 1., now, PICKER));
                 cx.notify();
             }
@@ -1793,7 +1802,10 @@ impl Dock {
     /// The pill mirrors Smooth's status island chunk: network glyph,
     /// volume glyph, battery glyph + percent, and a microphone indicator
     /// only while the microphone is actually in use.
-    fn quick_pill(&self, t: Theme, fill: gpui::Rgba, cx: &mut Context<Self>) -> AnyElement {
+    /// The pill's glyph row (Smooth's status chunk). The morphing surface
+    /// in `render` owns the pill's box, fill and click; this is only its
+    /// content, crossfaded out as the surface grows into the panel.
+    fn pill_glyphs(&self, t: Theme) -> AnyElement {
         let machine = self.quick_machine.as_ref();
         let online = machine.is_some_and(|m| m.network);
         let muted = machine.is_some_and(|m| m.audio.is_some_and(|a| a.muted));
@@ -1801,28 +1813,13 @@ impl Dock {
         let glyph = |path: &'static str, size: f32, color: gpui::Rgba| {
             crate::overlay::gpui_chrome::glyph(path, size, color)
         };
-        let mut pill = div()
-            .id("native-dock-quick-pill")
-            .flex_none()
-            .ml(px(model::PILL_GAP))
-            .w(px(model::PILL_W))
-            .h(px(model::STRIP))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(model::RADIUS))
-            .bg(fill)
-            .border_1()
-            .border_color(t.border)
-            .cursor_pointer()
-            .hover(|s| s.bg(t.hover_strong))
-            .active(|s| s.bg(t.pressed));
+        let mut row = div().flex().items_center().justify_center();
         if mic {
-            pill = pill
+            row = row
                 .child(glyph("controls-mic.svg", 13., t.accent))
                 .child(div().w(px(7.)));
         }
-        pill = pill
+        row = row
             .child(glyph("bar-wifi.svg", 15., if online { t.text } else { t.text_dim }))
             .child(div().w(px(8.)))
             .child(glyph(
@@ -1831,7 +1828,7 @@ impl Dock {
                 if muted { t.text_dim } else { t.text },
             ));
         if let Some(battery) = machine.and_then(|m| m.battery) {
-            pill = pill
+            row = row
                 .child(div().w(px(8.)))
                 .child(glyph(
                     "controls-battery.svg",
@@ -1846,16 +1843,7 @@ impl Dock {
                         .child(format!("{}%", battery.percent)),
                 );
         }
-        pill.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                if super::granted(this.frame.epoch) {
-                    this.toggle_quick(cx);
-                }
-                cx.stop_propagation();
-            }),
-        )
-        .into_any_element()
+        row.into_any_element()
     }
 
     fn button(
@@ -2453,23 +2441,12 @@ impl Render for Dock {
         }
         let menu_h = super::hwnd::draw_menu(picker_progress, scale) as f32 / scale;
         let picker_slide = 4. * (1. - picker_progress);
-        let mut quick_progress = 1.;
-        if let Some(motion) = self.quick_motion {
-            let (progress, done) = motion.sample(now);
-            quick_progress = progress;
-            if !done {
-                window.request_animation_frame();
-            } else if motion.to == 0. {
-                self.finish_quick_close();
-                super::wake_if_open();
-            } else {
-                self.quick_motion = None;
-            }
-        }
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
         let optical = background == PanelBackground::Glass && dock::explicitly_enabled();
         let plan = if optical {
-            super::hwnd::optical_plan(window, raw, epoch, self.menu.is_some())
+            // The strip sheet is always a union now: the pill shares it
+            // even while the panel is closed.
+            super::hwnd::optical_plan(window, raw, epoch, true)
         } else {
             Err(Declined::CONSENT_OFF)
         };
@@ -2538,7 +2515,7 @@ impl Render for Dock {
             }
         }
         let (mut t, fill) = optical_appearance(fallback, &strip_face);
-        let (mut picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
+        let (mut picker_theme, _picker_fill) = optical_appearance(fallback, &picker_face);
         let strip = self.ink_transitions[0].sample(&mut t, strip_face.live.is_some(), now);
         let picker = self.ink_transitions[1].sample(&mut picker_theme, picker_face.live.is_some(), now);
         if strip || picker {
@@ -2660,54 +2637,6 @@ impl Render for Dock {
                     .child(chooser),
             );
         }
-        // The quick panel grows out of the pill: its bottom edge stays fixed
-        // above the pill while the height animates in. It is a separate
-        // island from the strip, so it draws its own fill and border.
-        if self.quick_open
-            && let Some(machine) = &self.quick_machine
-        {
-            let content_h = super::quick::page_height(
-                self.quick_page,
-                Some(machine),
-                self.quick_auto_hide,
-            )
-            .min((view_h - model::STRIP - model::PILL_GAP - 6.).max(model::ROW));
-            let strip_left = model::strip_offset_px(width, strip_px) as f32 / scale;
-            let pill_right = strip_left + shown_strip + model::PILL_GAP + model::PILL_W;
-            let panel_left = (pill_right - model::PANEL_W).max(0.);
-            let body = match self.quick_page {
-                Page::Home => self.quick_main(machine, picker_theme, cx),
-                Page::Network => self.quick_network(machine, picker_theme, cx),
-                Page::Bluetooth => self.quick_bluetooth(machine, picker_theme, cx),
-                Page::Outputs => self.quick_sound(machine, picker_theme, cx),
-                _ => {
-                    let panel = super::quick::panel(self.quick_page, machine, self.quick_auto_hide);
-                    self.quick_rows(&panel, picker_theme, cx)
-                }
-            };
-            root = root.child(
-                div()
-                    .w(px(model::PANEL_W))
-                    .ml(px(panel_left))
-                    .mb(px(model::PILL_GAP))
-                    .flex_none()
-                    .child(
-                        div()
-                            .h(px((content_h * quick_progress).max(0.)))
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .justify_end()
-                            .overflow_hidden()
-                            .rounded(px(model::RADIUS))
-                            .bg(picker_fill)
-                            .border_1()
-                            .border_color(picker_theme.border)
-                            .opacity(quick_progress.clamp(0., 1.))
-                            .child(div().h(px(content_h)).flex_none().flex().child(body)),
-                    ),
-            );
-        }
         let eased = animated.map(|(_, e)| e);
         let slip = |path: &str, index: usize| -> (f32, f32) {
             match (&self.motion, eased) {
@@ -2764,8 +2693,8 @@ impl Render for Dock {
             .px(px(model::PAD))
             .rounded(px(model::RADIUS))
             .border_1()
-            .border_color(if menu_open { gpui::rgba(0) } else { t.border })
-            .when(!menu_open, |strip| strip.bg(fill))
+            .border_color(if menu_open || self.quick_open { gpui::rgba(0) } else { t.border })
+            .when(!menu_open && !self.quick_open, |strip| strip.bg(fill))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),
@@ -2801,13 +2730,94 @@ impl Render for Dock {
                 },
                 |s| s.child(items),
             );
-        root.child(
-            div()
-                .w_full()
-                .flex()
-                .child(strip)
-                .child(self.quick_pill(picker_theme, picker_fill, cx)),
+        root = root.child(div().w_full().flex().child(strip));
+        // The pill surface itself morphs into the panel: same box, growing
+        // up and left from the pill rect to the panel rect, pill glyphs
+        // crossfading into panel content. One surface, Nex's glass sheet
+        // behind it morphs the same way (see material_sheets).
+        let surface_t = if self.quick_open { picker_progress } else { 0. };
+        let content_h = super::quick::page_height(
+            self.quick_page,
+            self.quick_machine.as_ref(),
+            self.quick_auto_hide,
         )
+        .min((view_h - model::STRIP - model::PILL_GAP - 6.).max(model::ROW));
+        let strip_left = model::strip_offset_px(width, strip_px) as f32 / scale;
+        let pill_right = strip_left + shown_strip + model::PILL_GAP + model::PILL_W;
+        let surf_w = model::PILL_W + (model::PANEL_W - model::PILL_W) * surface_t;
+        let surf_h = model::STRIP + (content_h - model::STRIP).max(0.) * surface_t;
+        let mut surface = div()
+            .id("native-dock-quick-pill")
+            .absolute()
+            .right(px((view_w - pill_right).max(0.)))
+            .bottom(px((model::STRIP + model::PILL_GAP) * surface_t))
+            .w(px(surf_w))
+            .h(px(surf_h))
+            .relative()
+            .rounded(px(model::RADIUS))
+            .bg(fill)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_end();
+        if self.quick_open {
+            let body = match &self.quick_machine {
+                Some(machine) => match self.quick_page {
+                    Page::Home => self.quick_main(machine, t, cx),
+                    Page::Network => self.quick_network(machine, t, cx),
+                    Page::Bluetooth => self.quick_bluetooth(machine, t, cx),
+                    Page::Outputs => self.quick_sound(machine, t, cx),
+                    _ => {
+                        let panel =
+                            super::quick::panel(self.quick_page, machine, self.quick_auto_hide);
+                        self.quick_rows(&panel, t, cx)
+                    }
+                },
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(t.text_dim)
+                    .child("Loading…")
+                    .into_any_element(),
+            };
+            let fade = ((surface_t - 0.35) / 0.65).clamp(0., 1.);
+            surface = surface.child(
+                div()
+                    .h(px(content_h))
+                    .flex_none()
+                    .flex()
+                    .opacity(if picker_hidden { 0. } else { fade })
+                    .child(body),
+            );
+        }
+        if surface_t < 1. {
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity((1. - surface_t).clamp(0., 1.))
+                    .cursor_pointer()
+                    .child(self.pill_glyphs(t))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if super::granted(this.frame.epoch) {
+                                this.toggle_quick(cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        root.child(surface)
     }
 }
 

@@ -227,7 +227,35 @@ fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
             shape,
         }
     };
-    MaterialSheets { w, h, dpi, sheet }
+    // The pill is a second glass sheet (the picker face), never part of the
+    // strip sheet: closed it is the pill rect alone; open, one column from
+    // the panel top down through the pill, so the panel and pill share one
+    // growing sheet like Smooth's island. The app menu keeps the unified
+    // sheet and no second sheet, exactly as before.
+    let second = if area.menu_height > 0 || area.pill_width <= 0 {
+        None
+    } else {
+        let (x, y, pw, ph) = if area.quick_h > 0 {
+            let (left, top, width, _) = area.panel_rect();
+            (left, top, width, h - top)
+        } else {
+            (
+                area.pill_left(),
+                h - area.strip_height,
+                area.pill_width,
+                area.strip_height,
+            )
+        };
+        (x >= 0 && y >= 0 && pw > 0 && ph > 0 && x + pw <= w).then(|| Sheet {
+            x,
+            y,
+            w: pw,
+            h: ph,
+            radius_dip: super::model::RADIUS as u16,
+            shape: SheetShape::Rounded,
+        })
+    };
+    MaterialSheets { w, h, dpi, sheet, second }
 }
 
 struct MaterialSheets {
@@ -235,24 +263,25 @@ struct MaterialSheets {
     h: i32,
     dpi: u32,
     sheet: crate::overlay::gpui_acrylic::Sheet,
+    second: Option<crate::overlay::gpui_acrylic::Sheet>,
 }
 
 impl MaterialSheets {
     fn optical(&self) -> [Option<crate::overlay::refraction::dock::Sheet>; 2] {
         use crate::overlay::refraction::dock::Sheet as Lens;
-        let a = self.sheet;
-        [Some(Lens {
+        let lens = |a: crate::overlay::gpui_acrylic::Sheet| Lens {
             x: a.x as u32, y: a.y as u32, w: a.w as u32, h: a.h as u32,
             radius_dip: a.radius_dip,
             shape: a.shape,
-        }), None]
+        };
+        [Some(lens(self.sheet)), self.second.map(lens)]
     }
 }
 
 pub(super) fn acrylic_layout(window: &gpui::Window, raw: isize) -> crate::overlay::gpui_acrylic::Layout {
     use crate::overlay::gpui_acrylic::Layout;
     let Some(s) = measured_sheets(window, raw) else { return Layout::Waiting };
-    Layout::sheets(s.w, s.h, s.dpi, s.sheet, None)
+    Layout::sheets(s.w, s.h, s.dpi, s.sheet, s.second)
 }
 
 pub(super) fn optical_plan(
@@ -374,7 +403,7 @@ fn gpui_dock_union_has_no_gap_and_clears_exterior_corners() {
 }
 
 fn work_area_placement(
-    r: RECT, dpi: u32, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool, quick_rows: usize,
+    r: RECT, dpi: u32, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool, quick_h: f32,
 ) -> Option<(i32, i32, super::model::HitArea)> {
     let scale = dpi as f32 / 96.;
     let work_w = r.right - r.left;
@@ -416,16 +445,15 @@ fn work_area_placement(
     ));
     let chooser_w = if preview {
         super::thumbnail::WIDTH
-    } else if quick_rows > 0 {
+    } else if quick_h > 0. {
         super::model::PANEL_W
     } else {
         super::model::menu_width()
     };
-    let quick_h = if quick_rows > 0 {
-        (super::model::size(groups, quick_rows, work_dip.0, work_dip.1).1 - strip_h).max(0.)
-    } else {
-        0.
-    };
+    // The input/glass panel height the client reserve can actually show:
+    // the reserved popup height less the pill gap and bottom margin the
+    // panel itself leaves, matching the rendered panel cap.
+    let quick_h = quick_h.min((h - strip_h - super::model::PILL_GAP - 6.).max(0.));
     let menu_w = chooser_w.min(w).max(0.);
     let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
     let area = super::model::HitArea {
@@ -450,10 +478,10 @@ fn gpui_dock_open_promote_and_close_never_resize_the_client() {
     let work = RECT { left: -1919, top: 30, right: 0, bottom: 1080 };
     for dpi in [96, 120, 144, 168] {
         for groups in [1, 2, 3, 5] {
-            let (x, y, closed) = work_area_placement(work, dpi, groups, 0, 6, None, false, 0).unwrap();
+            let (x, y, closed) = work_area_placement(work, dpi, groups, 0, 6, None, false, 0.).unwrap();
             let strip = material_sheets(closed, dpi).sheet;
             for rows in [1, 3, 6, 0] {
-                let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None, false, 0).unwrap();
+                let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None, false, 0.).unwrap();
                 assert_eq!((left, top, area.width, area.height), (x, y, closed.width, closed.height));
                 assert_eq!(area.strip_width, strip.w);
                 assert_eq!(area.top() + area.menu_height, strip.y);
@@ -476,12 +504,13 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
             let work = RECT { left: -1920, top: px(30.), right: 0, bottom: 1080 - taskbar };
             let source = (work.left + 2, work.top + 2, work.right - 2, work.bottom - 2);
             for rows in [0, 1, 20] {
-                let (x, y, area) = work_area_placement(work, dpi, 5, rows, 20, None, false, 0).unwrap();
+                let (x, y, area) = work_area_placement(work, dpi, 5, rows, 20, None, false, 0.).unwrap();
                 let layout = material_sheets(area, dpi);
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
                 assert!(crops[0].is_some());
-                assert!(crops[1].is_none());
+                // The pill sheet exists only without the app menu.
+                assert_eq!(crops[1].is_some(), rows == 0);
                 for (l, t, r, b) in crops.into_iter().flatten() {
                     assert!(l >= source.0 && t >= source.1 && r <= source.2 && b <= source.3);
                 }
@@ -500,9 +529,9 @@ fn preview_never_resizes_the_client_and_respects_work_area() {
         for width in [320, 1920] {
             let work = RECT { left: 0, top: 0, right: width, bottom: 720 };
             let rows = super::thumbnail::ROWS;
-            let (px, py, plain) = work_area_placement(work, dpi, 1, rows, rows, None, false, 0).unwrap();
-            let (x, y, area) = work_area_placement(work, dpi, 1, rows, rows, None, true, 0).unwrap();
-            let (qx, qy, quick) = work_area_placement(work, dpi, 1, 0, rows, None, false, 8).unwrap();
+            let (px, py, plain) = work_area_placement(work, dpi, 1, rows, rows, None, false, 0.).unwrap();
+            let (x, y, area) = work_area_placement(work, dpi, 1, rows, rows, None, true, 0.).unwrap();
+            let (qx, qy, quick) = work_area_placement(work, dpi, 1, 0, rows, None, false, 300.).unwrap();
             // The quick panel repaints inside the same reserved client too.
             assert_eq!((qx, qy, quick.width, quick.height), (px, py, plain.width, plain.height));
             assert!(quick.quick_h > 0 && quick.menu_height == 0);
@@ -527,7 +556,7 @@ fn preview_never_resizes_the_client_and_respects_work_area() {
 }
 
 pub(super) fn place(
-    raw: isize, anchor: isize, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool, quick_rows: usize,
+    raw: isize, anchor: isize, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool, quick_h: f32,
 ) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
@@ -550,7 +579,7 @@ pub(super) fn place(
         // margin rather than on top of maximized windows above it.
         let mut base = mi.rcWork;
         base.bottom += super::reserve::reserved_bottom_px();
-        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, max_rows, hold, preview, quick_rows) else {
+        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, max_rows, hold, preview, quick_h) else {
             return false;
         };
         let (w, h) = (area.width, area.height);
@@ -682,7 +711,7 @@ mod desktop_tests {
         let _guard = TestWindow(hwnd);
         let raw = hwnd as isize;
         assert!(configure(raw));
-        assert!(place(raw, raw, 3, 0, 3, None, false, 0));
+        assert!(place(raw, raw, 3, 0, 3, None, false, 0.));
         assert!(revealable(raw)); // correct real client bounds and nonactivating style
         assert_ne!(crate::overlay::probe::cloaked(hwnd), 0);
         unsafe {

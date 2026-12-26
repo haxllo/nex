@@ -27,6 +27,7 @@ pub(crate) enum Request {
     },
     Audio(Action),
     ConnectWifi(String),
+    DisconnectWifi,
     OpenSettings,
     DockAutoHide(bool),
     TrayMenu(&'static str),
@@ -43,6 +44,35 @@ impl Request {
             self,
             Self::OpenSettings | Self::Uri(_) | Self::ShellShortcut { .. } | Self::TrayMenu(_)
         )
+    }
+}
+
+/// Panel heights follow Smooth's `size()` for the quick pages: the main
+/// page is tiles + sliders + tool tiles + footer, network/Bluetooth are a
+/// fixed 440, sound grows with devices and sessions (capped). Other pages
+/// size from their row count like the app menu.
+pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: bool) -> f32 {
+    match page {
+        Page::Home => {
+            // Pad + tiles + gap + sliders (38 + 10 each) + tool grid with
+            // its row spacers + footer gap + footer + pad, as rendered.
+            let sliders = 1. + machine.is_some_and(|m| m.brightness.is_some()) as u8 as f32;
+            16. + 132. + 12. + sliders * 48. + 156. + 4. + 36. + 16.
+        }
+        Page::Network | Page::Bluetooth => 440.,
+        Page::Outputs => {
+            let (devices, sessions) = machine.map_or((0, 1), |m| {
+                (m.output_devices.len(), m.app_volumes.len().max(1))
+            });
+            (32. + 48. + 28. + devices as f32 * 44. + 44. + sessions as f32 * 56.).min(620.)
+        }
+        page => match machine {
+            Some(m) => {
+                let rows = panel(page, m, dock_auto_hide).rows.len() as f32;
+                36. + 32. * rows + 12. + 2.
+            }
+            None => 400.,
+        },
     }
 }
 
@@ -280,7 +310,9 @@ pub(crate) fn request_for(
             })
         }
         Choice::Nex("settings") => Some(Request::OpenSettings),
-        Choice::Nex("game-mode") => Some(Request::TrayMenu("game-mode")),
+        Choice::Nex(id @ ("game-mode" | "lock" | "sleep" | "restart" | "shutdown" | "sign-out")) => {
+            Some(Request::TrayMenu(id))
+        }
         Choice::DockAutoHide(on) => Some(Request::DockAutoHide(on)),
         Choice::WifiSettings => Some(Request::Uri("ms-settings:network-wifi")),
         Choice::Windows(hit) => Some(Request::Uri(match hit {

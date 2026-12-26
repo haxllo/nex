@@ -1894,6 +1894,15 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                             }
                                         });
                                     }
+                                    Request::DisconnectWifi => {
+                                        std::thread::spawn(|| {
+                                            if let Err(error) = crate::status::disconnect_wifi() {
+                                                crate::logging::warn(&format!(
+                                                    "[nex][dock] Wi-Fi disconnect: {error}"
+                                                ));
+                                            }
+                                        });
+                                    }
                                     Request::ConnectWifi(ssid) => {
                                         std::thread::spawn(move || {
                                             match crate::status::connect_wifi(&ssid) {

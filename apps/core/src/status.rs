@@ -561,6 +561,25 @@ pub fn connect_wifi(ssid: &str) -> Result<WifiConnect, String> {
     }
 }
 
+/// Leave the current Wi-Fi network. The panel's connected row is its
+/// disconnect affordance, mirroring the scan list's own vocabulary.
+pub fn disconnect_wifi() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::WiFi::WlanDisconnect;
+        let wlan = Wlan::open().ok_or("no Wi-Fi interface available")?;
+        let code = unsafe { WlanDisconnect(wlan.handle, &wlan.interface, std::ptr::null_mut()) };
+        if code != 0 {
+            return Err(format!("could not disconnect Wi-Fi ({code})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Wi-Fi is unavailable".into())
+    }
+}
+
 /// Classic Bluetooth devices Windows reports without doing an inquiry. Neither
 /// a remembered name nor a live device implies that a generic Connect API exists.
 #[derive(Clone, Debug, PartialEq, Eq)]

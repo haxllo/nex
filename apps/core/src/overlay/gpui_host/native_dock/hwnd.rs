@@ -436,43 +436,48 @@ fn work_area_placement(
             w = w.max(strip_w);
         }
     }
-    // Reserve the pill island right of the strip and the panel above it: the
-    // strip stays centered in the work area, so the client must be wide
-    // enough for the pill at strip-right plus its gap and for the panel
-    // right-aligned to the pill. All of it stays transparent/click-through
-    // while closed, like the reserved menu height.
-    w = w.max(super::model::clamped_width(super::model::PANEL_W, work_dip.0));
+    // Reserve the pill island right of the strip and the panel that expands
+    // from it: the panel's left edge stays on the pill's left edge and grows
+    // rightwards, so the client needs strip + gap + panel on the right side
+    // of the centered strip. All of it stays transparent/click-through while
+    // closed, like the reserved menu height.
     w = w.max(super::model::clamped_width(
-        strip_w + 2. * (super::model::PILL_GAP + super::model::PILL_W),
+        strip_w + 2. * (super::model::PILL_GAP + super::model::PANEL_W),
         work_dip.0,
     ));
     let chooser_w = if preview {
         super::thumbnail::WIDTH
-    } else if quick_h > 0. {
-        super::model::PANEL_W
     } else {
         super::model::menu_width()
     };
-    // The input/glass panel height the client reserve can actually show:
-    // the reserved popup height less the pill gap and bottom margin the
-    // panel itself leaves, matching the rendered panel cap.
-    let quick_h = quick_h.min((h - strip_h - super::model::PILL_GAP - 6.).max(0.));
-    let menu_w = chooser_w.min(w).max(0.);
+    let quick_h = quick_h.min((h - 6.).max(0.));
     let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    let strip_w_px = (strip_w * scale).round() as i32;
+    let strip_h_px = (strip_h * scale).round() as i32;
+    let pill_gap_px = (super::model::PILL_GAP * scale).round() as i32;
+    let pill_w_px = (super::model::PILL_W * scale).round() as i32;
+    let pill_left_px = super::model::strip_offset_px(w, strip_w_px) + strip_w_px + pill_gap_px;
+    let available_px = (w - pill_left_px).max(0);
+    let panel_px = (super::model::PANEL_W * scale).round() as i32;
+    let menu_w_px = if quick_h > 0. || (rows == 0 && !preview) {
+        panel_px.min(available_px)
+    } else {
+        ((chooser_w * scale).round() as i32).min(w)
+    };
     let area = super::model::HitArea {
         width: w,
         height: h,
-        strip_width: (strip_w * scale).round() as i32,
-        strip_height: (strip_h * scale).round() as i32,
-        menu_width: (menu_w * scale).round() as i32,
+        strip_width: strip_w_px,
+        strip_height: strip_h_px,
+        menu_width: menu_w_px.max(0),
         menu_height: if quick_h > 0. {
-            ((quick_h + super::model::PILL_GAP) * scale).round() as i32
+            (quick_h * scale).round() as i32
         } else {
-            (visible_h * scale).round() as i32 - (strip_h * scale).round() as i32
+            (visible_h * scale).round() as i32 - strip_h_px
         },
         radius: (super::model::RADIUS * scale).round() as i32,
-        pill_width: (super::model::PILL_W * scale).round() as i32,
-        pill_gap: (super::model::PILL_GAP * scale).round() as i32,
+        pill_width: pill_w_px,
+        pill_gap: pill_gap_px,
         quick_h: (quick_h * scale).round() as i32,
     };
     let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);

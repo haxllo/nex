@@ -24,7 +24,7 @@ pub(super) const PANEL_W: f32 = 384.;
 /// Rows of popup height always reserved for the quick panel, so opening it
 /// never resizes the client (the same rule as the app menu reservation).
 pub(super) const QUICK_RESERVE_ROWS: usize = 16;
-const MAX_WIDTH: f32 = 960.;
+const MAX_WIDTH: f32 = 1024.;
 
 pub(super) fn strip_width(groups: usize) -> f32 {
     let track = if groups == 0 {
@@ -401,12 +401,13 @@ impl HitArea {
         strip_offset_px(self.width, self.strip_width) + self.strip_width + self.pill_gap
     }
 
-    /// `(left, top, width, height)` of the quick panel, above the pill.
+    /// `(left, top, width, height)` of the quick panel: anchored to the pill's
+    /// left edge, expanding upward and rightward from it, bottom flush with
+    /// the pill/Dock bottom so nothing moves when it morphs.
     pub fn panel_rect(self) -> (i32, i32, i32, i32) {
-        let right = self.pill_left() + self.pill_width;
         (
-            (right - self.menu_width).max(0),
-            (self.height - self.strip_height - self.pill_gap - self.quick_h).max(0),
+            self.pill_left(),
+            (self.height - self.quick_h).max(0),
             self.menu_width,
             self.quick_h,
         )
@@ -419,7 +420,11 @@ impl HitArea {
     }
 
     pub fn top(self) -> i32 {
-        self.height - self.strip_height - self.menu_height
+        if self.quick_h > 0 {
+            self.height - self.quick_h
+        } else {
+            self.height - self.strip_height - self.menu_height
+        }
     }
     pub fn contains(self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
@@ -439,9 +444,10 @@ impl HitArea {
                 self.strip_height as f32,
             ) <= 0.0
         } else {
+            let strip_top = (self.height - self.strip_height) as f32;
             let in_strip = crate::overlay::dock_shape::rounded_contains(
                 px - strip_offset_px(self.width, self.strip_width) as f32,
-                py - self.top() as f32,
+                py - strip_top,
                 self.strip_width as f32,
                 self.strip_height as f32,
                 self.radius as f32,
@@ -456,7 +462,7 @@ impl HitArea {
             let in_pill = self.pill_width > 0
                 && crate::overlay::dock_shape::rounded_contains(
                     px - pill_l as f32,
-                    py - self.top() as f32,
+                    py - strip_top,
                     self.pill_width as f32,
                     self.strip_height as f32,
                     self.radius as f32,
@@ -577,27 +583,27 @@ mod handoff_tests {
 
     #[test]
     fn pill_and_panel_are_separate_islands_from_the_strip() {
-        // Window 521 wide * 560 tall: strip 209 centered (offset 156), pill
-        // 148 at x=373, panel 384 right-aligned to the pill (right edge 521),
-        // 300 tall above it with an 8px gap.
+        // Window 993 wide * 560 tall: strip 209 centered (offset 392), pill
+        // 148 at x=609, panel 384 starting at the pill's left edge and growing
+        // right to 993, bottom flush with the pill.
         let hit = HitArea {
-            width: 521, height: 560, strip_width: 209, strip_height: 56,
-            menu_width: 384, menu_height: 0, radius: 16,
+            width: 993, height: 560, strip_width: 209, strip_height: 56,
+            menu_width: 384, menu_height: 300, radius: 16,
             pill_width: 148, pill_gap: 8, quick_h: 300,
         };
-        assert_eq!(hit.pill_left(), 373);
-        assert_eq!(hit.panel_rect(), (137, 196, 384, 300));
-        assert!(hit.contains(200, 530)); // strip
-        assert!(hit.contains(440, 530)); // pill
-        assert!(!hit.contains(368, 530)); // the gap between strip and pill
-        assert!(hit.contains(440, 300)); // panel
-        assert!(hit.contains(150, 300)); // panel left edge overhangs the strip
-        assert!(!hit.contains(130, 300)); // outside the panel
-        assert!(!hit.contains(440, 190)); // above the panel
-        assert!(!hit.contains(440, 500)); // the gap between panel and pill
-        let closed = HitArea { quick_h: 0, ..hit };
-        assert!(!closed.contains(440, 300));
-        assert!(closed.contains(440, 530));
+        assert_eq!(hit.pill_left(), 609);
+        assert_eq!(hit.panel_rect(), (609, 260, 384, 300));
+        assert!(hit.contains(496, 530)); // strip
+        assert!(hit.contains(680, 530)); // pill / panel bottom
+        assert!(!hit.contains(605, 530)); // the gap between strip and pill
+        assert!(hit.contains(680, 300)); // panel
+        assert!(hit.contains(620, 300)); // panel left edge at the pill edge
+        assert!(!hit.contains(600, 300)); // left of the panel, over the gap
+        assert!(hit.contains(980, 300)); // panel extends rightwards
+        assert!(!hit.contains(680, 250)); // above the panel
+        let closed = HitArea { quick_h: 0, menu_height: 0, ..hit };
+        assert!(!closed.contains(680, 300));
+        assert!(closed.contains(680, 530));
     }
 }
 

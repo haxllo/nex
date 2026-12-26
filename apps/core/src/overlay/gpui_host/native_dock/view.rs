@@ -3017,26 +3017,28 @@ impl Render for Dock {
                 |s| s.child(items),
             );
         root = root.child(div().w_full().flex().child(strip));
-        // The pill surface itself morphs into the panel: same box, growing
-        // up and left from the pill rect to the panel rect, pill glyphs
-        // crossfading into panel content. One surface, Nex's glass sheet
-        // behind it morphs the same way (see material_sheets).
+        // The pill surface itself morphs into the panel: its left and bottom
+        // edges never move, it only grows upwards and rightwards from the
+        // pill rect to the panel rect, with the pill glyphs crossfading into
+        // panel content. The glass sheet behind it morphs identically
+        // (`material_sheets`).
         let surface_t = if self.quick_open { picker_progress } else { 0. };
         let content_h = super::quick::page_height(
             self.quick_page,
             self.quick_machine.as_ref(),
             self.quick_auto_hide,
         )
-        .min((view_h - model::STRIP - model::PILL_GAP - 6.).max(model::ROW));
+        .min((view_h - 6.).max(model::ROW));
         let strip_left = model::strip_offset_px(width, strip_px) as f32 / scale;
-        let pill_right = strip_left + shown_strip + model::PILL_GAP + model::PILL_W;
-        let surf_w = model::PILL_W + (model::PANEL_W - model::PILL_W) * surface_t;
+        let pill_left = strip_left + shown_strip + model::PILL_GAP;
+        let panel_w = model::PANEL_W.min((view_w - pill_left).max(model::PILL_W));
+        let surf_w = model::PILL_W + (panel_w - model::PILL_W) * surface_t;
         let surf_h = model::STRIP + (content_h - model::STRIP).max(0.) * surface_t;
         let mut surface = div()
             .id("native-dock-quick-pill")
             .absolute()
-            .right(px((view_w - pill_right).max(0.)))
-            .bottom(px((model::STRIP + model::PILL_GAP) * surface_t))
+            .left(px(pill_left))
+            .bottom(px(0.))
             .w(px(surf_w))
             .h(px(surf_h))
             .rounded(px(model::RADIUS))

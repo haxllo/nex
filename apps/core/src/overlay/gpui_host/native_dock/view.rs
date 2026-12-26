@@ -2753,7 +2753,6 @@ impl Render for Dock {
             .bottom(px((model::STRIP + model::PILL_GAP) * surface_t))
             .w(px(surf_w))
             .h(px(surf_h))
-            .relative()
             .rounded(px(model::RADIUS))
             .bg(fill)
             .border_1()

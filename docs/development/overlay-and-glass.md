@@ -718,6 +718,18 @@ and concave quarter-circle fillets) for coverage, depth, rim normal and
 shadow, so the open menu and Dock share a single outer rim instead of two
 touching rounded rectangles. Independent sheets remain strictly disjoint.
 
+`uUnion.w = 2` selects the offset form used by the Dock quick-settings
+pill: the same one sheet carries the strip box plus one morphing box
+(`uPanel`: centre offset and half extents in the shader's sheet-centre
+space) that interpolates from the pill rect (closed) to the panel rect
+above the strip (open) with the picker tween, so the pill surface itself
+expands instead of a second sheet appearing above a static pill.
+`union_sdf_offset` in `dock_shape.rs` is the CPU mirror, and the Acrylic
+clip and exterior shadow read the same offset SDF; `uPill` is carried at
+zero in this form. Panel and strip heights come from one sizing function
+shared by rendering, placement and the input region, and the client never
+resizes when the panel opens — the reserved box just changes shape.
+
 Directional Launcher reveals and reverse dismissals also fade the whole
 surface: `Look.fade` multiplies the final premultiplied shader output
 (`uFade`) while GPUI content opacity follows the same smoothstep clock. Mid-show

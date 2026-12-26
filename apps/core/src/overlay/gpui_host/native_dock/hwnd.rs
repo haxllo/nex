@@ -363,9 +363,11 @@ fn work_area_placement(
     // either swap chain. Reserve enough for the largest current group.
     let (mut w, h) = super::model::size(groups, max_rows.max(rows), work_dip.0, work_dip.1);
     let (_, visible_h) = super::model::size(groups, rows, work_dip.0, work_dip.1);
-    if preview {
-        w = w.max(super::model::clamped_width(super::thumbnail::WIDTH, work_dip.0));
-    }
+    // Reserve the preview width too: widening only while previewing resized
+    // the HWND on every Alt+Tab and flashed the retained strip frame beside
+    // the picker. The strip/menu stay centered, so the reserved margin is
+    // transparent and click-through like the reserved menu height.
+    w = w.max(super::model::clamped_width(super::thumbnail::WIDTH, work_dip.0));
     let (mut strip_w, strip_h) = super::model::size(groups, 0, work_dip.0, work_dip.1);
     if let Some(hold) = hold {
         // Keep the larger pre-transition strip so an animated collapse is
@@ -448,18 +450,23 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
 }
 
 #[test]
-fn preview_expands_only_the_picker_and_respects_work_area() {
+fn preview_never_resizes_the_client_and_respects_work_area() {
     for dpi in [96, 120, 144, 192] {
         for width in [320, 1920] {
             let work = RECT { left: 0, top: 0, right: width, bottom: 720 };
             let rows = super::thumbnail::ROWS;
-            let (_, _, strip) = work_area_placement(work, dpi, 1, 0, 0, None, false).unwrap();
-            let (_, _, area) = work_area_placement(work, dpi, 1, rows, rows, None, true).unwrap();
-            assert_eq!(strip.strip_width, area.strip_width);
-            assert!(area.width > strip.width && area.width <= width);
+            let (px, py, plain) = work_area_placement(work, dpi, 1, rows, rows, None, false).unwrap();
+            let (x, y, area) = work_area_placement(work, dpi, 1, rows, rows, None, true).unwrap();
+            // Preview only repaints inside the reserved client; the HWND,
+            // strip geometry and work-area fit are identical either way.
+            assert_eq!((x, y, area.width, area.height), (px, py, plain.width, plain.height));
+            assert_eq!(plain.strip_width, area.strip_width);
+            assert!(area.width > area.strip_width && area.width <= width);
             assert!(area.menu_height > 0 && area.height <= 720);
             let preview_px = (super::thumbnail::WIDTH * dpi as f32 / 96.).round() as i32;
             assert_eq!(area.menu_width, preview_px.min(area.width));
+            let menu_px = (super::model::menu_width() * dpi as f32 / 96.).round() as i32;
+            assert_eq!(plain.menu_width, menu_px.min(plain.width));
         }
     }
 }

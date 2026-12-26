@@ -429,17 +429,39 @@ pub(crate) fn apply_dock_action(
 /// Bring a window forward, restoring it if it was minimised.
 fn activate(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        BringWindowToTop, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 
     let window = HWND(hwnd as *mut _);
     unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
         }
-        // A foreground change can be refused - an elevated target is the usual
-        // case from a medium process. Say so in the log rather than nothing.
-        if !SetForegroundWindow(window).as_bool() {
+        if SetForegroundWindow(window).as_bool() {
+            return;
+        }
+        // A dock click receives an input event, which grants foreground
+        // rights; finishing an Alt+Tab cycle in the keyboard hook does not,
+        // so Windows refused the switch and the preview went nowhere. Share
+        // the foreground thread's input queue for one retry, the same trick
+        // overlay force_foreground uses. An elevated foreground thread still
+        // refuses the attach (UIPI); the helper's AllowSetForegroundWindow
+        // grant remains the path for those.
+        let foreground = GetForegroundWindow();
+        let current = GetCurrentThreadId();
+        let foreground_thread = (!foreground.0.is_null())
+            .then(|| GetWindowThreadProcessId(foreground, None))
+            .unwrap_or(0);
+        let attached = foreground_thread != 0
+            && foreground_thread != current
+            && AttachThreadInput(current, foreground_thread, 1) != 0;
+        let _ = BringWindowToTop(window);
+        let brought = SetForegroundWindow(window).as_bool() || GetForegroundWindow() == window;
+        if attached {
+            AttachThreadInput(current, foreground_thread, 0);
+        }
+        if !brought {
             crate::logging::warn("[nex][dock] could not bring the window forward");
         }
     }

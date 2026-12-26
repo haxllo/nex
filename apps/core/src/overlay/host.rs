@@ -1894,6 +1894,29 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                             }
                                         });
                                     }
+                                    Request::Dnd(on) => {
+                                        std::thread::spawn(move || {
+                                            if let Err(error) = crate::status::set_dnd(on) {
+                                                crate::logging::warn(&format!(
+                                                    "[nex][dock] notifications: {error}"
+                                                ));
+                                            }
+                                        });
+                                    }
+                                    Request::ColourPicker => {
+                                        std::thread::spawn(|| {
+                                            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.ColorDialog; if ($d.ShowDialog() -eq 'OK') { Set-Clipboard -Value ('#{0:X2}{1:X2}{2:X2}' -f $d.Color.R,$d.Color.G,$d.Color.B) }";
+                                            match std::process::Command::new("powershell.exe")
+                                                .args(["-NoProfile", "-STA", "-Command", script])
+                                                .spawn()
+                                            {
+                                                Ok(_) => {}
+                                                Err(error) => crate::logging::warn(&format!(
+                                                    "[nex][dock] colour picker: {error}"
+                                                )),
+                                            }
+                                        });
+                                    }
                                     Request::DisconnectWifi => {
                                         std::thread::spawn(|| {
                                             if let Err(error) = crate::status::disconnect_wifi() {

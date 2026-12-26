@@ -29,6 +29,13 @@ enum Control {
     Close(DockTarget),
 }
 
+#[derive(Clone)]
+enum QuickTap {
+    Choose(Choice),
+    Request(super::quick::Request),
+    Page(Page),
+}
+
 pub(super) struct Dock {
     proxy: Proxy,
     icons: HashMap<String, CachedIcon>,
@@ -55,7 +62,7 @@ pub(super) struct Dock {
     quick_machine: Option<crate::status::Status>,
     quick_auto_hide: bool,
     quick_binding: Option<super::quick::Binding>,
-    quick_task: Option<Task<()>>,
+    quick_task: Option<(u32, Task<()>)>,
     quick_mixer: bool,
     brightness: crate::overlay::bar::brightness::Worker,
 }
@@ -227,6 +234,7 @@ impl Dock {
         }
         let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
+        self.spawn_quick_refresh(cx);
         // The pill's brightness worker owns its ticket; the periodic machine
         // read reports the primary display with generation 0, so re-apply
         // the verified reading the slider actually controls.
@@ -358,6 +366,8 @@ impl Dock {
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
         self.glass.stop();
         self.clear_picker();
+        self.quick_machine = None;
+        self.quick_task = None;
         self.finish_motion(cx);
         super::hwnd::set_drawn_strip(None);
         for (_, icon) in self.icons.drain() {
@@ -375,10 +385,7 @@ impl Dock {
         self.pointer_watch = None;
         self.picker_motion = None;
         self.quick_open = false;
-        self.quick_machine = None;
         self.quick_binding = None;
-        self.picker_motion = None;
-        self.quick_task = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if self.cycle.is_some() {
@@ -466,6 +473,9 @@ impl Dock {
         self.quick_open = true;
         self.quick_page = Page::Home;
         self.quick_mixer = false;
+        if let Some(machine) = &self.quick_machine {
+            self.quick_binding = Some(super::quick::Binding::new(machine));
+        }
         let now = std::time::Instant::now();
         self.picker_motion = crate::overlay::platform::animations_enabled()
             .then(|| Tween::new(0., 1., now, PICKER));
@@ -492,20 +502,22 @@ impl Dock {
 
     fn finish_quick_close(&mut self) {
         self.quick_open = false;
-        self.quick_machine = None;
         self.quick_binding = None;
         self.picker_motion = None;
-        self.quick_task = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
     }
 
-    /// Machine reads stay off the GPUI thread and only run while the panel
-    /// is open; closing drops the task and the reads with it.
+    /// Machine reads stay off the GPUI thread while the Dock is presented;
+    /// the pill shows network/volume/battery at rest and the panel snaps
+    /// open against a recent reading.
     fn spawn_quick_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.quick_task.is_some() {
+        let epoch = self.frame.epoch;
+        if !super::granted(epoch)
+            || self.quick_task.as_ref().is_some_and(|(e, _)| *e == epoch)
+        {
             return;
         }
-        self.quick_task = Some(cx.spawn(async move |this, cx| {
+        self.quick_task = Some((epoch, cx.spawn(async move |this, cx| {
             loop {
                 let (machine, auto_hide) = cx
                     .background_executor()
@@ -520,12 +532,14 @@ impl Dock {
                 let binding = super::quick::Binding::new(&machine);
                 let keep = this
                     .update(cx, |dock, cx| {
-                        if !dock.quick_open {
+                        if dock.frame.epoch != epoch || !super::granted(epoch) {
                             return false;
                         }
                         dock.quick_machine = Some(machine);
                         dock.quick_auto_hide = auto_hide;
-                        dock.quick_binding = Some(binding);
+                        if dock.quick_open {
+                            dock.quick_binding = Some(binding);
+                        }
                         cx.notify();
                         true
                     })
@@ -534,10 +548,10 @@ impl Dock {
                     break;
                 }
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(2))
+                    .timer(std::time::Duration::from_secs(5))
                     .await;
             }
-        }));
+        })));
     }
 
     fn quick_choose(&mut self, choice: Option<Choice>, label: &str, cx: &mut Context<Self>) {
@@ -792,8 +806,11 @@ impl Dock {
                     .rounded(px(9.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover_strong))
-                    .text_size(px(20.))
-                    .child("‹")
+                    .child(crate::overlay::gpui_chrome::glyph(
+                        "controls-back.svg",
+                        16.,
+                        t.text,
+                    ))
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(Choice::Navigate(Page::Home)), "", cx);
                         cx.stop_propagation();
@@ -909,9 +926,11 @@ impl Dock {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(t.text_dim)
-                    .text_size(px(18.))
-                    .child("›")
+                    .child(crate::overlay::gpui_chrome::glyph(
+                        "controls-next.svg",
+                        11.,
+                        t.text_dim,
+                    ))
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(Choice::Navigate(page)), "", cx);
                         cx.stop_propagation();
@@ -921,12 +940,30 @@ impl Dock {
         tile.into_any_element()
     }
 
+    fn quick_tap(&mut self, tap: QuickTap, cx: &mut Context<Self>) {
+        let epoch = self.frame.epoch;
+        if !super::granted(epoch) {
+            return;
+        }
+        match tap {
+            QuickTap::Choose(choice) => self.quick_choose(Some(choice), "", cx),
+            QuickTap::Page(page) => self.quick_choose(Some(Choice::Navigate(page)), "", cx),
+            QuickTap::Request(req) => {
+                let external = req.external();
+                send(&self.proxy, Event::Quick(epoch, req));
+                if external {
+                    self.close_quick(cx);
+                }
+            }
+        }
+    }
+
     fn q_small(
         &self,
         glyph: &'static str,
         label: &str,
         lit: Option<bool>,
-        choice: Choice,
+        tap: QuickTap,
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -965,7 +1002,7 @@ impl Dock {
                     .child(label.to_owned()),
             )
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                this.quick_choose(Some(choice), "", cx);
+                this.quick_tap(tap.clone(), cx);
                 cx.stop_propagation();
             }))
             .into_any_element()
@@ -1071,7 +1108,12 @@ impl Dock {
                                     .child(if muted { "Muted".into() } else { format!("{}%", app.percent) }),
                             ),
                     )
-                    .child(div().flex().px(px(4.)).child(self.q_track(app.percent, rail, t, cx))),
+                    .child(
+                        div()
+                            .flex()
+                            .px(px(4.))
+                            .child(self.q_track(if muted { 0 } else { app.percent }, rail, t, cx)),
+                    ),
             );
         }
         col.into_any_element()
@@ -1079,7 +1121,12 @@ impl Dock {
 
     fn quick_main(&self, machine: &crate::status::Status, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let epoch = self.frame.epoch;
+        let dark = self.frame.mode.unwrap_or(ThemeMode::Dark) == ThemeMode::Dark;
         let wifi_radio = menu_model::unique_radio(machine, Hit::Network);
+        let ethernet = machine
+            .networks
+            .iter()
+            .any(|n| n.kind == "ethernet" && n.connected);
         let wifi_name = machine
             .wifi_networks
             .iter()
@@ -1092,19 +1139,36 @@ impl Dock {
                     .find(|n| n.kind == "wifi")
                     .and_then(|n| n.ssid.clone())
             });
-        let (wifi_title, wifi_sub, wifi_on) = if wifi_radio.is_some_and(|r| r.on) {
-            ("Wi-Fi", wifi_name.as_deref().unwrap_or("Not connected"), true)
+        let (wifi_title, wifi_sub, wifi_on, wifi_glyph) = if wifi_radio.is_some_and(|r| r.on) {
+            (
+                "Wi-Fi",
+                wifi_name.as_deref().unwrap_or("Not connected"),
+                true,
+                "bar-wifi.svg",
+            )
         } else if wifi_radio.is_some() {
-            ("Wi-Fi", "Off", false)
-        } else if machine.networks.iter().any(|n| n.kind == "wifi") {
-            ("Network", wifi_name.as_deref().unwrap_or("Not connected"), machine.network)
+            ("Wi-Fi", "Off", false, "bar-wifi.svg")
+        } else if ethernet {
+            (
+                "Network",
+                wifi_name.as_deref().unwrap_or("Connected"),
+                machine.network,
+                "bar-wired.svg",
+            )
         } else {
-            ("Network", "Not connected", machine.network)
+            (
+                "Network",
+                wifi_name.as_deref().unwrap_or("Not connected"),
+                machine.network,
+                "bar-wifi.svg",
+            )
         };
-        let wifi_act = wifi_radio.map_or(
-            Choice::Navigate(Page::Network),
-            |r| Choice::Radio { panel: Hit::Network, on: !r.on },
-        );
+        let wifi_act = wifi_radio.map_or(Choice::Navigate(Page::Network), |r| {
+            Choice::Radio {
+                panel: Hit::Network,
+                on: !r.on,
+            }
+        });
         let bt_radio = menu_model::unique_radio(machine, Hit::Bluetooth);
         let bt_sub = match bt_radio {
             None => "Not available",
@@ -1117,21 +1181,36 @@ impl Dock {
                 .unwrap_or("On"),
         };
         let bt_on = bt_radio.is_some_and(|r| r.on);
+        let bt_act = bt_radio.map_or(Choice::Navigate(Page::Bluetooth), |r| Choice::Radio {
+            panel: Hit::Bluetooth,
+            on: !r.on,
+        });
         let output = machine.output_devices.iter().find(|d| d.active);
+        let headset = output.is_some_and(|d| {
+            let name = d.name.to_ascii_lowercase();
+            ["headphone", "headset", "earbud", "airpods", "earphone"]
+                .iter()
+                .any(|word| name.contains(word))
+        });
+        let sound_glyph = if headset {
+            "bar-headset.svg"
+        } else {
+            "bar-sound.svg"
+        };
+        let muted = machine.audio.is_some_and(|a| a.muted);
         let sound_act = match machine.audio {
-            Some(a) => Choice::AudioMute { rail: Rail::Output, was: a.muted },
+            Some(a) => Choice::AudioMute {
+                rail: Rail::Output,
+                was: a.muted,
+            },
             None => Choice::Navigate(Page::Outputs),
         };
-        let battery_text = machine.battery.as_ref().map_or_else(
-            || "Settings".to_owned(),
-            |b| {
-                format!(
-                    "{}%{}",
-                    b.percent,
-                    if b.charging { " · Charging" } else { "" }
-                )
-            },
-        );
+        let low_battery = machine.battery.is_some_and(|b| b.percent <= 20 && !b.charging);
+        let power_sub = match machine.battery {
+            Some(b) if b.charging => format!("{}% · Charging", b.percent),
+            Some(b) => format!("{}% · On battery", b.percent),
+            None => "Power settings".to_owned(),
+        };
         let mut body = div()
             .flex()
             .flex_col()
@@ -1139,13 +1218,16 @@ impl Dock {
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
-            .text_color(t.text);
+            .text_color(t.text)
+            .text_size(px(13.));
         body = body.child(
             div()
                 .flex()
+                .flex_none()
                 .gap(px(8.))
+                .h(px(62.))
                 .child(self.q_wide(
-                    "bar-wifi.svg",
+                    wifi_glyph,
                     wifi_title,
                     wifi_sub,
                     wifi_on,
@@ -1159,10 +1241,7 @@ impl Dock {
                     "Bluetooth",
                     bt_sub,
                     bt_on,
-                    bt_radio.map_or(Choice::Navigate(Page::Bluetooth), |r| Choice::Radio {
-                        panel: Hit::Bluetooth,
-                        on: !r.on,
-                    }),
+                    bt_act,
                     bt_radio.is_some().then_some(Page::Bluetooth),
                     t,
                     cx,
@@ -1173,24 +1252,30 @@ impl Dock {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .gap(px(8.))
+                    .h(px(62.))
                     .child(self.q_wide(
-                        "bar-sound.svg",
+                        sound_glyph,
                         "Sound",
                         output.map_or("No output", |d| d.name.as_str()),
-                        machine.audio.is_some_and(|a| !a.muted) && output.is_some(),
+                        !muted && output.is_some(),
                         sound_act,
                         Some(Page::Outputs),
                         t,
                         cx,
                     ))
                     .child(self.q_wide(
-                        "controls-sun.svg",
-                        "Display",
-                        &battery_text,
-                        machine.battery.is_some_and(|b| b.percent <= 20 && !b.charging),
-                        Choice::Navigate(Page::Display),
-                        Some(Page::Display),
+                        if low_battery {
+                            "controls-leaf.svg"
+                        } else {
+                            "controls-speed.svg"
+                        },
+                        "Power",
+                        &power_sub,
+                        low_battery,
+                        Choice::Navigate(Page::Power),
+                        Some(Page::Power),
                         t,
                         cx,
                     )),
@@ -1208,13 +1293,24 @@ impl Dock {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(crate::overlay::gpui_chrome::glyph("controls-sun.svg", 16., t.text))
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::overlay::gpui_chrome::glyph(
+                                    "controls-sun.svg",
+                                    16.,
+                                    t.text,
+                                )),
+                        )
                         .child(self.q_track(level, Rail::Brightness, t, cx)),
                 )
                 .child(div().h(px(10.)).flex_none());
         }
-        let volume = machine.audio.map(|a| a.percent).unwrap_or(0);
-        let muted = machine.audio.is_some_and(|a| a.muted);
+        let volume = machine.audio.map_or(0, |a| if a.muted { 0 } else { a.percent });
         let expanded = self.quick_mixer;
         body = body
             .child(
@@ -1224,11 +1320,19 @@ impl Dock {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(crate::overlay::gpui_chrome::glyph(
-                        if muted { "bar-muted.svg" } else { "bar-sound.svg" },
-                        16.,
-                        t.text,
-                    ))
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::overlay::gpui_chrome::glyph(
+                                if muted { "bar-muted.svg" } else { "bar-sound.svg" },
+                                16.,
+                                if muted { t.text_dim } else { t.text },
+                            )),
+                    )
                     .child(self.q_track(volume, Rail::Output, t, cx))
                     .child(
                         div()
@@ -1242,9 +1346,13 @@ impl Dock {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.hover_strong))
                             .child(crate::overlay::gpui_chrome::glyph(
-                                "controls-mixer.svg",
-                                18.,
-                                if expanded { t.accent } else { t.text },
+                                if expanded {
+                                    "controls-up.svg"
+                                } else {
+                                    "controls-down.svg"
+                                },
+                                15.,
+                                t.text,
                             ))
                             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                                 if super::granted(epoch) {
@@ -1279,43 +1387,99 @@ impl Dock {
                         .child(self.q_sessions(machine, t, cx)),
                 );
         } else {
-            use QuickAction::*;
-            let smalls: [(&str, &str, Option<bool>, Choice); 8] = [
-                ("controls-moon.svg", "Focus", Some(machine.dnd), Choice::Quick(Focus)),
-                ("controls-cast.svg", "Cast", None, Choice::Quick(Cast)),
-                ("controls-night.svg", "Night light", None, Choice::Quick(NightLight)),
-                ("controls-snip.svg", "Screen snip", None, Choice::Quick(Snip)),
-                ("controls-calculator.svg", "Calculator", None, Choice::Quick(Calculator)),
-                ("controls-clock.svg", "Clock", None, Choice::Quick(Clock)),
-                ("controls-task-view.svg", "Task View", None, Choice::Quick(TaskView)),
+            let theme_label = if dark { "Dark" } else { "Light" };
+            let smalls: [(&str, &str, Option<bool>, QuickTap); 8] = [
                 (
-                    "controls-dock.svg",
-                    "Dock auto-hide",
-                    Some(self.quick_auto_hide),
-                    Choice::DockAutoHide(!self.quick_auto_hide),
+                    "controls-bell.svg",
+                    "Quiet",
+                    Some(machine.dnd),
+                    QuickTap::Request(super::quick::Request::Dnd(!machine.dnd)),
+                ),
+                (
+                    "controls-moon.svg",
+                    "Focus",
+                    None,
+                    QuickTap::Choose(Choice::Quick(QuickAction::Focus)),
+                ),
+                (
+                    "controls-brush.svg",
+                    theme_label,
+                    Some(dark),
+                    QuickTap::Request(super::quick::Request::Uri(
+                        "ms-settings:personalization",
+                    )),
+                ),
+                (
+                    "controls-picture.svg",
+                    "Screenshot",
+                    None,
+                    QuickTap::Request(super::quick::Request::Uri("ms-screenclip:")),
+                ),
+                (
+                    "controls-picker.svg",
+                    "Colour picker",
+                    None,
+                    QuickTap::Request(super::quick::Request::ColourPicker),
+                ),
+                (
+                    "controls-night.svg",
+                    "Night light",
+                    None,
+                    QuickTap::Choose(Choice::Quick(QuickAction::NightLight)),
+                ),
+                (
+                    "controls-cast.svg",
+                    "Cast",
+                    None,
+                    QuickTap::Choose(Choice::Quick(QuickAction::Cast)),
+                ),
+                (
+                    "controls-access.svg",
+                    "Accessibility",
+                    None,
+                    QuickTap::Request(super::quick::Request::Uri(
+                        "ms-settings:easeofaccess",
+                    )),
                 ),
             ];
             for row in smalls.chunks(4) {
                 let mut tiles = div().flex().gap(px(8.)).flex_none();
-                for &(glyph, label, lit, choice) in row {
-                    tiles = tiles.child(self.q_small(glyph, label, lit, choice, t, cx));
+                for &(glyph, label, lit, ref tap) in row {
+                    tiles = tiles.child(self.q_small(glyph, label, lit, tap.clone(), t, cx));
                 }
                 body = body.child(tiles).child(div().h(px(8.)).flex_none());
             }
         }
         body = body.child(div().h(px(4.)).flex_none());
-        let foot_left = if let Some(b) = machine.battery {
-            format!(
-                "{}%{}",
-                b.percent,
-                if b.charging { " · Charging" } else { " · On battery" }
-            )
+        let mut footer_left = div().flex().items_center().gap(px(6.));
+        if let Some(b) = machine.battery {
+            footer_left = footer_left
+                .child(crate::overlay::gpui_chrome::glyph(
+                    "controls-battery.svg",
+                    18.,
+                    if b.percent <= 10 && !b.charging { t.accent } else { t.text },
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.text_dim)
+                        .child(format!(
+                            "{}%{}",
+                            b.percent,
+                            if b.charging { " · Charging" } else { "" }
+                        )),
+                );
         } else if machine.privacy.microphone {
-            "Microphone in use".to_owned()
-        } else {
-            String::new()
-        };
-        let foot_btn = |this: &Self, id: &'static str, glyph: &'static str, choice: Choice, cx: &mut Context<Self>| {
+            footer_left = footer_left
+                .child(crate::overlay::gpui_chrome::glyph("controls-mic.svg", 14., t.accent))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(t.text_dim)
+                        .child("Microphone in use"),
+                );
+        }
+        let foot_btn = |id: &'static str, glyph: &'static str, choice: Choice, cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .size(px(36.))
@@ -1340,17 +1504,21 @@ impl Dock {
                 .flex_none()
                 .flex()
                 .items_center()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.5))
-                        .text_color(t.text_dim)
-                        .child(foot_left),
-                )
+                .child(footer_left)
                 .child(div().flex_1())
-                .child(foot_btn(self, "quick-foot-lock", "power-lock.svg", Choice::Nex("lock"), cx))
-                .child(foot_btn(self, "quick-foot-settings", "settings.svg", Choice::Quick(QuickAction::Settings), cx))
-                .child(foot_btn(self, "quick-foot-power", "power-shutdown.svg", Choice::Nex("shutdown"), cx)),
+                .child(foot_btn("quick-foot-lock", "power-lock.svg", Choice::Nex("lock"), cx))
+                .child(foot_btn(
+                    "quick-foot-settings",
+                    "settings.svg",
+                    Choice::Quick(QuickAction::Settings),
+                    cx,
+                ))
+                .child(foot_btn(
+                    "quick-foot-power",
+                    "power-button.svg",
+                    Choice::Nex("shutdown"),
+                    cx,
+                )),
         )
         .into_any_element()
     }
@@ -1451,13 +1619,11 @@ impl Dock {
                                 }),
                         )
                         .when(n.secure, |s| {
-                            s.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.))
-                                    .text_color(t.text_dim)
-                                    .child(format!("{}%", n.signal)),
-                            )
+                            s.child(crate::overlay::gpui_chrome::glyph(
+                                "power-lock.svg",
+                                11.,
+                                t.text_dim,
+                            ))
                         })
                         .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                             if super::granted(epoch) {
@@ -1639,7 +1805,11 @@ impl Dock {
                             .child(menu_model::shown(&d.name)),
                     )
                     .when(d.active, |s| {
-                        s.child(div().flex_none().text_color(t.accent).child("✓"))
+                        s.child(crate::overlay::gpui_chrome::glyph(
+                            "controls-check.svg",
+                            14.,
+                            t.accent,
+                        ))
                     })
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(choice), "", cx);
@@ -1676,6 +1846,122 @@ impl Dock {
             .child(div().h(px(4.)).flex_none())
             .child(self.q_sessions(machine, t, cx));
         body.child(scroll).into_any_element()
+    }
+
+    fn quick_power(&self, machine: &crate::status::Status, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut fill = t.accent;
+        fill.a = 0.22;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .px(px(16.))
+            .pt(px(16.))
+            .pb(px(16.))
+            .text_color(t.text)
+            .text_size(px(13.))
+            .child(self.q_header("Power", None, t, cx))
+            .child(div().h(px(12.)).flex_none());
+        if let Some(b) = machine.battery {
+            let good = t.accent;
+            body = body
+                .child(
+                    div()
+                        .h(px(64.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .rounded(px(16.))
+                        .bg(t.hover)
+                        .child(
+                            div()
+                                .size(px(38.))
+                                .flex_none()
+                                .rounded_full()
+                                .border_4()
+                                .border_color(if b.percent <= 15 && !b.charging {
+                                    t.danger
+                                } else {
+                                    good
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(format!("{}%", b.percent)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(17.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(format!("{}%", b.percent)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(t.text_dim)
+                                        .child(if b.charging {
+                                            "Charging"
+                                        } else if b.percent <= 15 {
+                                            "Low battery"
+                                        } else {
+                                            "On battery"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(div().h(px(12.)).flex_none());
+        }
+        let row = |this: &Self, label: &str, choice: Choice, cx: &mut Context<Self>| {
+            div()
+                .id(SharedString::from(format!("quick-power-{label}")))
+                .h(px(42.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px(px(14.))
+                .rounded(px(12.))
+                .bg(t.hover)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.hover_strong))
+                .text_size(px(13.))
+                .child(label.to_owned())
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    this.quick_choose(Some(choice), "", cx);
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+        };
+        body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .flex_none()
+                .child(row(self, "Display settings", Choice::Windows(Hit::Display), cx))
+                .child(row(self, "Night light", Choice::Quick(QuickAction::NightLight), cx))
+                .child(row(
+                    self,
+                    if self.quick_auto_hide {
+                        "Dock auto-hide: On"
+                    } else {
+                        "Dock auto-hide: Off"
+                    },
+                    Choice::DockAutoHide(!self.quick_auto_hide),
+                    cx,
+                ))
+                .child(row(self, "Power settings", Choice::Quick(QuickAction::Power), cx)),
+        )
+        .into_any_element()
     }
 
     fn quick_rows(&self, panel: &Panel, t: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2515,7 +2801,7 @@ impl Render for Dock {
             }
         }
         let (mut t, fill) = optical_appearance(fallback, &strip_face);
-        let (mut picker_theme, _picker_fill) = optical_appearance(fallback, &picker_face);
+        let (mut picker_theme, picker_fill) = optical_appearance(fallback, &picker_face);
         let strip = self.ink_transitions[0].sample(&mut t, strip_face.live.is_some(), now);
         let picker = self.ink_transitions[1].sample(&mut picker_theme, picker_face.live.is_some(), now);
         if strip || picker {
@@ -2754,9 +3040,9 @@ impl Render for Dock {
             .w(px(surf_w))
             .h(px(surf_h))
             .rounded(px(model::RADIUS))
-            .bg(fill)
+            .bg(picker_fill)
             .border_1()
-            .border_color(t.border)
+            .border_color(picker_theme.border)
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -2764,14 +3050,15 @@ impl Render for Dock {
         if self.quick_open {
             let body = match &self.quick_machine {
                 Some(machine) => match self.quick_page {
-                    Page::Home => self.quick_main(machine, t, cx),
-                    Page::Network => self.quick_network(machine, t, cx),
-                    Page::Bluetooth => self.quick_bluetooth(machine, t, cx),
-                    Page::Outputs => self.quick_sound(machine, t, cx),
+                    Page::Home => self.quick_main(machine, picker_theme, cx),
+                    Page::Network => self.quick_network(machine, picker_theme, cx),
+                    Page::Bluetooth => self.quick_bluetooth(machine, picker_theme, cx),
+                    Page::Outputs => self.quick_sound(machine, picker_theme, cx),
+                    Page::Power => self.quick_power(machine, picker_theme, cx),
                     _ => {
                         let panel =
                             super::quick::panel(self.quick_page, machine, self.quick_auto_hide);
-                        self.quick_rows(&panel, t, cx)
+                        self.quick_rows(&panel, picker_theme, cx)
                     }
                 },
                 None => div()
@@ -2804,7 +3091,7 @@ impl Render for Dock {
                     .justify_center()
                     .opacity((1. - surface_t).clamp(0., 1.))
                     .cursor_pointer()
-                    .child(self.pill_glyphs(t))
+                    .child(self.pill_glyphs(picker_theme))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {

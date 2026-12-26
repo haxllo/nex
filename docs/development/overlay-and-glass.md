@@ -730,6 +730,12 @@ zero in this form. Panel and strip heights come from one sizing function
 shared by rendering, placement and the input region, and the client never
 resizes when the panel opens — the reserved box just changes shape.
 
+The two ink passes sample separate regions in offset form: the strip ink
+votes over the strip box and the menu ink votes over the current
+`uPanel` box (the pill while closed, the panel while open), so the pill
+and its panel keep their own adaptive foreground instead of reusing the
+strip's tone.
+
 Directional Launcher reveals and reverse dismissals also fade the whole
 surface: `Look.fade` multiplies the final premultiplied shader output
 (`uFade`) while GPUI content opacity follows the same smoothstep clock. Mid-show

@@ -19,6 +19,7 @@ use crate::overlay::bar::native::{
 use crate::status::Status;
 use std::collections::HashSet;
 
+#[derive(Clone)]
 pub(crate) enum Request {
     Radio {
         panel: Hit,
@@ -28,6 +29,8 @@ pub(crate) enum Request {
     Audio(Action),
     ConnectWifi(String),
     DisconnectWifi,
+    Dnd(bool),
+    ColourPicker,
     OpenSettings,
     DockAutoHide(bool),
     TrayMenu(&'static str),
@@ -54,12 +57,15 @@ impl Request {
 pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: bool) -> f32 {
     match page {
         Page::Home => {
-            // Pad + tiles + gap + sliders (38 + 10 each) + tool grid with
-            // its row spacers + footer gap + footer + pad, as rendered.
-            let sliders = 1. + machine.is_some_and(|m| m.brightness.is_some()) as u8 as f32;
-            16. + 132. + 12. + sliders * 48. + 156. + 4. + 36. + 16.
+            // Smooth's main quick panel: padding + 2 wide rows + sliders +
+            // tool grid + footer.
+            let sliders = 1. + machine
+                .is_some_and(|m| m.brightness.is_some() && m.brightness_generation != 0)
+                as u8 as f32;
+            32. + 124. + 8. + 12. + sliders * 48. + 132. + 8. + 12. + 36.
         }
         Page::Network | Page::Bluetooth => 440.,
+        Page::Power => 32. + 48. + 76. + 28. + 44.,
         Page::Outputs => {
             let (devices, sessions) = machine.map_or((0, 1), |m| {
                 (m.output_devices.len(), m.app_volumes.len().max(1))
@@ -369,6 +375,25 @@ mod tests {
             &binding
         )
         .is_none());
+    }
+
+    #[test]
+    fn main_and_detail_pages_keep_smooth_heights_and_controls() {
+        let mut s = machine();
+        assert_eq!(page_height(Page::Network, Some(&s), false), 440.);
+        s.brightness = Some(50);
+        s.brightness_generation = 1;
+        assert_eq!(page_height(Page::Bluetooth, Some(&s), false), 440.);
+        let dark = page_height(Page::Home, Some(&s), false);
+        assert_eq!(dark, 460.);
+        let mut no_brightness = s.clone();
+        no_brightness.brightness = None;
+        no_brightness.brightness_generation = 0;
+        assert_eq!(page_height(Page::Home, Some(&no_brightness), false), 412.);
+        let focus = request_for(Choice::Quick(QuickAction::Focus), &s, &Binding::new(&s));
+        assert!(matches!(focus, Some(Request::Uri("ms-settings:quiethours"))));
+        let night = request_for(Choice::Quick(QuickAction::Cast), &s, &Binding::new(&s));
+        assert!(matches!(night, Some(Request::ShellShortcut { .. })));
     }
 
     #[test]

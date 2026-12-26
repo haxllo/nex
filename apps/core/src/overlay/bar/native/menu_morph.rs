@@ -119,6 +119,7 @@ impl Menu {
                             Page::Mixer => "Mixer",
                             Page::Tools => "More",
                             Page::Playing => "Now playing",
+                            Page::Power => "Power",
                             Page::Home => "Controls",
                         }
                     },

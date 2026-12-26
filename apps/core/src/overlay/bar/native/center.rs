@@ -17,6 +17,8 @@ pub(crate) enum Page {
     Display,
     Network,
     Bluetooth,
+    /// Dock quick-settings Power page.
+    Power,
 }
 
 fn route(label: &str, detail: impl Into<String>, dest: Page) -> Row {
@@ -41,6 +43,7 @@ impl Page {
             Self::Network => Hit::Network,
             Self::Bluetooth => Hit::Bluetooth,
             Self::Display => Hit::Display,
+            Self::Power => Hit::Controls,
         }
     }
 
@@ -65,6 +68,26 @@ impl Page {
         let mut detail = match self {
             Self::Home => return home_panel(machine, dock_auto_hide, &HomeMedia::default()),
             Self::Playing => return playing_panel(machine, &HomeMedia::default()),
+            Self::Power => {
+                let mut rows = Vec::new();
+                if let Some(b) = machine.battery {
+                    rows.push(Row::new(
+                        "Battery",
+                        format!("{}%", b.percent.min(100)),
+                        None,
+                    ));
+                }
+                rows.push(Row::new(
+                    "Power settings",
+                    "",
+                    Some(Choice::Quick(QuickAction::Power)),
+                ));
+                Panel {
+                    title: "Power",
+                    badge: "",
+                    rows,
+                }
+            }
             Self::Tools => {
                 let quick = |label, action| Row::new(label, "", Some(Choice::Quick(action)));
                 Panel {
@@ -661,7 +684,7 @@ impl Page {
             Self::Network | Self::Bluetooth => Some(0),
             Self::Playing => Some(1),
             Self::Outputs | Self::Display => Some(2),
-            Self::Mixer | Self::Tools => Some(3),
+            Self::Mixer | Self::Tools | Self::Power => Some(3),
         }
     }
 

@@ -482,6 +482,10 @@ impl Dock {
         self.picker_id = super::new_picker();
         self.press = Default::default();
         self.spawn_quick_refresh(cx);
+        // Update placement/glass immediately; do not wait for the next status
+        // or Dock snapshot wake, which made every open after the first feel
+        // delayed.
+        super::wake_if_open();
         cx.notify();
     }
 
@@ -493,6 +497,7 @@ impl Dock {
         let current = self.picker_motion.map_or(1., |m| m.sample(now).0);
         if crate::overlay::platform::animations_enabled() && super::granted(self.frame.epoch) {
             self.picker_motion = Some(Tween::new(current, 0., now, PICKER));
+            super::wake_if_open();
             cx.notify();
         } else {
             self.finish_quick_close();
@@ -548,7 +553,7 @@ impl Dock {
                     break;
                 }
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(5))
+                    .timer(std::time::Duration::from_secs(10))
                     .await;
             }
         })));
@@ -3073,7 +3078,7 @@ impl Render for Dock {
                     .child("Loading…")
                     .into_any_element(),
             };
-            let fade = ((surface_t - 0.35) / 0.65).clamp(0., 1.);
+            let fade = (surface_t / 0.5).clamp(0., 1.);
             surface = surface.child(
                 div()
                     .h(px(content_h))

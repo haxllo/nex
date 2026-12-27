@@ -1111,6 +1111,7 @@ impl Dock {
     ) -> AnyElement {
         let mut head = div()
             .flex_none()
+            .w_full()
             .h(px(36.))
             .flex()
             .items_center()
@@ -1385,12 +1386,14 @@ impl Dock {
             col = col.child(
                 div()
                     .flex_none()
+                    .w_full()
                     .h(px(56.))
                     .flex()
                     .flex_col()
                     .justify_center()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .gap(px(12.))
@@ -1439,6 +1442,7 @@ impl Dock {
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .px(px(4.))
                             .child(self.q_track(app.percent, rail, muted, t, cx)),
@@ -1547,10 +1551,10 @@ impl Dock {
         };
         let mut body = div()
             .id("quick-home")
+            .w_full()
             .flex()
             .flex_col()
             .size_full()
-            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -1560,6 +1564,7 @@ impl Dock {
             div()
                 .flex()
                 .flex_none()
+                .w_full()
                 .gap(px(8.))
                 .h(px(62.))
                 .child(self.q_wide(
@@ -1589,6 +1594,7 @@ impl Dock {
                 div()
                     .flex()
                     .flex_none()
+                    .w_full()
                     .gap(px(8.))
                     .h(px(62.))
                     .child(self.q_wide(
@@ -1622,6 +1628,7 @@ impl Dock {
                     div()
                         .h(px(38.))
                         .flex_none()
+                        .w_full()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -1645,6 +1652,7 @@ impl Dock {
                 div()
                     .h(px(38.))
                     .flex_none()
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1767,7 +1775,7 @@ impl Dock {
                 ),
             ];
             for row in smalls.chunks(4) {
-                let mut tiles = div().flex().gap(px(8.)).flex_none();
+                let mut tiles = div().flex().gap(px(8.)).flex_none().w_full();
                 for &(glyph, label, lit, ref tap) in row {
                     tiles = tiles.child(self.q_small(glyph, label, lit, tap.clone(), t, cx));
                 }
@@ -1830,6 +1838,7 @@ impl Dock {
             div()
                 .h(px(36.))
                 .flex_none()
+                .w_full()
                 .flex()
                 .items_center()
                 .child(footer_left)
@@ -1874,10 +1883,10 @@ impl Dock {
         });
         let mut body = div()
             .id("quick-wifi-page")
+            .w_full()
             .flex()
             .flex_col()
             .size_full()
-            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -1911,6 +1920,7 @@ impl Dock {
         } else {
             let mut list = div()
                 .id("quick-wifi-list")
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -2016,10 +2026,10 @@ impl Dock {
         });
         let mut body = div()
             .id("quick-bluetooth-page")
+            .w_full()
             .flex()
             .flex_col()
             .size_full()
-            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2053,6 +2063,7 @@ impl Dock {
         } else {
             let mut list = div()
                 .id("quick-bluetooth-list")
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -2062,6 +2073,7 @@ impl Dock {
                 list = list.child(
                     div()
                         .flex_none()
+                        .w_full()
                         .h(px(48.))
                         .flex()
                         .items_center()
@@ -2111,10 +2123,10 @@ impl Dock {
         fill.a = 0.22;
         let mut body = div()
             .id("quick-sound-page")
+            .w_full()
             .flex()
             .flex_col()
             .size_full()
-            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2123,6 +2135,7 @@ impl Dock {
             .child(div().h(px(12.)).flex_none());
         let mut scroll = div()
             .id("quick-sound-scroll")
+            .w_full()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -2149,6 +2162,7 @@ impl Dock {
                 div()
                     .id(SharedString::from(format!("quick-out-{i}")))
                     .flex_none()
+                    .w_full()
                     .h(px(44.))
                     .flex()
                     .items_center()
@@ -2229,10 +2243,10 @@ impl Dock {
         fill.a = 0.22;
         let mut body = div()
             .id("quick-power-page")
+            .w_full()
             .flex()
             .flex_col()
             .size_full()
-            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2302,6 +2316,7 @@ impl Dock {
         let row = |this: &Self, label: &str, choice: Choice, cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("quick-power-{label}")))
+                .w_full()
                 .h(px(42.))
                 .flex_none()
                 .flex()
@@ -2322,6 +2337,7 @@ impl Dock {
         body.child(
             div()
                 .id("quick-power-rows")
+                .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -2444,6 +2460,7 @@ impl Dock {
                 .child(cell().child(div().truncate().child(labels.weekdays[col(i)].clone())));
         }
         let mut grid = div()
+            .w_full()
             .flex()
             .flex_col()
             .flex_none()
@@ -2486,7 +2503,7 @@ impl Dock {
             .pb(px(16.))
             .text_color(t.text)
             .id("quick-calendar-page")
-            .overflow_y_scroll()
+            .w_full()
             .child(self.q_header("Calendar", None, t, cx))
             .child(div().h(px(12.)).flex_none())
             .child(grid)
@@ -2504,6 +2521,7 @@ impl Dock {
         let entries = crate::overlay::tray::menu_entries(self.quick_game_mode);
         let mut list = div()
             .id("quick-nex-menu")
+            .w_full()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -2531,6 +2549,7 @@ impl Dock {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("quick-nex-{id}")))
+                    .w_full()
                     .h(px(42.))
                     .flex_none()
                     .flex()
@@ -2569,7 +2588,7 @@ impl Dock {
             .pb(px(16.))
             .text_color(t.text)
             .id("quick-menu-page")
-            .overflow_y_scroll()
+            .w_full()
             .child(self.q_header("Nex", None, t, cx))
             .child(div().h(px(12.)).flex_none())
             .child(list)
@@ -3768,7 +3787,9 @@ impl Render for Dock {
             let fade = (surface_t / 0.5).clamp(0., 1.);
             surface = surface.child(
                 div()
-                    // Inner height excludes the 1px surface border on both edges.
+                    // Inner box excludes the 1px surface border on both edges.
+                    .w_full()
+                    .min_w_0()
                     .h(px((surf_h - model::PANEL_BORDER).max(0.)))
                     .flex_none()
                     .flex()

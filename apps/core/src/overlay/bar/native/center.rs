@@ -19,6 +19,10 @@ pub(crate) enum Page {
     Bluetooth,
     /// Dock quick-settings Power page.
     Power,
+    /// Dock quick-settings calendar page.
+    Calendar,
+    /// Dock quick-settings Nex/tray menu page.
+    Menu,
 }
 
 fn route(label: &str, detail: impl Into<String>, dest: Page) -> Row {
@@ -43,7 +47,8 @@ impl Page {
             Self::Network => Hit::Network,
             Self::Bluetooth => Hit::Bluetooth,
             Self::Display => Hit::Display,
-            Self::Power => Hit::Controls,
+            Self::Power | Self::Menu => Hit::Controls,
+            Self::Calendar => Hit::Clock,
         }
     }
 
@@ -88,6 +93,20 @@ impl Page {
                     rows,
                 }
             }
+            Self::Calendar => Panel {
+                title: "Calendar",
+                badge: "",
+                rows: vec![Row::new(
+                    "Date & time settings",
+                    "",
+                    Some(Choice::DateTimeSettings),
+                )],
+            },
+            Self::Menu => Panel {
+                title: "Nex",
+                badge: "",
+                rows: Vec::new(),
+            },
             Self::Tools => {
                 let quick = |label, action| Row::new(label, "", Some(Choice::Quick(action)));
                 Panel {
@@ -685,6 +704,7 @@ impl Page {
             Self::Playing => Some(1),
             Self::Outputs | Self::Display => Some(2),
             Self::Mixer | Self::Tools | Self::Power => Some(3),
+            Self::Calendar | Self::Menu => Some(0),
         }
     }
 

@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 };
 #[path = "calendar_grid.rs"]
 mod grid;
-pub(super) use grid::Calendar;
+pub(crate) use grid::Calendar;
 use grid::{Date, Month};
 fn date(at: SYSTEMTIME) -> Date {
     Date {
@@ -33,7 +33,7 @@ fn date(at: SYSTEMTIME) -> Date {
         day: at.wDay,
     }
 }
-pub(super) fn today() -> Date {
+pub(crate) fn today() -> Date {
     let mut now = SYSTEMTIME::default();
     unsafe {
         GetLocalTime(&mut now);
@@ -47,13 +47,13 @@ fn locale(key: u32) -> Option<String> {
     clock::label(&buf, n)
 }
 
-pub(super) struct Labels {
+pub(crate) struct Labels {
     pub first: usize,
     pub rtl: bool,
     pub weekdays: [String; 7],
     pub title: String,
 }
-pub(super) fn labels(cal: Calendar) -> Labels {
+pub(crate) fn labels(cal: Calendar) -> Labels {
     let first = locale(LOCALE_IFIRSTDAYOFWEEK)
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&v| v < 7)

@@ -65,6 +65,8 @@ pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: 
             32. + 124. + 8. + 12. + sliders * 48. + 132. + 8. + 12. + 36.
         }
         Page::Network | Page::Bluetooth => 440.,
+        Page::Calendar => 420.,
+        Page::Menu => 32. + 48. + crate::overlay::tray::menu_entries(false).len() as f32 * 42.,
         Page::Power => {
             32. + 48.
                 + if machine.is_some_and(|m| m.battery.is_some()) {
@@ -325,9 +327,10 @@ pub(crate) fn request_for(
             })
         }
         Choice::Nex("settings") => Some(Request::OpenSettings),
-        Choice::Nex(id @ ("game-mode" | "lock" | "sleep" | "restart" | "shutdown" | "sign-out")) => {
-            Some(Request::TrayMenu(id))
-        }
+        Choice::Nex(
+            id @ ("open" | "all-apps" | "updates" | "game-mode" | "lock" | "sleep" | "restart" | "shutdown" | "sign-out" | "quit"),
+        ) => Some(Request::TrayMenu(id)),
+        Choice::DateTimeSettings => Some(Request::Uri("ms-settings:dateandtime")),
         Choice::DockAutoHide(on) => Some(Request::DockAutoHide(on)),
         Choice::WifiSettings => Some(Request::Uri("ms-settings:network-wifi")),
         Choice::Windows(hit) => Some(Request::Uri(match hit {
@@ -396,6 +399,8 @@ mod tests {
         let dark = page_height(Page::Home, Some(&s), false);
         assert_eq!(dark, 460.);
         assert_eq!(page_height(Page::Power, Some(&s), false), 32. + 48. + 4. * 42. + 3. * 6.);
+        assert_eq!(page_height(Page::Calendar, Some(&s), false), 420.);
+        assert!(page_height(Page::Menu, Some(&s), false) > 400.);
         let mut no_brightness = s.clone();
         no_brightness.brightness = None;
         no_brightness.brightness_generation = 0;
@@ -404,6 +409,10 @@ mod tests {
         assert!(matches!(focus, Some(Request::Uri("ms-settings:quiethours"))));
         let night = request_for(Choice::Quick(QuickAction::Cast), &s, &Binding::new(&s));
         assert!(matches!(night, Some(Request::ShellShortcut { .. })));
+        let date = request_for(Choice::DateTimeSettings, &s, &Binding::new(&s));
+        assert!(matches!(date, Some(Request::Uri("ms-settings:dateandtime"))));
+        let menu = request_for(Choice::Nex("open"), &s, &Binding::new(&s));
+        assert!(matches!(menu, Some(Request::TrayMenu("open"))));
     }
 
     #[test]

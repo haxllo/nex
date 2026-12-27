@@ -120,6 +120,8 @@ impl Menu {
                             Page::Tools => "More",
                             Page::Playing => "Now playing",
                             Page::Power => "Power",
+                            Page::Calendar => "Calendar",
+                            Page::Menu => "Nex",
                             Page::Home => "Controls",
                         }
                     },

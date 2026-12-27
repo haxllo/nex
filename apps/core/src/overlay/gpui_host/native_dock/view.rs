@@ -2,6 +2,7 @@ use super::super::motion::{PICKER, Tween};
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode};
 use crate::overlay::bar::native::{
     Hit,
+    calendar,
     center::{Page, QuickAction},
     menu_model::{self, Choice, Panel, Rail},
 };
@@ -65,6 +66,8 @@ pub(super) struct Dock {
     quick_task: Option<(u32, Task<()>)>,
     quick_mixer: bool,
     quick_size: Option<Tween>,
+    quick_calendar: crate::overlay::bar::native::calendar::Calendar,
+    quick_game_mode: bool,
     brightness: crate::overlay::bar::brightness::Worker,
 }
 
@@ -115,6 +118,10 @@ impl Dock {
             quick_task: None,
             quick_mixer: false,
             quick_size: None,
+            quick_calendar: crate::overlay::bar::native::calendar::Calendar::new(
+                crate::overlay::bar::native::calendar::today(),
+            ),
+            quick_game_mode: false,
             brightness: crate::overlay::bar::brightness::Worker::new(),
         }
     }
@@ -487,6 +494,7 @@ impl Dock {
         self.quick_open = true;
         self.quick_page = Page::Home;
         self.quick_mixer = false;
+        self.quick_calendar.refresh(crate::overlay::bar::native::calendar::today());
         if let Some(machine) = &self.quick_machine {
             self.quick_binding = Some(super::quick::Binding::new(machine));
         }
@@ -554,14 +562,12 @@ impl Dock {
         }
         self.quick_task = Some((epoch, cx.spawn(async move |this, cx| {
             loop {
-                let (machine, auto_hide) = cx
+                let (machine, auto_hide, game_mode) = cx
                     .background_executor()
                     .spawn(async move {
                         let machine = crate::status::read();
-                        let auto_hide = crate::config::load(None)
-                            .map(|c| c.dock_auto_hide)
-                            .unwrap_or(false);
-                        (machine, auto_hide)
+                        let config = crate::config::load(None).unwrap_or_default();
+                        (machine, config.dock_auto_hide, config.game_mode_enabled)
                     })
                     .await;
                 let binding = super::quick::Binding::new(&machine);
@@ -572,6 +578,7 @@ impl Dock {
                         }
                         dock.quick_machine = Some(machine);
                         dock.quick_auto_hide = auto_hide;
+                        dock.quick_game_mode = game_mode;
                         if dock.quick_open {
                             dock.quick_binding = Some(binding);
                         }
@@ -1255,36 +1262,45 @@ impl Dock {
                     .find(|n| n.kind == "wifi")
                     .and_then(|n| n.ssid.clone())
             });
-        let (wifi_title, wifi_sub, wifi_on, wifi_glyph) = if wifi_radio.is_some_and(|r| r.on) {
-            (
-                "Wi-Fi",
-                wifi_name.as_deref().unwrap_or("Not connected"),
-                true,
-                "bar-wifi.svg",
-            )
-        } else if wifi_radio.is_some() {
-            ("Wi-Fi", "Off", false, "bar-wifi.svg")
-        } else if ethernet {
+        let wifi_icon = wifi_glyph(
+            machine
+                .wifi_networks
+                .iter()
+                .find(|n| n.connected)
+                .map(|n| n.signal),
+        );
+        let (wifi_title, wifi_sub, wifi_on, wifi_icon) = if ethernet {
             (
                 "Network",
                 wifi_name.as_deref().unwrap_or("Connected"),
                 machine.network,
                 "bar-wired.svg",
             )
+        } else if wifi_radio.is_some_and(|r| r.on) {
+            (
+                "Wi-Fi",
+                wifi_name.as_deref().unwrap_or("Not connected"),
+                true,
+                wifi_icon,
+            )
+        } else if wifi_radio.is_some() {
+            ("Wi-Fi", "Off", false, "bar-wifi-0.svg")
         } else {
             (
                 "Network",
                 wifi_name.as_deref().unwrap_or("Not connected"),
                 machine.network,
-                "bar-wifi.svg",
+                network_glyph(machine),
             )
         };
-        let wifi_act = wifi_radio.map_or(Choice::Navigate(Page::Network), |r| {
-            Choice::Radio {
+        let wifi_act = if ethernet {
+            Choice::Navigate(Page::Network)
+        } else {
+            wifi_radio.map_or(Choice::Navigate(Page::Network), |r| Choice::Radio {
                 panel: Hit::Network,
                 on: !r.on,
-            }
-        });
+            })
+        };
         let bt_radio = menu_model::unique_radio(machine, Hit::Bluetooth);
         let bt_sub = match bt_radio {
             None => "Not available",
@@ -1343,7 +1359,7 @@ impl Dock {
                 .gap(px(8.))
                 .h(px(62.))
                 .child(self.q_wide(
-                    wifi_glyph,
+                    wifi_icon,
                     wifi_title,
                     wifi_sub,
                     wifi_on,
@@ -1444,7 +1460,7 @@ impl Dock {
                             .items_center()
                             .justify_center()
                             .child(crate::overlay::gpui_chrome::glyph(
-                                if muted { "bar-muted.svg" } else { "bar-sound.svg" },
+                                volume_glyph(machine),
                                 16.,
                                 if muted { t.text_dim } else { t.text },
                             )),
@@ -1512,7 +1528,7 @@ impl Dock {
                     QuickTap::Request(super::quick::Request::Dnd(!machine.dnd)),
                 ),
                 (
-                    "controls-moon.svg",
+                    "controls-focus.svg",
                     "Focus",
                     None,
                     QuickTap::Choose(Choice::Quick(QuickAction::Focus)),
@@ -1622,6 +1638,18 @@ impl Dock {
                 .items_center()
                 .child(footer_left)
                 .child(div().flex_1())
+                .child(foot_btn(
+                    "quick-foot-calendar",
+                    "controls-calendar.svg",
+                    Choice::Navigate(Page::Calendar),
+                    cx,
+                ))
+                .child(foot_btn(
+                    "quick-foot-menu",
+                    "brand.svg",
+                    Choice::Navigate(Page::Menu),
+                    cx,
+                ))
                 .child(foot_btn("quick-foot-lock", "power-lock.svg", Choice::Nex("lock"), cx))
                 .child(foot_btn(
                     "quick-foot-settings",
@@ -1667,7 +1695,7 @@ impl Dock {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(crate::overlay::gpui_chrome::glyph("bar-wifi.svg", 28., t.text_dim))
+                    .child(crate::overlay::gpui_chrome::glyph("bar-wifi-0.svg", 28., t.text_dim))
                     .child(div().text_size(px(13.)).text_color(t.text_dim).child("Wi-Fi is off")),
             );
         } else if machine.wifi_networks.is_empty() {
@@ -1707,7 +1735,7 @@ impl Dock {
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover_strong))
                         .child(crate::overlay::gpui_chrome::glyph(
-                            "bar-wifi.svg",
+                            wifi_glyph(Some(n.signal)),
                             16.,
                             if connected { t.accent } else { t.text },
                         ))
@@ -2078,6 +2106,216 @@ impl Dock {
                 .child(row(self, "Power settings", Choice::Quick(QuickAction::Power), cx)),
         )
         .into_any_element()
+    }
+
+    fn quick_calendar(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let cal = self.quick_calendar;
+        let labels = calendar::labels(cal);
+        let cells = cal.month.cells(labels.first, cal.today);
+        let browsed = cal.month != cal.today.month;
+        let nav = |id: &'static str, glyph: &'static str, delta: i32, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .size(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.hover_strong))
+                .active(|s| s.bg(t.pressed))
+                .child(crate::overlay::gpui_chrome::glyph(glyph, 14., t.text))
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    let today = calendar::today();
+                    this.quick_calendar.refresh(today);
+                    this.quick_calendar.change(delta);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+        };
+        let mut week = div().h(px(22.)).flex_none().flex();
+        for i in 0..7 {
+            let idx = if labels.rtl { 6 - i } else { i };
+            week = week.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_center()
+                    .text_size(px(11.))
+                    .text_color(t.text_dim)
+                    .child(labels.weekdays[idx].clone()),
+            );
+        }
+        let mut grid = div().flex().flex_col().flex_none();
+        for chunk in cells.chunks_exact(7) {
+            let mut row = div().h(px(40.)).flex_none().flex();
+            for cell in chunk {
+                let ink = if cell.today {
+                    t.accent_fg
+                } else if !cell.current {
+                    t.text_faint
+                } else {
+                    t.text
+                };
+                row = row.child(
+                    div().flex_1().flex().items_center().justify_center().child(
+                        div()
+                            .size(px(36.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(12.))
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .when(cell.today, |s| s.bg(t.accent))
+                            .when(cell.current && !cell.today, |s| s.bg(t.hover))
+                            .child(cell.number.to_string()),
+                    ),
+                );
+            }
+            grid = grid.child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .px(px(16.))
+            .pt(px(16.))
+            .pb(px(16.))
+            .text_color(t.text)
+            .child(self.q_header("Calendar", None, t, cx))
+            .child(div().h(px(12.)).flex_none())
+            .child(
+                div()
+                    .h(px(34.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(15.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(labels.title.clone()),
+                    )
+                    .when(browsed, |s| {
+                        s.child(
+                            div()
+                                .id("calendar-today")
+                                .h(px(28.))
+                                .px(px(10.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .rounded(px(9.))
+                                .bg(t.hover)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.hover_strong))
+                                .text_size(px(12.))
+                                .child("Today")
+                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                    let today = calendar::today();
+                                    this.quick_calendar.refresh(today);
+                                    this.quick_calendar.change(0);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                })),
+                        )
+                    })
+                    .child(nav("calendar-prev", "pin-prev.svg", -1, cx))
+                    .child(nav("calendar-next", "pin-next.svg", 1, cx)),
+            )
+            .child(week)
+            .child(grid)
+            .child(div().h(px(8.)).flex_none())
+            .child(self.q_button(
+                "Date & time settings",
+                Choice::DateTimeSettings,
+                t,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn quick_menu(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let entries = crate::overlay::tray::menu_entries(self.quick_game_mode);
+        let mut list = div()
+            .id("quick-nex-menu")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        for entry in entries {
+            let id = entry.id;
+            let glyph = match id {
+                "open" => "search.svg",
+                "all-apps" => "show-apps.svg",
+                "settings" => "settings.svg",
+                "updates" => "command-update.svg",
+                "game-mode" => "controls-monitor.svg",
+                "lock" => "power-lock.svg",
+                "sleep" => "power-sleep.svg",
+                "shutdown" => "power-shutdown.svg",
+                "restart" => "power-restart.svg",
+                "sign-out" => "power-signout.svg",
+                "quit" => "bar-quit.svg",
+                _ => "controls-more.svg",
+            };
+            let choice = Choice::Nex(id);
+            let separator = entry.separator_before;
+            let label = entry.label.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("quick-nex-{id}")))
+                    .h(px(42.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover_strong))
+                    .active(|s| s.bg(t.pressed))
+                    .when(separator, |s| s.border_t_1().border_color(t.divider))
+                    .child(crate::overlay::gpui_chrome::glyph(glyph, 16., t.text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(label),
+                    )
+                    .when(entry.checked, |s| {
+                        s.child(div().flex_none().text_color(t.accent).child("✓"))
+                    })
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                        this.quick_choose(Some(choice), "", cx);
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .px(px(16.))
+            .pt(px(16.))
+            .pb(px(16.))
+            .text_color(t.text)
+            .child(self.q_header("Nex", None, t, cx))
+            .child(div().h(px(12.)).flex_none())
+            .child(list)
+            .into_any_element()
     }
 
     fn quick_rows(&self, panel: &Panel, t: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -3192,6 +3430,8 @@ impl Render for Dock {
                     Page::Bluetooth => self.quick_bluetooth(machine, picker_theme, cx),
                     Page::Outputs => self.quick_sound(machine, picker_theme, cx),
                     Page::Power => self.quick_power(machine, picker_theme, cx),
+                    Page::Calendar => self.quick_calendar(picker_theme, cx),
+                    Page::Menu => self.quick_menu(picker_theme, cx),
                     _ => {
                         let panel =
                             super::quick::panel(self.quick_page, machine, self.quick_auto_hide);
@@ -3244,9 +3484,19 @@ impl Render for Dock {
     }
 }
 
-/// Network glyph matching what Windows shows for the active connection:
-/// wired wins when both are connected, Wi-Fi when associated, and the
-/// disconnected globe when no network adapter is connected.
+/// Network glyph matching what Windows/Smooth shows for the active
+/// connection: wired wins when both are connected, Wi-Fi shows its signal
+/// level when associated, and the disconnected globe when no adapter is
+/// connected.
+fn wifi_glyph(signal: Option<u8>) -> &'static str {
+    match signal.map(|s| ((s / 25) as usize).clamp(1, 4)).unwrap_or(4) {
+        1 => "bar-wifi-1.svg",
+        2 => "bar-wifi-2.svg",
+        3 => "bar-wifi-3.svg",
+        _ => "bar-wifi.svg",
+    }
+}
+
 fn network_glyph(machine: &crate::status::Status) -> &'static str {
     if machine
         .networks
@@ -3260,7 +3510,12 @@ fn network_glyph(machine: &crate::status::Status) -> &'static str {
         .iter()
         .any(|n| n.kind == "wifi" && (n.connected || n.ssid.is_some()))
     {
-        return "bar-wifi.svg";
+        let signal = machine
+            .wifi_networks
+            .iter()
+            .find(|n| n.connected)
+            .map(|n| n.signal);
+        return wifi_glyph(signal);
     }
     if machine.networks.iter().any(|n| n.connected) {
         return "bar-wired.svg";
@@ -3270,8 +3525,13 @@ fn network_glyph(machine: &crate::status::Status) -> &'static str {
 
 fn volume_glyph(machine: &crate::status::Status) -> &'static str {
     match machine.audio {
-        Some(audio) if audio.muted || audio.percent == 0 => "bar-muted.svg",
-        Some(_) => "bar-sound.svg",
+        Some(audio) if audio.muted => "bar-muted.svg",
+        Some(audio) => match audio.percent {
+            0 => "bar-volume-0.svg",
+            1..=33 => "bar-volume-1.svg",
+            34..=66 => "bar-volume-2.svg",
+            _ => "bar-volume-3.svg",
+        },
         None => "bar-muted.svg",
     }
 }
@@ -3539,9 +3799,15 @@ mod gpui_dock_surface_tests {
         status.networks = vec![adapter("ethernet", None, false)];
         assert_eq!(network_glyph(&status), "bar-offline.svg");
         status.audio = Some(Audio { percent: 50, muted: false });
-        assert_eq!(volume_glyph(&status), "bar-sound.svg");
+        assert_eq!(volume_glyph(&status), "bar-volume-2.svg");
+        status.audio = Some(Audio { percent: 0, muted: false });
+        assert_eq!(volume_glyph(&status), "bar-volume-0.svg");
         status.audio = Some(Audio { percent: 50, muted: true });
         assert_eq!(volume_glyph(&status), "bar-muted.svg");
+        assert_eq!(wifi_glyph(Some(20)), "bar-wifi-1.svg");
+        assert_eq!(wifi_glyph(Some(55)), "bar-wifi-2.svg");
+        assert_eq!(wifi_glyph(Some(80)), "bar-wifi-3.svg");
+        assert_eq!(wifi_glyph(Some(100)), "bar-wifi.svg");
     }
 
     #[test]

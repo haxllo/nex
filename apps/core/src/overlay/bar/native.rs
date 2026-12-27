@@ -8,7 +8,7 @@ mod owner;
 pub(super) use owner::run;
 mod acrylic;
 pub(in crate::overlay) use acrylic::{acrylic_allowed, acrylic_refusal, set_desktop_acrylic};
-mod calendar;
+pub(in crate::overlay) mod calendar;
 pub(in crate::overlay) mod center;
 mod clock;
 mod level_policy;

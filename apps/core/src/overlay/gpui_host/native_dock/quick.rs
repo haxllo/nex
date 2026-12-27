@@ -65,7 +65,7 @@ pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: 
             32. + 124. + 8. + 12. + sliders * 48. + 132. + 8. + 12. + 36.
         }
         Page::Network | Page::Bluetooth => 440.,
-        Page::Calendar => 420.,
+        Page::Calendar => 354.,
         Page::Menu => 32. + 48. + crate::overlay::tray::menu_entries(false).len() as f32 * 42.,
         Page::Power => {
             32. + 48.
@@ -76,6 +76,9 @@ pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: 
                 }
                 + 4. * 42.
                 + 3. * 6.
+                // A small tail keeps the last row clear of the rounded bottom
+                // edge at fractional DPI.
+                + 12.
         }
         Page::Outputs => {
             let (devices, sessions) = machine.map_or((0, 1), |m| {
@@ -398,8 +401,11 @@ mod tests {
         assert_eq!(page_height(Page::Bluetooth, Some(&s), false), 440.);
         let dark = page_height(Page::Home, Some(&s), false);
         assert_eq!(dark, 460.);
-        assert_eq!(page_height(Page::Power, Some(&s), false), 32. + 48. + 4. * 42. + 3. * 6.);
-        assert_eq!(page_height(Page::Calendar, Some(&s), false), 420.);
+        assert_eq!(
+            page_height(Page::Power, Some(&s), false),
+            32. + 48. + 4. * 42. + 3. * 6. + 12.
+        );
+        assert_eq!(page_height(Page::Calendar, Some(&s), false), 354.);
         assert!(page_height(Page::Menu, Some(&s), false) > 400.);
         let mut no_brightness = s.clone();
         no_brightness.brightness = None;

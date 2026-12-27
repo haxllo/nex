@@ -330,7 +330,11 @@ impl Dock {
         let quick_rows: f32 = if self.quick_open {
             self.brightness.update(super::HWND_NATIVE.load(Ordering::Acquire), true, false);
             let reading = self.brightness.reading();
-            if reading.token != 0
+            let dragging_brightness = self
+                .quick_drag
+                .is_some_and(|(rail, _)| rail == Rail::Brightness);
+            if !dragging_brightness
+                && reading.token != 0
                 && let Some(machine) = &mut self.quick_machine
                 && (machine.brightness != reading.level || machine.brightness_generation != reading.token)
             {
@@ -665,6 +669,9 @@ impl Dock {
                         if dock.frame.epoch != epoch || !super::granted(epoch) {
                             return false;
                         }
+                        if dock.quick_drag.is_some() {
+                            return true;
+                        }
                         dock.quick_machine = Some(machine);
                         dock.quick_auto_hide = auto_hide;
                         dock.quick_game_mode = game_mode;
@@ -847,9 +854,24 @@ impl Dock {
         else {
             return;
         };
+        // Dragging a muted slider is also an explicit unmute (macOS/Smooth
+        // style): send the level change and the mute toggle together.
+        let unmute = level_muted(&machine, rail)
+            .then(|| {
+                super::quick::request_for(
+                    Choice::AudioMute { rail, was: true },
+                    &machine,
+                    &binding,
+                )
+            })
+            .flatten();
         if let Some(req) = super::quick::level_request(&machine, &binding, rail, value) {
             self.apply_optimistic(&req);
             send(&self.proxy, Event::Quick(epoch, req));
+            if let Some(unmute) = unmute {
+                self.apply_optimistic(&unmute);
+                send(&self.proxy, Event::Quick(epoch, unmute));
+            }
         }
         cx.notify();
     }
@@ -927,24 +949,40 @@ impl Dock {
         }
     }
 
-    /// Smooth's slider track: a 6px rail with a knob at the value, click
-    /// (or tap) anywhere on the row sets it through the validated paths.
-    fn q_track(&self, level: u8, rail: Rail, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// macOS-style slider: slim rail, accent fill, round white knob at the
+    /// value. Drag updates locally every mouse move and commits once on
+    /// release through the validated paths; muted sliders show the true
+    /// level dimmed and unmute when dragged.
+    fn q_track(
+        &self,
+        level: u8,
+        rail: Rail,
+        muted: bool,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let bounds = std::rc::Rc::new(std::cell::Cell::new((0f32, 0f32)));
         let painted = bounds.clone();
         let down_bounds = bounds.clone();
         let move_bounds = bounds.clone();
         let value = level as f32 / 100.;
+        let fill = if muted { t.text_dim } else { t.accent };
+        let knob = if muted {
+            t.text_dim
+        } else {
+            gpui::rgb(0xffffff)
+        };
         div()
             .relative()
             .flex_1()
-            .h(px(22.))
+            .h(px(24.))
             .flex()
             .items_center()
+            .cursor_pointer()
             .child(
                 div()
                     .w_full()
-                    .h(px(6.))
+                    .h(px(4.))
                     .rounded_full()
                     .bg(t.divider)
                     .child(
@@ -952,20 +990,20 @@ impl Dock {
                             .h_full()
                             .w(gpui::relative(value))
                             .rounded_full()
-                            .bg(t.accent),
+                            .bg(fill),
                     ),
             )
             .child(
                 div()
                     .absolute()
                     .left(gpui::relative(value))
-                    .ml(px(-7.))
+                    .ml(px(-8.))
                     .top(px(4.))
-                    .size(px(14.))
+                    .size(px(16.))
                     .rounded_full()
-                    .bg(t.accent)
-                    .border_2()
-                    .border_color(t.text),
+                    .bg(knob)
+                    .border_1()
+                    .border_color(if muted { t.divider } else { t.accent }),
             )
             .child(
                 gpui::canvas(
@@ -1396,7 +1434,7 @@ impl Dock {
                         div()
                             .flex()
                             .px(px(4.))
-                            .child(self.q_track(if muted { 0 } else { app.percent }, rail, t, cx)),
+                            .child(self.q_track(app.percent, rail, muted, t, cx)),
                     ),
             );
         }
@@ -1587,11 +1625,11 @@ impl Dock {
                                 .justify_center()
                                 .child(fluent_glyph(fi::SUN, 16., t.text)),
                         )
-                        .child(self.q_track(level, Rail::Brightness, t, cx)),
+                        .child(self.q_track(level, Rail::Brightness, false, t, cx)),
                 )
                 .child(div().h(px(10.)).flex_none());
         }
-        let volume = machine.audio.map_or(0, |a| if a.muted { 0 } else { a.percent });
+        let volume = machine.audio.map_or(0, |a| a.percent);
         let expanded = self.quick_mixer;
         body = body
             .child(
@@ -1614,7 +1652,7 @@ impl Dock {
                                 if muted { t.text_dim } else { t.text },
                             )),
                     )
-                    .child(self.q_track(volume, Rail::Output, t, cx))
+                    .child(self.q_track(volume, Rail::Output, muted, t, cx))
                     .child(
                         div()
                             .id("quick-mixer-toggle")
@@ -2262,10 +2300,13 @@ impl Dock {
         };
         body.child(
             div()
+                .id("quick-power-rows")
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .flex_none()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .child(row(self, "Display settings", Choice::Windows(Hit::Display), cx))
                 .child(row(self, "Night light", Choice::Quick(QuickAction::NightLight), cx))
                 .child(row(
@@ -2284,71 +2325,132 @@ impl Dock {
     }
 
     fn quick_calendar(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        // Same month-grid design as the AppBar calendar menu
+        // (`menu_calendar::month_grid`): month title, Today/prev/next controls,
+        // 24px weekday row, 27px week rows, 26px round day cells with today in
+        // the accent circle. The Date & time settings link stays below it.
         let cal = self.quick_calendar;
         let labels = calendar::labels(cal);
         let cells = cal.month.cells(labels.first, cal.today);
         let browsed = cal.month != cal.today.month;
-        let nav = |id: &'static str, glyph: char, delta: i32, cx: &mut Context<Self>| {
+        let can_prev = cal.month.navigate(-1) != cal.month;
+        let can_next = cal.month.navigate(1) != cal.month;
+        let nav = |id: &'static str, glyph: char, delta: i32, enabled: bool, cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .size(px(30.))
+                .h(px(30.))
+                .w(px(30.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(9.))
-                .cursor_pointer()
-                .hover(|s| s.bg(t.hover_strong))
-                .active(|s| s.bg(t.pressed))
-                .child(fluent_glyph(glyph, 14., t.text))
-                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    let today = calendar::today();
-                    this.quick_calendar.refresh(today);
-                    this.quick_calendar.change(delta);
-                    cx.notify();
-                    cx.stop_propagation();
-                }))
+                .rounded(px(10.))
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .when(!enabled, |s| s.opacity(0.48))
+                .when(enabled, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.bg(t.hover_strong))
+                        .active(|s| s.bg(t.pressed))
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                            let today = calendar::today();
+                            this.quick_calendar.refresh(today);
+                            this.quick_calendar.change(delta);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }))
+                })
+                .child(fluent_glyph(glyph, 16., t.text))
                 .into_any_element()
         };
-        let mut week = div().h(px(22.)).flex_none().flex();
-        for i in 0..7 {
-            let idx = if labels.rtl { 6 - i } else { i };
-            week = week.child(
+        let mut controls = div().flex().items_center().flex_none().gap(px(2.));
+        if browsed {
+            controls = controls.child(
                 div()
+                    .id("calendar-today")
+                    .h(px(30.))
+                    .w(px(54.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover_strong))
+                    .active(|s| s.bg(t.pressed))
+                    .child("Today")
+                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                        let today = calendar::today();
+                        this.quick_calendar.refresh(today);
+                        this.quick_calendar.change(0);
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        controls = controls
+            .child(nav("calendar-prev", fi::LEFT, -1, can_prev, cx))
+            .child(nav("calendar-next", fi::RIGHT, 1, can_next, cx));
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(34.))
+            .gap(px(4.))
+            .child(
+                div()
+                    .pl(px(4.))
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_center()
-                    .text_size(px(11.))
-                    .text_color(t.text_dim)
-                    .child(labels.weekdays[idx].clone()),
-            );
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
+                    .child(labels.title.clone()),
+            )
+            .child(controls);
+        let col = |i: usize| if labels.rtl { 6 - i } else { i };
+        let cell = || div().flex().flex_1().min_w_0().items_center().justify_center();
+        let mut weekdays = div()
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .text_color(t.text_dim)
+            .text_size(px(11.));
+        for i in 0..7 {
+            weekdays = weekdays
+                .child(cell().child(div().truncate().child(labels.weekdays[col(i)].clone())));
         }
-        let mut grid = div().flex().flex_col().flex_none();
-        for chunk in cells.chunks_exact(7) {
-            let mut row = div().h(px(40.)).flex_none().flex();
-            for cell in chunk {
-                let ink = if cell.today {
-                    t.accent_fg
-                } else if !cell.current {
-                    t.text_faint
-                } else {
-                    t.text
-                };
+        let mut grid = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .rounded(px(10.))
+            .pb(px(6.))
+            .child(header)
+            .child(weekdays);
+        for week in cells.chunks_exact(7) {
+            let mut row = div().px(px(4.)).flex().items_center().h(px(27.));
+            for i in 0..7 {
+                let d = week[col(i)];
                 row = row.child(
-                    div().flex_1().flex().items_center().justify_center().child(
+                    cell().child(
                         div()
-                            .size(px(36.))
+                            .size(px(26.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(12.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(ink)
-                            .when(cell.today, |s| s.bg(t.accent))
-                            .when(cell.current && !cell.today, |s| s.bg(t.hover))
-                            .child(cell.number.to_string()),
+                            .when(!d.current, |s| s.text_color(t.text_dim))
+                            .when(d.today, |s| {
+                                s.rounded_full()
+                                    .bg(t.accent)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent_fg)
+                            })
+                            .child(d.number.to_string()),
                     ),
                 );
             }
@@ -2364,52 +2466,8 @@ impl Dock {
             .text_color(t.text)
             .child(self.q_header("Calendar", None, t, cx))
             .child(div().h(px(12.)).flex_none())
-            .child(
-                div()
-                    .h(px(34.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(15.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(labels.title.clone()),
-                    )
-                    .when(browsed, |s| {
-                        s.child(
-                            div()
-                                .id("calendar-today")
-                                .h(px(28.))
-                                .px(px(10.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .rounded(px(9.))
-                                .bg(t.hover)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.hover_strong))
-                                .text_size(px(12.))
-                                .child("Today")
-                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                                    let today = calendar::today();
-                                    this.quick_calendar.refresh(today);
-                                    this.quick_calendar.change(0);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                })),
-                        )
-                    })
-                    .child(nav("calendar-prev", fi::LEFT, -1, cx))
-                    .child(nav("calendar-next", fi::RIGHT, 1, cx)),
-            )
-            .child(week)
             .child(grid)
-            .child(div().h(px(8.)).flex_none())
+            .child(div().h(px(12.)).flex_none())
             .child(self.q_button(
                 "Date & time settings",
                 Choice::DateTimeSettings,
@@ -3762,6 +3820,18 @@ fn battery_glyph(battery: crate::status::Battery) -> char {
         fi::CHARGING[level]
     } else {
         fi::BATTERY[level]
+    }
+}
+
+fn level_muted(machine: &crate::status::Status, rail: Rail) -> bool {
+    match rail {
+        Rail::Output => machine.audio.is_some_and(|a| a.muted),
+        Rail::Input => machine.microphone.is_some_and(|a| a.muted),
+        Rail::Session(i) => machine
+            .app_volumes
+            .get(usize::from(i))
+            .is_some_and(|a| a.muted),
+        Rail::Brightness => false,
     }
 }
 

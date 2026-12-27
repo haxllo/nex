@@ -493,6 +493,13 @@ impl Dock {
         if !self.quick_open {
             return;
         }
+        // An outside click leaves DISMISSED_PICKER set until the picker is
+        // forgotten, so every update during the close animation asks to
+        // close again. Restarting the tween each time kept the UI looping
+        // forever; once a close is in flight, let it finish.
+        if self.picker_motion.is_some_and(|m| m.to == 0.) {
+            return;
+        }
         let now = std::time::Instant::now();
         let current = self.picker_motion.map_or(1., |m| m.sample(now).0);
         if crate::overlay::platform::animations_enabled() && super::granted(self.frame.epoch) {

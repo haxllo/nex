@@ -66,6 +66,7 @@ pub(super) struct Dock {
     quick_task: Option<(u32, Task<()>)>,
     quick_mixer: bool,
     quick_size: Option<Tween>,
+    quick_drag: Option<(Rail, u8)>,
     quick_calendar: crate::overlay::bar::native::calendar::Calendar,
     quick_game_mode: bool,
     brightness: crate::overlay::bar::brightness::Worker,
@@ -118,6 +119,7 @@ impl Dock {
             quick_task: None,
             quick_mixer: false,
             quick_size: None,
+            quick_drag: None,
             quick_calendar: crate::overlay::bar::native::calendar::Calendar::new(
                 crate::overlay::bar::native::calendar::today(),
             ),
@@ -407,6 +409,7 @@ impl Dock {
         self.quick_open = false;
         self.quick_binding = None;
         self.quick_size = None;
+        self.quick_drag = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if self.cycle.is_some() {
@@ -539,6 +542,7 @@ impl Dock {
         self.quick_binding = None;
         self.picker_motion = None;
         self.quick_size = None;
+        self.quick_drag = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
     }
 
@@ -843,6 +847,8 @@ impl Dock {
     fn q_track(&self, level: u8, rail: Rail, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let bounds = std::rc::Rc::new(std::cell::Cell::new((0f32, 0f32)));
         let painted = bounds.clone();
+        let down_bounds = bounds.clone();
+        let move_bounds = bounds.clone();
         let value = level as f32 / 100.;
         div()
             .relative()
@@ -889,18 +895,86 @@ impl Dock {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    let (left, right) = bounds.get();
+                    let (left, right) = down_bounds.get();
                     if right <= left {
                         return;
                     }
                     let value = (((f32::from(event.position.x) - left) / (right - left)) * 100.)
                         .round()
                         .clamp(0., 100.) as u8;
-                    this.quick_set_level(rail, value, cx);
+                    this.quick_drag = Some((rail, value));
+                    this.quick_set_level_local(rail, value);
+                    cx.notify();
                     cx.stop_propagation();
                 }),
             )
+            .on_mouse_move(cx.listener(
+                move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    if !this.quick_drag.is_some_and(|(r, _)| r == rail) {
+                        return;
+                    }
+                    let (left, right) = move_bounds.get();
+                    if right <= left {
+                        return;
+                    }
+                    let value = (((f32::from(event.position.x) - left) / (right - left)) * 100.)
+                        .round()
+                        .clamp(0., 100.) as u8;
+                    this.quick_drag = Some((rail, value));
+                    this.quick_set_level_local(rail, value);
+                    cx.notify();
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some((r, value)) = this.quick_drag.take() {
+                        if r == rail {
+                            this.quick_set_level(r, value, cx);
+                        } else {
+                            this.quick_drag = Some((r, value));
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some((r, value)) = this.quick_drag.take() {
+                        if r == rail {
+                            this.quick_set_level(r, value, cx);
+                        } else {
+                            this.quick_drag = Some((r, value));
+                        }
+                    }
+                }),
+            )
             .into_any_element()
+    }
+
+    fn quick_set_level_local(&mut self, rail: Rail, value: u8) {
+        let Some(machine) = &mut self.quick_machine else {
+            return;
+        };
+        match rail {
+            Rail::Brightness => machine.brightness = Some(value),
+            Rail::Output => {
+                if let Some(audio) = &mut machine.audio {
+                    audio.percent = value;
+                }
+            }
+            Rail::Input => {
+                if let Some(audio) = &mut machine.microphone {
+                    audio.percent = value;
+                }
+            }
+            Rail::Session(i) => {
+                if let Some(audio) = machine.app_volumes.get_mut(usize::from(i)) {
+                    audio.percent = value;
+                }
+            }
+        }
     }
 
     fn q_header(
@@ -984,6 +1058,12 @@ impl Dock {
     ) -> AnyElement {
         let mut fill = t.accent;
         fill.a = 0.24;
+        let mut hover_active = t.accent;
+        hover_active.a = 0.36;
+        let hover_bg = if on { hover_active } else { t.hover_strong };
+        let mut press_active = t.accent;
+        press_active.a = 0.46;
+        let press_bg = if on { press_active } else { t.pressed };
         let mut tile = div()
             .id(SharedString::from(format!("quick-tile-{title}")))
             .flex_1()
@@ -995,8 +1075,8 @@ impl Dock {
             .rounded(px(17.))
             .bg(if on { fill } else { t.hover })
             .cursor_pointer()
-            .hover(|s| s.bg(t.hover_strong))
-            .active(|s| s.bg(t.pressed))
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(press_bg))
             .child(
                 div()
                     .size(px(36.))
@@ -1091,6 +1171,10 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lit = lit == Some(true);
+        let mut hover_bg = t.accent;
+        hover_bg.a = 0.85;
+        let hover_bg = if lit { hover_bg } else { t.hover_strong };
+        let press_bg = if lit { t.accent } else { t.pressed };
         div()
             .id(SharedString::from(format!("quick-small-{label}")))
             .flex_1()
@@ -1101,8 +1185,8 @@ impl Dock {
             .rounded(px(15.))
             .bg(if lit { t.accent } else { t.hover })
             .cursor_pointer()
-            .hover(|s| s.bg(t.hover_strong))
-            .active(|s| s.bg(t.pressed))
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(press_bg))
             .child(
                 div()
                     .flex_none()
@@ -1161,7 +1245,7 @@ impl Dock {
     }
 
     fn q_sessions(&self, machine: &crate::status::Status, t: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col();
+        let mut col = div().flex().flex_col().w_full().flex_none();
         if machine.app_volumes.is_empty() {
             return div()
                 .h(px(40.))
@@ -1731,9 +1815,30 @@ impl Dock {
                         .gap(px(12.))
                         .px(px(12.))
                         .rounded(px(12.))
-                        .when(connected, |s| s.bg(t.hover))
+                        .when(connected, |s| {
+                            let mut c = t.accent;
+                            c.a = 0.18;
+                            s.bg(c)
+                        })
                         .cursor_pointer()
-                        .hover(|s| s.bg(t.hover_strong))
+                        .hover(move |s| {
+                            if connected {
+                                let mut c = t.accent;
+                                c.a = 0.28;
+                                s.bg(c)
+                            } else {
+                                s.bg(t.hover_strong)
+                            }
+                        })
+                        .active(move |s| {
+                            if connected {
+                                let mut c = t.accent;
+                                c.a = 0.38;
+                                s.bg(c)
+                            } else {
+                                s.bg(t.pressed)
+                            }
+                        })
                         .child(crate::overlay::gpui_chrome::glyph(
                             wifi_glyph(Some(n.signal)),
                             16.,
@@ -1938,7 +2043,24 @@ impl Dock {
                     .rounded(px(12.))
                     .bg(if d.active { fill } else { t.hover })
                     .cursor_pointer()
-                    .hover(|s| s.bg(t.hover_strong))
+                    .hover(move |s| {
+                        s.bg(if d.active {
+                            let mut c = t.accent;
+                            c.a = 0.34;
+                            c
+                        } else {
+                            t.hover_strong
+                        })
+                    })
+                    .active(move |s| {
+                        s.bg(if d.active {
+                            let mut c = t.accent;
+                            c.a = 0.44;
+                            c
+                        } else {
+                            t.pressed
+                        })
+                    })
                     .child(
                         div()
                             .flex_1()

@@ -467,20 +467,29 @@ fn wifi_networks_fresh() -> Vec<WifiNetwork> {
     Vec::new()
 }
 
+static WIFI_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<WifiNetwork>)>> =
+    std::sync::Mutex::new(None);
+
 /// Scanned networks, cached briefly: a WLAN scan is a radio operation and
 /// the status poll must not run one on every read.
 pub fn wifi_networks() -> Vec<WifiNetwork> {
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<WifiNetwork>)>> =
-        std::sync::Mutex::new(None);
-    let mut slot = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = WIFI_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, list)) = slot.as_ref()
-        && at.elapsed() < std::time::Duration::from_secs(15)
+        && at.elapsed() < std::time::Duration::from_secs(5)
     {
         return list.clone();
     }
     let list = wifi_networks_fresh();
     *slot = Some((std::time::Instant::now(), list.clone()));
     list
+}
+
+/// A join/leave changed the network list; make the next status read rescan
+/// instead of showing the previous connected state for the cache lifetime.
+pub fn invalidate_wifi_cache() {
+    if let Ok(mut slot) = WIFI_CACHE.lock() {
+        *slot = None;
+    }
 }
 
 #[cfg(windows)]
@@ -552,6 +561,7 @@ pub fn connect_wifi(ssid: &str) -> Result<WifiConnect, String> {
         if code != 0 {
             return Err(format!("could not join Wi-Fi network ({code})"));
         }
+        invalidate_wifi_cache();
         Ok(WifiConnect::Connected)
     }
     #[cfg(not(windows))]
@@ -572,6 +582,7 @@ pub fn disconnect_wifi() -> Result<(), String> {
         if code != 0 {
             return Err(format!("could not disconnect Wi-Fi ({code})"));
         }
+        invalidate_wifi_cache();
         Ok(())
     }
     #[cfg(not(windows))]

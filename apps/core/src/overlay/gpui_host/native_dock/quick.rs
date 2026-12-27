@@ -65,7 +65,16 @@ pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: 
             32. + 124. + 8. + 12. + sliders * 48. + 132. + 8. + 12. + 36.
         }
         Page::Network | Page::Bluetooth => 440.,
-        Page::Power => 32. + 48. + 76. + 28. + 44.,
+        Page::Power => {
+            32. + 48.
+                + if machine.is_some_and(|m| m.battery.is_some()) {
+                    76.
+                } else {
+                    0.
+                }
+                + 4. * 42.
+                + 3. * 6.
+        }
         Page::Outputs => {
             let (devices, sessions) = machine.map_or((0, 1), |m| {
                 (m.output_devices.len(), m.app_volumes.len().max(1))
@@ -386,6 +395,7 @@ mod tests {
         assert_eq!(page_height(Page::Bluetooth, Some(&s), false), 440.);
         let dark = page_height(Page::Home, Some(&s), false);
         assert_eq!(dark, 460.);
+        assert_eq!(page_height(Page::Power, Some(&s), false), 32. + 48. + 4. * 42. + 3. * 6.);
         let mut no_brightness = s.clone();
         no_brightness.brightness = None;
         no_brightness.brightness_generation = 0;

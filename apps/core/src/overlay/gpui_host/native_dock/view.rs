@@ -64,6 +64,7 @@ pub(super) struct Dock {
     quick_binding: Option<super::quick::Binding>,
     quick_task: Option<(u32, Task<()>)>,
     quick_mixer: bool,
+    quick_size: Option<Tween>,
     brightness: crate::overlay::bar::brightness::Worker,
 }
 
@@ -113,6 +114,7 @@ impl Dock {
             quick_binding: None,
             quick_task: None,
             quick_mixer: false,
+            quick_size: None,
             brightness: crate::overlay::bar::brightness::Worker::new(),
         }
     }
@@ -248,7 +250,18 @@ impl Dock {
                 machine.brightness = reading.level;
                 machine.brightness_generation = reading.token;
             }
-            super::quick::page_height(self.quick_page, self.quick_machine.as_ref(), self.quick_auto_hide)
+            let now = std::time::Instant::now();
+            if let Some(motion) = self.quick_size {
+                let (value, done) = motion.sample(now);
+                if done {
+                    self.quick_size = None;
+                    self.quick_target_height()
+                } else {
+                    value
+                }
+            } else {
+                self.quick_target_height()
+            }
         } else {
             0.
         };
@@ -386,6 +399,7 @@ impl Dock {
         self.picker_motion = None;
         self.quick_open = false;
         self.quick_binding = None;
+        self.quick_size = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
         if self.cycle.is_some() {
@@ -516,7 +530,16 @@ impl Dock {
         self.quick_open = false;
         self.quick_binding = None;
         self.picker_motion = None;
+        self.quick_size = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
+    }
+
+    fn quick_target_height(&self) -> f32 {
+        super::quick::page_height(self.quick_page, self.quick_machine.as_ref(), self.quick_auto_hide)
+    }
+
+    fn quick_shown_height(&self) -> f32 {
+        self.quick_size.map_or_else(|| self.quick_target_height(), |m| m.sample(std::time::Instant::now()).0)
     }
 
     /// Machine reads stay off the GPUI thread while the Dock is presented;
@@ -560,7 +583,7 @@ impl Dock {
                     break;
                 }
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(10))
+                    .timer(std::time::Duration::from_secs(5))
                     .await;
             }
         })));
@@ -573,10 +596,17 @@ impl Dock {
         }
         match choice {
             Some(Choice::Navigate(page)) => {
+                // A page change resizes the panel inside the reserved client;
+                // it must never reset the open/close morph. Animate the page
+                // height on its own tween and keep the panel open.
+                let from = self.quick_shown_height();
                 self.quick_page = page;
+                let to = self.quick_target_height();
                 let now = std::time::Instant::now();
-                self.picker_motion = crate::overlay::platform::animations_enabled()
-                    .then(|| Tween::new(0., 1., now, PICKER));
+                self.quick_size = (crate::overlay::platform::animations_enabled()
+                    && (to - from).abs() > 0.5)
+                    .then(|| Tween::new(from, to, now, PICKER));
+                super::wake_if_open();
                 cx.notify();
             }
             Some(Choice::Level(_)) => {}
@@ -588,9 +618,12 @@ impl Dock {
                 };
                 if let Some(req) = super::quick::request_for(choice, &machine, &binding) {
                     let external = req.external();
+                    self.apply_optimistic(&req);
                     send(&self.proxy, Event::Quick(epoch, req));
                     if external {
                         self.close_quick(cx);
+                    } else {
+                        cx.notify();
                     }
                 }
             }
@@ -688,21 +721,7 @@ impl Dock {
                     let value = (((f32::from(event.position.x) - left) / (right - left)) * 100.)
                         .round()
                         .clamp(0., 100.) as u8;
-                    if rail == Rail::Brightness {
-                        let token = this
-                            .quick_machine
-                            .as_ref()
-                            .map_or(0, |m| m.brightness_generation);
-                        this.brightness
-                            .set(super::HWND_NATIVE.load(Ordering::Acquire), token, value);
-                    } else if let (Some(machine), Some(binding)) =
-                        (this.quick_machine.clone(), this.quick_binding.clone())
-                        && let Some(req) =
-                            super::quick::level_request(&machine, &binding, rail, value)
-                    {
-                        send(&this.proxy, Event::Quick(epoch, req));
-                    }
-                    cx.notify();
+                    this.quick_set_level(rail, value, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -721,13 +740,95 @@ impl Dock {
                 .map_or(0, |m| m.brightness_generation);
             self.brightness
                 .set(super::HWND_NATIVE.load(Ordering::Acquire), token, value);
-        } else if let (Some(machine), Some(binding)) =
+            if let Some(machine) = &mut self.quick_machine {
+                machine.brightness = Some(value);
+            }
+            cx.notify();
+            return;
+        }
+        let (Some(machine), Some(binding)) =
             (self.quick_machine.clone(), self.quick_binding.clone())
-            && let Some(req) = super::quick::level_request(&machine, &binding, rail, value)
-        {
+        else {
+            return;
+        };
+        if let Some(req) = super::quick::level_request(&machine, &binding, rail, value) {
+            self.apply_optimistic(&req);
             send(&self.proxy, Event::Quick(epoch, req));
         }
         cx.notify();
+    }
+
+    fn apply_optimistic(&mut self, req: &super::quick::Request) {
+        use super::quick::Request;
+        match req {
+            Request::Radio { panel, on, .. } => {
+                let kind = if *panel == Hit::Network { "wifi" } else { "bluetooth" };
+                if let Some(machine) = &mut self.quick_machine {
+                    for radio in &mut machine.radios {
+                        if radio.kind == kind {
+                            radio.on = *on;
+                        }
+                    }
+                }
+            }
+            Request::Dnd(on) => {
+                if let Some(machine) = &mut self.quick_machine {
+                    machine.dnd = *on;
+                }
+            }
+            Request::DockAutoHide(on) => self.quick_auto_hide = *on,
+            Request::Audio(action) => {
+                if let Some(machine) = &mut self.quick_machine {
+                    Self::apply_audio_optimistic(machine, action);
+                }
+            }
+            _ => {}
+        }
+        if let Some(machine) = &self.quick_machine {
+            self.quick_binding = Some(super::quick::Binding::new(machine));
+        }
+    }
+
+    fn apply_audio_optimistic(
+        machine: &mut crate::status::Status,
+        action: &crate::audio_mixer::checked::Action,
+    ) {
+        use crate::audio_mixer::{
+            checked::{Action, Flow},
+            intent::Change,
+        };
+        let apply = |percent: &mut u8, muted: &mut bool, change: Change| match change {
+            Change::Level(n) => *percent = n,
+            Change::Mute { was } => *muted = !was,
+        };
+        match action {
+            Action::Endpoint { flow, change, .. } => match flow {
+                Flow::Output => {
+                    if let Some(audio) = &mut machine.audio {
+                        apply(&mut audio.percent, &mut audio.muted, *change);
+                    }
+                }
+                Flow::Input => {
+                    if let Some(audio) = &mut machine.microphone {
+                        apply(&mut audio.percent, &mut audio.muted, *change);
+                    }
+                }
+            },
+            Action::Session { id, change, .. } => {
+                if let Some(audio) = machine.app_volumes.iter_mut().find(|a| &a.id == id) {
+                    apply(&mut audio.percent, &mut audio.muted, *change);
+                }
+            }
+            Action::Select { flow, requested, .. } => {
+                let list = match flow {
+                    Flow::Output => &mut machine.output_devices,
+                    Flow::Input => &mut machine.input_devices,
+                };
+                for device in list {
+                    device.active = &device.id == requested;
+                }
+            }
+        }
     }
 
     /// Smooth's slider track: a 6px rail with a knob at the value, click
@@ -962,9 +1063,12 @@ impl Dock {
             QuickTap::Page(page) => self.quick_choose(Some(Choice::Navigate(page)), "", cx),
             QuickTap::Request(req) => {
                 let external = req.external();
+                self.apply_optimistic(&req);
                 send(&self.proxy, Event::Quick(epoch, req));
                 if external {
                     self.close_quick(cx);
+                } else {
+                    cx.notify();
                 }
             }
         }
@@ -2106,8 +2210,11 @@ impl Dock {
     fn pill_glyphs(&self, t: Theme) -> AnyElement {
         let machine = self.quick_machine.as_ref();
         let online = machine.is_some_and(|m| m.network);
+        let net_glyph = machine.map_or("bar-offline.svg", network_glyph);
+        let vol_glyph = machine.map_or("bar-muted.svg", volume_glyph);
         let muted = machine.is_some_and(|m| m.audio.is_some_and(|a| a.muted));
         let mic = machine.is_some_and(|m| m.privacy.microphone);
+        let camera = machine.is_some_and(|m| m.privacy.camera);
         let glyph = |path: &'static str, size: f32, color: gpui::Rgba| {
             crate::overlay::gpui_chrome::glyph(path, size, color)
         };
@@ -2117,11 +2224,16 @@ impl Dock {
                 .child(glyph("controls-mic.svg", 13., t.accent))
                 .child(div().w(px(7.)));
         }
+        if camera {
+            row = row
+                .child(glyph("controls-camera.svg", 13., t.accent))
+                .child(div().w(px(7.)));
+        }
         row = row
-            .child(glyph("bar-wifi.svg", 15., if online { t.text } else { t.text_dim }))
+            .child(glyph(net_glyph, 15., if online { t.text } else { t.text_dim }))
             .child(div().w(px(8.)))
             .child(glyph(
-                if muted { "bar-muted.svg" } else { "bar-sound.svg" },
+                vol_glyph,
                 15.,
                 if muted { t.text_dim } else { t.text },
             ));
@@ -3035,12 +3147,23 @@ impl Render for Dock {
         // panel content. The glass sheet behind it morphs identically
         // (`material_sheets`).
         let surface_t = if self.quick_open { picker_progress } else { 0. };
-        let content_h = super::quick::page_height(
-            self.quick_page,
-            self.quick_machine.as_ref(),
-            self.quick_auto_hide,
-        )
-        .min((view_h - 6.).max(model::ROW));
+        let max_h = (view_h - 6.).max(model::ROW);
+        let target_h = self.quick_target_height().min(max_h);
+        let content_h = if let Some(motion) = self.quick_size {
+            let (value, done) = motion.sample(now);
+            if done {
+                self.quick_size = None;
+                target_h
+            } else {
+                // Keep the host placing the same intermediate height so the
+                // glass sheet and hit region resize with the panel.
+                window.request_animation_frame();
+                super::wake_if_open();
+                value.min(max_h)
+            }
+        } else {
+            target_h
+        };
         let strip_left = model::strip_offset_px(width, strip_px) as f32 / scale;
         let pill_left = strip_left + shown_strip + model::PILL_GAP;
         let panel_w = model::PANEL_W.min((view_w - pill_left).max(model::PILL_W));
@@ -3118,6 +3241,38 @@ impl Render for Dock {
             );
         }
         root.child(surface)
+    }
+}
+
+/// Network glyph matching what Windows shows for the active connection:
+/// wired wins when both are connected, Wi-Fi when associated, and the
+/// disconnected globe when no network adapter is connected.
+fn network_glyph(machine: &crate::status::Status) -> &'static str {
+    if machine
+        .networks
+        .iter()
+        .any(|n| n.kind == "ethernet" && n.connected)
+    {
+        return "bar-wired.svg";
+    }
+    if machine
+        .networks
+        .iter()
+        .any(|n| n.kind == "wifi" && (n.connected || n.ssid.is_some()))
+    {
+        return "bar-wifi.svg";
+    }
+    if machine.networks.iter().any(|n| n.connected) {
+        return "bar-wired.svg";
+    }
+    "bar-offline.svg"
+}
+
+fn volume_glyph(machine: &crate::status::Status) -> &'static str {
+    match machine.audio {
+        Some(audio) if audio.muted || audio.percent == 0 => "bar-muted.svg",
+        Some(_) => "bar-sound.svg",
+        None => "bar-muted.svg",
     }
 }
 
@@ -3362,5 +3517,57 @@ mod gpui_dock_surface_tests {
             assert_eq!(fill, live.panel_surface);
             assert_eq!(fill.a, 0.);
         }
+    }
+
+    #[test]
+    fn pill_network_glyph_follows_windows_connection_precedence() {
+        use crate::status::{Audio, NetworkAdapter, Status};
+        let adapter = |kind: &'static str, ssid: Option<&str>, connected: bool| NetworkAdapter {
+            name: kind.into(),
+            kind,
+            ssid: ssid.map(str::to_owned),
+            connected,
+            link_up: connected,
+        };
+        let mut status = Status::default();
+        assert_eq!(network_glyph(&status), "bar-offline.svg");
+        status.networks = vec![adapter("wifi", Some("Home"), true)];
+        assert_eq!(network_glyph(&status), "bar-wifi.svg");
+        // Both connected: Windows shows the wired connection.
+        status.networks.push(adapter("ethernet", None, true));
+        assert_eq!(network_glyph(&status), "bar-wired.svg");
+        status.networks = vec![adapter("ethernet", None, false)];
+        assert_eq!(network_glyph(&status), "bar-offline.svg");
+        status.audio = Some(Audio { percent: 50, muted: false });
+        assert_eq!(volume_glyph(&status), "bar-sound.svg");
+        status.audio = Some(Audio { percent: 50, muted: true });
+        assert_eq!(volume_glyph(&status), "bar-muted.svg");
+    }
+
+    #[test]
+    fn optimistic_audio_edits_keep_the_slider_and_device_rows_in_step() {
+        use crate::audio_mixer::{AudioDevice, checked::{Action, Flow}, intent::Change};
+        use crate::status::{Audio, Status};
+        let mut status = Status::default();
+        status.audio = Some(Audio { percent: 64, muted: false });
+        status.output_devices = vec![
+            AudioDevice { id: "a".into(), name: "Speakers".into(), active: true },
+            AudioDevice { id: "b".into(), name: "Headphones".into(), active: false },
+        ];
+        Dock::apply_audio_optimistic(
+            &mut status,
+            &Action::Endpoint {
+                flow: Flow::Output,
+                default: "a".into(),
+                change: Change::Level(30),
+            },
+        );
+        assert_eq!(status.audio.unwrap().percent, 30);
+        Dock::apply_audio_optimistic(
+            &mut status,
+            &Action::Select { flow: Flow::Output, previous: "a".into(), requested: "b".into() },
+        );
+        assert!(!status.output_devices[0].active);
+        assert!(status.output_devices[1].active);
     }
 }

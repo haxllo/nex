@@ -135,6 +135,11 @@ pub(super) struct Dock {
     quick_task: Option<(u32, Task<()>)>,
     quick_mixer: bool,
     quick_size: Option<Tween>,
+    /// Page being replaced during a navigate crossfade, and its clock.
+    /// Started with the same instant/duration as `quick_size` so content
+    /// and panel height move together instead of cutting over.
+    quick_prev_page: Option<Page>,
+    quick_page_tween: Option<Tween>,
     quick_drag: Option<(Rail, u8)>,
     quick_calendar: crate::overlay::bar::native::calendar::Calendar,
     quick_clock: crate::overlay::bar::native::Clock,
@@ -191,6 +196,8 @@ impl Dock {
             quick_task: None,
             quick_mixer: false,
             quick_size: None,
+            quick_prev_page: None,
+            quick_page_tween: None,
             quick_drag: None,
             quick_calendar: crate::overlay::bar::native::calendar::Calendar::new(
                 crate::overlay::bar::native::calendar::today(),
@@ -493,6 +500,8 @@ impl Dock {
         self.quick_open = false;
         self.quick_binding = None;
         self.quick_size = None;
+        self.quick_prev_page = None;
+        self.quick_page_tween = None;
         self.quick_drag = None;
     }
     fn choose(&mut self, path: Option<String>, cx: &mut Context<Self>) {
@@ -581,12 +590,19 @@ impl Dock {
     }
 
     fn open_quick_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        // Reopening during a close tween retargets from the surface's
+        // current size instead of snapping back to the pill rect first.
+        let now = std::time::Instant::now();
+        let start = if self.quick_open {
+            self.picker_motion.map_or(1., |m| m.sample(now).0)
+        } else {
+            0.
+        };
         self.clear_picker();
         self.quick_open = true;
         self.quick_page = page;
         self.quick_mixer = false;
         self.quick_calendar.refresh(calendar::today());
-        let now = std::time::Instant::now();
         let (quick_clock, quick_clock_next) = clock::read(now);
         self.quick_clock = quick_clock;
         self.quick_clock_next = quick_clock_next;
@@ -594,7 +610,7 @@ impl Dock {
             self.quick_binding = Some(super::quick::Binding::new(machine));
         }
         self.picker_motion = crate::overlay::platform::animations_enabled()
-            .then(|| Tween::new(0., 1., now, PICKER));
+            .then(|| Tween::new(start, 1., now, PICKER));
         self.picker_id = super::new_picker();
         self.press = Default::default();
         self.spawn_quick_refresh(cx);
@@ -633,6 +649,8 @@ impl Dock {
         self.quick_binding = None;
         self.picker_motion = None;
         self.quick_size = None;
+        self.quick_prev_page = None;
+        self.quick_page_tween = None;
         self.quick_drag = None;
         super::forget_picker(std::mem::take(&mut self.picker_id));
     }
@@ -643,6 +661,36 @@ impl Dock {
 
     fn quick_shown_height(&self) -> f32 {
         self.quick_size.map_or_else(|| self.quick_target_height(), |m| m.sample(std::time::Instant::now()).0)
+    }
+
+    /// One quick page's body. Factored out so a navigate can render the
+    /// outgoing page under the incoming one during their crossfade.
+    fn quick_body(&self, page: Page, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        match &self.quick_machine {
+            Some(machine) => match page {
+                Page::Home => self.quick_main(machine, t, cx),
+                Page::Network => self.quick_network(machine, t, cx),
+                Page::Bluetooth => self.quick_bluetooth(machine, t, cx),
+                Page::Outputs => self.quick_sound(machine, t, cx),
+                Page::Power => self.quick_power(machine, t, cx),
+                Page::Calendar => self.quick_calendar(t, cx),
+                Page::Menu => self.quick_menu(t, cx),
+                _ => {
+                    let panel =
+                        super::quick::panel(page, machine, self.quick_auto_hide);
+                    self.quick_rows(&panel, t, cx)
+                }
+            },
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(t.text_dim)
+                .child("Loading…")
+                .into_any_element(),
+        }
     }
 
     /// Machine reads stay off the GPUI thread while the Dock is presented;
@@ -703,14 +751,24 @@ impl Dock {
             Some(Choice::Navigate(page)) => {
                 // A page change resizes the panel inside the reserved client;
                 // it must never reset the open/close morph. Animate the page
-                // height on its own tween and keep the panel open.
+                // height on its own tween and keep the panel open. The
+                // outgoing page crossfades on the same clock/duration, so
+                // content and panel height stay in sync instead of cutting.
                 let from = self.quick_shown_height();
+                let prev_page = self.quick_page;
                 self.quick_page = page;
                 let to = self.quick_target_height();
                 let now = std::time::Instant::now();
-                self.quick_size = (crate::overlay::platform::animations_enabled()
-                    && (to - from).abs() > 0.5)
+                let animate = crate::overlay::platform::animations_enabled();
+                self.quick_size = (animate && (to - from).abs() > 0.5)
                     .then(|| Tween::new(from, to, now, PICKER));
+                if animate && prev_page != page {
+                    self.quick_prev_page = Some(prev_page);
+                    self.quick_page_tween = Some(Tween::new(0., 1., now, PICKER));
+                } else {
+                    self.quick_prev_page = None;
+                    self.quick_page_tween = None;
+                }
                 super::wake_if_open();
                 cx.notify();
             }
@@ -3774,32 +3832,39 @@ impl Render for Dock {
             .flex_col()
             .justify_end();
         if self.quick_open {
-            let body = match &self.quick_machine {
-                Some(machine) => match self.quick_page {
-                    Page::Home => self.quick_main(machine, picker_theme, cx),
-                    Page::Network => self.quick_network(machine, picker_theme, cx),
-                    Page::Bluetooth => self.quick_bluetooth(machine, picker_theme, cx),
-                    Page::Outputs => self.quick_sound(machine, picker_theme, cx),
-                    Page::Power => self.quick_power(machine, picker_theme, cx),
-                    Page::Calendar => self.quick_calendar(picker_theme, cx),
-                    Page::Menu => self.quick_menu(picker_theme, cx),
-                    _ => {
-                        let panel =
-                            super::quick::panel(self.quick_page, machine, self.quick_auto_hide);
-                        self.quick_rows(&panel, picker_theme, cx)
+            // Page crossfade progress, sampled on the same frame clock as
+            // the height tween above so the outgoing page leaves as the
+            // panel resizes instead of cutting over at the old height.
+            let page_prog = match self.quick_page_tween {
+                Some(motion) => {
+                    let (value, done) = motion.sample(now);
+                    if done {
+                        self.quick_prev_page = None;
+                        self.quick_page_tween = None;
+                        1.
+                    } else {
+                        window.request_animation_frame();
+                        value
                     }
-                },
-                None => div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.))
-                    .text_color(t.text_dim)
-                    .child("Loading…")
-                    .into_any_element(),
+                }
+                None => 1.,
             };
-            let fade = (surface_t / 0.5).clamp(0., 1.);
+            let prev_page = if page_prog < 1. {
+                self.quick_prev_page
+            } else {
+                None
+            };
+            let body = self.quick_body(self.quick_page, picker_theme, cx);
+            // Content enters only once the surface is mostly grown (and
+            // leaves early on close), so rows are never seen squeezed or
+            // clipped mid-morph; a small downward offset settles as the
+            // fade completes.
+            let fade = ((surface_t - 0.45) / 0.55).clamp(0., 1.);
+            let in_fade = if prev_page.is_some() {
+                ((page_prog - 0.35) / 0.65).clamp(0., 1.)
+            } else {
+                1.
+            };
             surface = surface.child(
                 div()
                     // Inner box excludes the 1px surface border on both edges.
@@ -3808,11 +3873,29 @@ impl Render for Dock {
                     .h(px((surf_h - model::PANEL_BORDER).max(0.)))
                     .flex_none()
                     .flex()
-                    .opacity(if picker_hidden { 0. } else { fade })
+                    .relative()
+                    .top(px((1. - fade) * 6. + (1. - in_fade) * 4.))
+                    .opacity(if picker_hidden { 0. } else { fade * in_fade })
                     .child(body),
             );
+            if let Some(prev_page) = prev_page {
+                let out_fade = (1. - (page_prog / 0.65).clamp(0., 1.)) * fade;
+                surface = surface.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .opacity(if picker_hidden { 0. } else { out_fade })
+                        .child(self.quick_body(prev_page, picker_theme, cx)),
+                );
+            }
         }
         if surface_t < 1. {
+            // Pill glyphs leave early in the morph (and return late on
+            // close) so they never overlap the panel content mid-flight.
+            let glyph_fade = 1. - ((surface_t - 0.1) / 0.4).clamp(0., 1.);
             surface = surface.child(
                 div()
                     .absolute()
@@ -3820,7 +3903,7 @@ impl Render for Dock {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .opacity((1. - surface_t).clamp(0., 1.))
+                    .opacity(glyph_fade)
                     .child(self.pill_glyphs(picker_theme, cx)),
             );
         }

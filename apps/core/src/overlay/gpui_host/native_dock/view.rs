@@ -1178,6 +1178,12 @@ impl Dock {
         t: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Inner tile width: (384 - 2 border - 32 body padding - 8 gap) / 2
+        // = 171; minus 2*10 tile padding = 151. With the 36px icon circle,
+        // two 8px gaps and the 18px chevron, the text column gets 81px
+        // (107px without a chevron). Explicit widths keep GPUI's truncate
+        // measurement from collapsing to 0.
+        let text_w = if more.is_some() { 81. } else { 107. };
         let mut fill = t.accent;
         fill.a = 0.24;
         let mut hover_active = t.accent;
@@ -1192,8 +1198,8 @@ impl Dock {
             .h(px(62.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .px(px(11.))
+            .gap(px(8.))
+            .px(px(10.))
             .rounded(px(17.))
             .bg(if on { fill } else { t.hover })
             .cursor_pointer()
@@ -1216,13 +1222,14 @@ impl Dock {
             )
             .child(
                 div()
-                    .flex_1()
+                    .w(px(text_w))
+                    .flex_none()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .min_w_0()
+                            .w_full()
                             .truncate()
                             .text_size(px(13.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1230,7 +1237,7 @@ impl Dock {
                     )
                     .child(
                         div()
-                            .min_w_0()
+                            .w_full()
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(if on { t.text } else { t.text_dim })
@@ -1245,7 +1252,7 @@ impl Dock {
             tile = tile.child(
                 div()
                     .id(SharedString::from(format!("quick-more-{title}")))
-                    .w(px(22.))
+                    .w(px(18.))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -1323,8 +1330,10 @@ impl Dock {
             .child(
                 div()
                     .flex_none()
-                    .w_full()
-                    .min_w_0()
+                    // Small tile width is (350 - 3*8) / 4 = 81.5 DIP; keep a
+                    // margin so GPUI truncate never receives a 0-width measure.
+                    .w(px(79.))
+                    .flex_none()
                     .text_center()
                     .truncate()
                     .text_size(px(11.))

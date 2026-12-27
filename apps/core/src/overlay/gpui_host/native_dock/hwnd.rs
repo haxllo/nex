@@ -439,12 +439,13 @@ fn work_area_placement(
     // Reserve the pill island right of the strip and the panel that expands
     // from it: the panel's left edge stays on the pill's left edge and grows
     // rightwards, so the client needs strip + gap + panel on the right side
-    // of the centered strip. All of it stays transparent/click-through while
-    // closed, like the reserved menu height.
-    w = w.max(super::model::clamped_width(
-        strip_w + 2. * (super::model::PILL_GAP + super::model::PANEL_W),
-        work_dip.0,
-    ));
+    // of the centered strip. This reservation is deliberately not capped by
+    // the strip's MAX_WIDTH: a 1024 DIP cap squeezed the panel below its 384
+    // DIP layout once several apps were running.
+    w = w.max(
+        (strip_w + 2. * (super::model::PILL_GAP + super::model::PANEL_W))
+            .min((work_dip.0 - 12.).max(1.)),
+    );
     let chooser_w = if preview {
         super::thumbnail::WIDTH
     } else {

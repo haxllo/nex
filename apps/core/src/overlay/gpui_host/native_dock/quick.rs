@@ -55,7 +55,7 @@ impl Request {
 /// fixed 440, sound grows with devices and sessions (capped). Other pages
 /// size from their row count like the app menu.
 pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: bool) -> f32 {
-    match page {
+    let content = match page {
         Page::Home => {
             // Smooth's main quick panel: padding + 2 wide rows + sliders +
             // tool grid + footer.
@@ -93,7 +93,8 @@ pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: 
             }
             None => 400.,
         },
-    }
+    };
+    content + super::model::PANEL_BORDER
 }
 
 /// The panel's rows for a page. Network rows stay the AppBar model's
@@ -395,22 +396,22 @@ mod tests {
     #[test]
     fn main_and_detail_pages_keep_smooth_heights_and_controls() {
         let mut s = machine();
-        assert_eq!(page_height(Page::Network, Some(&s), false), 440.);
+        assert_eq!(page_height(Page::Network, Some(&s), false), 442.);
         s.brightness = Some(50);
         s.brightness_generation = 1;
-        assert_eq!(page_height(Page::Bluetooth, Some(&s), false), 440.);
+        assert_eq!(page_height(Page::Bluetooth, Some(&s), false), 442.);
         let dark = page_height(Page::Home, Some(&s), false);
-        assert_eq!(dark, 460.);
+        assert_eq!(dark, 462.);
         assert_eq!(
             page_height(Page::Power, Some(&s), false),
-            32. + 48. + 4. * 42. + 3. * 6. + 12.
+            32. + 48. + 4. * 42. + 3. * 6. + 12. + 2.
         );
-        assert_eq!(page_height(Page::Calendar, Some(&s), false), 354.);
+        assert_eq!(page_height(Page::Calendar, Some(&s), false), 356.);
         assert!(page_height(Page::Menu, Some(&s), false) > 400.);
         let mut no_brightness = s.clone();
         no_brightness.brightness = None;
         no_brightness.brightness_generation = 0;
-        assert_eq!(page_height(Page::Home, Some(&no_brightness), false), 412.);
+        assert_eq!(page_height(Page::Home, Some(&no_brightness), false), 414.);
         let focus = request_for(Choice::Quick(QuickAction::Focus), &s, &Binding::new(&s));
         assert!(matches!(focus, Some(Request::Uri("ms-settings:quiethours"))));
         let night = request_for(Choice::Quick(QuickAction::Cast), &s, &Binding::new(&s));

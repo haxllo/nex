@@ -24,6 +24,9 @@ pub(super) const PANEL_W: f32 = 384.;
 /// Rows of popup height always reserved for the quick panel, so opening it
 /// never resizes the client (the same rule as the app menu reservation).
 pub(super) const QUICK_RESERVE_ROWS: usize = 16;
+/// The quick surface paints a 1px border on each side; page heights reserve
+/// it so inner content is never clipped by the border box.
+pub(super) const PANEL_BORDER: f32 = 2.;
 const MAX_WIDTH: f32 = 1024.;
 
 pub(super) fn strip_width(groups: usize) -> f32 {

@@ -99,7 +99,9 @@ fn fluent_glyph(code: char, size: f32, color: gpui::Rgba) -> gpui::Div {
         .font_family(crate::overlay::gpui_theme::LauncherType::icons_family())
         .font_weight(gpui::FontWeight::NORMAL)
         .text_size(px(size))
-        .line_height(px(size))
+        // Slightly looser than the em box: a tight line height can clip the
+        // top/bottom of Fluent icon glyphs inside GPUI's text layout.
+        .line_height(px(size * 1.2))
         .text_color(color)
         .child(code.to_string())
 }
@@ -1219,6 +1221,7 @@ impl Dock {
                     .flex_col()
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(13.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1226,6 +1229,7 @@ impl Dock {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(if on { t.text } else { t.text_dim })
@@ -1318,6 +1322,9 @@ impl Dock {
             .child(
                 div()
                     .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
                     .truncate()
                     .text_size(px(11.))
                     .text_color(if lit { t.accent_fg } else { t.text_dim })
@@ -1539,9 +1546,11 @@ impl Dock {
             None => "Power settings".to_owned(),
         };
         let mut body = div()
+            .id("quick-home")
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -1766,7 +1775,7 @@ impl Dock {
             }
         }
         body = body.child(div().h(px(4.)).flex_none());
-        let mut footer_left = div().flex().items_center().gap(px(6.));
+        let mut footer_left = div().flex().items_center().gap(px(6.)).min_w_0().truncate();
         if let Some(b) = machine.battery {
             footer_left = footer_left
                 .child(fluent_glyph(
@@ -1776,6 +1785,8 @@ impl Dock {
                 ))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.5))
                         .text_color(t.text_dim)
                         .child(format!(
@@ -1789,6 +1800,8 @@ impl Dock {
                 .child(fluent_glyph(fi::MIC, 14., t.accent))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(12.5))
                         .text_color(t.text_dim)
                         .child("Microphone in use"),
@@ -1860,9 +1873,11 @@ impl Dock {
             )
         });
         let mut body = div()
+            .id("quick-wifi-page")
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2000,9 +2015,11 @@ impl Dock {
             )
         });
         let mut body = div()
+            .id("quick-bluetooth-page")
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2093,9 +2110,11 @@ impl Dock {
         let mut fill = t.accent;
         fill.a = 0.22;
         let mut body = div()
+            .id("quick-sound-page")
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2209,9 +2228,11 @@ impl Dock {
         let mut fill = t.accent;
         fill.a = 0.22;
         let mut body = div()
+            .id("quick-power-page")
             .flex()
             .flex_col()
             .size_full()
+            .overflow_y_scroll()
             .px(px(16.))
             .pt(px(16.))
             .pb(px(16.))
@@ -2464,6 +2485,8 @@ impl Dock {
             .pt(px(16.))
             .pb(px(16.))
             .text_color(t.text)
+            .id("quick-calendar-page")
+            .overflow_y_scroll()
             .child(self.q_header("Calendar", None, t, cx))
             .child(div().h(px(12.)).flex_none())
             .child(grid)
@@ -2545,6 +2568,8 @@ impl Dock {
             .pt(px(16.))
             .pb(px(16.))
             .text_color(t.text)
+            .id("quick-menu-page")
+            .overflow_y_scroll()
             .child(self.q_header("Nex", None, t, cx))
             .child(div().h(px(12.)).flex_none())
             .child(list)
@@ -2689,13 +2714,13 @@ impl Dock {
         let settings = div()
             .id("quick-pill-settings")
             .relative()
-            .w(px(66.))
+            .w(px(68.))
             .h(px(44.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(4.))
+            .gap(px(10.))
             .rounded(px(12.))
             .cursor_pointer()
             .hover(|s| s.bg(t.hover_strong))
@@ -2779,9 +2804,9 @@ impl Dock {
             .h_full()
             .flex()
             .items_center()
-            .px(px(6.))
+            .px(px(5.))
             .child(settings)
-            .child(div().w(px(1.)).h(px(24.)).flex_none().mx(px(3.)).bg(t.divider))
+            .child(div().w(px(1.)).h(px(24.)).flex_none().mx(px(2.)).bg(t.divider))
             .child(clock)
             .into_any_element()
     }
@@ -3743,7 +3768,8 @@ impl Render for Dock {
             let fade = (surface_t / 0.5).clamp(0., 1.);
             surface = surface.child(
                 div()
-                    .h(px(content_h))
+                    // Inner height excludes the 1px surface border on both edges.
+                    .h(px((surf_h - model::PANEL_BORDER).max(0.)))
                     .flex_none()
                     .flex()
                     .opacity(if picker_hidden { 0. } else { fade })

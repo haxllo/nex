@@ -3673,6 +3673,12 @@ impl Render for Dock {
         // Mirror the physical HWND region; flex centering can land on
         // a different half pixel when the chooser widens the viewport.
         let strip_left = model::strip_offset_px(width, strip_px);
+        // The strip surrenders its own fill only to a live material sheet
+        // (Acrylic layer committed, or the Glass strip face live) or to the
+        // menu canvas below. The quick panel is a disjoint island, so on
+        // solid themes — where no sheet paints the strip — suppressing the
+        // fill left the strip transparent whenever the panel was open.
+        let quick_on_sheet = self.quick_open && (acrylic_live || strip_face.live.is_some());
         let strip = div()
             .id("native-dock-strip")
             .flex_none()
@@ -3686,8 +3692,8 @@ impl Render for Dock {
             .px(px(model::PAD))
             .rounded(px(model::RADIUS))
             .border_1()
-            .border_color(if menu_open || self.quick_open { gpui::rgba(0) } else { t.border })
-            .when(!menu_open && !self.quick_open, |strip| strip.bg(fill))
+            .border_color(if menu_open || quick_on_sheet { gpui::rgba(0) } else { t.border })
+            .when(!menu_open && !quick_on_sheet, |strip| strip.bg(fill))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.choose(None, cx)),

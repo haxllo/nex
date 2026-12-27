@@ -3,6 +3,7 @@ use super::super::{CachedIcon, LauncherType, Theme, ThemeMode};
 use crate::overlay::bar::native::{
     Hit,
     calendar,
+    clock,
     center::{Page, QuickAction},
     menu_model::{self, Choice, Panel, Rail},
 };
@@ -37,6 +38,72 @@ enum QuickTap {
     Page(Page),
 }
 
+/// Exact Segoe Fluent Icons codepoints used by Smooth's quick settings.
+mod fi {
+    pub const BACK: char = '\u{E72B}';
+    pub const RIGHT: char = '\u{E76C}';
+    pub const LEFT: char = '\u{E76B}';
+    pub const CLOSE: char = '\u{E711}';
+    pub const CHECK: char = '\u{E73E}';
+    pub const SEARCH: char = '\u{E721}';
+    pub const APPS: char = '\u{E71D}';
+    pub const DOWNLOAD: char = '\u{E896}';
+    pub const SCREEN: char = '\u{E7F4}';
+    pub const MOON: char = '\u{E708}';
+    pub const RESTART: char = '\u{E777}';
+    pub const SIGN_OUT: char = '\u{F3B1}';
+    pub const POWER: char = '\u{E7E8}';
+    pub const SETTINGS: char = '\u{E713}';
+    pub const LOCK: char = '\u{E72E}';
+    pub const WIFI: [char; 5] = ['\u{EB5E}', '\u{E872}', '\u{E873}', '\u{E874}', '\u{E701}'];
+    pub const ETHERNET: char = '\u{E839}';
+    pub const OFFLINE: char = '\u{F384}';
+    pub const BLUETOOTH: char = '\u{E702}';
+    pub const VOLUME: [char; 4] = ['\u{E992}', '\u{E993}', '\u{E994}', '\u{E995}'];
+    pub const MUTE: char = '\u{E74F}';
+    pub const BATTERY: [char; 11] = [
+        '\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}',
+        '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}',
+    ];
+    pub const CHARGING: [char; 11] = [
+        '\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}',
+        '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}',
+    ];
+    pub const BELL: char = '\u{EA8F}';
+    pub const MIC: char = '\u{E720}';
+    pub const CAMERA: char = '\u{E722}';
+    pub const SUN: char = '\u{E706}';
+    pub const NIGHT: char = '\u{F08C}';
+    pub const BRUSH: char = '\u{E771}';
+    pub const PICTURE: char = '\u{E8B9}';
+    pub const LEAF: char = '\u{EC0A}';
+    pub const SPEED: char = '\u{EC4A}';
+    pub const FOCUS: char = '\u{F272}';
+    pub const HEADPHONES: char = '\u{E7F6}';
+    pub const SPEAKER: char = '\u{E7F5}';
+    pub const PICKER: char = '\u{EF3C}';
+    pub const CAST: char = '\u{EC15}';
+    pub const ACCESS: char = '\u{E776}';
+    pub const CALENDAR: char = '\u{E787}';
+    pub const UP: char = '\u{E70E}';
+    pub const DOWN: char = '\u{E70D}';
+}
+
+fn fluent_glyph(code: char, size: f32, color: gpui::Rgba) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .font_family(crate::overlay::gpui_theme::LauncherType::icons_family())
+        .font_weight(gpui::FontWeight::NORMAL)
+        .text_size(px(size))
+        .line_height(px(size))
+        .text_color(color)
+        .child(code.to_string())
+}
+
 pub(super) struct Dock {
     proxy: Proxy,
     icons: HashMap<String, CachedIcon>,
@@ -68,6 +135,8 @@ pub(super) struct Dock {
     quick_size: Option<Tween>,
     quick_drag: Option<(Rail, u8)>,
     quick_calendar: crate::overlay::bar::native::calendar::Calendar,
+    quick_clock: crate::overlay::bar::native::Clock,
+    quick_clock_next: std::time::Instant,
     quick_game_mode: bool,
     brightness: crate::overlay::bar::brightness::Worker,
 }
@@ -90,6 +159,7 @@ struct Leaving {
 
 impl Dock {
     pub(super) fn new(proxy: Proxy) -> Self {
+        let (quick_clock, quick_clock_next) = clock::read(std::time::Instant::now());
         Self {
             proxy,
             icons: HashMap::new(),
@@ -123,11 +193,19 @@ impl Dock {
             quick_calendar: crate::overlay::bar::native::calendar::Calendar::new(
                 crate::overlay::bar::native::calendar::today(),
             ),
+            quick_clock,
+            quick_clock_next,
             quick_game_mode: false,
             brightness: crate::overlay::bar::brightness::Worker::new(),
         }
     }
     pub(super) fn update(&mut self, f: Frame, cx: &mut Context<Self>) -> (usize, usize, usize, Option<f32>, bool, f32) {
+        let now = std::time::Instant::now();
+        if now >= self.quick_clock_next {
+            let (quick_clock, quick_clock_next) = clock::read(now);
+            self.quick_clock = quick_clock;
+            self.quick_clock_next = quick_clock_next;
+        }
         let old_epoch = self.frame.epoch;
         let old_style = self.frame.style_revision;
         let had_picker = self.menu.is_some();
@@ -493,15 +571,22 @@ impl Dock {
     }
 
     fn open_quick(&mut self, cx: &mut Context<Self>) {
+        self.open_quick_page(Page::Home, cx);
+    }
+
+    fn open_quick_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.clear_picker();
         self.quick_open = true;
-        self.quick_page = Page::Home;
+        self.quick_page = page;
         self.quick_mixer = false;
-        self.quick_calendar.refresh(crate::overlay::bar::native::calendar::today());
+        self.quick_calendar.refresh(calendar::today());
+        let now = std::time::Instant::now();
+        let (quick_clock, quick_clock_next) = clock::read(now);
+        self.quick_clock = quick_clock;
+        self.quick_clock_next = quick_clock_next;
         if let Some(machine) = &self.quick_machine {
             self.quick_binding = Some(super::quick::Binding::new(machine));
         }
-        let now = std::time::Instant::now();
         self.picker_motion = crate::overlay::platform::animations_enabled()
             .then(|| Tween::new(0., 1., now, PICKER));
         self.picker_id = super::new_picker();
@@ -1000,11 +1085,7 @@ impl Dock {
                     .rounded(px(9.))
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover_strong))
-                    .child(crate::overlay::gpui_chrome::glyph(
-                        "controls-back.svg",
-                        16.,
-                        t.text,
-                    ))
+                    .child(fluent_glyph(fi::BACK, 16., t.text))
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(Choice::Navigate(Page::Home)), "", cx);
                         cx.stop_propagation();
@@ -1047,7 +1128,7 @@ impl Dock {
     #[allow(clippy::too_many_arguments)]
     fn q_wide(
         &self,
-        glyph: &'static str,
+        glyph: char,
         title: &str,
         sub: &str,
         on: bool,
@@ -1086,7 +1167,7 @@ impl Dock {
                     .items_center()
                     .justify_center()
                     .bg(if on { t.accent } else { t.divider })
-                    .child(crate::overlay::gpui_chrome::glyph(
+                    .child(fluent_glyph(
                         glyph,
                         16.,
                         if on { t.accent_fg } else { t.text },
@@ -1126,11 +1207,7 @@ impl Dock {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(crate::overlay::gpui_chrome::glyph(
-                        "controls-next.svg",
-                        11.,
-                        t.text_dim,
-                    ))
+                    .child(fluent_glyph(fi::RIGHT, 11., t.text_dim))
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(Choice::Navigate(page)), "", cx);
                         cx.stop_propagation();
@@ -1163,7 +1240,7 @@ impl Dock {
 
     fn q_small(
         &self,
-        glyph: &'static str,
+        glyph: char,
         label: &str,
         lit: Option<bool>,
         tap: QuickTap,
@@ -1194,7 +1271,7 @@ impl Dock {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(crate::overlay::gpui_chrome::glyph(
+                    .child(fluent_glyph(
                         glyph,
                         17.,
                         if lit { t.accent_fg } else { t.text },
@@ -1284,8 +1361,8 @@ impl Dock {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.hover_strong))
-                                    .child(crate::overlay::gpui_chrome::glyph(
-                                        if muted { "bar-muted.svg" } else { "bar-sound.svg" },
+                                    .child(fluent_glyph(
+                                        if muted { fi::MUTE } else { fi::SPEAKER },
                                         16.,
                                         if muted { t.text_dim } else { t.text },
                                     ))
@@ -1358,7 +1435,7 @@ impl Dock {
                 "Network",
                 wifi_name.as_deref().unwrap_or("Connected"),
                 machine.network,
-                "bar-wired.svg",
+                fi::ETHERNET,
             )
         } else if wifi_radio.is_some_and(|r| r.on) {
             (
@@ -1368,7 +1445,7 @@ impl Dock {
                 wifi_icon,
             )
         } else if wifi_radio.is_some() {
-            ("Wi-Fi", "Off", false, "bar-wifi-0.svg")
+            ("Wi-Fi", "Off", false, fi::WIFI[0])
         } else {
             (
                 "Network",
@@ -1408,11 +1485,7 @@ impl Dock {
                 .iter()
                 .any(|word| name.contains(word))
         });
-        let sound_glyph = if headset {
-            "bar-headset.svg"
-        } else {
-            "bar-sound.svg"
-        };
+        let sound_glyph = if headset { fi::HEADPHONES } else { fi::SPEAKER };
         let muted = machine.audio.is_some_and(|a| a.muted);
         let sound_act = match machine.audio {
             Some(a) => Choice::AudioMute {
@@ -1453,7 +1526,7 @@ impl Dock {
                     cx,
                 ))
                 .child(self.q_wide(
-                    "bar-bluetooth.svg",
+                    fi::BLUETOOTH,
                     "Bluetooth",
                     bt_sub,
                     bt_on,
@@ -1482,11 +1555,7 @@ impl Dock {
                         cx,
                     ))
                     .child(self.q_wide(
-                        if low_battery {
-                            "controls-leaf.svg"
-                        } else {
-                            "controls-speed.svg"
-                        },
+                        if low_battery { fi::LEAF } else { fi::SPEED },
                         "Power",
                         &power_sub,
                         low_battery,
@@ -1516,11 +1585,7 @@ impl Dock {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(crate::overlay::gpui_chrome::glyph(
-                                    "controls-sun.svg",
-                                    16.,
-                                    t.text,
-                                )),
+                                .child(fluent_glyph(fi::SUN, 16., t.text)),
                         )
                         .child(self.q_track(level, Rail::Brightness, t, cx)),
                 )
@@ -1543,7 +1608,7 @@ impl Dock {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(crate::overlay::gpui_chrome::glyph(
+                            .child(fluent_glyph(
                                 volume_glyph(machine),
                                 16.,
                                 if muted { t.text_dim } else { t.text },
@@ -1561,12 +1626,8 @@ impl Dock {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(t.hover_strong))
-                            .child(crate::overlay::gpui_chrome::glyph(
-                                if expanded {
-                                    "controls-up.svg"
-                                } else {
-                                    "controls-down.svg"
-                                },
+                            .child(fluent_glyph(
+                                if expanded { fi::UP } else { fi::DOWN },
                                 15.,
                                 t.text,
                             ))
@@ -1604,21 +1665,21 @@ impl Dock {
                 );
         } else {
             let theme_label = if dark { "Dark" } else { "Light" };
-            let smalls: [(&str, &str, Option<bool>, QuickTap); 8] = [
+            let smalls: [(char, &str, Option<bool>, QuickTap); 8] = [
                 (
-                    "controls-bell.svg",
+                    fi::BELL,
                     "Quiet",
                     Some(machine.dnd),
                     QuickTap::Request(super::quick::Request::Dnd(!machine.dnd)),
                 ),
                 (
-                    "controls-focus.svg",
+                    fi::FOCUS,
                     "Focus",
                     None,
                     QuickTap::Choose(Choice::Quick(QuickAction::Focus)),
                 ),
                 (
-                    "controls-brush.svg",
+                    fi::BRUSH,
                     theme_label,
                     Some(dark),
                     QuickTap::Request(super::quick::Request::Uri(
@@ -1626,31 +1687,31 @@ impl Dock {
                     )),
                 ),
                 (
-                    "controls-picture.svg",
+                    fi::PICTURE,
                     "Screenshot",
                     None,
                     QuickTap::Request(super::quick::Request::Uri("ms-screenclip:")),
                 ),
                 (
-                    "controls-picker.svg",
+                    fi::PICKER,
                     "Colour picker",
                     None,
                     QuickTap::Request(super::quick::Request::ColourPicker),
                 ),
                 (
-                    "controls-night.svg",
+                    fi::NIGHT,
                     "Night light",
                     None,
                     QuickTap::Choose(Choice::Quick(QuickAction::NightLight)),
                 ),
                 (
-                    "controls-cast.svg",
+                    fi::CAST,
                     "Cast",
                     None,
                     QuickTap::Choose(Choice::Quick(QuickAction::Cast)),
                 ),
                 (
-                    "controls-access.svg",
+                    fi::ACCESS,
                     "Accessibility",
                     None,
                     QuickTap::Request(super::quick::Request::Uri(
@@ -1670,8 +1731,8 @@ impl Dock {
         let mut footer_left = div().flex().items_center().gap(px(6.));
         if let Some(b) = machine.battery {
             footer_left = footer_left
-                .child(crate::overlay::gpui_chrome::glyph(
-                    "controls-battery.svg",
+                .child(fluent_glyph(
+                    battery_glyph(b),
                     18.,
                     if b.percent <= 10 && !b.charging { t.accent } else { t.text },
                 ))
@@ -1687,7 +1748,7 @@ impl Dock {
                 );
         } else if machine.privacy.microphone {
             footer_left = footer_left
-                .child(crate::overlay::gpui_chrome::glyph("controls-mic.svg", 14., t.accent))
+                .child(fluent_glyph(fi::MIC, 14., t.accent))
                 .child(
                     div()
                         .text_size(px(12.5))
@@ -1695,7 +1756,7 @@ impl Dock {
                         .child("Microphone in use"),
                 );
         }
-        let foot_btn = |id: &'static str, glyph: &'static str, choice: Choice, cx: &mut Context<Self>| {
+        let foot_btn = |id: &'static str, glyph: char, choice: Choice, cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .size(px(36.))
@@ -1707,7 +1768,7 @@ impl Dock {
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover_strong))
                 .active(|s| s.bg(t.pressed))
-                .child(crate::overlay::gpui_chrome::glyph(glyph, 18., t.text))
+                .child(fluent_glyph(glyph, 18., t.text))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     this.quick_choose(Some(choice), "", cx);
                     cx.stop_propagation();
@@ -1724,26 +1785,26 @@ impl Dock {
                 .child(div().flex_1())
                 .child(foot_btn(
                     "quick-foot-calendar",
-                    "controls-calendar.svg",
+                    fi::CALENDAR,
                     Choice::Navigate(Page::Calendar),
                     cx,
                 ))
                 .child(foot_btn(
                     "quick-foot-menu",
-                    "brand.svg",
+                    fi::APPS,
                     Choice::Navigate(Page::Menu),
                     cx,
                 ))
-                .child(foot_btn("quick-foot-lock", "power-lock.svg", Choice::Nex("lock"), cx))
+                .child(foot_btn("quick-foot-lock", fi::LOCK, Choice::Nex("lock"), cx))
                 .child(foot_btn(
                     "quick-foot-settings",
-                    "settings.svg",
+                    fi::SETTINGS,
                     Choice::Quick(QuickAction::Settings),
                     cx,
                 ))
                 .child(foot_btn(
                     "quick-foot-power",
-                    "power-button.svg",
+                    fi::POWER,
                     Choice::Nex("shutdown"),
                     cx,
                 )),
@@ -1779,7 +1840,7 @@ impl Dock {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(crate::overlay::gpui_chrome::glyph("bar-wifi-0.svg", 28., t.text_dim))
+                    .child(fluent_glyph(fi::WIFI[0], 28., t.text_dim))
                     .child(div().text_size(px(13.)).text_color(t.text_dim).child("Wi-Fi is off")),
             );
         } else if machine.wifi_networks.is_empty() {
@@ -1791,7 +1852,7 @@ impl Dock {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(crate::overlay::gpui_chrome::glyph("bar-wifi.svg", 28., t.text_dim))
+                    .child(fluent_glyph(fi::WIFI[4], 28., t.text_dim))
                     .child(div().text_size(px(13.)).text_color(t.text_dim).child("Looking for networks…")),
             );
         } else {
@@ -1839,7 +1900,7 @@ impl Dock {
                                 s.bg(t.pressed)
                             }
                         })
-                        .child(crate::overlay::gpui_chrome::glyph(
+                        .child(fluent_glyph(
                             wifi_glyph(Some(n.signal)),
                             16.,
                             if connected { t.accent } else { t.text },
@@ -1868,11 +1929,7 @@ impl Dock {
                                 }),
                         )
                         .when(n.secure, |s| {
-                            s.child(crate::overlay::gpui_chrome::glyph(
-                                "power-lock.svg",
-                                11.,
-                                t.text_dim,
-                            ))
+                            s.child(fluent_glyph(fi::LOCK, 11., t.text_dim))
                         })
                         .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                             if super::granted(epoch) {
@@ -1923,7 +1980,7 @@ impl Dock {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(crate::overlay::gpui_chrome::glyph("bar-bluetooth.svg", 28., t.text_dim))
+                    .child(fluent_glyph(fi::BLUETOOTH, 28., t.text_dim))
                     .child(div().text_size(px(13.)).text_color(t.text_dim).child("Bluetooth is off")),
             );
         } else if machine.bluetooth_devices.is_empty() {
@@ -1935,7 +1992,7 @@ impl Dock {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(crate::overlay::gpui_chrome::glyph("bar-bluetooth.svg", 28., t.text_dim))
+                    .child(fluent_glyph(fi::BLUETOOTH, 28., t.text_dim))
                     .child(div().text_size(px(13.)).text_color(t.text_dim).child("No paired devices")),
             );
         } else {
@@ -1955,8 +2012,8 @@ impl Dock {
                         .items_center()
                         .gap(px(12.))
                         .px(px(12.))
-                        .child(crate::overlay::gpui_chrome::glyph(
-                            "bar-bluetooth.svg",
+                        .child(fluent_glyph(
+                            fi::BLUETOOTH,
                             15.,
                             if d.connected { t.accent } else { t.text_dim },
                         ))
@@ -2071,11 +2128,7 @@ impl Dock {
                             .child(menu_model::shown(&d.name)),
                     )
                     .when(d.active, |s| {
-                        s.child(crate::overlay::gpui_chrome::glyph(
-                            "controls-check.svg",
-                            14.,
-                            t.accent,
-                        ))
+                        s.child(fluent_glyph(fi::CHECK, 14., t.accent))
                     })
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(choice), "", cx);
@@ -2235,7 +2288,7 @@ impl Dock {
         let labels = calendar::labels(cal);
         let cells = cal.month.cells(labels.first, cal.today);
         let browsed = cal.month != cal.today.month;
-        let nav = |id: &'static str, glyph: &'static str, delta: i32, cx: &mut Context<Self>| {
+        let nav = |id: &'static str, glyph: char, delta: i32, cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .size(px(30.))
@@ -2247,7 +2300,7 @@ impl Dock {
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover_strong))
                 .active(|s| s.bg(t.pressed))
-                .child(crate::overlay::gpui_chrome::glyph(glyph, 14., t.text))
+                .child(fluent_glyph(glyph, 14., t.text))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     let today = calendar::today();
                     this.quick_calendar.refresh(today);
@@ -2351,8 +2404,8 @@ impl Dock {
                                 })),
                         )
                     })
-                    .child(nav("calendar-prev", "pin-prev.svg", -1, cx))
-                    .child(nav("calendar-next", "pin-next.svg", 1, cx)),
+                    .child(nav("calendar-prev", fi::LEFT, -1, cx))
+                    .child(nav("calendar-next", fi::RIGHT, 1, cx)),
             )
             .child(week)
             .child(grid)
@@ -2378,18 +2431,18 @@ impl Dock {
         for entry in entries {
             let id = entry.id;
             let glyph = match id {
-                "open" => "search.svg",
-                "all-apps" => "show-apps.svg",
-                "settings" => "settings.svg",
-                "updates" => "command-update.svg",
-                "game-mode" => "controls-monitor.svg",
-                "lock" => "power-lock.svg",
-                "sleep" => "power-sleep.svg",
-                "shutdown" => "power-shutdown.svg",
-                "restart" => "power-restart.svg",
-                "sign-out" => "power-signout.svg",
-                "quit" => "bar-quit.svg",
-                _ => "controls-more.svg",
+                "open" => fi::SEARCH,
+                "all-apps" => fi::APPS,
+                "settings" => fi::SETTINGS,
+                "updates" => fi::DOWNLOAD,
+                "game-mode" => fi::SCREEN,
+                "lock" => fi::LOCK,
+                "sleep" => fi::MOON,
+                "shutdown" => fi::POWER,
+                "restart" => fi::RESTART,
+                "sign-out" => fi::SIGN_OUT,
+                "quit" => fi::CLOSE,
+                _ => fi::SETTINGS,
             };
             let choice = Choice::Nex(id);
             let separator = entry.separator_before;
@@ -2408,7 +2461,7 @@ impl Dock {
                     .hover(|s| s.bg(t.hover_strong))
                     .active(|s| s.bg(t.pressed))
                     .when(separator, |s| s.border_t_1().border_color(t.divider))
-                    .child(crate::overlay::gpui_chrome::glyph(glyph, 16., t.text))
+                    .child(fluent_glyph(glyph, 16., t.text))
                     .child(
                         div()
                             .flex_1()
@@ -2418,7 +2471,7 @@ impl Dock {
                             .child(label),
                     )
                     .when(entry.checked, |s| {
-                        s.child(div().flex_none().text_color(t.accent).child("✓"))
+                        s.child(fluent_glyph(fi::CHECK, 14., t.accent))
                     })
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                         this.quick_choose(Some(choice), "", cx);
@@ -2567,53 +2620,112 @@ impl Dock {
     /// The pill's glyph row (Smooth's status chunk). The morphing surface
     /// in `render` owns the pill's box, fill and click; this is only its
     /// content, crossfaded out as the surface grows into the panel.
-    fn pill_glyphs(&self, t: Theme) -> AnyElement {
+    fn pill_glyphs(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let machine = self.quick_machine.as_ref();
         let online = machine.is_some_and(|m| m.network);
-        let net_glyph = machine.map_or("bar-offline.svg", network_glyph);
-        let vol_glyph = machine.map_or("bar-muted.svg", volume_glyph);
+        let net_glyph = machine.map_or(fi::OFFLINE, network_glyph);
+        let vol_glyph = machine.map_or(fi::MUTE, volume_glyph);
         let muted = machine.is_some_and(|m| m.audio.is_some_and(|a| a.muted));
         let mic = machine.is_some_and(|m| m.privacy.microphone);
         let camera = machine.is_some_and(|m| m.privacy.camera);
-        let glyph = |path: &'static str, size: f32, color: gpui::Rgba| {
-            crate::overlay::gpui_chrome::glyph(path, size, color)
-        };
-        let mut row = div().flex().items_center().justify_center();
-        if mic {
-            row = row
-                .child(glyph("controls-mic.svg", 13., t.accent))
-                .child(div().w(px(7.)));
-        }
-        if camera {
-            row = row
-                .child(glyph("controls-camera.svg", 13., t.accent))
-                .child(div().w(px(7.)));
-        }
-        row = row
-            .child(glyph(net_glyph, 15., if online { t.text } else { t.text_dim }))
-            .child(div().w(px(8.)))
-            .child(glyph(
-                vol_glyph,
-                15.,
-                if muted { t.text_dim } else { t.text },
-            ));
-        if let Some(battery) = machine.and_then(|m| m.battery) {
-            row = row
-                .child(div().w(px(8.)))
-                .child(glyph(
-                    "controls-battery.svg",
-                    17.,
-                    if battery.percent <= 10 && !battery.charging { t.accent } else { t.text },
-                ))
-                .child(div().w(px(3.)))
-                .child(
+        let settings = div()
+            .id("quick-pill-settings")
+            .relative()
+            .w(px(66.))
+            .h(px(44.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(12.))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.hover_strong))
+            .active(|s| s.bg(t.pressed))
+            .when(mic || camera, |s| {
+                s.child(
                     div()
-                        .text_size(px(12.))
-                        .text_color(t.text_dim)
-                        .child(format!("{}%", battery.percent)),
-                );
-        }
-        row.into_any_element()
+                        .absolute()
+                        .top(px(5.))
+                        .right(px(5.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(t.accent),
+                )
+            })
+            .child(fluent_glyph(
+                net_glyph,
+                22.,
+                if online { t.text } else { t.text_dim },
+            ))
+            .child(fluent_glyph(
+                vol_glyph,
+                22.,
+                if muted { t.text_dim } else { t.text },
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if super::granted(this.frame.epoch) {
+                        this.toggle_quick(cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        let clock = div()
+            .id("quick-pill-clock")
+            .flex_1()
+            .min_w_0()
+            .h(px(44.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .rounded(px(12.))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.hover_strong))
+            .active(|s| s.bg(t.pressed))
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_size(px(10.5))
+                    .text_color(t.text_dim)
+                    .child(self.quick_clock.date.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.quick_clock.time.clone()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if super::granted(this.frame.epoch) {
+                        if this.quick_open {
+                            this.quick_choose(Some(Choice::Navigate(Page::Calendar)), "", cx);
+                        } else {
+                            this.open_quick_page(Page::Calendar, cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        div()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .px(px(6.))
+            .child(settings)
+            .child(div().w(px(1.)).h(px(24.)).flex_none().mx(px(3.)).bg(t.divider))
+            .child(clock)
+            .into_any_element()
     }
 
     fn button(
@@ -3589,17 +3701,7 @@ impl Render for Dock {
                     .items_center()
                     .justify_center()
                     .opacity((1. - surface_t).clamp(0., 1.))
-                    .cursor_pointer()
-                    .child(self.pill_glyphs(picker_theme))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if super::granted(this.frame.epoch) {
-                                this.toggle_quick(cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .child(self.pill_glyphs(picker_theme, cx)),
             );
         }
         root.child(surface)
@@ -3610,22 +3712,18 @@ impl Render for Dock {
 /// connection: wired wins when both are connected, Wi-Fi shows its signal
 /// level when associated, and the disconnected globe when no adapter is
 /// connected.
-fn wifi_glyph(signal: Option<u8>) -> &'static str {
-    match signal.map(|s| ((s / 25) as usize).clamp(1, 4)).unwrap_or(4) {
-        1 => "bar-wifi-1.svg",
-        2 => "bar-wifi-2.svg",
-        3 => "bar-wifi-3.svg",
-        _ => "bar-wifi.svg",
-    }
+fn wifi_glyph(signal: Option<u8>) -> char {
+    let level = signal.map(|s| (s / 25) as usize).unwrap_or(4).clamp(1, 4);
+    fi::WIFI[level]
 }
 
-fn network_glyph(machine: &crate::status::Status) -> &'static str {
+fn network_glyph(machine: &crate::status::Status) -> char {
     if machine
         .networks
         .iter()
         .any(|n| n.kind == "ethernet" && n.connected)
     {
-        return "bar-wired.svg";
+        return fi::ETHERNET;
     }
     if machine
         .networks
@@ -3640,21 +3738,30 @@ fn network_glyph(machine: &crate::status::Status) -> &'static str {
         return wifi_glyph(signal);
     }
     if machine.networks.iter().any(|n| n.connected) {
-        return "bar-wired.svg";
+        return fi::ETHERNET;
     }
-    "bar-offline.svg"
+    fi::OFFLINE
 }
 
-fn volume_glyph(machine: &crate::status::Status) -> &'static str {
+fn volume_glyph(machine: &crate::status::Status) -> char {
     match machine.audio {
-        Some(audio) if audio.muted => "bar-muted.svg",
+        Some(audio) if audio.muted => fi::MUTE,
         Some(audio) => match audio.percent {
-            0 => "bar-volume-0.svg",
-            1..=33 => "bar-volume-1.svg",
-            34..=66 => "bar-volume-2.svg",
-            _ => "bar-volume-3.svg",
+            0 => fi::VOLUME[0],
+            1..=33 => fi::VOLUME[1],
+            34..=66 => fi::VOLUME[2],
+            _ => fi::VOLUME[3],
         },
-        None => "bar-muted.svg",
+        None => fi::MUTE,
+    }
+}
+
+fn battery_glyph(battery: crate::status::Battery) -> char {
+    let level = ((usize::from(battery.percent) + 5) / 10).min(10);
+    if battery.charging {
+        fi::CHARGING[level]
+    } else {
+        fi::BATTERY[level]
     }
 }
 
@@ -3912,24 +4019,24 @@ mod gpui_dock_surface_tests {
             link_up: connected,
         };
         let mut status = Status::default();
-        assert_eq!(network_glyph(&status), "bar-offline.svg");
+        assert_eq!(network_glyph(&status), fi::OFFLINE);
         status.networks = vec![adapter("wifi", Some("Home"), true)];
-        assert_eq!(network_glyph(&status), "bar-wifi.svg");
-        // Both connected: Windows shows the wired connection.
+        assert_eq!(network_glyph(&status), fi::WIFI[4]);
+        // Both connected: Windows shows the wired connection, glyph E839.
         status.networks.push(adapter("ethernet", None, true));
-        assert_eq!(network_glyph(&status), "bar-wired.svg");
+        assert_eq!(network_glyph(&status), '\u{E839}');
         status.networks = vec![adapter("ethernet", None, false)];
-        assert_eq!(network_glyph(&status), "bar-offline.svg");
+        assert_eq!(network_glyph(&status), fi::OFFLINE);
         status.audio = Some(Audio { percent: 50, muted: false });
-        assert_eq!(volume_glyph(&status), "bar-volume-2.svg");
+        assert_eq!(volume_glyph(&status), fi::VOLUME[2]);
         status.audio = Some(Audio { percent: 0, muted: false });
-        assert_eq!(volume_glyph(&status), "bar-volume-0.svg");
+        assert_eq!(volume_glyph(&status), fi::VOLUME[0]);
         status.audio = Some(Audio { percent: 50, muted: true });
-        assert_eq!(volume_glyph(&status), "bar-muted.svg");
-        assert_eq!(wifi_glyph(Some(20)), "bar-wifi-1.svg");
-        assert_eq!(wifi_glyph(Some(55)), "bar-wifi-2.svg");
-        assert_eq!(wifi_glyph(Some(80)), "bar-wifi-3.svg");
-        assert_eq!(wifi_glyph(Some(100)), "bar-wifi.svg");
+        assert_eq!(volume_glyph(&status), fi::MUTE);
+        assert_eq!(wifi_glyph(Some(20)), fi::WIFI[1]);
+        assert_eq!(wifi_glyph(Some(55)), fi::WIFI[2]);
+        assert_eq!(wifi_glyph(Some(80)), fi::WIFI[3]);
+        assert_eq!(wifi_glyph(Some(100)), fi::WIFI[4]);
     }
 
     #[test]

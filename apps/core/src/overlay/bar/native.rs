@@ -10,7 +10,7 @@ mod acrylic;
 pub(in crate::overlay) use acrylic::{acrylic_allowed, acrylic_refusal, set_desktop_acrylic};
 pub(in crate::overlay) mod calendar;
 pub(in crate::overlay) mod center;
-mod clock;
+pub(in crate::overlay) mod clock;
 mod level_policy;
 mod menu;
 pub(in crate::overlay) mod menu_model;
@@ -63,9 +63,9 @@ impl Hit {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct Clock {
-    date: String,
-    time: String,
+pub(crate) struct Clock {
+    pub(crate) date: String,
+    pub(crate) time: String,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Model {

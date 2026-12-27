@@ -26,6 +26,16 @@ impl LauncherType {
     pub(super) fn family() -> &'static str {
         if DM_SANS_AVAILABLE.load(Ordering::Relaxed) { "DM Sans" } else { "Segoe UI" }
     }
+    /// Segoe Fluent Icons (Windows 11) or its Windows 10 fallback Segoe MDL2
+    /// Assets. Used for the quick-settings pill and panel so they carry the
+    /// exact Windows glyphs Smooth uses, including Ethernet E839.
+    pub(super) fn icons_family() -> &'static str {
+        if FLUENT_ICONS_AVAILABLE.load(Ordering::Relaxed) {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe MDL2 Assets"
+        }
+    }
     pub(super) const QUERY_SIZE: f32 = 22.0;
     pub(super) const QUERY_LINE: f32 = 28.0;
     pub(super) const ROW_TITLE_SIZE: f32 = 14.0;
@@ -37,6 +47,7 @@ impl LauncherType {
 }
 
 static DM_SANS_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static FLUENT_ICONS_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// Register real static weights on each GPUI text system before creating windows.
 /// DirectWrite borrows these buffers; keep them in the executable.
@@ -60,6 +71,40 @@ pub(super) fn initialize_launcher_typography(cx: &App) {
     }
     let family = if registered { "DM Sans" } else { "Segoe UI" };
     crate::logging::info(&format!("[gpui] UI font: {family}"));
+
+    // The quick panel uses the system Segoe Fluent Icons glyph set. GPUI
+    // usually enumerates system fonts already; if not, load the installed
+    // font file explicitly so E839 and the other Fluent glyphs never fall
+    // back to a missing-glyph box.
+    let has_fluent = |cx: &App| {
+        cx.text_system()
+            .all_font_names()
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("Segoe Fluent Icons"))
+    };
+    let mut icons = has_fluent(cx);
+    if !icons {
+        for path in [
+            r"C:\Windows\Fonts\SegoeIcons.ttf",
+            r"C:\Windows\Fonts\segmdl2.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(path)
+                && cx
+                    .text_system()
+                    .add_fonts(vec![Cow::Owned(bytes)])
+                    .is_ok()
+                && has_fluent(cx)
+            {
+                icons = true;
+                break;
+            }
+        }
+    }
+    FLUENT_ICONS_AVAILABLE.store(icons, Ordering::Relaxed);
+    crate::logging::info(&format!(
+        "[gpui] Quick icons: {}",
+        LauncherType::icons_family()
+    ));
 }
 
 const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Rgba {

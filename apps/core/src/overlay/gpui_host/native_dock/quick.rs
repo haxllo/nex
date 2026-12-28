@@ -7,17 +7,16 @@
 //! back into a name — and are refused wholesale if the observed machine
 //! changed under the panel, the same rule the AppBar mixer enforces.
 use crate::audio_mixer::{
-    AudioDevice,
-    checked::{Action, Flow},
+    checked::Action,
     intent::Change,
 };
 use crate::overlay::bar::native::{
     Hit,
     center::{Page, QuickAction},
-    menu_model::{self, Choice, Panel, Rail, Row},
+    menu_model::{self, Choice, Rail},
 };
 use crate::status::Status;
-use std::collections::HashSet;
+pub(in crate::overlay) use crate::overlay::bar::native::sound::Binding;
 
 #[derive(Clone)]
 pub(crate) enum Request {
@@ -27,9 +26,7 @@ pub(crate) enum Request {
         device_id: String,
     },
     Audio(Action),
-    ConnectWifi(String),
-    DisconnectWifi,
-    Dnd(bool),
+    Wifi(crate::status::WifiNetwork),
     ColourPicker,
     OpenSettings,
     DockAutoHide(bool),
@@ -84,195 +81,19 @@ pub(crate) fn page_height(page: Page, machine: Option<&Status>, dock_auto_hide: 
             let (devices, sessions) = machine.map_or((0, 1), |m| {
                 (m.output_devices.len(), m.app_volumes.len().max(1))
             });
-            (32. + 48. + 28. + devices as f32 * 44. + 44. + sessions as f32 * 56.).min(620.)
+            let mic = if machine.is_some_and(|m| m.microphone.is_some()) { 96. } else { 0. };
+            (32. + 48. + 28. + devices.max(1) as f32 * 44. + mic + 44.
+                + sessions as f32 * 56. + 54.).min(620.)
         }
         page => match machine {
             Some(m) => {
-                let rows = panel(page, m, dock_auto_hide).rows.len() as f32;
+                let rows = page.panel(m, dock_auto_hide).rows.len() as f32;
                 36. + 32. * rows + 12. + 2.
             }
             None => 400.,
         },
     };
     content + super::model::PANEL_BORDER
-}
-
-/// The panel's rows for a page. Network rows stay the AppBar model's
-/// adapter list plus this layer's scanned networks; the renderer tells a
-/// network row from its label (see the view).
-pub(crate) fn panel(page: Page, machine: &Status, dock_auto_hide: bool) -> Panel {
-    if page == Page::Network {
-        return network_panel(machine);
-    }
-    page.panel(machine, dock_auto_hide)
-}
-
-fn network_panel(machine: &Status) -> Panel {
-    let radio = menu_model::unique_radio(machine, Hit::Network);
-    let count = machine.radios.iter().filter(|r| r.kind == "wifi").count();
-    let mut toggle = Row::new(
-        "Wi-Fi",
-        match (radio, count) {
-            (Some(r), _) if r.on => "On",
-            (Some(_), _) => "Off",
-            (_, n) if n > 1 => "Manage radios in Windows",
-            _ => "Not available",
-        },
-        radio.map(|r| Choice::Radio {
-            panel: Hit::Network,
-            on: !r.on,
-        }),
-    );
-    toggle.checked = radio.is_some_and(|r| r.on);
-    if radio.is_some_and(|r| machine.radio_change_failed(r)) {
-        toggle.meta = Some("Change failed — use Windows settings".into());
-    }
-    let mut rows = vec![toggle];
-    let on = radio.is_some_and(|r| r.on);
-    if !on {
-        rows.push(Row::new("Wi-Fi is off", "", None));
-    } else if machine.wifi_networks.is_empty() {
-        rows.push(Row::new("Looking for networks…", "", None));
-    } else {
-        let connected: Vec<_> = machine.wifi_networks.iter().filter(|n| n.connected).collect();
-        if !connected.is_empty() {
-            rows.push(Row::heading("Connected"));
-        }
-        for n in &connected {
-            rows.push(Row {
-                checked: true,
-                detail: format!("{}% · {}", n.signal, if n.secure { "Secured" } else { "Open" }),
-                ..Row::new(menu_model::shown(&n.ssid), "Connected", None)
-            });
-        }
-        let available: Vec<_> = machine.wifi_networks.iter().filter(|n| !n.connected).collect();
-        if !available.is_empty() {
-            rows.push(Row::heading("Available networks"));
-        }
-        for n in &available {
-            let detail = format!(
-                "{}% · {}{}",
-                n.signal,
-                if n.secure { "Secured" } else { "Open" },
-                if n.known { " · Saved" } else { "" }
-            );
-            rows.push(Row::new(menu_model::shown(&n.ssid), detail, None));
-        }
-    }
-    rows.push(Row {
-        separator: true,
-        ..Row::new("Available networks in Windows", "", Some(Choice::Quick(QuickAction::AvailableNetworks)))
-    });
-    rows.push(Row::new("Wi-Fi settings", "", Some(Choice::WifiSettings)));
-    Panel {
-        title: "Network",
-        badge: "",
-        rows,
-    }
-}
-
-/// Observed audio identities, captured with the panel. An action is only
-/// built when a fresh capture of the same machine still matches.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Binding {
-    render: Option<String>,
-    capture: Option<String>,
-    outs: Vec<Option<String>>,
-    ins: Vec<Option<String>>,
-    sessions: Vec<Option<String>>,
-}
-
-fn valid(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 4096
-}
-
-fn ids<'a>(values: impl Iterator<Item = &'a str> + Clone) -> Vec<Option<String>> {
-    let mut seen = HashSet::new();
-    let mut duplicate = HashSet::new();
-    for id in values.clone() {
-        if !seen.insert(id) {
-            duplicate.insert(id);
-        }
-    }
-    values
-        .take(24)
-        .map(|id| (valid(id) && !duplicate.contains(id)).then(|| id.to_owned()))
-        .collect()
-}
-
-fn active(list: &[AudioDevice]) -> Option<&AudioDevice> {
-    let mut active = list.iter().filter(|d| d.active);
-    let device = active.next()?;
-    let id = device.id.as_str();
-    (active.next().is_none() && valid(id) && list.iter().filter(|d| d.id == id).count() == 1)
-        .then_some(device)
-}
-
-impl Binding {
-    pub(crate) fn new(s: &Status) -> Self {
-        Self {
-            render: active(&s.output_devices).map(|d| d.id.clone()),
-            capture: active(&s.input_devices).map(|d| d.id.clone()),
-            outs: ids(s.output_devices.iter().map(|d| d.id.as_str())),
-            ins: ids(s.input_devices.iter().map(|d| d.id.as_str())),
-            sessions: ids(s.app_volumes.iter().map(|a| a.id.as_str())),
-        }
-    }
-
-    fn selected(&self, flow: Flow) -> Option<String> {
-        match flow {
-            Flow::Input => self.capture.clone(),
-            Flow::Output => self.render.clone(),
-        }
-    }
-
-    fn audio(&self, s: &Status, rail: Rail, change: Change) -> Option<Action> {
-        if *self != Self::new(s) {
-            return None;
-        }
-        let check = |actual: bool| {
-            matches!(change, Change::Level(n) if n <= 100)
-                || matches!(change, Change::Mute { was } if was == actual)
-        };
-        match rail {
-            Rail::Output | Rail::Input => {
-                let flow = if rail == Rail::Output { Flow::Output } else { Flow::Input };
-                let a = if rail == Rail::Output { s.audio? } else { s.microphone? };
-                check(a.muted).then_some(Action::Endpoint {
-                    flow,
-                    default: self.selected(flow)?,
-                    change,
-                })
-            }
-            Rail::Session(i) => {
-                let id = self.sessions.get(usize::from(i))?.clone()?;
-                check(s.app_volumes.get(usize::from(i))?.muted).then_some(Action::Session {
-                    default: self.render.clone()?,
-                    id,
-                    change,
-                })
-            }
-            Rail::Brightness => None,
-        }
-    }
-
-    fn select(&self, s: &Status, flow: Flow, slot: u8) -> Option<Action> {
-        if *self != Self::new(s) {
-            return None;
-        }
-        let previous = self.selected(flow)?;
-        let requested = match flow {
-            Flow::Output => &self.outs,
-            Flow::Input => &self.ins,
-        }
-        .get(usize::from(slot))?
-        .clone()?;
-        (previous != requested).then_some(Action::Select {
-            flow,
-            previous,
-            requested,
-        })
-    }
 }
 
 pub(crate) fn level_request(
@@ -282,7 +103,7 @@ pub(crate) fn level_request(
     value: u8,
 ) -> Option<Request> {
     binding
-        .audio(machine, rail, Change::Level(value))
+        .change(machine, rail, Change::Level(value))
         .map(Request::Audio)
 }
 
@@ -303,7 +124,7 @@ pub(crate) fn request_for(
             })
         }
         Choice::AudioMute { rail, was } => binding
-            .audio(machine, rail, Change::Mute { was })
+            .change(machine, rail, Change::Mute { was })
             .map(Request::Audio),
         Choice::Device { flow, slot } => binding.select(machine, flow, slot).map(Request::Audio),
         Choice::Quick(action) => {
@@ -353,6 +174,7 @@ pub(crate) fn request_for(
 mod tests {
     use super::*;
     use crate::status::{Audio, RadioSwitch};
+    use crate::audio_mixer::{AudioDevice, checked::Flow};
 
     fn machine() -> Status {
         let mut s = Status::default();
@@ -420,6 +242,34 @@ mod tests {
         assert!(matches!(date, Some(Request::Uri("ms-settings:dateandtime"))));
         let menu = request_for(Choice::Nex("open"), &s, &Binding::new(&s));
         assert!(matches!(menu, Some(Request::TrayMenu("open"))));
+    }
+
+    #[test]
+    fn muted_levels_are_independent_from_explicit_unmute() {
+        let mut s = machine();
+        s.microphone = Some(Audio { percent: 40, muted: true });
+        s.input_devices.push(AudioDevice { id: "mic".into(), name: "Mic".into(), active: true });
+        s.app_volumes.push(crate::audio_mixer::AppVolume {
+            id: "session".into(), name: "Meeting".into(), muted: true, percent: 20,
+        });
+        let b = Binding::new(&s);
+        assert!(matches!(level_request(&s, &b, Rail::Input, 35),
+            Some(Request::Audio(Action::Endpoint { flow: Flow::Input, change: Change::Level(35), .. }))));
+        assert!(matches!(level_request(&s, &b, Rail::Session(0), 80),
+            Some(Request::Audio(Action::Session { change: Change::Level(80), .. }))));
+        let unmute = Choice::AudioMute { rail: Rail::Input, was: true };
+        assert!(matches!(request_for(unmute, &s, &b),
+            Some(Request::Audio(Action::Endpoint { change: Change::Mute { was: true }, .. }))));
+        s.input_devices[0].id = "another".into();
+        assert!(request_for(unmute, &s, &b).is_none());
+        assert!(level_request(&s, &b, Rail::Input, 80).is_none());
+    }
+
+    #[test]
+    fn notification_controls_belong_to_windows() {
+        let s = machine();
+        assert!(matches!(request_for(Choice::Windows(Hit::Clock), &s, &Binding::new(&s)),
+            Some(Request::Uri("ms-settings:notifications"))));
     }
 
     #[test]

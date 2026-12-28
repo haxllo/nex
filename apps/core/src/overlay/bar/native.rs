@@ -17,7 +17,7 @@ pub(in crate::overlay) mod menu_model;
 mod menu_policy;
 mod policy;
 mod render;
-mod sound;
+pub(in crate::overlay) mod sound;
 mod window;
 use super::{BarConfig, BarWindow};
 use crate::overlay::ipc::BarAction;

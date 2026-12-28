@@ -44,7 +44,7 @@ pub(super) fn default_name(list: &[AudioDevice]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct Binding {
+pub(in crate::overlay) struct Binding {
     render: Option<String>,
     capture: Option<String>,
     outs: Vec<Option<String>>,
@@ -52,7 +52,7 @@ pub(super) struct Binding {
     sessions: Vec<Option<String>>,
 }
 impl Binding {
-    pub(super) fn new(s: &Status) -> Self {
+    pub(in crate::overlay) fn new(s: &Status) -> Self {
         Self {
             render: active(&s.output_devices).map(|d| d.id.clone()),
             capture: active(&s.input_devices).map(|d| d.id.clone()),
@@ -61,13 +61,20 @@ impl Binding {
             sessions: ids(s.app_volumes.iter().map(|a| a.id.as_str())),
         }
     }
+    pub(in crate::overlay) fn has_default(&self, flow: Flow) -> bool {
+        match flow {
+            Flow::Input => self.capture.is_some(),
+            Flow::Output => self.render.is_some(),
+        }
+    }
+
     fn selected(&self, flow: Flow) -> Option<String> {
         match flow {
             Flow::Input => self.capture.clone(),
             Flow::Output => self.render.clone(),
         }
     }
-    pub(super) fn change(&self, s: &Status, rail: Rail, change: Change) -> Option<Action> {
+    pub(in crate::overlay) fn change(&self, s: &Status, rail: Rail, change: Change) -> Option<Action> {
         let current = Self::new(s);
         if current != *self {
             return None;
@@ -105,7 +112,7 @@ impl Binding {
             Rail::Brightness => None,
         }
     }
-    pub(super) fn select(&self, s: &Status, flow: Flow, i: u8) -> Option<Action> {
+    pub(in crate::overlay) fn select(&self, s: &Status, flow: Flow, i: u8) -> Option<Action> {
         if *self != Self::new(s) {
             return None;
         }

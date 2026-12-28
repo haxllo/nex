@@ -1868,40 +1868,22 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                         });
                                     }
                                     Request::Radio { panel, on, device_id } => {
-                                        std::thread::spawn(move || {
-                                            let fresh = crate::status::read();
-                                            if let Some(radio) =
-                                                crate::overlay::bar::native::menu_model::radio_action(
-                                                    panel,
-                                                    panel,
-                                                    on,
-                                                    Some(&device_id),
-                                                    &fresh,
-                                                )
-                                            {
-                                                crate::status::set_checked_radio(radio, on);
-                                            }
-                                        });
+                                        // Use the worker's published radios. A full status
+                                        // read would also query monitor and notification data.
+                                        let fresh = crate::status::Status {
+                                            radios: crate::status::radios(),
+                                            ..Default::default()
+                                        };
+                                        if let Some(radio) =
+                                            crate::overlay::bar::native::menu_model::radio_action(
+                                                panel, panel, on, Some(&device_id), &fresh,
+                                            )
+                                        {
+                                            crate::status::set_checked_radio(radio, on);
+                                        }
                                     }
                                     Request::Audio(action) => {
-                                        std::thread::spawn(move || {
-                                            if let Err(error) =
-                                                crate::audio_mixer::checked::apply(action)
-                                            {
-                                                crate::logging::warn(
-                                                    &format!("[nex][dock] quick audio action: {error}"),
-                                                );
-                                            }
-                                        });
-                                    }
-                                    Request::Dnd(on) => {
-                                        std::thread::spawn(move || {
-                                            if let Err(error) = crate::status::set_dnd(on) {
-                                                crate::logging::warn(&format!(
-                                                    "[nex][dock] notifications: {error}"
-                                                ));
-                                            }
-                                        });
+                                        crate::status::apply_checked_audio(action);
                                     }
                                     Request::ColourPicker => {
                                         std::thread::spawn(|| {
@@ -1917,31 +1899,15 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                                             }
                                         });
                                     }
-                                    Request::DisconnectWifi => {
-                                        std::thread::spawn(|| {
-                                            if let Err(error) = crate::status::disconnect_wifi() {
-                                                crate::logging::warn(&format!(
-                                                    "[nex][dock] Wi-Fi disconnect: {error}"
-                                                ));
-                                            }
-                                        });
-                                    }
-                                    Request::ConnectWifi(ssid) => {
+                                    Request::Wifi(observed) => {
                                         std::thread::spawn(move || {
-                                            match crate::status::connect_wifi(&ssid) {
-                                                Ok(crate::status::WifiConnect::NeedsPassword) => {
-                                                    if let Err(error) = crate::action_executor::launch_open_target("ms-availablenetworks:") {
-                                                        crate::logging::warn(
-                                                            &format!("[nex][dock] available networks: {error:?}"),
-                                                        );
-                                                    }
-                                                }
-                                                Ok(_) => {}
-                                                Err(error) => {
-                                                    crate::logging::warn(
-                                                        &format!("[nex][dock] Wi-Fi connect: {error}"),
-                                                    );
-                                                }
+                                            if let Err(error) = crate::status::change_wifi(&observed) {
+                                                crate::logging::warn(&format!(
+                                                    "[nex][dock] Wi-Fi request: {error}"
+                                                ));
+                                                let _ = crate::action_executor::launch_open_target(
+                                                    "ms-availablenetworks:",
+                                                );
                                             }
                                         });
                                     }

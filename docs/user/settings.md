@@ -66,6 +66,17 @@ then select **Save changes**. Neither needs a restart. The Dock hint reports
 when Windows still has the taskbar, for example while waiting for the dock
 or when a second display is connected.
 
+In **Quick settings**, use the arrow on **Sound** to choose playback,
+adjust microphone gain or mute the microphone. The mixer arrow beside
+the volume slider shows individual apps. Changing a level leaves mute
+unchanged. **Notifications** opens Windows notification settings.
+
+The **Wi-Fi** list shows signal strength and the action for each network.
+Use **Available networks in Windows** for a password prompt, multiple
+adapters, or a list Windows has not shared with Nex. Open networks do
+not create a new saved profile. **Bluetooth → Devices** opens Windows
+for pairing and managing devices.
+
 Turn **Dock** off in Settings to bring the Windows taskbar back. If
 Settings is not accessible, **Ctrl+Alt+Shift+F11** turns Dock off and
 restores the taskbar even while Dock is hidden or Search is open. The

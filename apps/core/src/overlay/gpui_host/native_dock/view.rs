@@ -1,3 +1,4 @@
+use crate::audio_mixer::checked::Flow;
 use super::super::motion::{PICKER, Tween};
 use super::super::{CachedIcon, LauncherType, Theme, ThemeMode};
 use crate::overlay::bar::native::{
@@ -134,6 +135,7 @@ pub(super) struct Dock {
     quick_binding: Option<super::quick::Binding>,
     quick_task: Option<(u32, Task<()>)>,
     quick_mixer: bool,
+    pending_radio: Option<Hit>,
     quick_size: Option<Tween>,
     /// Page being replaced during a navigate crossfade, and its clock.
     /// Started with the same instant/duration as `quick_size` so content
@@ -195,6 +197,7 @@ impl Dock {
             quick_binding: None,
             quick_task: None,
             quick_mixer: false,
+            pending_radio: None,
             quick_size: None,
             quick_prev_page: None,
             quick_page_tween: None,
@@ -333,17 +336,14 @@ impl Dock {
         let hold = self.motion.as_ref().map(|m| m.envelope);
         self.frame = f;
         self.spawn_quick_refresh(cx);
-        // The pill's brightness worker owns its ticket; the periodic machine
-        // read reports the primary display with generation 0, so re-apply
-        // the verified reading the slider actually controls.
+        // Revocation (token zero) matters as much as a successful read.
+        self.brightness.update(super::HWND_NATIVE.load(Ordering::Acquire), self.quick_open, false);
         let quick_rows: f32 = if self.quick_open {
-            self.brightness.update(super::HWND_NATIVE.load(Ordering::Acquire), true, false);
             let reading = self.brightness.reading();
             let dragging_brightness = self
                 .quick_drag
                 .is_some_and(|(rail, _)| rail == Rail::Brightness);
             if !dragging_brightness
-                && reading.token != 0
                 && let Some(machine) = &mut self.quick_machine
                 && (machine.brightness != reading.level || machine.brightness_generation != reading.token)
             {
@@ -612,7 +612,7 @@ impl Dock {
             .then(|| Tween::new(start, 1., now, PICKER));
         self.picker_id = super::new_picker();
         self.press = Default::default();
-        self.spawn_quick_refresh(cx);
+        self.start_quick_reads(self.frame.epoch, false, cx);
         // Update placement/glass immediately; do not wait for the next status
         // or Dock snapshot wake, which made every open after the first feel
         // delayed.
@@ -675,8 +675,7 @@ impl Dock {
                 Page::Calendar => self.quick_calendar(t, cx),
                 Page::Menu => self.quick_menu(t, cx),
                 _ => {
-                    let panel =
-                        super::quick::panel(page, machine, self.quick_auto_hide);
+                    let panel = page.panel(machine, self.quick_auto_hide);
                     self.quick_rows(&panel, t, cx)
                 }
             },
@@ -702,17 +701,27 @@ impl Dock {
         {
             return;
         }
+        self.start_quick_reads(epoch, false, cx);
+    }
+
+    // Replacing the periodic task cancels any older read that could arrive
+    // after a click. Allow the serial OS worker to publish before sampling.
+    fn start_quick_reads(&mut self, epoch: u32, after_action: bool, cx: &mut Context<Self>) {
         self.quick_task = Some((epoch, cx.spawn(async move |this, cx| {
+            if after_action {
+                cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+            }
             loop {
-                let (machine, auto_hide, game_mode) = cx
+                let Ok(open) = this.update(cx, |dock, _| dock.quick_open) else { break };
+                let (mut machine, config) = cx
                     .background_executor()
                     .spawn(async move {
-                        let machine = crate::status::read();
-                        let config = crate::config::load(None).unwrap_or_default();
-                        (machine, config.dock_auto_hide, config.game_mode_enabled)
+                        let machine = crate::status::read_for_dock();
+                        let config = open.then(|| crate::config::load(None).ok()).flatten()
+                            .map(|c| (c.dock_auto_hide, c.game_mode_enabled));
+                        (machine, config)
                     })
                     .await;
-                let binding = super::quick::Binding::new(&machine);
                 let keep = this
                     .update(cx, |dock, cx| {
                         if dock.frame.epoch != epoch || !super::granted(epoch) {
@@ -721,12 +730,20 @@ impl Dock {
                         if dock.quick_drag.is_some() {
                             return true;
                         }
-                        dock.quick_machine = Some(machine);
-                        dock.quick_auto_hide = auto_hide;
-                        dock.quick_game_mode = game_mode;
-                        if dock.quick_open {
-                            dock.quick_binding = Some(binding);
+                        if let Some((auto_hide, game_mode)) = config {
+                            dock.quick_auto_hide = auto_hide;
+                            dock.quick_game_mode = game_mode;
                         }
+                        dock.pending_radio = None;
+                        if dock.quick_open {
+                            let reading = dock.brightness.reading();
+                            machine.brightness = reading.level;
+                            machine.brightness_generation = reading.token;
+                            dock.quick_binding = Some(super::quick::Binding::new(&machine));
+                        } else if dock.quick_machine.as_ref() == Some(&machine) {
+                            return true;
+                        }
+                        dock.quick_machine = Some(machine);
                         cx.notify();
                         true
                     })
@@ -741,7 +758,7 @@ impl Dock {
         })));
     }
 
-    fn quick_choose(&mut self, choice: Option<Choice>, label: &str, cx: &mut Context<Self>) {
+    fn quick_choose(&mut self, choice: Option<Choice>, cx: &mut Context<Self>) {
         let epoch = self.frame.epoch;
         if !super::granted(epoch) {
             return;
@@ -774,35 +791,15 @@ impl Dock {
             Some(Choice::Level(_)) => {}
             Some(choice) => {
                 let (Some(machine), Some(binding)) =
-                    (self.quick_machine.clone(), self.quick_binding.clone())
+                    (&self.quick_machine, &self.quick_binding)
                 else {
                     return;
                 };
-                if let Some(req) = super::quick::request_for(choice, &machine, &binding) {
-                    let external = req.external();
-                    self.apply_optimistic(&req);
-                    send(&self.proxy, Event::Quick(epoch, req));
-                    if external {
-                        self.close_quick(cx);
-                    } else {
-                        cx.notify();
-                    }
+                if let Some(req) = super::quick::request_for(choice, machine, binding) {
+                    self.quick_tap(QuickTap::Request(req), cx);
                 }
             }
-            None => {
-                // A network row carries no choice; its label is the SSID the
-                // panel listed. The host re-lists before joining anything.
-                if self.quick_page == Page::Network
-                    && let Some(machine) = &self.quick_machine
-                    && let Some(ssid) = machine
-                        .wifi_networks
-                        .iter()
-                        .find(|n| n.ssid == label && !n.connected)
-                        .map(|n| n.ssid.clone())
-                {
-                    send(&self.proxy, Event::Quick(epoch, super::quick::Request::ConnectWifi(ssid)));
-                }
-            }
+            None => {}
         }
     }
 
@@ -908,110 +905,15 @@ impl Dock {
             cx.notify();
             return;
         }
-        let (Some(machine), Some(binding)) =
-            (self.quick_machine.clone(), self.quick_binding.clone())
-        else {
-            return;
-        };
-        // Dragging a muted slider is also an explicit unmute (macOS/Smooth
-        // style): send the level change and the mute toggle together.
-        let unmute = level_muted(&machine, rail)
-            .then(|| {
-                super::quick::request_for(
-                    Choice::AudioMute { rail, was: true },
-                    &machine,
-                    &binding,
-                )
-            })
-            .flatten();
-        if let Some(req) = super::quick::level_request(&machine, &binding, rail, value) {
-            self.apply_optimistic(&req);
-            send(&self.proxy, Event::Quick(epoch, req));
-            if let Some(unmute) = unmute {
-                self.apply_optimistic(&unmute);
-                send(&self.proxy, Event::Quick(epoch, unmute));
-            }
-        }
-        cx.notify();
-    }
-
-    fn apply_optimistic(&mut self, req: &super::quick::Request) {
-        use super::quick::Request;
-        match req {
-            Request::Radio { panel, on, .. } => {
-                let kind = if *panel == Hit::Network { "wifi" } else { "bluetooth" };
-                if let Some(machine) = &mut self.quick_machine {
-                    for radio in &mut machine.radios {
-                        if radio.kind == kind {
-                            radio.on = *on;
-                        }
-                    }
-                }
-            }
-            Request::Dnd(on) => {
-                if let Some(machine) = &mut self.quick_machine {
-                    machine.dnd = *on;
-                }
-            }
-            Request::DockAutoHide(on) => self.quick_auto_hide = *on,
-            Request::Audio(action) => {
-                if let Some(machine) = &mut self.quick_machine {
-                    Self::apply_audio_optimistic(machine, action);
-                }
-            }
-            _ => {}
-        }
-        if let Some(machine) = &self.quick_machine {
-            self.quick_binding = Some(super::quick::Binding::new(machine));
+        if let (Some(machine), Some(binding)) = (&self.quick_machine, &self.quick_binding)
+            && let Some(req) = super::quick::level_request(machine, binding, rail, value)
+        {
+            // Never infer an unmute from a level change, including mic gain.
+            self.quick_tap(QuickTap::Request(req), cx);
         }
     }
 
-    fn apply_audio_optimistic(
-        machine: &mut crate::status::Status,
-        action: &crate::audio_mixer::checked::Action,
-    ) {
-        use crate::audio_mixer::{
-            checked::{Action, Flow},
-            intent::Change,
-        };
-        let apply = |percent: &mut u8, muted: &mut bool, change: Change| match change {
-            Change::Level(n) => *percent = n,
-            Change::Mute { was } => *muted = !was,
-        };
-        match action {
-            Action::Endpoint { flow, change, .. } => match flow {
-                Flow::Output => {
-                    if let Some(audio) = &mut machine.audio {
-                        apply(&mut audio.percent, &mut audio.muted, *change);
-                    }
-                }
-                Flow::Input => {
-                    if let Some(audio) = &mut machine.microphone {
-                        apply(&mut audio.percent, &mut audio.muted, *change);
-                    }
-                }
-            },
-            Action::Session { id, change, .. } => {
-                if let Some(audio) = machine.app_volumes.iter_mut().find(|a| &a.id == id) {
-                    apply(&mut audio.percent, &mut audio.muted, *change);
-                }
-            }
-            Action::Select { flow, requested, .. } => {
-                let list = match flow {
-                    Flow::Output => &mut machine.output_devices,
-                    Flow::Input => &mut machine.input_devices,
-                };
-                for device in list {
-                    device.active = &device.id == requested;
-                }
-            }
-        }
-    }
-
-    /// macOS-style slider: slim rail, accent fill, round white knob at the
-    /// value. Drag updates locally every mouse move and commits once on
-    /// release through the validated paths; muted sliders show the true
-    /// level dimmed and unmute when dragged.
+    /// Drag locally and commit one validated change on release.
     fn q_track(
         &self,
         level: u8,
@@ -1185,7 +1087,7 @@ impl Dock {
                     .hover(|s| s.bg(t.hover_strong))
                     .child(fluent_glyph(fi::BACK, 16., t.text))
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                        this.quick_choose(Some(Choice::Navigate(Page::Home)), "", cx);
+                        this.quick_choose(Some(Choice::Navigate(Page::Home)), cx);
                         cx.stop_propagation();
                     })),
             )
@@ -1215,7 +1117,7 @@ impl Dock {
                     .cursor_pointer()
                     .child(div().size(px(20.)).rounded_full().bg(gpui::rgb(0xffffff)))
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        this.quick_choose(Some(choice), "", cx);
+                        this.quick_choose(Some(choice), cx);
                         cx.stop_propagation();
                     })),
             );
@@ -1302,21 +1204,27 @@ impl Dock {
                     ),
             )
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                this.quick_choose(Some(act), "", cx);
+                this.quick_choose(Some(act), cx);
                 cx.stop_propagation();
             }));
         if let Some(page) = more {
             tile = tile.child(
                 div()
                     .id(SharedString::from(format!("quick-more-{title}")))
-                    .w(px(18.))
+                    .w(px(30.))
+                    .h(px(42.))
+                    .ml(px(-6.))
+                    .mr(px(-6.))
                     .flex_none()
+                    .rounded(px(10.))
+                    .hover(|s| s.bg(t.hover_strong))
+                    .active(|s| s.bg(t.pressed))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(fluent_glyph(fi::RIGHT, 11., t.text_dim))
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        this.quick_choose(Some(Choice::Navigate(page)), "", cx);
+                        this.quick_choose(Some(Choice::Navigate(page)), cx);
                         cx.stop_propagation();
                     })),
             );
@@ -1330,12 +1238,26 @@ impl Dock {
             return;
         }
         match tap {
-            QuickTap::Choose(choice) => self.quick_choose(Some(choice), "", cx),
-            QuickTap::Page(page) => self.quick_choose(Some(Choice::Navigate(page)), "", cx),
+            QuickTap::Choose(choice) => self.quick_choose(Some(choice), cx),
+            QuickTap::Page(page) => self.quick_choose(Some(Choice::Navigate(page)), cx),
             QuickTap::Request(req) => {
                 let external = req.external();
-                self.apply_optimistic(&req);
+                use super::quick::Request;
+                match &req {
+                    Request::Radio { panel, .. } => {
+                        if self.pending_radio.is_some() {
+                            return;
+                        }
+                        self.pending_radio = Some(*panel);
+                    }
+                    Request::DockAutoHide(on) => self.quick_auto_hide = *on,
+                    _ => {}
+                }
+                let refresh = matches!(req, Request::Audio(_) | Request::Radio { .. } | Request::Wifi(_));
                 send(&self.proxy, Event::Quick(epoch, req));
+                if refresh {
+                    self.start_quick_reads(epoch, true, cx);
+                }
                 if external {
                     self.close_quick(cx);
                 } else {
@@ -1427,7 +1349,7 @@ impl Dock {
             .text_size(px(13.))
             .child(label.to_owned())
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                this.quick_choose(Some(choice), "", cx);
+                this.quick_choose(Some(choice), cx);
                 cx.stop_propagation();
             }))
             .into_any_element()
@@ -1483,7 +1405,6 @@ impl Dock {
                                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                                         this.quick_choose(
                                             Some(Choice::AudioMute { rail, was: muted }),
-                                            "",
                                             cx,
                                         );
                                         cx.stop_propagation();
@@ -1548,7 +1469,7 @@ impl Dock {
         let (wifi_title, wifi_sub, wifi_on, wifi_icon) = if ethernet {
             (
                 "Network",
-                wifi_name.as_deref().unwrap_or("Connected"),
+                "Ethernet",
                 machine.network,
                 fi::ETHERNET,
             )
@@ -1569,7 +1490,9 @@ impl Dock {
                 network_glyph(machine),
             )
         };
-        let wifi_act = if ethernet {
+        let wifi_act = if wifi_radio.is_some_and(|r| machine.radio_change_failed(r)) {
+            Choice::WifiSettings
+        } else if ethernet {
             Choice::Navigate(Page::Network)
         } else {
             wifi_radio.map_or(Choice::Navigate(Page::Network), |r| Choice::Radio {
@@ -1589,10 +1512,14 @@ impl Dock {
                 .unwrap_or("On"),
         };
         let bt_on = bt_radio.is_some_and(|r| r.on);
-        let bt_act = bt_radio.map_or(Choice::Navigate(Page::Bluetooth), |r| Choice::Radio {
-            panel: Hit::Bluetooth,
-            on: !r.on,
-        });
+        let bt_act = if bt_radio.is_some_and(|r| machine.radio_change_failed(r)) {
+            Choice::Windows(Hit::Bluetooth)
+        } else {
+            bt_radio.map_or(Choice::Navigate(Page::Bluetooth), |r| Choice::Radio {
+                panel: Hit::Bluetooth,
+                on: !r.on,
+            })
+        };
         let output = machine.output_devices.iter().find(|d| d.active);
         let headset = output.is_some_and(|d| {
             let name = d.name.to_ascii_lowercase();
@@ -1602,7 +1529,9 @@ impl Dock {
         });
         let sound_glyph = if headset { fi::HEADPHONES } else { fi::SPEAKER };
         let muted = machine.audio.is_some_and(|a| a.muted);
-        let sound_act = match machine.audio {
+        let can_adjust = self.quick_binding.as_ref().is_some_and(|b| b.has_default(Flow::Output))
+            && machine.audio.is_some();
+        let sound_act = match machine.audio.filter(|_| can_adjust) {
             Some(a) => Choice::AudioMute {
                 rail: Rail::Output,
                 was: a.muted,
@@ -1636,7 +1565,7 @@ impl Dock {
                 .child(self.q_wide(
                     wifi_icon,
                     wifi_title,
-                    wifi_sub,
+                    self.radio_feedback(machine, Hit::Network).unwrap_or(wifi_sub),
                     wifi_on,
                     wifi_act,
                     Some(Page::Network),
@@ -1646,10 +1575,10 @@ impl Dock {
                 .child(self.q_wide(
                     fi::BLUETOOTH,
                     "Bluetooth",
-                    bt_sub,
+                    self.radio_feedback(machine, Hit::Bluetooth).unwrap_or(bt_sub),
                     bt_on,
                     bt_act,
-                    bt_radio.is_some().then_some(Page::Bluetooth),
+                    Some(Page::Bluetooth),
                     t,
                     cx,
                 )),
@@ -1735,7 +1664,13 @@ impl Dock {
                                 if muted { t.text_dim } else { t.text },
                             )),
                     )
-                    .child(self.q_track(volume, Rail::Output, muted, t, cx))
+                    .child(if can_adjust {
+                        self.q_track(volume, Rail::Output, muted, t, cx)
+                    } else {
+                        div().flex_1().min_w_0().child(self.q_button(
+                            "Sound settings", Choice::Windows(Hit::Sound), t, cx,
+                        )).into_any_element()
+                    })
                     .child(
                         div()
                             .id("quick-mixer-toggle")
@@ -1789,9 +1724,9 @@ impl Dock {
             let smalls: [(char, &str, Option<bool>, QuickTap); 8] = [
                 (
                     fi::BELL,
-                    "Quiet",
-                    Some(machine.dnd),
-                    QuickTap::Request(super::quick::Request::Dnd(!machine.dnd)),
+                    "Notifications",
+                    None,
+                    QuickTap::Choose(Choice::Windows(Hit::Clock)),
                 ),
                 (
                     fi::FOCUS,
@@ -1895,7 +1830,7 @@ impl Dock {
                 .active(|s| s.bg(t.pressed))
                 .child(fluent_glyph(glyph, 18., t.text))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    this.quick_choose(Some(choice), "", cx);
+                    this.quick_choose(Some(choice), cx);
                     cx.stop_propagation();
                 }))
                 .into_any_element()
@@ -1931,17 +1866,27 @@ impl Dock {
                 .child(foot_btn(
                     "quick-foot-power",
                     fi::POWER,
-                    Choice::Nex("shutdown"),
+                    Choice::Navigate(Page::Power),
                     cx,
                 )),
         )
         .into_any_element()
     }
 
+    fn radio_feedback(&self, machine: &crate::status::Status, panel: Hit) -> Option<&'static str> {
+        if self.pending_radio == Some(panel) {
+            Some("Updating…")
+        } else if menu_model::unique_radio(machine, panel).is_some_and(|r| machine.radio_change_failed(r)) {
+            Some("Change failed")
+        } else {
+            None
+        }
+    }
+
     fn quick_network(&self, machine: &crate::status::Status, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let epoch = self.frame.epoch;
         let radio = menu_model::unique_radio(machine, Hit::Network);
-        let toggle = radio.map(|r| {
+        let toggle = radio.filter(|r| !machine.radio_change_failed(r)).map(|r| {
             (
                 r.on,
                 Choice::Radio { panel: Hit::Network, on: !r.on },
@@ -1958,6 +1903,9 @@ impl Dock {
             .pb(px(16.))
             .text_color(t.text)
             .child(self.q_header("Wi-Fi", toggle, t, cx))
+            .when_some(self.radio_feedback(machine, Hit::Network), |s, note| {
+                s.child(div().text_size(px(12.)).text_color(t.text_dim).child(note))
+            })
             .child(div().h(px(12.)).flex_none());
         if radio.is_none_or(|r| !r.on) {
             body = body.child(
@@ -1969,7 +1917,11 @@ impl Dock {
                     .justify_center()
                     .gap(px(8.))
                     .child(fluent_glyph(fi::WIFI[0], 28., t.text_dim))
-                    .child(div().text_size(px(13.)).text_color(t.text_dim).child("Wi-Fi is off")),
+                    .child(div().text_size(px(13.)).text_color(t.text_dim).child(if radio.is_some() {
+                        "Wi-Fi is off"
+                    } else {
+                        "Manage Wi-Fi in Windows"
+                    })),
             );
         } else if machine.wifi_networks.is_empty() {
             body = body.child(
@@ -1981,7 +1933,7 @@ impl Dock {
                     .justify_center()
                     .gap(px(8.))
                     .child(fluent_glyph(fi::WIFI[4], 28., t.text_dim))
-                    .child(div().text_size(px(13.)).text_color(t.text_dim).child("Looking for networks…")),
+                    .child(div().text_size(px(13.)).text_color(t.text_dim).child("No networks reported")),
             );
         } else {
             let mut list = div()
@@ -1993,7 +1945,8 @@ impl Dock {
                 .flex()
                 .flex_col();
             for n in &machine.wifi_networks {
-                let ssid = n.ssid.clone();
+                let observed = n.clone();
+                let ssid = &n.ssid;
                 let connected = n.connected;
                 list = list.child(
                     div()
@@ -2040,35 +1993,41 @@ impl Dock {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .when(connected, |s| s.justify_center())
+                                .justify_center()
                                 .child(
                                     div()
                                         .truncate()
                                         .text_size(px(13.))
                                         .when(connected, |s| s.font_weight(gpui::FontWeight::SEMIBOLD))
-                                        .child(ssid.clone()),
+                                        .child(n.ssid.clone()),
                                 )
-                                .when(connected, |s| {
-                                    s.child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(t.text_dim)
-                                            .child("Connected"),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_dim)
+                                        .child(format!("{} · {}%", if connected {
+                                            "Connected"
+                                        } else if n.known {
+                                            "Saved"
+                                        } else if n.secure {
+                                            "Secured"
+                                        } else {
+                                            "Open"
+                                        }, n.signal)),
+                                ),
                         )
                         .when(n.secure, |s| {
                             s.child(fluent_glyph(fi::LOCK, 11., t.text_dim))
                         })
+                        .child(div().text_size(px(12.)).text_color(t.text).child(
+                            if n.needs_windows() { "Windows…" } else if connected { "Disconnect" } else { "Connect" }
+                        ))
                         .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                             if super::granted(epoch) {
-                                if connected {
-                                    send(&this.proxy, Event::Quick(epoch, super::quick::Request::DisconnectWifi));
+                                if observed.needs_windows() {
+                                    this.quick_choose(Some(Choice::Quick(QuickAction::AvailableNetworks)), cx);
                                 } else {
-                                    send(
-                                        &this.proxy,
-                                        Event::Quick(epoch, super::quick::Request::ConnectWifi(ssid.clone())),
-                                    );
+                                    this.quick_tap(QuickTap::Request(super::quick::Request::Wifi(observed.clone())), cx);
                                 }
                             }
                             cx.stop_propagation();
@@ -2078,13 +2037,15 @@ impl Dock {
             body = body.child(list);
         }
         body.child(div().h(px(10.)).flex_none())
+            .child(self.q_button("Available networks in Windows", Choice::Quick(QuickAction::AvailableNetworks), t, cx))
+            .child(div().h(px(6.)).flex_none())
             .child(self.q_button("Network settings", Choice::WifiSettings, t, cx))
             .into_any_element()
     }
 
     fn quick_bluetooth(&self, machine: &crate::status::Status, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let radio = menu_model::unique_radio(machine, Hit::Bluetooth);
-        let toggle = radio.map(|r| {
+        let toggle = radio.filter(|r| !machine.radio_change_failed(r)).map(|r| {
             (
                 r.on,
                 Choice::Radio { panel: Hit::Bluetooth, on: !r.on },
@@ -2101,6 +2062,9 @@ impl Dock {
             .pb(px(16.))
             .text_color(t.text)
             .child(self.q_header("Bluetooth", toggle, t, cx))
+            .when_some(self.radio_feedback(machine, Hit::Bluetooth), |s, note| {
+                s.child(div().text_size(px(12.)).text_color(t.text_dim).child(note))
+            })
             .child(div().h(px(12.)).flex_none());
         if radio.is_none_or(|r| !r.on) {
             body = body.child(
@@ -2112,7 +2076,11 @@ impl Dock {
                     .justify_center()
                     .gap(px(8.))
                     .child(fluent_glyph(fi::BLUETOOTH, 28., t.text_dim))
-                    .child(div().text_size(px(13.)).text_color(t.text_dim).child("Bluetooth is off")),
+                    .child(div().text_size(px(13.)).text_color(t.text_dim).child(if radio.is_some() {
+                        "Bluetooth is off"
+                    } else {
+                        "Manage Bluetooth in Windows"
+                    })),
             );
         } else if machine.bluetooth_devices.is_empty() {
             body = body.child(
@@ -2124,7 +2092,7 @@ impl Dock {
                     .justify_center()
                     .gap(px(8.))
                     .child(fluent_glyph(fi::BLUETOOTH, 28., t.text_dim))
-                    .child(div().text_size(px(13.)).text_color(t.text_dim).child("No paired devices")),
+                    .child(div().text_size(px(13.)).text_color(t.text_dim).child("No classic devices reported")),
             );
         } else {
             let mut list = div()
@@ -2268,7 +2236,7 @@ impl Dock {
                         s.child(fluent_glyph(fi::CHECK, 14., t.accent))
                     })
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        this.quick_choose(Some(choice), "", cx);
+                        this.quick_choose(Some(choice), cx);
                         cx.stop_propagation();
                     })),
             );
@@ -2284,6 +2252,36 @@ impl Dock {
                     .text_color(t.text_dim)
                     .child("No playback devices available"),
             );
+        }
+        if let Some(mic) = machine.microphone
+            && self.quick_binding.as_ref().is_some_and(|b| b.has_default(Flow::Input))
+        {
+            let input = machine.input_devices.iter().find(|d| d.active)
+                .map(|d| menu_model::shown(&d.name)).unwrap_or_default();
+            scroll = scroll
+                .child(div().h(px(12.)).flex_none())
+                .child(
+                    div().w_full().h(px(34.)).flex_none().flex().items_center().gap(px(8.))
+                        .child(fluent_glyph(fi::MIC, 15., if mic.muted { t.text_dim } else { t.text }))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(input))
+                        .child(
+                            div().id("quick-mic-mute").flex_none().cursor_pointer()
+                                .px(px(12.)).py(px(6.)).rounded(px(9.)).bg(t.hover)
+                                .hover(|s| s.bg(t.hover_strong)).active(|s| s.bg(t.pressed))
+                                .text_size(px(12.)).child(if mic.muted { "Unmute mic" } else { "Mute mic" })
+                                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                                    this.quick_choose(Some(Choice::AudioMute {
+                                        rail: Rail::Input, was: mic.muted,
+                                    }), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                )
+                .child(
+                    div().h(px(36.)).flex_none().w_full().px(px(8.)).flex().items_center().gap(px(12.))
+                        .child(self.q_track(mic.percent, Rail::Input, mic.muted, t, cx))
+                        .child(div().text_color(t.text_dim).text_size(px(12.)).child(format!("{}%", mic.percent))),
+                );
         }
         scroll = scroll
             .child(div().h(px(12.)).flex_none())
@@ -2301,7 +2299,10 @@ impl Dock {
             )
             .child(div().h(px(4.)).flex_none())
             .child(self.q_sessions(machine, t, cx));
-        body.child(scroll).into_any_element()
+        body.child(scroll)
+            .child(div().h(px(10.)).flex_none())
+            .child(self.q_button("Sound settings", Choice::Windows(Hit::Sound), t, cx))
+            .into_any_element()
     }
 
     fn quick_power(&self, machine: &crate::status::Status, t: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2395,7 +2396,7 @@ impl Dock {
                 .text_size(px(13.))
                 .child(label.to_owned())
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    this.quick_choose(Some(choice), "", cx);
+                    this.quick_choose(Some(choice), cx);
                     cx.stop_propagation();
                 }))
                 .into_any_element()
@@ -2640,7 +2641,7 @@ impl Dock {
                         s.child(fluent_glyph(fi::CHECK, 14., t.accent))
                     })
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        this.quick_choose(Some(choice), "", cx);
+                        this.quick_choose(Some(choice), cx);
                         cx.stop_propagation();
                     })),
             );
@@ -2701,7 +2702,6 @@ impl Dock {
                 row.label.clone()
             };
             let choice = row.choice;
-            let click_label = row.label.clone();
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("quick:{}:{index}", panel.title)))
@@ -2743,7 +2743,7 @@ impl Dock {
                     })
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                         if super::granted(epoch) {
-                            this.quick_choose(choice, &click_label, cx);
+                            this.quick_choose(choice, cx);
                         }
                         cx.stop_propagation();
                     })),
@@ -2879,7 +2879,7 @@ impl Dock {
                 cx.listener(|this, _, _, cx| {
                     if super::granted(this.frame.epoch) {
                         if this.quick_open {
-                            this.quick_choose(Some(Choice::Navigate(Page::Calendar)), "", cx);
+                            this.quick_choose(Some(Choice::Navigate(Page::Calendar)), cx);
                         } else {
                             this.open_quick_page(Page::Calendar, cx);
                         }
@@ -3962,18 +3962,6 @@ fn battery_glyph(battery: crate::status::Battery) -> char {
     }
 }
 
-fn level_muted(machine: &crate::status::Status, rail: Rail) -> bool {
-    match rail {
-        Rail::Output => machine.audio.is_some_and(|a| a.muted),
-        Rail::Input => machine.microphone.is_some_and(|a| a.muted),
-        Rail::Session(i) => machine
-            .app_volumes
-            .get(usize::from(i))
-            .is_some_and(|a| a.muted),
-        Rail::Brightness => false,
-    }
-}
-
 fn arc_quarter(
     b: &mut gpui::PathBuilder,
     from: (f32, f32),
@@ -4250,29 +4238,23 @@ mod gpui_dock_surface_tests {
     }
 
     #[test]
-    fn optimistic_audio_edits_keep_the_slider_and_device_rows_in_step() {
-        use crate::audio_mixer::{AudioDevice, checked::{Action, Flow}, intent::Change};
-        use crate::status::{Audio, Status};
+    fn sound_device_selection_waits_for_the_worker_readback() {
+        use crate::audio_mixer::{AudioDevice, checked::Action};
+        use crate::status::Status;
+        use super::super::quick::{Binding, Request, request_for};
+
         let mut status = Status::default();
-        status.audio = Some(Audio { percent: 64, muted: false });
         status.output_devices = vec![
             AudioDevice { id: "a".into(), name: "Speakers".into(), active: true },
             AudioDevice { id: "b".into(), name: "Headphones".into(), active: false },
         ];
-        Dock::apply_audio_optimistic(
-            &mut status,
-            &Action::Endpoint {
-                flow: Flow::Output,
-                default: "a".into(),
-                change: Change::Level(30),
-            },
-        );
-        assert_eq!(status.audio.unwrap().percent, 30);
-        Dock::apply_audio_optimistic(
-            &mut status,
-            &Action::Select { flow: Flow::Output, previous: "a".into(), requested: "b".into() },
-        );
-        assert!(!status.output_devices[0].active);
-        assert!(status.output_devices[1].active);
+        let observed = Binding::new(&status);
+        let select = Choice::Device { flow: Flow::Output, slot: 1 };
+        assert!(matches!(request_for(select, &status, &observed),
+            Some(Request::Audio(Action::Select { previous, requested, .. }))
+                if previous == "a" && requested == "b"));
+        status.output_devices[0].active = false;
+        status.output_devices[1].active = true;
+        assert!(request_for(select, &status, &observed).is_none());
     }
 }

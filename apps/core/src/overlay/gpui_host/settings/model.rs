@@ -259,6 +259,29 @@ impl Draft {
         self.changed() || self.needs_persist
     }
 
+    /// Indicators are a projection of the same draft, including recovery
+    /// and externally acknowledged saves. No second dirty flag to reset.
+    pub fn page_changed(&self, page: Page) -> bool {
+        let (a, b) = (self.edit, self.saved);
+        match page {
+            Page::Desktop => self.needs_persist || self.extra.shortcut != self.baseline.shortcut
+                || a.bar_enabled != b.bar_enabled || a.dock_enabled != b.dock_enabled
+                || a.dock_auto_hide != b.dock_auto_hide || a.launch_at_startup != b.launch_at_startup,
+            Page::Appearance => a.panel_background != b.panel_background
+                || a.dock_glass_display_capture != b.dock_glass_display_capture
+                || a.launcher_glass_display_capture != b.launcher_glass_display_capture
+                || a.appbar_glass_window_capture != b.appbar_glass_window_capture
+                || a.appbar_glass_display_capture != b.appbar_glass_display_capture,
+            Page::Launcher => a.view_mode != b.view_mode || a.grid_view != b.grid_view
+                || a.quick_launch_max_items != b.quick_launch_max_items
+                || a.quick_launch_auto_fill != b.quick_launch_auto_fill,
+            Page::Search => a.max_results != b.max_results || a.show_files != b.show_files
+                || a.show_folders != b.show_folders || a.search_mode_default != b.search_mode_default
+                || a.search_dsl_enabled != b.search_dsl_enabled || a.web_search_provider != b.web_search_provider,
+            Page::Folders => self.roots_changed(),
+        }
+    }
+
     pub fn roots_changed(&self) -> bool {
         self.extra.folders_changed(&self.baseline)
     }
@@ -438,6 +461,33 @@ mod gpui_settings_tests {
 
     fn parse(body: &str) -> Value {
         serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn pending_indicators_follow_the_edit_save_and_recovery_lifecycle() {
+        let mut draft = Draft::from_config(&Config::default(), true, "leased");
+        let pending = |d: &Draft| Page::ALL.into_iter().filter(|p| d.page_changed(*p)).collect::<Vec<_>>();
+        for page in Page::ALL {
+            for &field in page.fields() {
+                draft.change(field, draft.enabled(field, true));
+                assert_eq!(pending(&draft), vec![page], "{field:?}");
+                draft.revert();
+                assert!(pending(&draft).is_empty());
+            }
+        }
+        draft.extra.shortcut.push('X');
+        draft.change(Field::Grid, true);
+        assert_eq!(pending(&draft), vec![Page::Desktop, Page::Launcher]);
+        draft.revert();
+        draft.change(Field::Bar, true);
+        draft.begin_save().unwrap();
+        draft.receive(Feedback::Saved(Err("Retry".into())));
+        assert_eq!(pending(&draft), vec![Page::Desktop]);
+        draft.begin_save().unwrap();
+        draft.receive(Feedback::Saved(Ok(())));
+        assert!(pending(&draft).is_empty());
+        draft.receive(Feedback::DockRestored(false));
+        assert_eq!(pending(&draft), vec![Page::Desktop]);
     }
 
     #[test]

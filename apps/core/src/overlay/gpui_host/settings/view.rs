@@ -1,3 +1,5 @@
+mod find;
+
 use super::model::{Choice, Draft, Field, Page};
 use super::studio;
 use super::surface;
@@ -16,6 +18,7 @@ use gpui::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Page(Page),
+    Find,
     Step(Field, bool),
     Choose(Choice),
     Record,
@@ -26,6 +29,18 @@ enum Action {
     Save,
     Stay,
     Discard,
+}
+
+impl Page {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Desktop => "controls-home.svg",
+            Self::Appearance => "controls-sun.svg",
+            Self::Launcher => "show-apps.svg",
+            Self::Search => "search.svg",
+            Self::Folders => "command-folder.svg",
+        }
+    }
 }
 
 /// Keep the visual rows and the keyboard's scroll targets in one order.
@@ -57,19 +72,17 @@ fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<B
     let mut rows = Vec::new();
     let mut section = None;
     for &field in page.fields() {
+        // Each page's first group already has a persistent title.
         let label = match field {
-            Bar | Dock | AutoHide => "Desktop",
-            Material => "Appearance",
-            DockGlass | LauncherGlass | AppBarGlass | AppBarDisplay => "Live refraction",
-            Startup => "Startup & shortcut",
-            Layout | Grid => "Launcher",
-            Fill | Pins => "Quick Launch",
-            Mode | Files | Folders | Results => "Search",
-            Dsl | Provider => "Search behavior",
+            Bar | Dock | AutoHide | Material | Layout | Grid | Mode | Files | Folders | Results => None,
+            DockGlass | LauncherGlass | AppBarGlass | AppBarDisplay => Some("Live refraction"),
+            Startup => Some("Startup & shortcut"),
+            Fill | Pins => Some("Quick Launch"),
+            Dsl | Provider => Some("Search behavior"),
         };
-        if section != Some(label) {
-            rows.push(Section(label));
-            section = Some(label);
+        if section != label {
+            if let Some(title) = label { rows.push(Section(title)); }
+            section = label;
         }
         rows.push(BodyRow::Field(field));
     }
@@ -77,7 +90,7 @@ fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<B
         rows.push(Shortcut);
     }
     if page == Page::Folders {
-        rows.extend([Section("Indexed folders"), BodyRow::FolderTools]);
+        rows.push(BodyRow::FolderTools);
         rows.extend(folders.into_iter().map(BodyRow::Folder));
     }
     rows
@@ -107,6 +120,7 @@ fn field_hint(field: Field) -> Option<&'static str> {
 #[derive(Default)]
 struct CaptureEcho {
     saw_save: bool,
+    saw_find: bool,
     pending: Option<&'static str>,
 }
 
@@ -115,6 +129,7 @@ impl CaptureEcho {
         self.pending = match combo {
             "" => Some("escape"),
             "Ctrl+S" | "Ctrl+Shift+S" if !self.saw_save => Some("s"),
+            "Ctrl+F" | "Ctrl+Shift+F" if !self.saw_find => Some("f"),
             _ => None,
         };
     }
@@ -122,10 +137,12 @@ impl CaptureEcho {
     fn consume(&mut self, recording: bool, key: &str, ctrl: bool) -> bool {
         if recording {
             self.saw_save |= ctrl && key == "s";
+            self.saw_find |= ctrl && key == "f";
             return true;
         }
         match self.pending.take() {
             Some("s") => ctrl && key == "s",
+            Some("f") => ctrl && key == "f",
             Some("escape") => key == "escape",
             _ => false,
         }
@@ -141,7 +158,9 @@ pub(super) struct Settings {
     focus: FocusHandle,
     scroll: ScrollHandle,
     page: Page,
+    finder: Option<find::Finder>,
     motion: bool,
+    animated_toggle: Option<Action>,
     selected: Option<Action>,
     confirm_close: bool,
     close_after_save: bool,
@@ -181,8 +200,11 @@ impl Settings {
             }
         }).detach();
         let editor = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            editor.update(cx, |view, cx| view.may_close(cx)).unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            editor.update(cx, |view, cx| {
+                view.end_find(window);
+                view.may_close(cx)
+            }).unwrap_or(true)
         });
         let changes = surface::changes();
         let policy_task = cx.spawn(async move |this, cx| {
@@ -203,7 +225,9 @@ impl Settings {
             _policy_task: policy_task,
             scroll: ScrollHandle::new(),
             page: Page::Desktop,
-            motion: crate::overlay::platform::animations_enabled(),
+            finder: None,
+            motion: false,
+            animated_toggle: None,
             selected: None,
             confirm_close: false,
             close_after_save: false,
@@ -337,7 +361,7 @@ impl Settings {
         if self.recording.is_some() { return action == Action::Record; }
         if self.confirm_close { return matches!(action, Action::Stay | Action::Discard | Action::Save); }
         match action {
-            Action::Page(_) => true,
+            Action::Page(_) | Action::Find => true,
             Action::Choose(choice) => self.page.fields().contains(&choice.field()) && self.draft.enabled(choice.field(), true),
             Action::Step(field, forward) => self.draft.enabled(field, forward),
             Action::Record | Action::Browse | Action::Paste => !self.draft.saving,
@@ -351,13 +375,24 @@ impl Settings {
 
     fn run(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if !self.enabled(action) { return; }
+        if action != Action::Find { self.end_find(window); }
+        self.animated_toggle = None;
         match action {
+            Action::Find => {
+                self.motion = false;
+                self.begin_find(window, cx);
+            }
             Action::Page(page) => {
-                self.motion = self.selected.is_none() && crate::overlay::platform::animations_enabled();
+                self.motion = self.selected.is_none() && self.page != page && crate::overlay::platform::animations_enabled();
                 self.page = page;
                 self.scroll = ScrollHandle::new();
             }
-            Action::Step(field, forward) => self.draft.change(field, forward),
+            Action::Step(field, forward) => {
+                if field.is_toggle() && self.selected.is_none() && crate::overlay::platform::animations_enabled() {
+                    self.animated_toggle = Some(action);
+                }
+                self.draft.change(field, forward);
+            }
             Action::Choose(choice) => self.draft.select(choice),
             Action::Revert => self.draft.revert(),
             Action::Save => {
@@ -400,6 +435,7 @@ impl Settings {
     fn actions(&self) -> Vec<Action> {
         if self.confirm_close { return vec![Action::Stay, Action::Discard, Action::Save]; }
         let mut result = Page::ALL.map(Action::Page).to_vec();
+        result.push(Action::Find);
         for row in self.body_rows() {
             match row {
                 BodyRow::Section(_) => {}
@@ -435,6 +471,14 @@ impl Settings {
             return;
         }
         if key.modifiers.alt || key.modifiers.platform { return; }
+        // While editing the local query, ordinary keys (including Ctrl+V on
+        // Folders) belong to the text editor, never the hidden settings.
+        if self.finder.is_some() && !(key.modifiers.control && matches!(
+            key.key.as_str(), "f" | "s" | "1" | "2" | "3" | "4" | "5"
+        )) {
+            self.find_key(event, window, cx);
+            return;
+        }
         if key.modifiers.control {
             if event.is_held { return; }
             match key.key.as_str() {
@@ -445,6 +489,7 @@ impl Settings {
                         self.run(Action::Page(page), window, cx);
                     }
                 }
+                "f" => self.run(Action::Find, window, cx),
                 "s" => self.run(Action::Save, window, cx),
                 "v" if self.page == Page::Folders => self.run(Action::Paste, window, cx),
                 _ => return,
@@ -503,6 +548,7 @@ impl Settings {
         let enabled = self.enabled(action);
         let id = match action {
             Action::Page(p) => p as usize,
+            Action::Find => 107,
             Action::Step(f, forward) => 10 + (f as usize) * 2 + (forward as usize),
             Action::Choose(Choice::Material(value)) => 50 + value as usize,
             Action::Choose(Choice::Layout(value)) => 60 + value as usize,
@@ -515,7 +561,7 @@ impl Settings {
             Action::Stay => 103,
             Action::Discard => 104,
         };
-        let focused = enabled && self.selected == Some(action);
+        let focused = enabled && self.finder.is_none() && self.selected == Some(action);
         let tab = matches!(action, Action::Page(_));
         let step = matches!(action, Action::Step(_, _));
         let toggle = matches!(action, Action::Step(field, _) if field.is_toggle());
@@ -535,6 +581,8 @@ impl Settings {
             (t.accent, t.accent, t.accent_fg)
         } else if tab {
             if selected { (t.sel, rgba(0), t.focus) } else { (rgba(0), rgba(0), t.text_dim) }
+        } else if action == Action::Find {
+            (t.bg_raised, t.divider, t.text_dim)
         } else if toggle {
             (rgba(0), rgba(0), t.text_dim)
         } else if selected {
@@ -561,21 +609,22 @@ impl Settings {
                         .when(selected, |dot| dot.child(div().size(px(7.)).rounded(px(4.)).bg(fg))))
                     .child(label.to_owned()));
         } else if let Action::Page(page) = action {
-            let icon = match page {
-                Page::Desktop => "controls-home.svg",
-                Page::Appearance => "controls-sun.svg",
-                Page::Launcher => "show-apps.svg",
-                Page::Search => "search.svg",
-                Page::Folders => "command-folder.svg",
-            };
-            button = button.w_full().justify_start().gap(px(8.)).px(px(8.))
-                .child(glyph(icon, 15., fg)).child(label.to_owned());
+            button = button.w_full().justify_start().gap(px(7.)).px(px(6.))
+                .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD))
+                .child(glyph(page.icon(), 15., fg))
+                .child(div().flex_1().whitespace_nowrap().child(label.to_owned()))
+                .when(self.draft.page_changed(page), |b| b
+                    .child(div().size(px(5.)).rounded_full().bg(t.focus).flex_shrink_0()));
+        } else if action == Action::Find {
+            button = button.px(px(9.)).gap(px(7.))
+                .child(glyph("search.svg", 14., fg)).child(label.to_owned())
+                .child(div().ml(px(12.)).text_size(px(11.5)).child("Ctrl+F"));
         } else if toggle {
             let on = label == "On";
             let track = if !enabled { t.border_strong } else if on { t.focus } else { t.track };
             let thumb = if !enabled { t.bg_opaque } else if on { t.accent_fg } else { rgb(0xffffff) };
             let thumb = div().size(px(14.)).rounded(px(7.)).bg(thumb);
-            let thumb = if self.motion {
+            let thumb = if self.animated_toggle == Some(action) {
                 let from = if on { -16.0 } else { 16.0 };
                 thumb
                     .with_animation(
@@ -623,7 +672,12 @@ impl Settings {
 
     fn row(&self, field: Field, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let value = field.value(self.draft.edit);
-        let hint = if field == Field::Dock { Some(self.draft.dock_hint()) } else { field_hint(field) };
+        let hint = match field {
+            Field::Dock => Some(self.draft.dock_hint()),
+            Field::AutoHide if !self.draft.edit.dock_enabled && self.draft.status != "comparison" =>
+                Some("Turn on Dock to use auto-hide."),
+            _ => field_hint(field),
+        };
         let row = div().flex().flex_shrink_0().w_full().border_b_1().border_color(t.divider);
         if field == Field::Material {
             let mut choices = div().flex().w_full().gap(px(4.));
@@ -718,7 +772,7 @@ impl Settings {
             return index.label().into();
         }
         if self.draft.applied { return "Saved".into(); }
-        if self.page == Page::Folders {
+        if self.page == Page::Folders && self.finder.is_none() {
             return "Keep at least one folder. Save to update the search index.".into();
         }
         String::new()
@@ -739,39 +793,22 @@ impl Client for Settings {
     }
 }
 
-impl Render for Settings {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (_, mode) = self.style();
-        let (t, fill) = studio::appearance(mode, self.draw_acrylic(window, cx));
-        let viewport = window.viewport_size();
-        let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
-        let mut navigation = div().flex().flex_shrink_0().bg(t.bg_raised)
-            .border_color(t.divider)
-            .when(layout.sidebar, |n| n.w(px(studio::RAIL)).flex_col().border_r_1().px(px(12.))
-                .child(div().flex().items_center().gap(px(9.)).h(px(64.)).pl(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD).child(glyph("brand.svg", 18., t.text)).child("Settings")))
-            .when(!layout.sidebar, |n| n.items_center().justify_center().h(px(studio::NAV_HEIGHT)).border_b_1());
-        for page in Page::ALL {
-            let entry = self.button(Action::Page(page), page.label(), t, cx);
-            navigation = navigation.child(div().flex().flex_col()
-                .when(!layout.sidebar, |e| e.w(px(if page == Page::Appearance { 132. } else { 106. })))
-                .child(entry));
-        }
-        if layout.preview {
-            navigation = navigation.child(div().flex_1())
-                .child(div().pl(px(4.)).child(studio::desktop_preview(self.draft.edit, t)));
-        }
-
-        // Titles, groups and controls remain direct children of the scroll
-        // surface. The diagram cannot change the keyboard's item indices.
+impl Settings {
+    fn dashboard(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let title = if self.page == Page::Folders { "Indexed folders" } else { self.page.label() };
+        let header = div().h(px(studio::HEADER_HEIGHT)).flex().items_center().justify_between()
+            .flex_shrink_0().border_b_1().border_color(t.divider)
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(22.)).line_height(px(28.)).child(title))
+            .child(self.button(Action::Find, "Find a setting", t, cx));
+        // Direct children are also the keyboard's scroll targets. Keep the
+        // title and Find outside the list, including on short displays.
         let mut rows = div().id(("settings-rows", self.page as usize))
             .flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).pb(px(12.))
             .overflow_y_scroll().track_scroll(&self.scroll);
-        for (index, row) in self.body_rows().into_iter().enumerate() {
+        for row in self.body_rows() {
             rows = rows.child(match row {
                 BodyRow::Section(label) => div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD)
-                    .when(index == 0, |b| b.pt(px(19.)).pb(px(8.)).text_size(px(25.)).line_height(px(31.)))
-                    .when(index != 0, |b| b.pt(px(24.)).pb(px(4.)).text_color(t.text_dim).text_size(px(13.)).line_height(px(18.)))
+                    .pt(px(24.)).pb(px(4.)).text_color(t.text_dim).text_size(px(13.)).line_height(px(18.))
                     .child(label).into_any_element(),
                 BodyRow::Field(field) => self.row(field, t, cx),
                 BodyRow::Shortcut => self.shortcut(t, cx),
@@ -788,7 +825,37 @@ impl Render for Settings {
                         .top(px(5.0 * (1. - t).powi(3)))
                 }).into_any_element()
         } else { rows.into_any_element() };
-        let body = div().flex().flex_1().min_h(px(0.)).px(px(layout.gutter)).child(rows);
+        div().flex().flex_col().flex_1().min_w_0().min_h_0().child(header).child(rows).into_any_element()
+    }
+}
+
+impl Render for Settings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, mode) = self.style();
+        let (t, fill) = studio::appearance(mode, self.draw_acrylic(window, cx));
+        let viewport = window.viewport_size();
+        let layout = studio::Layout::new(self.page, f32::from(viewport.width), f32::from(viewport.height));
+        let mut navigation = div().flex().flex_shrink_0().bg(t.bg_raised)
+            .border_color(t.divider)
+            .when(layout.sidebar, |n| n.w(px(studio::RAIL)).flex_col().border_r_1().px(px(12.))
+                .child(div().flex().items_center().gap(px(9.)).h(px(studio::HEADER_HEIGHT)).pl(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD).child(glyph("brand.svg", 18., t.text)).child("Settings")))
+            .when(!layout.sidebar, |n| n.items_center().justify_center().h(px(studio::NAV_HEIGHT)).border_b_1());
+        for page in Page::ALL {
+            if layout.sidebar && page == Page::Launcher {
+                navigation = navigation.child(div().h(px(1.)).mx(px(10.)).my(px(10.)).bg(t.divider));
+            }
+            let entry = self.button(Action::Page(page), page.label(), t, cx);
+            navigation = navigation.child(div().flex().flex_col()
+                .when(!layout.sidebar, |e| e.w(px(studio::tab_width(page))))
+                .child(entry));
+        }
+        if layout.preview && self.finder.is_none() {
+            navigation = navigation.child(div().flex_1())
+                .child(div().pl(px(4.)).child(studio::desktop_preview(self.draft.edit, t)));
+        }
+        let body = div().flex().flex_1().min_h_0().px(px(layout.gutter))
+            .child(if self.finder.is_some() { self.render_find(t, cx) } else { self.dashboard(t, cx) });
 
         let status = self.status();
         let show_footer = !status.is_empty() || self.draft.dirty();
@@ -852,16 +919,21 @@ mod gpui_settings_view_tests {
             }
         }
         let desktop = dashboard_rows(Page::Desktop, []);
-        assert_eq!(desktop.iter().position(|row| row.owns(Action::Record)), Some(6));
+        assert_eq!(desktop.iter().position(|row| row.owns(Action::Record)), Some(5));
         let folders = dashboard_rows(Page::Folders, [8, 3]);
-        assert_eq!(folders.iter().position(|row| row.owns(Action::Paste)), Some(1));
-        assert_eq!(folders.iter().position(|row| row.owns(Action::Remove(3))), Some(3));
+        assert_eq!(folders.iter().position(|row| row.owns(Action::Paste)), Some(0));
+        assert_eq!(folders.iter().position(|row| row.owns(Action::Remove(3))), Some(2));
         assert!(!folders.iter().any(|row| row.owns(Action::Remove(0))));
         assert!(!folders.iter().any(|row| row.owns(Action::Step(Field::Dock, true))));
     }
 
     #[test]
     fn both_delivery_orders_consume_exactly_the_recording_key() {
+        let mut echo = CaptureEcho::default();
+        echo.recorded("Ctrl+F");
+        assert!(echo.consume(false, "f", true));
+        assert!(!echo.consume(false, "f", true));
+
         let mut echo = CaptureEcho::default();
         assert!(echo.consume(true, "s", true));
         echo.recorded("Ctrl+S");

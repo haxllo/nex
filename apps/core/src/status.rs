@@ -335,8 +335,8 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
 }
 
 /// One scanned Wi-Fi network. `profile` is Windows' saved-profile name for a
-/// known network, empty when there is none; it is never sent to a renderer.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// known network. Omit adapter, SSID and profile identifiers from diagnostics.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WifiNetwork {
     pub ssid: String,
     /// 0-100 as reported by WLAN.
@@ -345,14 +345,41 @@ pub struct WifiNetwork {
     pub known: bool,
     pub connected: bool,
     pub profile: String,
+    // Keep identity local to the exact row. Labels can be duplicated.
+    interface: u128,
+    auth: i32,
+    cipher: i32,
+    bss: i32,
+    ambiguous: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WifiConnect {
-    Connected,
-    /// Secured and unknown: joining needs a password prompt, which belongs
-    /// to Windows Settings, not a silent retry here.
-    NeedsPassword,
+impl std::fmt::Debug for WifiNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WifiNetwork(<redacted>)")
+    }
+}
+
+impl WifiNetwork {
+    fn same_target(&self, other: &Self) -> bool {
+        self.interface == other.interface
+            && self.ssid == other.ssid
+            && self.profile == other.profile
+            && self.known == other.known
+            && self.secure == other.secure
+            && self.auth == other.auth
+            && self.cipher == other.cipher
+            && self.bss == other.bss
+    }
+
+    pub(crate) fn needs_windows(&self) -> bool {
+        self.ambiguous || self.interface == 0
+            || (!self.connected && ((self.secure && !self.known) || (self.known && self.profile.is_empty())))
+    }
+
+    fn matches_observation(&self, current: &Self) -> bool {
+        !self.needs_windows() && !current.needs_windows()
+            && self.connected == current.connected && self.same_target(current)
+    }
 }
 
 fn dedupe_wifi(mut found: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
@@ -361,12 +388,8 @@ fn dedupe_wifi(mut found: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
         match out.iter_mut().find(|o| o.ssid == w.ssid) {
             Some(o) => {
                 o.signal = o.signal.max(w.signal);
-                o.known |= w.known;
-                o.secure |= w.secure;
+                o.ambiguous = o.ambiguous || w.ambiguous || !o.same_target(&w);
                 o.connected |= w.connected;
-                if o.profile.is_empty() {
-                    o.profile = w.profile;
-                }
             }
             None => out.push(w),
         }
@@ -398,7 +421,7 @@ impl Wlan {
             if WlanEnumInterfaces(handle, std::ptr::null_mut(), &mut list) != 0 || list.is_null() {
                 return None;
             }
-            let found = (*list).dwNumberOfItems > 0;
+            let found = (*list).dwNumberOfItems == 1;
             if found {
                 w.interface = (*list).InterfaceInfo[0].InterfaceGuid;
             }
@@ -425,19 +448,35 @@ impl Wlan {
             }
             let items =
                 std::slice::from_raw_parts((*list).Network.as_ptr(), (*list).dwNumberOfItems as usize);
+            let id = &self.interface;
+            let interface = u128::from(id.data1) << 96
+                | u128::from(id.data2) << 80
+                | u128::from(id.data3) << 64
+                | u128::from(u64::from_be_bytes(id.data4));
             let out: Vec<WifiNetwork> = items
                 .iter()
                 .filter_map(|n| {
                     let s = &n.dot11Ssid;
                     let len = (s.uSSIDLength as usize).min(32);
-                    let ssid = String::from_utf8_lossy(&s.ucSSID[..len]).into_owned();
-                    (!ssid.is_empty()).then(|| WifiNetwork {
-                        ssid,
+                    // Never turn arbitrary SSID bytes into a lossy action key.
+                    let ssid = std::str::from_utf8(&s.ucSSID[..len]).ok()?;
+                    if ssid.trim().is_empty() || ssid.chars().any(char::is_control) {
+                        return None;
+                    }
+                    let end = n.strProfileName.iter().position(|&c| c == 0)?;
+                    let profile = String::from_utf16(&n.strProfileName[..end]).ok()?;
+                    Some(WifiNetwork {
+                        ssid: ssid.into(),
+                        interface,
+                        auth: n.dot11DefaultAuthAlgorithm,
+                        cipher: n.dot11DefaultCipherAlgorithm,
+                        bss: n.dot11BssType,
+                        ambiguous: n.bNetworkConnectable == 0,
                         signal: n.wlanSignalQuality.min(100) as u8,
                         secure: n.bSecurityEnabled != 0,
                         known: n.dwFlags & 2 != 0,
                         connected: n.dwFlags & 1 != 0,
-                        profile: wide_string(n.strProfileName.as_ptr()),
+                        profile,
                     })
                 })
                 .collect();
@@ -492,103 +531,50 @@ pub fn invalidate_wifi_cache() {
     }
 }
 
+/// WLAN success means queued. Only an observed connection updates the UI.
 #[cfg(windows)]
-fn open_wifi_profile(ssid: &str) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let s = esc(ssid);
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{s}</name><SSIDConfig><SSID><name>{s}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><MSM><security><authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption></security></MSM></WLANProfile>"
-    )
-}
-
-/// Join a scanned network when Windows can do it without asking us for a
-/// password: already-connected, a saved profile, or an open network. A
-/// secured unknown network is reported, never guessed at. Re-lists first so
-/// a stale row cannot join a network that has gone or changed kind.
-pub fn connect_wifi(ssid: &str) -> Result<WifiConnect, String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::NetworkManagement::WiFi::{
-            WLAN_CONNECTION_PARAMETERS, WlanConnect, WlanSetProfile, dot11_BSS_type_any,
-            wlan_connection_mode_profile,
-        };
-        let wlan = Wlan::open().ok_or("no Wi-Fi interface available")?;
-        let found = wlan
-            .list()?
-            .into_iter()
-            .find(|w| w.ssid == ssid)
-            .ok_or("network is no longer available")?;
-        if found.connected {
-            return Ok(WifiConnect::Connected);
+pub(crate) fn change_wifi(observed: &WifiNetwork) -> Result<(), String> {
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        DOT11_SSID, WLAN_CONNECTION_PARAMETERS, WlanConnect, WlanDisconnect,
+        wlan_connection_mode_discovery_unsecure, wlan_connection_mode_profile,
+    };
+    let wlan = Wlan::open().ok_or("Wi-Fi interface unavailable or ambiguous")?;
+    let found = wlan.list()?.into_iter()
+        .find(|row| observed.matches_observation(row))
+        .ok_or("network changed since it was displayed")?;
+    let code = if observed.connected {
+        // SAFETY: the single adapter and connected row were refreshed above.
+        unsafe { WlanDisconnect(wlan.handle, &wlan.interface, std::ptr::null_mut()) }
+    } else {
+        // Constrain a saved multi-SSID profile to this network. For a new
+        // open network, Windows can connect without writing a saved profile.
+        let mut ssid = DOT11_SSID::default();
+        let len = found.ssid.len();
+        if len == 0 || len > ssid.ucSSID.len() {
+            return Err("invalid network name".into());
         }
-        let profile = if found.known && !found.profile.is_empty() {
-            found.profile.clone()
-        } else if !found.secure {
-            let xml: Vec<u16> = open_wifi_profile(&found.ssid)
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut reason = 0u32;
-            let code = unsafe {
-                WlanSetProfile(
-                    wlan.handle,
-                    &wlan.interface,
-                    0,
-                    xml.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut reason,
-                )
-            };
-            if code != 0 {
-                return Err(format!("could not save Wi-Fi profile ({code})"));
-            }
-            found.ssid.clone()
-        } else {
-            return Ok(WifiConnect::NeedsPassword);
-        };
-        let name: Vec<u16> = profile.encode_utf16().chain(std::iter::once(0)).collect();
+        ssid.uSSIDLength = len as u32;
+        ssid.ucSSID[..len].copy_from_slice(found.ssid.as_bytes());
+        let profile: Vec<u16> = found.profile.encode_utf16().chain([0]).collect();
         let params = WLAN_CONNECTION_PARAMETERS {
-            wlanConnectionMode: wlan_connection_mode_profile,
-            strProfile: name.as_ptr(),
-            dot11BssType: dot11_BSS_type_any,
+            wlanConnectionMode: if found.known {
+                wlan_connection_mode_profile
+            } else {
+                wlan_connection_mode_discovery_unsecure
+            },
+            strProfile: if found.known { profile.as_ptr() } else { std::ptr::null() },
+            pDot11Ssid: &mut ssid,
+            dot11BssType: found.bss,
             ..Default::default()
         };
-        let code = unsafe {
-            WlanConnect(wlan.handle, &wlan.interface, &params, std::ptr::null_mut())
-        };
-        if code != 0 {
-            return Err(format!("could not join Wi-Fi network ({code})"));
-        }
-        invalidate_wifi_cache();
-        Ok(WifiConnect::Connected)
+        // SAFETY: the handle, interface, SSID and profile outlive this call.
+        unsafe { WlanConnect(wlan.handle, &wlan.interface, &params, std::ptr::null_mut()) }
+    };
+    invalidate_wifi_cache();
+    if code != 0 {
+        return Err(format!("Wi-Fi request declined ({code})"));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = ssid;
-        Err("Wi-Fi is unavailable".into())
-    }
-}
-
-/// Leave the current Wi-Fi network. The panel's connected row is its
-/// disconnect affordance, mirroring the scan list's own vocabulary.
-pub fn disconnect_wifi() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::NetworkManagement::WiFi::WlanDisconnect;
-        let wlan = Wlan::open().ok_or("no Wi-Fi interface available")?;
-        let code = unsafe { WlanDisconnect(wlan.handle, &wlan.interface, std::ptr::null_mut()) };
-        if code != 0 {
-            return Err(format!("could not disconnect Wi-Fi ({code})"));
-        }
-        invalidate_wifi_cache();
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Err("Wi-Fi is unavailable".into())
-    }
+    Ok(())
 }
 
 /// Classic Bluetooth devices Windows reports without doing an inquiry. Neither
@@ -605,6 +591,20 @@ pub struct BluetoothDevice {
 // Preserve the old status wire format (names only) for the remaining consumers.
 fn bluetooth_names<S: serde::Serializer>(devices: &[BluetoothDevice], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(devices.iter().map(|d| &d.name))
+}
+
+/// Aggregate multiple adapter reports by address, never by name.
+fn remember_device(rows: &mut Vec<(u64, BluetoothDevice)>, id: u64, mut device: BluetoothDevice) {
+    if id != 0 && let Some((_, prior)) = rows.iter_mut().find(|(key, _)| *key == id) {
+        device.paired |= prior.paired;
+        if device.connected {
+            *prior = device;
+        } else {
+            prior.paired = device.paired;
+        }
+    } else {
+        rows.push((id, device));
+    }
 }
 
 /// The classic devices the Bluetooth radio remembers and their observed state.
@@ -646,7 +646,9 @@ fn bluetooth_devices() -> Vec<BluetoothDevice> {
             let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(info.szName.len());
             let name = String::from_utf16_lossy(&info.szName[..end]);
             if !name.trim().is_empty() {
-                out.push(BluetoothDevice {
+                // SAFETY: both union members describe the returned address.
+                let address = unsafe { info.Address.Anonymous.ullLong };
+                remember_device(&mut out, address, BluetoothDevice {
                     class: info.ulClassofDevice,
                     name,
                     connected: info.fConnected != 0,
@@ -667,8 +669,8 @@ fn bluetooth_devices() -> Vec<BluetoothDevice> {
         }
         unsafe { BluetoothFindDeviceClose(found) };
     }
-    out.sort_by_key(|device| !device.connected);
-    out
+    out.sort_by_key(|(_, device)| !device.connected);
+    out.into_iter().map(|(_, device)| device).collect()
 }
 
 #[cfg(not(windows))]
@@ -759,7 +761,7 @@ pub struct Status {
     /// answer to "can this machine reach the network", and a list that showed every
     /// adapter would make the panel a device manager rather than a status.
     pub networks: Vec<NetworkAdapter>,
-    /// Scanned Wi-Fi networks from the first WLAN interface. Skipped on the
+    /// Scanned Wi-Fi networks from a single, unambiguous WLAN interface. Skipped on the
     /// wire: the list is a panel input, not strip state, and rescanning is
     /// cached in `wifi_networks` rather than serialized every poll.
     #[serde(skip)]
@@ -786,9 +788,6 @@ pub struct Status {
     /// Local AppBar worker ticket; the renderer cannot name a monitor.
     #[serde(skip)]
     pub(crate) brightness_generation: u64,
-    /// Do Not Disturb: Windows' toast suppression, which is the closest thing the
-    /// platform offers to a focus mode.
-    pub dnd: bool,
     /// Recent toasts, newest first.
     pub notifications: Vec<NotificationEntry>,
     /// Whether the shell granted notification-history access. `None` until the
@@ -818,7 +817,18 @@ impl Status {
 /// Read the machine now.
 pub fn read() -> Status {
     let mut status = read_with_brightness(brightness(), 0);
+    status.wifi_networks = wifi_networks();
     notifications::update_page(true, &mut status);
+    status
+}
+
+/// The Dock owns a physical monitor worker and does not display toast
+/// history. Keep both operations out of the periodic status read.
+pub(crate) fn read_for_dock() -> Status {
+    let mut status = read_with_brightness(None, 0);
+    if status.radios.iter().any(|r| r.kind == "wifi" && r.on) {
+        status.wifi_networks = wifi_networks();
+    }
     status
 }
 
@@ -827,7 +837,7 @@ pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status
         battery: battery(),
         network: network(),
         networks: networks(),
-        wifi_networks: wifi_networks(),
+        wifi_networks: Vec::new(),
         bluetooth: bluetooth(),
         bluetooth_devices: bluetooth_devices(),
         audio: audio(),
@@ -837,7 +847,6 @@ pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status
         radio_failures: radio_failures(),
         brightness: level,
         brightness_generation: generation,
-        dnd: dnd(),
         notifications: Vec::new(),
         notifications_available: None,
         // Read from the worker's cache: `sessions()` and `devices()` are COM calls, and
@@ -1195,7 +1204,7 @@ fn radios_slot() -> &'static std::sync::Mutex<Vec<RadioSwitch>> {
 }
 
 /// The radios the strip can switch, from the worker's last pass.
-fn radios() -> Vec<RadioSwitch> {
+pub(crate) fn radios() -> Vec<RadioSwitch> {
     #[cfg(windows)]
     let _ = radio_worker();
     radios_slot()
@@ -1286,6 +1295,7 @@ fn radio_worker() -> &'static std::sync::mpsc::Sender<RadioCmd> {
                             device_id,
                         }) => {
                             let result = apply_radio(&kind, &device_id, on);
+                            if kind == "wifi" { invalidate_wifi_cache(); }
                             note_radio_result(&device_id, on, result.is_err());
                             if let Err(error) = result {
                                 crate::logging::warn(&format!(
@@ -1319,12 +1329,12 @@ fn read_radios() -> Result<Vec<RadioSwitch>, String> {
 
     let mut out = Vec::new();
     for info in infos {
-        let Ok(id) = info.Id() else { continue };
-        let Ok(radio) = Radio::FromIdAsync(&id).map_err(|e| e.to_string()) else {
-            continue;
-        };
-        let Ok(radio) = radio.get() else { continue };
-        let Ok(kind) = radio.Kind() else { continue };
+        // An unreadable descriptor could be a second matching radio. Never
+        // infer that the one we can inspect is the only candidate.
+        let id = info.Id().map_err(|_| "could not identify a radio")?;
+        let radio = Radio::FromIdAsync(&id).and_then(|op| op.get())
+            .map_err(|_| "radio unavailable")?;
+        let kind = radio.Kind().map_err(|_| "could not identify radio type")?;
         let kind = match kind {
             RadioKind::WiFi => "wifi",
             RadioKind::Bluetooth => "bluetooth",
@@ -1436,13 +1446,13 @@ fn apply_radio(kind: &str, displayed_id: &str, on: bool) -> Result<(), String> {
 
     let mut chosen = None;
     for info in infos {
-        let Ok(id) = info.Id() else { continue };
-        let Ok(radio) = Radio::FromIdAsync(&id).and_then(|pending| pending.get()) else {
-            continue;
-        };
+        let id = info.Id().map_err(|_| "could not identify a radio")?;
+        let radio = Radio::FromIdAsync(&id).and_then(|op| op.get())
+            .map_err(|_| "radio unavailable")?;
+        let actual = radio.Kind().map_err(|_| "could not identify radio type")?;
         if !matches!(
-            (radio.Kind(), kind),
-            (Ok(RadioKind::WiFi), "wifi") | (Ok(RadioKind::Bluetooth), "bluetooth")
+            (actual, kind),
+            (RadioKind::WiFi, "wifi") | (RadioKind::Bluetooth, "bluetooth")
         ) {
             continue;
         }
@@ -1785,111 +1795,6 @@ pub fn set_brightness(_percent: u8) -> Result<(), String> {
     Err("not supported on this platform".to_string())
 }
 
-/// Where Windows stores the global toast switch.
-#[cfg(windows)]
-const TOASTS_ENABLED_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
-
-/// Whether Windows is suppressing notifications - the closest thing on this platform
-/// to a focus mode.
-#[cfg(windows)]
-fn dnd() -> bool {
-    registry_dword(TOASTS_ENABLED_PATH, "NOC_GLOBAL_SETTING_TOASTS_ENABLED").unwrap_or(1) == 0
-}
-
-#[cfg(not(windows))]
-fn dnd() -> bool {
-    false
-}
-
-/// Turn Windows' notification suppression on or off.
-///
-/// Said plainly because it is not the same thing macOS calls Focus: this is the global
-/// "do not disturb" toast switch. A focus mode with schedules and app rules has no
-/// public API on Windows 11, so shipping a button that claimed to be one would be a lie.
-#[cfg(windows)]
-pub fn set_dnd(enabled: bool) -> Result<(), String> {
-    registry_write_dword(
-        TOASTS_ENABLED_PATH,
-        "NOC_GLOBAL_SETTING_TOASTS_ENABLED",
-        u32::from(!enabled),
-    )
-}
-
-#[cfg(not(windows))]
-pub fn set_dnd(_enabled: bool) -> Result<(), String> {
-    Err("not supported on this platform".to_string())
-}
-
-/// Read one REG_DWORD, or `None` when it is missing.
-#[cfg(windows)]
-fn registry_dword(path: &str, name: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-
-    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: NUL-terminated path, live out parameter, key closed below.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
-        return None;
-    }
-    let mut value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut kind = 0u32;
-    let mut data = [0u8; 4];
-    let mut size = data.len() as u32;
-    // SAFETY: buffers and their sizes describe the same arrays.
-    let read = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_mut_ptr(),
-            std::ptr::null_mut(),
-            &mut kind,
-            data.as_mut_ptr(),
-            &mut size,
-        )
-    };
-    // SAFETY: key came from `RegOpenKeyExW`.
-    unsafe { RegCloseKey(key) };
-    if read != 0 || size < 4 {
-        return None;
-    }
-    Some(u32::from_le_bytes(data))
-}
-
-/// Write one REG_DWORD, creating the value if it is missing.
-#[cfg(windows)]
-fn registry_write_dword(path: &str, name: &str, value: u32) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
-    };
-
-    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: as in `registry_dword`, with write access this time.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) } != 0 {
-        return Err("the notifications key is not writable".to_string());
-    }
-    let mut value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = value.to_le_bytes();
-    // SAFETY: the value name is NUL-terminated and the data slice matches its length.
-    let written = unsafe {
-        RegSetValueExW(
-            key,
-            value_name.as_mut_ptr(),
-            0,
-            windows_sys::Win32::System::Registry::REG_DWORD,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-        )
-    };
-    // SAFETY: key came from `RegOpenKeyExW`.
-    unsafe { RegCloseKey(key) };
-    if written != 0 {
-        return Err(format!("registry write failed: {written}"));
-    }
-    Ok(())
-}
-
 /// The default output device's volume, from the reader's last pass.
 fn audio() -> Option<Audio> {
     use std::sync::atomic::Ordering;
@@ -2026,6 +1931,46 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_unions_adapters_by_address_without_merging_same_named_devices() {
+        let mut devices = Vec::new();
+        let row = |connected, paired| BluetoothDevice {
+            class: 0x0418, name: "Headphones".into(), connected, paired,
+        };
+        remember_device(&mut devices, 9, row(false, true));
+        remember_device(&mut devices, 9, row(true, false));
+        remember_device(&mut devices, 10, row(false, true));
+        remember_device(&mut devices, 9, row(false, false));
+        assert_eq!(devices, [(9, row(true, true)), (10, row(false, true))]);
+    }
+
+    #[test]
+    fn wifi_requests_reject_changed_or_ambiguous_targets_but_allow_signal_changes() {
+        let row = WifiNetwork {
+            ssid: "Home".into(), profile: "Known".into(), secure: true, known: true,
+            interface: 1, signal: 50, ..Default::default()
+        };
+        assert!(row.matches_observation(&WifiNetwork { signal: 44, ..row.clone() }));
+        for changed in [
+            WifiNetwork { interface: 2, ..row.clone() },
+            WifiNetwork { connected: true, ..row.clone() },
+            WifiNetwork { profile: "Different".into(), ..row.clone() },
+            WifiNetwork { auth: 7, ..row.clone() },
+            WifiNetwork { cipher: 5, ..row.clone() },
+            WifiNetwork { secure: false, known: false, profile: String::new(), ..row.clone() },
+        ] {
+            assert!(!row.matches_observation(&changed));
+            assert!(!changed.matches_observation(&row));
+        }
+        let open = WifiNetwork { secure: false, known: false, profile: String::new(), ..row.clone() };
+        assert!(!open.needs_windows());
+        let conflict = dedupe_wifi(vec![row.clone(), open]);
+        assert!(conflict[0].needs_windows());
+        assert!(!row.matches_observation(&conflict[0]));
+        let secured = WifiNetwork { known: false, ..row };
+        assert!(secured.needs_windows());
+    }
+
+    #[test]
     fn wifi_scan_dedupes_by_ssid_keeping_strongest_signal_first() {
         let net = |ssid: &str, signal: u8, connected: bool, known: bool| WifiNetwork {
             ssid: ssid.into(),
@@ -2034,6 +1979,7 @@ mod tests {
             known,
             connected,
             profile: String::new(),
+            ..Default::default()
         };
         let out = dedupe_wifi(vec![
             net("far", 20, false, false),

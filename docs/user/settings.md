@@ -66,6 +66,17 @@ then select **Save changes**. Neither needs a restart. The Dock hint reports
 when Windows still has the taskbar, for example while waiting for the dock
 or when a second display is connected.
 
+In **Quick settings**, use the arrow on **Sound** to choose playback,
+adjust microphone gain or mute the microphone. The mixer arrow beside
+the volume slider shows individual apps. Changing a level leaves mute
+unchanged. **Notifications** opens Windows notification settings.
+
+The **Wi-Fi** list shows signal strength and the action for each network.
+Use **Available networks in Windows** for a password prompt, multiple
+adapters, or a list Windows has not shared with Nex. Open networks do
+not create a new saved profile. **Bluetooth → Devices** opens Windows
+for pairing and managing devices.
+
 Turn **Dock** off in Settings to bring the Windows taskbar back. If
 Settings is not accessible, **Ctrl+Alt+Shift+F11** turns Dock off and
 restores the taskbar even while Dock is hidden or Search is open. The
@@ -243,9 +254,16 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 
 Use the sidebar or Ctrl+1 through Ctrl+5 to switch between Desktop,
 Appearance, Launcher, Search and Folders. Narrow windows move navigation
-to the top. Save and Revert appear when there are pending changes.
+to the top. A dot beside a category marks pending changes. Save and Revert
+appear when you have edits to review.
 The Desktop illustration shows the proposed AppBar and Dock layout, not the
 current state of the Windows taskbar. It disappears in smaller windows.
+
+Press **Ctrl+F** or select **Find a setting** to search across categories.
+Try `theme`, `taskbar`, `hotkey` or `indexed folders`. Use the arrow keys
+or Tab to choose a result, then press Enter to jump to the control. This
+leaves your choices unchanged. Escape returns to the previous page and
+scroll position. The search runs locally and excludes your folder paths.
 
 Choose a material in Appearance and a starting layout in Launcher. Tab moves
 between controls. The left and right arrow keys move between choices in a

@@ -70,6 +70,8 @@ pub(crate) mod search_worker;
 #[cfg(target_os = "windows")]
 pub(crate) mod secure_storage;
 pub mod settings;
+#[cfg(windows)]
+pub mod wallpaper;
 pub mod settings_catalog;
 pub(crate) mod settings_snapshot;
 pub mod startup;

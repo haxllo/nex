@@ -1,4 +1,6 @@
 mod find;
+mod background;
+use background::Command as Background;
 
 use super::model::{Choice, Draft, Field, Page};
 use super::studio;
@@ -22,6 +24,7 @@ enum Action {
     Step(Field, bool),
     Choose(Choice),
     Record,
+    Wallpaper(Background),
     Browse,
     Paste,
     Remove(usize),
@@ -49,6 +52,7 @@ enum BodyRow {
     Section(&'static str),
     Field(Field),
     Shortcut,
+    Wallpaper,
     FolderTools,
     Folder(usize),
 }
@@ -59,6 +63,7 @@ impl BodyRow {
             (Self::Field(field), Action::Step(target, _)) => target == field,
             (Self::Field(field), Action::Choose(choice)) => choice.field() == field,
             (Self::Shortcut, Action::Record) => true,
+            (Self::Wallpaper, Action::Wallpaper(_)) => true,
             (Self::FolderTools, Action::Browse | Action::Paste) => true,
             (Self::Folder(id), Action::Remove(target)) => target == id,
             _ => false,
@@ -88,6 +93,7 @@ fn dashboard_rows(page: Page, folders: impl IntoIterator<Item = usize>) -> Vec<B
     }
     if page == Page::Desktop {
         rows.push(Shortcut);
+        rows.extend([Section("Wallpaper"), BodyRow::Wallpaper]);
     }
     if page == Page::Folders {
         rows.push(BodyRow::FolderTools);
@@ -166,6 +172,7 @@ pub(super) struct Settings {
     close_after_save: bool,
     opened: bool,
     picking: bool,
+    wallpaper: background::State,
     recording: Option<Lease>,
     gesture: u64,
     echo: CaptureEcho,
@@ -233,6 +240,7 @@ impl Settings {
             close_after_save: false,
             opened: false,
             picking: false,
+            wallpaper: background::State::new(),
             recording: None,
             gesture: 0,
             echo: CaptureEcho::default(),
@@ -365,6 +373,7 @@ impl Settings {
             Action::Choose(choice) => self.page.fields().contains(&choice.field()) && self.draft.enabled(choice.field(), true),
             Action::Step(field, forward) => self.draft.enabled(field, forward),
             Action::Record | Action::Browse | Action::Paste => !self.draft.saving,
+            Action::Wallpaper(command) => self.page == Page::Desktop && self.wallpaper.enabled(command),
             Action::Remove(id) => !self.draft.saving && self.draft.extra.folders.len() > 1
                 && self.draft.extra.folders.iter().any(|folder| folder.id == id),
             Action::Revert => !self.draft.saving && self.draft.changed(),
@@ -413,6 +422,7 @@ impl Settings {
                 if self.recording.take().is_none() { self.record(window, cx); }
             }
             Action::Browse => self.choose_folder(cx),
+            Action::Wallpaper(command) => self.background_action(command, cx),
             Action::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.draft.add_folder(&text);
@@ -449,6 +459,7 @@ impl Settings {
                     }
                 }
                 BodyRow::Shortcut => result.push(Action::Record),
+                BodyRow::Wallpaper => result.extend(Background::ALL.map(Action::Wallpaper)),
                 BodyRow::FolderTools => result.extend([Action::Paste, Action::Browse]),
                 BodyRow::Folder(id) => result.push(Action::Remove(id)),
             }
@@ -553,6 +564,7 @@ impl Settings {
             Action::Choose(Choice::Material(value)) => 50 + value as usize,
             Action::Choose(Choice::Layout(value)) => 60 + value as usize,
             Action::Record => 100,
+            Action::Wallpaper(command) => 120 + command as usize,
             Action::Browse => 105,
             Action::Paste => 106,
             Action::Remove(id) => 200 + id,
@@ -758,7 +770,7 @@ impl Settings {
 
     fn status(&self) -> String {
         if self.confirm_close { return "Save changes before closing?".into(); }
-        if self.picking { return "Select a folder…".into(); }
+        if self.picking { return if self.page == Page::Desktop { "Select a picture or video…" } else { "Select a folder…" }.into(); }
         if self.recording.is_some() { return "Listening for a shortcut. Escape cancels.".into(); }
         if self.draft.saving { return "Saving…".into(); }
         if let Some(error) = &self.draft.error { return error.clone(); }
@@ -812,6 +824,7 @@ impl Settings {
                     .child(label).into_any_element(),
                 BodyRow::Field(field) => self.row(field, t, cx),
                 BodyRow::Shortcut => self.shortcut(t, cx),
+                BodyRow::Wallpaper => self.background_row(t, cx),
                 BodyRow::FolderTools => self.folder_tools(t, cx),
                 BodyRow::Folder(id) => self.folder(id, t, cx),
             });

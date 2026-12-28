@@ -482,7 +482,6 @@ impl Dock {
         self.quick_machine = None;
         self.quick_task = None;
         self.finish_motion(cx);
-        super::hwnd::set_drawn_strip(None);
         for (_, icon) in self.icons.drain() {
             icon.release(cx)
         }
@@ -2789,7 +2788,7 @@ impl Dock {
     /// The pill's glyph row (Smooth's status chunk). The morphing surface
     /// in `render` owns the pill's box, fill and click; this is only its
     /// content, crossfaded out as the surface grows into the panel.
-    fn pill_glyphs(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn pill_glyphs(&self, compact: bool, t: Theme, cx: &mut Context<Self>) -> AnyElement {
         let machine = self.quick_machine.as_ref();
         let online = machine.is_some_and(|m| m.network);
         let net_glyph = machine.map_or(fi::OFFLINE, network_glyph);
@@ -2800,14 +2799,14 @@ impl Dock {
         let settings = div()
             .id("quick-pill-settings")
             .relative()
-            .w(px(68.))
-            .h(px(44.))
+            .w(px(if compact { 54. } else { 56. }))
+            .h(px(model::BUTTON))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(10.))
-            .rounded(px(12.))
+            .gap(px(6.))
+            .rounded_full()
             .cursor_pointer()
             .hover(|s| s.bg(t.hover_strong))
             .active(|s| s.bg(t.pressed))
@@ -2815,8 +2814,8 @@ impl Dock {
                 s.child(
                     div()
                         .absolute()
-                        .top(px(5.))
-                        .right(px(5.))
+                        .top(px(3.))
+                        .right(px(7.))
                         .size(px(6.))
                         .rounded_full()
                         .bg(t.accent),
@@ -2824,12 +2823,12 @@ impl Dock {
             })
             .child(fluent_glyph(
                 net_glyph,
-                22.,
+                17.,
                 if online { t.text } else { t.text_dim },
             ))
             .child(fluent_glyph(
                 vol_glyph,
-                22.,
+                17.,
                 if muted { t.text_dim } else { t.text },
             ))
             .on_mouse_down(
@@ -2845,12 +2844,12 @@ impl Dock {
             .id("quick-pill-clock")
             .flex_1()
             .min_w_0()
-            .h(px(44.))
+            .h(px(model::BUTTON))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .rounded(px(12.))
+            .rounded_full()
             .cursor_pointer()
             .hover(|s| s.bg(t.hover_strong))
             .active(|s| s.bg(t.pressed))
@@ -2860,6 +2859,7 @@ impl Dock {
                     .truncate()
                     .text_center()
                     .text_size(px(10.5))
+                    .line_height(px(14.))
                     .text_color(t.text_dim)
                     .child(self.quick_clock.date.clone()),
             )
@@ -2869,6 +2869,8 @@ impl Dock {
                     .truncate()
                     .text_center()
                     .text_size(px(13.))
+                    .line_height(px(16.))
+                    .text_color(t.text)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(self.quick_clock.time.clone()),
             )
@@ -2890,10 +2892,12 @@ impl Dock {
             .h_full()
             .flex()
             .items_center()
-            .px(px(5.))
+            .px(px(3.))
             .child(settings)
-            .child(div().w(px(1.)).h(px(24.)).flex_none().mx(px(2.)).bg(t.divider))
-            .child(clock)
+            .when(!compact, |row| {
+                row.child(div().w(px(1.)).h(px(18.)).flex_none().mx(px(2.)).bg(t.divider))
+                    .child(clock)
+            })
             .into_any_element()
     }
 
@@ -3025,8 +3029,7 @@ impl Dock {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(10.))
-            .bg(t.hover)
+            .rounded_full()
             .hover(|s| s.bg(t.hover_strong))
             .active(|s| s.bg(t.pressed))
             .cursor_pointer()
@@ -3068,11 +3071,10 @@ impl Dock {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(10.))
+            .rounded_full()
             .cursor_pointer()
             .hover(|s| s.bg(t.hover_strong))
             .active(|s| s.bg(t.pressed))
-            .when(active, |s| s.bg(t.hover))
             .when(count > 1, |slot| slot.on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if !*over {
                     if this.hover_open.as_ref().is_some_and(|(path, _)| path == &hover_path) {
@@ -3160,14 +3162,14 @@ impl Dock {
         slot = slot.child(
             div()
                 .absolute()
-                .bottom(px(2.))
+                .bottom(px(1.))
                 .left_0()
                 .right_0()
                 .flex()
                 .justify_center()
                 .child(
                     div()
-                        .w(px(if active { 12. } else { 4. }))
+                        .w(px(if active { 12. } else { 3. }))
                         .h(px(3.))
                         .rounded_full()
                         .bg(if active { t.text } else { t.text_dim }),
@@ -3475,8 +3477,6 @@ impl Render for Dock {
             .map_or(&[][..], |s| s.groups.as_slice());
         let strip_dip = animated.map_or_else(|| model::strip_width(groups.len()), |(w, _)| w);
         let strip_px = ((strip_dip * scale).round() as i32).min(width);
-        // The clipped Acrylic sheet and optical plan follow the drawn strip.
-        super::hwnd::set_drawn_strip(Some(strip_px));
         let mut picker_progress = 1.;
         if let Some(motion) = self.picker_motion {
             let (progress, done) = motion.sample(now);
@@ -3490,7 +3490,9 @@ impl Render for Dock {
                 self.picker_motion = None;
             }
         }
-        let menu_h = super::hwnd::draw_menu(picker_progress, scale) as f32 / scale;
+        let area = super::hwnd::draw_area(raw, (width, height), strip_px, picker_progress, scale);
+        let menu_h = area.map_or(0, |a| a.menu_height) as f32 / scale;
+        let strip_px = area.map_or(strip_px, |a| a.strip_width);
         let picker_slide = 4. * (1. - picker_progress);
         let background = self.frame.background.unwrap_or(PanelBackground::Black);
         let optical = background == PanelBackground::Glass && dock::explicitly_enabled();
@@ -3533,7 +3535,7 @@ impl Render for Dock {
                         if dock.surface.has_layer() || dock.surface.live() {
                             return;
                         }
-                        let ready = super::hwnd::optical_plan(window, raw, epoch, dock.menu.is_some()) == Ok(optical);
+                        let ready = super::hwnd::optical_plan(window, raw, epoch, true) == Ok(optical);
                         let changed = if ready { dock.glass.start(optical) } else { dock.glass.decline(optical) };
                         if changed { cx.notify(); }
                     });
@@ -3607,15 +3609,10 @@ impl Render for Dock {
             window.request_animation_frame();
         }
         let menu_open = self.menu.is_some() && menu_h > 0.;
-        let view_w = f32::from(viewport.width);
+        let view_w = area.map_or(width, |a| a.lane_width()) as f32 / scale;
         let view_h = f32::from(viewport.height);
-        let shown_strip = strip_dip.min(view_w).max(0.);
-        let chooser_width = if self.cycle.is_some() {
-            super::thumbnail::WIDTH
-        } else {
-            model::menu_width()
-        };
-        let shown_menu = chooser_width.min(view_w).max(0.);
+        let shown_strip = strip_px as f32 / scale;
+        let shown_menu = area.map_or(0, |a| a.menu_width) as f32 / scale;
 
         let mut root = div()
             .id("native-dock")
@@ -3730,7 +3727,7 @@ impl Render for Dock {
             .children(leaving);
         // Mirror the physical HWND region; flex centering can land on
         // a different half pixel when the chooser widens the viewport.
-        let strip_left = model::strip_offset_px(width, strip_px);
+        let strip_left = area.map_or(0, |a| a.strip_left());
         // The strip surrenders its own fill only to a live material sheet
         // (Acrylic layer committed, or the Glass strip face live) or to the
         // menu canvas below. The quick panel is a disjoint island, so on
@@ -3770,7 +3767,7 @@ impl Render for Dock {
                     .flex_none()
                     .mx(px(model::SEPARATOR_GAP))
                     .w(px(1.))
-                    .h(px(22.))
+                    .h(px(18.))
                     .bg(t.divider),
             )
             .when_else(
@@ -3788,34 +3785,21 @@ impl Render for Dock {
                 |s| s.child(items),
             );
         root = root.child(div().w_full().flex().child(strip));
-        // The pill surface itself morphs into the panel: its left and bottom
-        // edges never move, it only grows upwards and rightwards from the
-        // pill rect to the panel rect, with the pill glyphs crossfading into
-        // panel content. The glass sheet behind it morphs identically
-        // (`material_sheets`).
+        // The app chooser borrows the pill's space. Do not leave live,
+        // invisible clock buttons outside the native chooser contour.
+        let Some(area) = area.filter(|_| !menu_open) else { return root };
         let surface_t = if self.quick_open { picker_progress } else { 0. };
-        let max_h = (view_h - 6.).max(model::ROW);
-        let target_h = self.quick_target_height().min(max_h);
-        let content_h = if let Some(motion) = self.quick_size {
-            let (value, done) = motion.sample(now);
-            if done {
-                self.quick_size = None;
-                target_h
-            } else {
-                // Keep the host placing the same intermediate height so the
-                // glass sheet and hit region resize with the panel.
-                window.request_animation_frame();
-                super::wake_if_open();
-                value.min(max_h)
-            }
-        } else {
-            target_h
-        };
-        let strip_left = model::strip_offset_px(width, strip_px) as f32 / scale;
-        let pill_left = strip_left + shown_strip + model::PILL_GAP;
-        let panel_w = model::PANEL_W.min((view_w - pill_left).max(model::PILL_W));
-        let surf_w = model::PILL_W + (panel_w - model::PILL_W) * surface_t;
-        let surf_h = model::STRIP + (content_h - model::STRIP).max(0.) * surface_t;
+        if self.quick_size.is_some() {
+            // The owner samples page height in update(). All surfaces
+            // consume that same sample, including the last settled frame.
+            window.request_animation_frame();
+            super::wake_if_open();
+        }
+        let (left, _, w, h) = area.panel_rect();
+        let compact = (area.pill_width as f32 / scale) < 100.;
+        let pill_left = left as f32 / scale;
+        let surf_w = w as f32 / scale;
+        let surf_h = h as f32 / scale;
         let mut surface = div()
             .id("native-dock-quick-pill")
             .absolute()
@@ -3855,6 +3839,16 @@ impl Render for Dock {
                 None
             };
             let body = self.quick_body(self.quick_page, picker_theme, cx);
+            let body = if area.menu_width < (model::PANEL_W * scale).round() as i32 {
+                // The smallest logical work areas still expose full-size
+                // controls. A horizontal wheel gesture reaches the far side.
+                div().id("dock-quick-overflow").size_full().overflow_x_scroll().flex()
+                    .child(div().w(px(model::PANEL_W - model::PANEL_BORDER)).h_full()
+                        .flex_none().flex().child(body))
+                    .into_any_element()
+            } else {
+                body
+            };
             // Content enters only once the surface is mostly grown (and
             // leaves early on close), so rows are never seen squeezed or
             // clipped mid-morph; a small downward offset settles as the
@@ -3904,7 +3898,7 @@ impl Render for Dock {
                     .items_center()
                     .justify_center()
                     .opacity(glyph_fade)
-                    .child(self.pill_glyphs(picker_theme, cx)),
+                    .child(self.pill_glyphs(compact, picker_theme, cx)),
             );
         }
         root.child(surface)
@@ -4040,15 +4034,16 @@ fn dock_outline_path(
         arc_quarter(b, offset(from), offset(to), offset(center), clockwise);
     };
     if (s - m).abs() <= 0.01 {
-        b.move_to(pt(r, 0.));
-        b.line_to(pt(width - r, 0.));
-        arc(&mut b, (width - r, 0.), (width, r), (width - r, r), true);
-        b.line_to(pt(width, height - r));
-        arc(&mut b, (width, height - r), (width - r, height), (width - r, height - r), true);
-        b.line_to(pt(r, height));
-        arc(&mut b, (r, height), (0., height - r), (r, height - r), true);
-        b.line_to(pt(0., r));
-        arc(&mut b, (0., r), (r, 0.), (r, r), true);
+        let end = mx + m;
+        b.move_to(pt(mx + r, 0.));
+        b.line_to(pt(end - r, 0.));
+        arc(&mut b, (end - r, 0.), (end, r), (end - r, r), true);
+        b.line_to(pt(end, height - r));
+        arc(&mut b, (end, height - r), (end - r, height), (end - r, height - r), true);
+        b.line_to(pt(mx + r, height));
+        arc(&mut b, (mx + r, height), (mx, height - r), (mx + r, height - r), true);
+        b.line_to(pt(mx, r));
+        arc(&mut b, (mx, r), (mx + r, 0.), (mx + r, r), true);
         b.close();
         return b.build().ok();
     }

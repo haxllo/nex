@@ -937,8 +937,23 @@ reason `ui_warm_release_ms` exists as a knob.
 - [testing.md](testing.md) for how to verify layout and glass work
 - [../adr/](../adr/) for the stack and renderer decisions
 
+### Adaptive Dock geometry
+
+The Dock centers a 48-DIP app strip and a 140-DIP status pill together,
+with a 6-DIP gap and 24-DIP end radii. The host reserves expansion space
+before opening a panel. Each frame samples the available physical pixels
+once for GPUI, the native click region and the material. The native region
+update runs on the window thread after paint to avoid re-entering GPUI.
+
+Glass crops the two islands to their occupied span. The shader takes the
+strip's horizontal offset and the pill's bounds for both the outline and
+the independent foreground samples. Acrylic clips two rounded rectangles
+directly. Only the connected app chooser needs a concave join and row bands.
+The WARP test `gpui_dock_islands_warp_tracks_fractional_dpi_and_clear_gap`
+compares synthetic coverage to the CPU contour at 100%, 125% and 150%.
+
 ### Shared Liquid lens verification
-A 56-DIP Dock strip has a 26.88-DIP optical shoulder with approximately
+The historical 56-DIP Dock fixture has a 26.88-DIP optical shoulder with approximately
 15.2 DIP of inward travel at the contour and a 1.48-DIP outward bend
 before the unmagnified center. A thin, backdrop-colored reflected rim uses one tap inside the
 already validated source crop; this does not extend capture or alter the

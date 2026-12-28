@@ -581,7 +581,7 @@ impl GlassPs {
                 vote.shape[0] = cb.panel[2];
                 vote.shape[1] = cb.panel[3];
             } else {
-                vote.reg[0] += (cb.shape[0] - cb.union[0]) * scale;
+                vote.reg[0] += (cb.shape[0] + cb.union[1] - cb.union[0]) * scale;
                 vote.reg[1] += (2.0 * cb.shape[1] - cb.union[2]) * scale;
                 vote.shape[0] = cb.union[0];
                 vote.shape[1] = cb.union[2] * 0.5;

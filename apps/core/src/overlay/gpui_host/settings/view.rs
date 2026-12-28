@@ -609,7 +609,7 @@ impl Settings {
                         .when(selected, |dot| dot.child(div().size(px(7.)).rounded(px(4.)).bg(fg))))
                     .child(label.to_owned()));
         } else if let Action::Page(page) = action {
-            button = button.w_full().justify_start().gap(px(7.)).px(px(6.))
+            button = button.w_full().justify_start().gap(px(6.)).px(px(6.))
                 .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD))
                 .child(glyph(page.icon(), 15., fg))
                 .child(div().flex_1().whitespace_nowrap().child(label.to_owned()))

@@ -6,6 +6,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 fn main() {
+    // A private stdin lease, with no tray, hooks or indexer.
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--wallpaper-player")]) {
+        nex_core::wallpaper::run_player(false);
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--wallpaper-probe")]) {
+        nex_core::wallpaper::run_player(true);
+        return;
+    }
     // Private pipe worker, not a launcher, CLI session or elevated helper.
     // Do this before attaching a console (which could replace inherited stdin).
     #[cfg(windows)]

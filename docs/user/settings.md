@@ -5,6 +5,26 @@ first launch. Most keys also appear in the in-app Settings view, which writes th
 same file. On the GPUI migration branch, the Settings window is native; removing
 its old WebView page does not change the configuration file or its location.
 
+## Wallpaper
+
+Open **Desktop → Wallpaper** or press **Ctrl+F** and search for
+“background”. Choose a JPG, PNG, BMP, MP4 or WebM file. For a web
+wallpaper, copy a direct HTTPS media link and select **Paste link**.
+Check the file name or host and choose **Apply wallpaper**. This action
+is independent of **Save** and **Revert**.
+
+* Windows applies pictures to all displays. Use **Windows Settings**
+  for slideshow, positioning and individual monitor backgrounds.
+* Nex loops a muted video across the desktop for this session. Playback
+  pauses during battery saver or when a foreground app covers the desktop.
+  Choose **Stop video** or quit Nex to reveal the Windows background.
+  A display layout change or an Explorer restart can end playback.
+  If the desktop layout or codec is unavailable, try a picture or an H.264 MP4.
+* Links download once after confirmation. Nex accepts direct media up to
+  128 MiB with a matching content type. Redirects, sign-in pages and HTML
+  are unsupported. Nex keeps up to two downloads of each format in
+  `%APPDATA%\Nex\wallpapers`. Keep the active picture in place.
+
 ## How changes take effect
 
 | Change | Applied |

@@ -177,6 +177,12 @@ mod gpui_settings_studio_tests {
         assert_eq!(initial_size(628., 516.), MIN_SIZE);
         assert_eq!(initial_size(800., 600.), (752., 492.));
         assert!(Page::ALL.into_iter().map(tab_width).sum::<f32>() <= MIN_SIZE.0);
+        // 13-DIP DM Sans Semibold advances rounded up, with the focus
+        // ring, border, padding, icon, gaps and unsaved marker present.
+        let chrome = 8. + 2. + 12. + 15. + 12. + 5.;
+        for (page, text) in Page::ALL.into_iter().zip([53., 77., 59., 44., 47.]) {
+            assert!(tab_width(page) >= chrome + text);
+        }
         for (w, h, preview) in [
             (912., 608., true), (784., 520., true), (783., 560., false),
             (736., 489., false), (580., 408., false), (1920., 1080., true),

@@ -3231,6 +3231,9 @@ impl RuntimeWorker {
                 }
             }
             OverlayEvent::Tick => {
+                // Reap a player which lost its Explorer surface or decoder.
+                // Use this existing tick instead of another polling thread.
+                crate::wallpaper::active();
                 self.sync_desktop();
                 // Game mode means never surface the progress window. Showing
                 // any top-level window while a game holds exclusive fullscreen

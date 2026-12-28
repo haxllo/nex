@@ -42,6 +42,7 @@ fn matches(query: &str) -> Vec<Hit> {
             let (title, extra) = match row {
                 BodyRow::Field(field) => (field.title(), aliases(field)),
                 BodyRow::Shortcut => ("Launcher shortcut", "hotkey keyboard record"),
+                BodyRow::Wallpaper => ("Wallpaper", "background picture photo video live web link"),
                 BodyRow::FolderTools => ("Indexed folders", "add folder paste path discovery roots locations"),
                 BodyRow::Section(_) | BodyRow::Folder(_) => continue,
             };
@@ -53,7 +54,7 @@ fn matches(query: &str) -> Vec<Hit> {
     }
     // Prefer direct hits over synonyms. Keep visual order within each group.
     if !query.is_empty() {
-        hits.sort_by_key(|hit| {
+        hits.sort_by_cached_key(|hit| {
             let title = hit.title.to_ascii_lowercase();
             if title == query { 0 } else if title.starts_with(&query) { 1 }
             else if title.contains(&query) { 2 } else { 3 }
@@ -114,7 +115,7 @@ impl Settings {
         self.motion = false;
         self.page = hit.page;
         self.scroll = ScrollHandle::new();
-        if let Some(index) = self.body_rows().iter().position(|row| *row == hit.row) {
+        if let Some(index) = dashboard_rows(hit.page, []).iter().position(|row| *row == hit.row) {
             self.scroll.scroll_to_item(index);
         }
         // Resolve the enabled action now. A stepper may be at either limit
@@ -217,6 +218,7 @@ mod gpui_settings_find_tests {
         assert_eq!(matches("  HOTkey   desktop ")[0].row, BodyRow::Shortcut);
         assert_eq!(matches("add folder")[0].row, BodyRow::FolderTools);
         assert_eq!(matches("dark")[0].row, BodyRow::Field(Field::Material));
+        assert_eq!(matches("live wallpaper")[0].row, BodyRow::Wallpaper);
         assert_eq!(matches("window capture")[0].row, BodyRow::Field(Field::AppBarGlass));
         assert!(matches("🦀").is_empty());
     }

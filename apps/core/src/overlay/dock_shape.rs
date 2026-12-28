@@ -10,10 +10,18 @@ pub(crate) enum SheetShape {
     Rounded,
     /// One sheet spanning the full window: a centered menu above a centered
     /// strip, with both `strip_h` and the remaining height as the menu.
+    /// `box_w > 0` selects the offset form instead: the strip plus one
+    /// growing box that morphs from the quick pill's rect (closed) to the
+    /// panel rect above the strip (open) — the pill surface itself expands,
+    /// in sheet-local px. `menu_w` is unused in that form.
     DockUnion {
         menu_w: u32,
         strip_w: u32,
         strip_h: u32,
+        box_x: u32,
+        box_y: u32,
+        box_w: u32,
+        box_h: u32,
     },
 }
 
@@ -25,13 +33,19 @@ impl SheetShape {
                 menu_w,
                 strip_w,
                 strip_h,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
             } => {
-                menu_w != 0
-                    && menu_w <= w
-                    && strip_w != 0
+                strip_w != 0
                     && strip_w <= w
                     && strip_h != 0
-                    && strip_h < h
+                    && if box_w > 0 {
+                        box_x + box_w <= w && box_y + box_h <= h && box_h > 0 && strip_h <= h
+                    } else {
+                        menu_w != 0 && menu_w <= w && strip_h < h
+                    }
             }
         }
     }
@@ -129,6 +143,43 @@ pub(crate) fn union_sdf(
     } else {
         narrow.min(corner(wide, -v, f))
     }
+}
+
+/// Signed distance to the strip + growing-box silhouette, negative inside.
+/// Sheet-local device pixels from the sheet's top-left. The box morphs from
+/// the pill rect to the panel rect; at rest it is disjoint from the strip,
+/// mid-morph it is the pill surface itself expanding upward.
+pub(crate) fn union_sdf_offset(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    strip_w: f32,
+    strip_h: f32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+) -> f32 {
+    let strip = vertical_box(
+        (x, y),
+        (w * 0.5, h - strip_h * 0.5),
+        (strip_w * 0.5, strip_h * 0.5),
+        radius,
+        radius,
+    );
+    if box_w <= 0.0 || box_h <= 0.0 {
+        return strip;
+    }
+    let grow = vertical_box(
+        (x, y),
+        (box_x + box_w * 0.5, box_y + box_h * 0.5),
+        (box_w * 0.5, box_h * 0.5),
+        radius,
+        radius,
+    );
+    strip.min(grow)
 }
 
 /// Rightmost inside x for a row, used to build the Win32 input region.
@@ -247,6 +298,30 @@ mod tests {
                 strip_h
             ) > 0.0
         );
+    }
+
+    #[test]
+    fn offset_union_box_morphs_from_pill_to_panel() {
+        // Sheet 521x524 (panel 460 + gap 8 + strip 56). Closed: the box is
+        // the pill rect at the bottom right. Open: the box is the panel
+        // rect above the strip. The strip stays centered throughout.
+        let (w, h, r) = (521.0, 524.0, 16.0);
+        let closed = |x: f32, y: f32| {
+            union_sdf_offset(x, y, w, h, r, 209.0, 56.0, 373.0, 468.0, 148.0, 56.0) < 0.0
+        };
+        assert!(closed(260.0, 496.0)); // strip center
+        assert!(closed(440.0, 496.0)); // pill center
+        assert!(!closed(369.0, 496.0)); // strip/pill gap
+        assert!(!closed(440.0, 200.0)); // no panel yet
+        let open = |x: f32, y: f32| {
+            union_sdf_offset(x, y, w, h, r, 209.0, 56.0, 137.0, 0.0, 384.0, 460.0) < 0.0
+        };
+        assert!(open(260.0, 496.0)); // strip center
+        assert!(open(440.0, 200.0)); // panel
+        assert!(open(150.0, 200.0)); // panel left edge overhangs the strip
+        assert!(!open(100.0, 200.0)); // left of the panel
+        assert!(!open(440.0, 492.0)); // the gap below the panel
+        assert!(!open(369.0, 496.0)); // strip/pill gap is still clear
     }
 
     #[test]

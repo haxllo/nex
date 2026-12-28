@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct Reading {
+pub(crate) struct Reading {
     pub token: u64,
     pub level: Option<u8>,
 }
@@ -38,14 +38,14 @@ impl State {
         true
     }
 }
-pub(super) struct Worker {
+pub(crate) struct Worker {
     state: Arc<Mutex<State>>,
     wake: mpsc::SyncSender<()>,
     next: Instant,
     visible: bool,
 }
 impl Worker {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let (tx, rx) = mpsc::sync_channel(1);
         let shared = state.clone();
@@ -60,7 +60,7 @@ impl Worker {
             visible: false,
         }
     }
-    pub(super) fn update(&mut self, hwnd: isize, shown: bool, force: bool) -> bool {
+    pub(crate) fn update(&mut self, hwnd: isize, shown: bool, force: bool) -> bool {
         let now = Instant::now();
         let probe = force || self.visible != shown || (shown && now >= self.next);
         self.visible = shown;
@@ -78,10 +78,10 @@ impl Worker {
         }
         std::mem::take(&mut s.dirty)
     }
-    pub(super) fn reading(&self) -> Reading {
+    pub(crate) fn reading(&self) -> Reading {
         self.state.lock().map(|s| s.read).unwrap_or_default()
     }
-    pub(super) fn set(&self, hwnd: isize, token: u64, percent: u8) {
+    pub(crate) fn set(&self, hwnd: isize, token: u64, percent: u8) {
         let current = Target::for_window(hwnd);
         if let Ok(mut s) = self.state.lock()
             && current.is_some()

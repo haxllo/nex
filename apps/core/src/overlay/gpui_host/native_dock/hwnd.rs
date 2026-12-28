@@ -202,11 +202,43 @@ fn material_sheets(area: super::model::HitArea, dpi: u32) -> MaterialSheets {
     let strip_w = DRAWN_STRIP
         .with(|cell| cell.get())
         .map_or(area.strip_width, |drawn| drawn.clamp(0, area.width));
-    let shape = if area.menu_height > 0 {
-        SheetShape::DockUnion {
-            menu_w: area.menu_width.clamp(0, w) as u32,
-            strip_w: strip_w.max(0) as u32,
-            strip_h: area.strip_height.clamp(0, h) as u32,
+    let shape = if area.menu_height > 0 || area.pill_width > 0 {
+        if area.quick_h > 0 || area.menu_height == 0 {
+            // One unified sheet for strip + morphing box, the same way the
+            // app menu shares its sheet with the strip. The box interpolates
+            // from the pill rect (closed) to the panel rect (open) with the
+            // picker's own morph progress, so the pill surface itself grows.
+            let (panel_x, _, panel_w, _) = area.panel_rect();
+            let t = if area.quick_h > 0 {
+                MENU_PROGRESS.get().clamp(0., 1.)
+            } else {
+                0.
+            };
+            let sheet_h = (h - area.top()) as f32;
+            let lerp = |a: f32, b: f32| a + (b - a) * t;
+            let box_x = lerp(area.pill_left() as f32, panel_x as f32);
+            let box_w = lerp(area.pill_width as f32, panel_w as f32);
+            let box_y = lerp(sheet_h - area.strip_height as f32, 0.);
+            let box_bottom = lerp(sheet_h, area.quick_h as f32);
+            SheetShape::DockUnion {
+                menu_w: area.menu_width.clamp(0, w) as u32,
+                strip_w: strip_w.max(0) as u32,
+                strip_h: area.strip_height.clamp(0, h) as u32,
+                box_x: box_x.round().clamp(0., w as f32) as u32,
+                box_y: box_y.round().clamp(0., h as f32) as u32,
+                box_w: box_w.round().clamp(0., w as f32) as u32,
+                box_h: (box_bottom - box_y).round().clamp(0., h as f32) as u32,
+            }
+        } else {
+            SheetShape::DockUnion {
+                menu_w: area.menu_width.clamp(0, w) as u32,
+                strip_w: strip_w.max(0) as u32,
+                strip_h: area.strip_height.clamp(0, h) as u32,
+                box_x: 0,
+                box_y: 0,
+                box_w: 0,
+                box_h: 0,
+            }
         }
     } else {
         SheetShape::Rounded
@@ -271,7 +303,7 @@ fn apply_input_region(raw: isize, area: super::model::HitArea, dpi: u32) -> bool
     if HIT.get() == Some(area) {
         return true;
     }
-    let installed = if area.menu_height > 0 {
+    let installed = if area.menu_height > 0 && area.quick_h == 0 {
         use crate::overlay::dock_shape::union_right_edge;
         let (w, h) = (area.width as f32, (area.height - area.top()) as f32);
         let (menu_w, strip_w, strip_h) = (
@@ -293,16 +325,36 @@ fn apply_input_region(raw: isize, area: super::model::HitArea, dpi: u32) -> bool
             true
         })
     } else {
+        // The strip and the quick pill are disjoint islands, and the panel
+        // above the pill joins them only while it is open.
         let frame = Rect { left: 0, top: 0, width: area.width, height: area.height };
         let width = area.strip_width.min(area.width);
         let height = area.strip_height.min(area.height);
-        let Some(strip) = Contour::measured(frame, Rect {
+        let strip = Rect {
             left: super::model::strip_offset_px(area.width, width),
             top: area.height - height,
             width,
             height,
-        }, dpi) else { return false };
-        owned_contour::install(raw as _, [strip])
+        };
+        let mut rects = vec![strip];
+        if area.pill_width > 0 {
+            rects.push(Rect {
+                left: area.pill_left(),
+                top: area.height - area.strip_height,
+                width: area.pill_width,
+                height: area.strip_height,
+            });
+        }
+        if area.quick_h > 0 {
+            let (left, top, width, height) = area.panel_rect();
+            rects.push(Rect { left, top, width, height });
+        }
+        let mut contours = Vec::with_capacity(rects.len());
+        for rect in rects {
+            let Some(contour) = Contour::measured(frame, rect, dpi) else { return false };
+            contours.push(contour);
+        }
+        owned_contour::install(raw as _, contours)
     };
     if !installed {
         return false;
@@ -324,6 +376,7 @@ fn gpui_dock_union_has_no_gap_and_clears_exterior_corners() {
             menu_width: px(163),
             menu_height: px(184) - px(56),
             radius: px(16),
+            pill_width: 0, pill_gap: 0, quick_h: 0,
         };
         let shape = material_sheets(area, dpi);
         assert!(shape.sheet.shape.is_union());
@@ -346,13 +399,14 @@ fn gpui_dock_union_has_no_gap_and_clears_exterior_corners() {
         let single = super::model::HitArea {
             width: px(117), height: px(56), strip_width: px(117), menu_width: px(117),
             strip_height: px(56), menu_height: 0, radius: area.radius,
+            pill_width: 0, pill_gap: 0, quick_h: 0,
         };
         assert!(!material_sheets(single, dpi).sheet.shape.is_union());
     }
 }
 
 fn work_area_placement(
-    r: RECT, dpi: u32, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool,
+    r: RECT, dpi: u32, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool, quick_h: f32,
 ) -> Option<(i32, i32, super::model::HitArea)> {
     let scale = dpi as f32 / 96.;
     let work_w = r.right - r.left;
@@ -360,8 +414,10 @@ fn work_area_placement(
     if dpi == 0 || work_w < 1 || work_h < 1 { return None; }
     let work_dip = (work_w as f32 / scale, work_h as f32 / scale);
     // Menu changes only replace the visible region, never the HWND or
-    // either swap chain. Reserve enough for the largest current group.
-    let (mut w, h) = super::model::size(groups, max_rows.max(rows), work_dip.0, work_dip.1);
+    // either swap chain. Reserve enough for the largest current group, and
+    // for the quick panel so opening it cannot resize the client either.
+    let reserved = max_rows.max(rows).max(super::model::QUICK_RESERVE_ROWS);
+    let (mut w, h) = super::model::size(groups, reserved, work_dip.0, work_dip.1);
     let (_, visible_h) = super::model::size(groups, rows, work_dip.0, work_dip.1);
     // Reserve the preview width too: widening only while previewing resized
     // the HWND on every Alt+Tab and flashed the retained strip frame beside
@@ -369,6 +425,7 @@ fn work_area_placement(
     // transparent and click-through like the reserved menu height.
     w = w.max(super::model::clamped_width(super::thumbnail::WIDTH, work_dip.0));
     let (mut strip_w, strip_h) = super::model::size(groups, 0, work_dip.0, work_dip.1);
+    // (Pill/panel width is reserved below, after the held strip settles.)
     if let Some(hold) = hold {
         // Keep the larger pre-transition strip so an animated collapse is
         // never clipped by the window edge. The view settles it with a
@@ -379,21 +436,50 @@ fn work_area_placement(
             w = w.max(strip_w);
         }
     }
+    // Reserve the pill island right of the strip and the panel that expands
+    // from it: the panel's left edge stays on the pill's left edge and grows
+    // rightwards, so the client needs strip + gap + panel on the right side
+    // of the centered strip. This reservation is deliberately not capped by
+    // the strip's MAX_WIDTH: a 1024 DIP cap squeezed the panel below its 384
+    // DIP layout once several apps were running.
+    w = w.max(
+        (strip_w + 2. * (super::model::PILL_GAP + super::model::PANEL_W))
+            .min((work_dip.0 - 12.).max(1.)),
+    );
     let chooser_w = if preview {
         super::thumbnail::WIDTH
     } else {
         super::model::menu_width()
     };
-    let menu_w = chooser_w.min(w).max(0.);
+    let quick_h = quick_h.min((h - 6.).max(0.));
     let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    let strip_w_px = (strip_w * scale).round() as i32;
+    let strip_h_px = (strip_h * scale).round() as i32;
+    let pill_gap_px = (super::model::PILL_GAP * scale).round() as i32;
+    let pill_w_px = (super::model::PILL_W * scale).round() as i32;
+    let pill_left_px = super::model::strip_offset_px(w, strip_w_px) + strip_w_px + pill_gap_px;
+    let available_px = (w - pill_left_px).max(0);
+    let panel_px = (super::model::PANEL_W * scale).round() as i32;
+    let menu_w_px = if quick_h > 0. || (rows == 0 && !preview) {
+        panel_px.min(available_px)
+    } else {
+        ((chooser_w * scale).round() as i32).min(w)
+    };
     let area = super::model::HitArea {
         width: w,
         height: h,
-        strip_width: (strip_w * scale).round() as i32,
-        strip_height: (strip_h * scale).round() as i32,
-        menu_width: (menu_w * scale).round() as i32,
-        menu_height: (visible_h * scale).round() as i32 - (strip_h * scale).round() as i32,
+        strip_width: strip_w_px,
+        strip_height: strip_h_px,
+        menu_width: menu_w_px.max(0),
+        menu_height: if quick_h > 0. {
+            (quick_h * scale).round() as i32
+        } else {
+            (visible_h * scale).round() as i32 - strip_h_px
+        },
         radius: (super::model::RADIUS * scale).round() as i32,
+        pill_width: pill_w_px,
+        pill_gap: pill_gap_px,
+        quick_h: (quick_h * scale).round() as i32,
     };
     let x = super::model::dock_left_px(r.left, work_w, w, area.strip_width);
     let y = (r.bottom - h - (super::model::BOTTOM_GAP * scale).round() as i32).max(r.top);
@@ -405,16 +491,17 @@ fn gpui_dock_open_promote_and_close_never_resize_the_client() {
     let work = RECT { left: -1919, top: 30, right: 0, bottom: 1080 };
     for dpi in [96, 120, 144, 168] {
         for groups in [1, 2, 3, 5] {
-            let (x, y, closed) = work_area_placement(work, dpi, groups, 0, 6, None, false).unwrap();
+            let (x, y, closed) = work_area_placement(work, dpi, groups, 0, 6, None, false, 0.).unwrap();
             let strip = material_sheets(closed, dpi).sheet;
             for rows in [1, 3, 6, 0] {
-                let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None, false).unwrap();
+                let (left, top, area) = work_area_placement(work, dpi, groups, rows, 6, None, false, 0.).unwrap();
                 assert_eq!((left, top, area.width, area.height), (x, y, closed.width, closed.height));
-                assert_eq!(area.strip_width, strip.w);
+                assert_eq!(area.strip_width, closed.strip_width);
                 assert_eq!(area.top() + area.menu_height, strip.y);
                 let sheet = material_sheets(area, dpi).sheet;
                 assert_eq!(sheet.y + sheet.h, area.height);
-                assert_eq!(sheet.shape.is_union(), rows > 0);
+                // Strip and pill share one sheet now, open or closed.
+                assert!(sheet.shape.is_union());
             }
         }
     }
@@ -431,7 +518,7 @@ fn gpui_dock_maximized_work_area_covers_the_lens_even_with_a_reserved_bottom_edg
             let work = RECT { left: -1920, top: px(30.), right: 0, bottom: 1080 - taskbar };
             let source = (work.left + 2, work.top + 2, work.right - 2, work.bottom - 2);
             for rows in [0, 1, 20] {
-                let (x, y, area) = work_area_placement(work, dpi, 5, rows, 20, None, false).unwrap();
+                let (x, y, area) = work_area_placement(work, dpi, 5, rows, 20, None, false, 0.).unwrap();
                 let layout = material_sheets(area, dpi);
                 let size = (area.width as u32, area.height as u32);
                 let crops = placement_test_crops(size, dpi, layout.optical(), (x, y), source).unwrap();
@@ -455,8 +542,18 @@ fn preview_never_resizes_the_client_and_respects_work_area() {
         for width in [320, 1920] {
             let work = RECT { left: 0, top: 0, right: width, bottom: 720 };
             let rows = super::thumbnail::ROWS;
-            let (px, py, plain) = work_area_placement(work, dpi, 1, rows, rows, None, false).unwrap();
-            let (x, y, area) = work_area_placement(work, dpi, 1, rows, rows, None, true).unwrap();
+            let (px, py, plain) = work_area_placement(work, dpi, 1, rows, rows, None, false, 0.).unwrap();
+            let (x, y, area) = work_area_placement(work, dpi, 1, rows, rows, None, true, 0.).unwrap();
+            let (qx, qy, quick) = work_area_placement(work, dpi, 1, 0, rows, None, false, 300.).unwrap();
+            // The quick panel repaints inside the same reserved client too.
+            assert_eq!((qx, qy, quick.width, quick.height), (px, py, plain.width, plain.height));
+            assert!(quick.quick_h > 0 && quick.menu_height > 0);
+            // On a work area wide enough for the reservation the pill sits
+            // fully inside the client; tiny monitors clamp and scroll.
+            if width == 1920 {
+                assert!(quick.pill_left() + quick.pill_width <= quick.width);
+                assert!(quick.panel_rect().0 + quick.panel_rect().2 <= quick.width);
+            }
             // Preview only repaints inside the reserved client; the HWND,
             // strip geometry and work-area fit are identical either way.
             assert_eq!((x, y, area.width, area.height), (px, py, plain.width, plain.height));
@@ -472,7 +569,7 @@ fn preview_never_resizes_the_client_and_respects_work_area() {
 }
 
 pub(super) fn place(
-    raw: isize, anchor: isize, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool,
+    raw: isize, anchor: isize, groups: usize, rows: usize, max_rows: usize, hold: Option<f32>, preview: bool, quick_h: f32,
 ) -> bool {
     if raw == 0 || anchor == 0 {
         return false;
@@ -495,7 +592,7 @@ pub(super) fn place(
         // margin rather than on top of maximized windows above it.
         let mut base = mi.rcWork;
         base.bottom += super::reserve::reserved_bottom_px();
-        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, max_rows, hold, preview) else {
+        let Some((x, y, area)) = work_area_placement(base, dpi, groups, rows, max_rows, hold, preview, quick_h) else {
             return false;
         };
         let (w, h) = (area.width, area.height);
@@ -627,7 +724,7 @@ mod desktop_tests {
         let _guard = TestWindow(hwnd);
         let raw = hwnd as isize;
         assert!(configure(raw));
-        assert!(place(raw, raw, 3, 0, 3, None, false));
+        assert!(place(raw, raw, 3, 0, 3, None, false, 0.));
         assert!(revealable(raw)); // correct real client bounds and nonactivating style
         assert_ne!(crate::overlay::probe::cloaked(hwnd), 0);
         unsafe {

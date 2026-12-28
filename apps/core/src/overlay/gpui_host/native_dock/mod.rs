@@ -3,6 +3,7 @@
 //! presentation. The runtime owns Explorer and its independent recovery route.
 mod hwnd;
 mod label;
+pub(crate) mod quick;
 pub(crate) mod switcher;
 mod thumbnail;
 mod reserve;
@@ -33,6 +34,7 @@ pub(crate) enum Event {
     Fallback(u32),
     Action(u32, DockTarget, DockAction),
     Library(u32),
+    Quick(u32, quick::Request),
 }
 pub(crate) struct FrameReceipt {
     pub(super) viewport: (i32, i32),
@@ -570,7 +572,7 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
             if crate::overlay::refraction::launcher::capture_excluded(raw) != exclude {
                 crate::overlay::refraction::set_capture_exclusion(raw, exclude);
             }
-            let Ok((groups, rows, max_rows, hold, preview)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
+            let Ok((groups, rows, max_rows, hold, preview, quick_rows)) = handle.update(cx, |dock, _, cx| dock.update(frame, cx)) else {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             };
@@ -578,7 +580,7 @@ pub(super) fn start(cx: &mut App, proxy: Proxy) {
                 continue;
             }
             let previous_height = hwnd::menu_height();
-            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, max_rows, hold, preview) {
+            if !hwnd::place(HWND_NATIVE.load(Ordering::Acquire), anchor, groups, rows, max_rows, hold, preview, quick_rows) {
                 send(&proxy, Event::Failed(epoch));
                 continue;
             }

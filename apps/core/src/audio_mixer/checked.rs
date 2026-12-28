@@ -19,6 +19,7 @@ impl Flow {
         }
     }
 }
+#[derive(Clone)]
 pub(crate) enum Action {
     Endpoint {
         flow: Flow,

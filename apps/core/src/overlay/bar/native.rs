@@ -8,12 +8,12 @@ mod owner;
 pub(super) use owner::run;
 mod acrylic;
 pub(in crate::overlay) use acrylic::{acrylic_allowed, acrylic_refusal, set_desktop_acrylic};
-mod calendar;
-mod center;
-mod clock;
+pub(in crate::overlay) mod calendar;
+pub(in crate::overlay) mod center;
+pub(in crate::overlay) mod clock;
 mod level_policy;
 mod menu;
-mod menu_model;
+pub(in crate::overlay) mod menu_model;
 mod menu_policy;
 mod policy;
 mod render;
@@ -32,7 +32,7 @@ use std::{
 use window::Band;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hit {
+pub(crate) enum Hit {
     Menu,
     Controls,
     Search,
@@ -63,9 +63,9 @@ impl Hit {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct Clock {
-    date: String,
-    time: String,
+pub(crate) struct Clock {
+    pub(crate) date: String,
+    pub(crate) time: String,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Model {

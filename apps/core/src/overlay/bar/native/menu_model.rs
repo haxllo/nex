@@ -7,7 +7,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Rail {
+pub(crate) enum Rail {
     Brightness,
     Output,
     Input,
@@ -15,7 +15,7 @@ pub(super) enum Rail {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum Choice {
+pub(crate) enum Choice {
     ClockTab(bool),
     Navigate(Page),
     Media(super::center::MediaButton),
@@ -43,7 +43,7 @@ pub(super) enum Choice {
     },
 }
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Row {
+pub(crate) struct Row {
     pub bluetooth_class: Option<u32>,
     pub meta: Option<String>,
     pub label: String,
@@ -55,7 +55,7 @@ pub(super) struct Row {
     pub level: Option<u8>,
 }
 impl Row {
-    pub(super) fn new(
+    pub(crate) fn new(
         label: impl Into<String>,
         detail: impl Into<String>,
         choice: Option<Choice>,
@@ -72,7 +72,7 @@ impl Row {
             level: None,
         }
     }
-    pub(super) fn heading(s: &str) -> Self {
+    pub(crate) fn heading(s: &str) -> Self {
         Self {
             heading: true,
             ..Self::new(s, "", None)
@@ -80,7 +80,7 @@ impl Row {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Panel {
+pub(crate) struct Panel {
     pub title: &'static str,
     pub badge: &'static str,
     pub rows: Vec<Row>,
@@ -101,19 +101,19 @@ pub(super) fn kind(hit: Hit) -> Option<&'static str> {
         _ => None,
     }
 }
-pub(super) fn unique_radio(machine: &Status, hit: Hit) -> Option<&RadioSwitch> {
+pub(crate) fn unique_radio(machine: &Status, hit: Hit) -> Option<&RadioSwitch> {
     let kind = kind(hit)?;
     let mut radios = machine.radios.iter().filter(|r| r.kind == kind);
     let one = radios.next()?;
     (radios.next().is_none() && one.controllable && !one.device_id.is_empty()).then_some(one)
 }
-pub(super) fn shown(s: &str) -> String {
+pub(crate) fn shown(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(180).collect()
 }
 pub(super) fn capture(hit: Hit, game_mode: bool, machine: &Status) -> Panel {
     capture_with_settings(hit, game_mode, machine, false)
 }
-pub(super) fn capture_with_settings(
+pub(crate) fn capture_with_settings(
     hit: Hit,
     game_mode: bool,
     machine: &Status,
@@ -396,7 +396,7 @@ pub(super) fn selectable(rows: &[Row], current: Option<usize>, forward: bool) ->
     }
     None
 }
-pub(super) fn radio_action<'a>(
+pub(crate) fn radio_action<'a>(
     hit: Hit,
     requested: Hit,
     on: bool,

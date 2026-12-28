@@ -8,7 +8,7 @@ use super::{
 use crate::status::Status;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Page {
+pub(crate) enum Page {
     Home,
     Outputs,
     Mixer,
@@ -17,6 +17,12 @@ pub(super) enum Page {
     Display,
     Network,
     Bluetooth,
+    /// Dock quick-settings Power page.
+    Power,
+    /// Dock quick-settings calendar page.
+    Calendar,
+    /// Dock quick-settings Nex/tray menu page.
+    Menu,
 }
 
 fn route(label: &str, detail: impl Into<String>, dest: Page) -> Row {
@@ -34,13 +40,15 @@ pub(super) fn mic_output(machine: &Status) -> Option<String> {
 }
 
 impl Page {
-    pub(super) fn source(self) -> Hit {
+    pub(crate) fn source(self) -> Hit {
         match self {
             Self::Home | Self::Tools => Hit::Controls,
             Self::Outputs | Self::Mixer | Self::Playing => Hit::Sound,
             Self::Network => Hit::Network,
             Self::Bluetooth => Hit::Bluetooth,
             Self::Display => Hit::Display,
+            Self::Power | Self::Menu => Hit::Controls,
+            Self::Calendar => Hit::Clock,
         }
     }
 
@@ -61,10 +69,44 @@ impl Page {
         usize::from(self != Self::Home)
     }
 
-    pub(super) fn panel(self, machine: &Status, dock_auto_hide: bool) -> Panel {
+    pub(crate) fn panel(self, machine: &Status, dock_auto_hide: bool) -> Panel {
         let mut detail = match self {
             Self::Home => return home_panel(machine, dock_auto_hide, &HomeMedia::default()),
             Self::Playing => return playing_panel(machine, &HomeMedia::default()),
+            Self::Power => {
+                let mut rows = Vec::new();
+                if let Some(b) = machine.battery {
+                    rows.push(Row::new(
+                        "Battery",
+                        format!("{}%", b.percent.min(100)),
+                        None,
+                    ));
+                }
+                rows.push(Row::new(
+                    "Power settings",
+                    "",
+                    Some(Choice::Quick(QuickAction::Power)),
+                ));
+                Panel {
+                    title: "Power",
+                    badge: "",
+                    rows,
+                }
+            }
+            Self::Calendar => Panel {
+                title: "Calendar",
+                badge: "",
+                rows: vec![Row::new(
+                    "Date & time settings",
+                    "",
+                    Some(Choice::DateTimeSettings),
+                )],
+            },
+            Self::Menu => Panel {
+                title: "Nex",
+                badge: "",
+                rows: Vec::new(),
+            },
             Self::Tools => {
                 let quick = |label, action| Row::new(label, "", Some(Choice::Quick(action)));
                 Panel {
@@ -181,14 +223,14 @@ impl HomeRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MediaButton {
+pub(crate) enum MediaButton {
     Previous,
     PlayPause,
     Next,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum QuickAction {
+pub(crate) enum QuickAction {
     Focus,
     Cast,
     NightLight,
@@ -545,7 +587,7 @@ pub(super) fn playing_panel(machine: &Status, media: &HomeMedia) -> Panel {
 /// Invoke documented Windows shortcuts only from a validated explicit tile
 /// click, after the popup has relinquished focus. Never release a modifier
 /// that the user actually holds; the equivalent settings route is a fallback.
-pub(super) fn open_shell_shortcut(key: u16, fallback: &'static str, what: &'static str) {
+pub(crate) fn open_shell_shortcut(key: u16, fallback: &'static str, what: &'static str) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -661,7 +703,8 @@ impl Page {
             Self::Network | Self::Bluetooth => Some(0),
             Self::Playing => Some(1),
             Self::Outputs | Self::Display => Some(2),
-            Self::Mixer | Self::Tools => Some(3),
+            Self::Mixer | Self::Tools | Self::Power => Some(3),
+            Self::Calendar | Self::Menu => Some(0),
         }
     }
 

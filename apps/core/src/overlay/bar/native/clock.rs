@@ -15,7 +15,7 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::w;
 
-pub(super) fn label(buf: &[u16], n: i32) -> Option<String> {
+pub(crate) fn label(buf: &[u16], n: i32) -> Option<String> {
     let used = buf.get(..usize::try_from(n).ok()?)?.strip_suffix(&[0])?;
     (!used.is_empty()).then(|| String::from_utf16_lossy(used))
 }
@@ -32,7 +32,7 @@ fn strip_picture(order: u16) -> *const u16 {
 
 // Older notification timestamps must keep the year. Only the strip
 // abbreviates today's date; both dates still share local time formatting.
-pub(super) fn sample(at: &SYSTEMTIME) -> Clock {
+pub(crate) fn sample(at: &SYSTEMTIME) -> Clock {
     format_sample(at, None)
 }
 
@@ -72,7 +72,7 @@ fn next_minute(second: u16, millis: u16) -> Duration {
     Duration::from_millis(60_000 - (u64::from(second.min(59)) * 1000 + u64::from(millis.min(999))))
 }
 
-pub(super) fn read(now: Instant) -> (Clock, Instant) {
+pub(crate) fn read(now: Instant) -> (Clock, Instant) {
     let mut at = SYSTEMTIME::default();
     unsafe { GetLocalTime(&mut at) };
     // Query on the minute, not on every paint. A missing order leaves

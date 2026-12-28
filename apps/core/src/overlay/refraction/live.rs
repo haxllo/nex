@@ -1490,7 +1490,7 @@ mod in_place_tests {
             strip.hwnd, strip.epoch, strip.geometry.size, 96,
             [Some(Sheet {
                 x: 20, y: 0, w: 200, h: 184, radius_dip: 16,
-                shape: SheetShape::DockUnion { menu_w: 163, strip_w: 200, strip_h: 56 },
+                shape: SheetShape::DockUnion { menu_w: 163, strip_w: 200, strip_h: 56, box_x: 0, box_y: 0, box_w: 0, box_h: 0 },
             }), None],
             strip.origin, strip.backdrop,
         ).unwrap();
@@ -1553,6 +1553,7 @@ mod in_place_tests {
             x: 0, y: 0, w: 209, h: 184, radius_dip: 16,
             shape: crate::overlay::dock_shape::SheetShape::DockUnion {
                 menu_w: 163, strip_w: 209, strip_h: 56,
+                box_x: 0, box_y: 0, box_w: 0, box_h: 0,
             },
         };
         let plan = Plan::measure(

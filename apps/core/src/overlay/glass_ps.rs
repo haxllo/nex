@@ -116,6 +116,9 @@ pub struct Look {
     /// Dock + menu union sheet parameters: menu half width, strip half width,
     /// menu height (CSS px) and 1 when active. Zero for ordinary rounded sheets.
     pub union_shape: [f32; 4],
+    /// Offset-union panel/pill boxes: centre offset from sheet centre, half extents (CSS px). Zero unless union_shape.w == 2.
+    pub panel_shape: [f32; 4],
+    pub pill_shape: [f32; 4],
 }
 
 impl Look {
@@ -149,6 +152,8 @@ impl Look {
             fade: 1.0,
             sample_offset: (0, 0),
             union_shape: [0.0; 4],
+            panel_shape: [0.0; 4],
+            pill_shape: [0.0; 4],
         }
     }
 
@@ -212,6 +217,8 @@ impl Look {
             fade: 1.0,
             sample_offset: (0, 0),
             union_shape: [0.0; 4],
+            panel_shape: [0.0; 4],
+            pill_shape: [0.0; 4],
         }
     }
 }
@@ -274,6 +281,8 @@ impl Look {
             fade: 1.0,
             sample_offset: (0, 0),
             union_shape: [0.0; 4],
+            panel_shape: [0.0; 4],
+            pill_shape: [0.0; 4],
         }
     }
 }
@@ -303,6 +312,8 @@ struct Cb {
     liquid: [f32; 4],
     fade: [f32; 4],
     union: [f32; 4],
+    panel: [f32; 4],
+    pill: [f32; 4],
 }
 
 const MAX_LENSES: usize = 8;
@@ -559,7 +570,23 @@ impl GlassPs {
 
     fn stage_ink(&self, ink: &SurfaceInk, srv: &ID3D11ShaderResourceView, cb: &Cb) {
         let mut vote = *cb;
-        if cb.union[3] > 0.5 {
+        if cb.union[3] > 1.5 {
+            // Offset Dock sheet: `uPanel` is the morphing pill/panel box,
+            // `uUnion.x`/`uUnion.z` are the strip's half width and height.
+            // Give the box and strip their own independent ink votes.
+            let scale = cb.shape[3];
+            if ink.dock_menu {
+                vote.reg[0] += (cb.shape[0] + cb.panel[0] - cb.panel[2]) * scale;
+                vote.reg[1] += (cb.shape[1] + cb.panel[1] - cb.panel[3]) * scale;
+                vote.shape[0] = cb.panel[2];
+                vote.shape[1] = cb.panel[3];
+            } else {
+                vote.reg[0] += (cb.shape[0] - cb.union[0]) * scale;
+                vote.reg[1] += (2.0 * cb.shape[1] - cb.union[2]) * scale;
+                vote.shape[0] = cb.union[0];
+                vote.shape[1] = cb.union[2] * 0.5;
+            }
+        } else if cb.union[3] > 0.5 {
             // Vote in either the centered menu or the bottom strip. Change
             // only the ink pass's bounds, not the lens or source texture.
             let half_row = cb.union[if ink.dock_menu { 0 } else { 1 }];
@@ -865,6 +892,8 @@ impl GlassPs {
             liquid: [look.liquid_width, look.liquid_radius, 0.0, 0.0],
             fade: [look.fade.clamp(0.0, 1.0); 4],
             union: look.union_shape,
+            panel: look.panel_shape,
+            pill: look.pill_shape,
             ..Cb::default()
         }
     }

@@ -21,7 +21,7 @@
 
 #[cfg(feature = "gpui-panel")]
 use native::run;
-mod brightness;
+pub(crate) mod brightness;
 mod brightness_io;
 #[cfg(feature = "gpui-panel")]
 pub(super) mod native;

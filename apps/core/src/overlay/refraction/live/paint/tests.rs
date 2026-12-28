@@ -93,7 +93,7 @@ fn gpui_dock_union_votes_menu_and_strip_ink_independently() {
         let w = strip_w.max(163);
         let sheet = Sheet {
             x: (size.0 - w) / 2, y: 0, w, h: size.1, radius_dip: 16,
-            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56, box_x: 0, box_y: 0, box_w: 0, box_h: 0 },
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56 },
         };
         let geometry = Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap();
         for menu_bright in [false, true] {
@@ -139,7 +139,7 @@ fn gpui_dock_expanding_menu_requalifies_ink_on_a_retained_frame() {
     let geometry = |y| {
         let sheet = Sheet {
             x: 0, y, w: size.0, h: size.1 - y, radius_dip: 16,
-            shape: SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56, box_x: 0, box_y: 0, box_w: 0, box_h: 0 },
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56 },
         };
         Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap()
     };
@@ -177,7 +177,7 @@ fn gpui_dock_menu_morph_keeps_the_strip_on_a_retained_frame() {
         let shape = if y == 184 {
             SheetShape::Rounded
         } else {
-            SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56, box_x: 0, box_y: 0, box_w: 0, box_h: 0 }
+            SheetShape::DockUnion { menu_w: 163, strip_w: size.0, strip_h: 56 }
         };
         let sheet = Sheet { x: 0, y, w: size.0, h: size.1 - y, radius_dip: 16, shape };
         Geometry::measure(size, 96, [Some(sheet), None], (0, 0), bounds, bounds).unwrap()
@@ -197,6 +197,42 @@ fn gpui_dock_menu_morph_keeps_the_strip_on_a_retained_frame() {
 }
 
 #[test]
+fn gpui_dock_islands_warp_tracks_fractional_dpi_and_clear_gap() {
+    use crate::overlay::dock_shape::{SheetShape, union_sdf_offset};
+    let (dev, ctx) = warp();
+    let bounds = Rect { l: 0, t: 0, r: 960, b: 640 };
+    let source = sample_fixture(&dev, (960, 640), 180);
+    for dpi in [96u32, 120, 144] {
+        let px = |dip: u32| (dip * dpi + 48) / 96;
+        let (strip_w, strip_h) = (px(191), px(48));
+        let box_x = strip_w + px(6);
+        for (box_w, box_h) in [(px(140), strip_h), (px(384), px(300))] {
+            let size = (box_x + box_w, box_h);
+            let sheet = Sheet {
+                x: 0, y: 0, w: size.0, h: size.1, radius_dip: 24,
+                shape: SheetShape::DockIslands { strip_x: 0, strip_w, strip_h, box_x, box_w, box_h },
+            };
+            let geometry = Geometry::measure(size, dpi, [Some(sheet), None], (20, 20), bounds, bounds).unwrap();
+            let lens = Composite::new(&dev, &ctx, geometry).unwrap();
+            let output = surface(&dev, size).unwrap();
+            lens.draw(&source).unwrap();
+            lens.compose(&output, &rtv(&dev, &output).unwrap());
+            let pixels = readback(&dev, &ctx, &output, size);
+            for (i, pixel) in pixels.iter().enumerate() {
+                let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+                let d = union_sdf_offset(
+                    x as f32 + 0.5, y as f32 + 0.5, 0., size.1 as f32, px(24) as f32,
+                    strip_w as f32, strip_h as f32, box_x as f32, box_w as f32, box_h as f32,
+                );
+                if d.abs() > 1.0 {
+                    assert_eq!(pixel[3], if d < 0. { 255 } else { 0 }, "dpi={dpi} ({x},{y})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn gpui_dock_union_warp_matches_the_outer_contour() {
     use crate::overlay::dock_shape::{SheetShape, union_sdf};
 
@@ -207,7 +243,7 @@ fn gpui_dock_union_warp_matches_the_outer_contour() {
         let size = (strip_w.max(163), 200);
         let sheet = Sheet {
             x: 0, y: 0, w: size.0, h: size.1, radius_dip: 16,
-            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56, box_x: 0, box_y: 0, box_w: 0, box_h: 0 },
+            shape: SheetShape::DockUnion { menu_w: 163, strip_w, strip_h: 56 },
         };
         let geometry = Geometry::measure(
             size, 96, [Some(sheet), None], (100, 100), bounds, bounds,

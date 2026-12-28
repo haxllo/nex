@@ -1,15 +1,15 @@
 //! Logical geometry shared by native Dock layout and its Win32 owner.
 //! Keep the All apps rail fixed; only the running-app row can scroll.
-pub(super) const STRIP: f32 = 56.;
+pub(super) const STRIP: f32 = 48.;
 pub(super) const BOTTOM_GAP: f32 = 6.;
 pub(super) const RESERVE_GAP: f32 = 6.;
-pub(super) const BUTTON: f32 = 42.;
-pub(super) const GAP: f32 = 4.;
+pub(super) const BUTTON: f32 = 40.;
+pub(super) const GAP: f32 = 2.;
 pub(super) const ART: f32 = 28.;
-pub(super) const RADIUS: f32 = 16.;
-pub(super) const PAD: f32 = 8.;
+pub(super) const RADIUS: f32 = STRIP / 2.;
+pub(super) const PAD: f32 = 6.;
 pub(super) const LIBRARY: f32 = 40.;
-pub(super) const SEPARATOR_GAP: f32 = 8.;
+pub(super) const SEPARATOR_GAP: f32 = 6.;
 pub(super) const EMPTY_WIDTH: f32 = 96.;
 pub(super) const ROW: f32 = 32.;
 pub(super) const HEADER: f32 = 36.;
@@ -18,8 +18,8 @@ pub(super) const PICKER_PADDING: f32 = 12.;
 pub(super) const PICKER_GAP: f32 = 8.;
 /// The quick-settings pill is its own island right of the strip, never part
 /// of it: same height, separated by one gap, panel anchored to its edge.
-pub(super) const PILL_W: f32 = 148.;
-pub(super) const PILL_GAP: f32 = 8.;
+pub(super) const PILL_W: f32 = 140.;
+pub(super) const PILL_GAP: f32 = 6.;
 pub(super) const PANEL_W: f32 = 384.;
 /// Rows of popup height always reserved for the quick panel, so opening it
 /// never resizes the client (the same rule as the app menu reservation).
@@ -43,10 +43,9 @@ pub(super) fn clamped_width(width: f32, work_w: f32) -> f32 {
     width.min(MAX_WIDTH).min((work_w - 12.).max(1.))
 }
 
-/// Fixed menu width: the Dock with exactly two running apps + All apps
-/// (three slots total). Derived from the strip formula, never hard-coded.
+/// Keep room for window actions even when the app track is compact.
 pub(super) fn menu_width() -> f32 {
-    strip_width(2)
+    strip_width(2).max(164.)
 }
 
 /// Running-app strip width transition, in seconds.
@@ -225,11 +224,11 @@ mod tests {
 
     #[test]
     fn native_dock_strip_width_and_bottom_margin_are_dpi_independent() {
-        assert_eq!(size(1, 0, 1280., 720.), (117., 56.));
-        assert_eq!(size(3, 0, 1280., 720.), (209., 56.));
+        assert_eq!(size(1, 0, 1280., 720.), (107., 48.));
+        assert_eq!(size(3, 0, 1280., 720.), (191., 48.));
         for scale in [1., 1.25, 1.5] {
             let (w, h) = size(3, 0, 1920. / scale, 1080. / scale);
-            assert_eq!((w * scale, h * scale), (209. * scale, 56. * scale));
+            assert_eq!((w * scale, h * scale), (191. * scale, 48. * scale));
         }
     }
     #[test]
@@ -254,36 +253,31 @@ mod tests {
 
     #[test]
     fn native_dock_bounds_many_groups_and_chooser_to_current_work_area() {
-        assert_eq!(size(100, 0, 900., 600.), (888., 56.));
-        assert_eq!(size(2, 100, 800., 400.), (163., 256.));
-        assert_eq!(size(0, 0, 1280., 720.), (171., 56.));
+        assert_eq!(size(100, 0, 900., 600.), (888., 48.));
+        assert_eq!(size(2, 100, 800., 400.), (164., 248.));
+        assert_eq!(size(0, 0, 1280., 720.), (163., 48.));
     }
     #[test]
     fn fixed_library_survives_horizontal_overflow_and_picker_has_room() {
         assert_eq!(strip_width(2) - strip_width(1), BUTTON + GAP);
         assert_eq!(size(100, 0, 1280. / 1.5, 720. / 1.5).0, 1280. / 1.5 - 12.);
         let (w, h) = size(3, 1, 800., 600.);
-        assert_eq!(w, 209.);
+        assert_eq!(w, 191.);
         assert_eq!(h - STRIP, HEADER + ROW + PICKER_PADDING + 2.);
-        assert_eq!(menu_width(), 163.);
-        assert_eq!(size(2, 1, 800., 600.).0, 163.);
-        assert_eq!(size(1, 1, 800., 600.).0, 163.);
-        assert_eq!(size(4, 1, 800., 600.).0, 255.);
+        assert_eq!(menu_width(), 164.);
+        assert_eq!(size(2, 1, 800., 600.).0, 164.);
+        assert_eq!(size(1, 1, 800., 600.).0, 164.);
+        assert_eq!(size(4, 1, 800., 600.).0, 233.);
     }
 
     #[test]
     fn menu_width_is_fixed_and_centered_for_wider_and_narrower_strips() {
-        assert_eq!(menu_width(), 163.);
-        for (groups, menu_center, strip_center) in [
-            (1usize, 81.5, 81.5),
-            (3, 104.5, 104.5),
-            (5, 150.5, 150.5),
-        ] {
+        assert_eq!(menu_width(), 164.);
+        for groups in [1usize, 3, 5] {
             let (w, _) = size(groups, 1, 1280., 720.);
             let (sw, _) = size(groups, 0, 1280., 720.);
-            assert_eq!((w - menu_width()) * 0.5 + menu_width() * 0.5, menu_center);
-            assert_eq!(strip_offset_px(w as i32, sw as i32) as f32 + sw * 0.5, strip_center);
-            assert_eq!(menu_center, w * 0.5);
+            let strip_center = strip_offset_px(w as i32, sw as i32) as f32 + sw * 0.5;
+            assert!((strip_center - w * 0.5).abs() <= 0.5);
         }
     }
     #[test]
@@ -400,20 +394,55 @@ pub(super) struct HitArea {
 }
 
 impl HitArea {
-    pub fn pill_left(self) -> i32 {
-        strip_offset_px(self.width, self.strip_width) + self.strip_width + self.pill_gap
+    /// Reserve space for the status pill before centering the app row.
+    /// A wide Alt+Tab preview can borrow that space on a narrow monitor.
+    pub fn lane_width(self) -> i32 {
+        let lane = self.width - self.pill_gap - self.pill_width;
+        if self.menu_height > 0 && self.quick_h == 0 {
+            lane.max(self.menu_width)
+        } else {
+            lane
+        }
     }
 
-    /// `(left, top, width, height)` of the quick panel: anchored to the pill's
-    /// left edge, expanding upward and rightward from it, bottom flush with
-    /// the pill/Dock bottom so nothing moves when it morphs.
+    pub fn strip_left(self) -> i32 {
+        let rest = strip_offset_px(self.lane_width(), self.strip_width);
+        if self.quick_h > 0 {
+            rest.min(self.width - self.menu_width - self.pill_gap - self.strip_width)
+        } else {
+            rest
+        }
+    }
+
+    pub fn pill_left(self) -> i32 {
+        self.strip_left() + self.strip_width + self.pill_gap
+    }
+
+    /// One physical-pixel sample for the native clip, GPUI, shadow and lens.
+    /// Keep the pill anchored until its right edge meets the work area.
+    /// Then slide the group left and finally scroll the running apps.
+    pub fn sampled(mut self, strip: i32, progress: f32, scale: f32) -> Self {
+        self.strip_width = strip.clamp(1, self.strip_width);
+        if self.quick_h > 0 {
+            let mix = |a: i32, b: i32| a + ((b - a) as f32 * progress.clamp(0., 1.)).round() as i32;
+            self.menu_width = mix(self.pill_width, self.menu_width);
+            self.quick_h = mix(self.strip_height, self.quick_h);
+            self.menu_height = self.quick_h;
+            self.strip_width = self.strip_width.min(self.width - self.pill_gap - self.menu_width);
+        } else {
+            self.menu_height = self.drawn_menu_height(progress, scale);
+        }
+        self
+    }
+
+    /// The status surface always shares the strip baseline.
     pub fn panel_rect(self) -> (i32, i32, i32, i32) {
-        (
-            self.pill_left(),
-            (self.height - self.quick_h).max(0),
-            self.menu_width,
-            self.quick_h,
-        )
+        let (w, h) = if self.quick_h > 0 {
+            (self.menu_width, self.quick_h)
+        } else {
+            (self.pill_width, self.strip_height)
+        };
+        (self.pill_left(), self.height - h, w, h)
     }
 }
 impl HitArea {
@@ -439,7 +468,7 @@ impl HitArea {
             crate::overlay::dock_shape::union_sdf(
                 px,
                 py - self.top() as f32,
-                self.width as f32,
+                self.lane_width() as f32,
                 (self.height - self.top()) as f32,
                 self.radius as f32,
                 self.menu_width as f32,
@@ -449,36 +478,22 @@ impl HitArea {
         } else {
             let strip_top = (self.height - self.strip_height) as f32;
             let in_strip = crate::overlay::dock_shape::rounded_contains(
-                px - strip_offset_px(self.width, self.strip_width) as f32,
+                px - self.strip_left() as f32,
                 py - strip_top,
                 self.strip_width as f32,
                 self.strip_height as f32,
                 self.radius as f32,
             );
-            let (pill_l, panel_l, panel_t, panel_w, _panel_h) = (
-                self.pill_left(),
-                self.panel_rect().0,
-                self.panel_rect().1,
-                self.panel_rect().2,
-                self.panel_rect().3,
-            );
-            let in_pill = self.pill_width > 0
-                && crate::overlay::dock_shape::rounded_contains(
-                    px - pill_l as f32,
-                    py - strip_top,
-                    self.pill_width as f32,
-                    self.strip_height as f32,
-                    self.radius as f32,
-                );
-            let in_panel = self.quick_h > 0
+            let (panel_l, panel_t, panel_w, panel_h) = self.panel_rect();
+            let in_panel = panel_w > 0
                 && crate::overlay::dock_shape::rounded_contains(
                     px - panel_l as f32,
                     py - panel_t as f32,
                     panel_w as f32,
-                    self.quick_h as f32,
+                    panel_h as f32,
                     self.radius as f32,
                 );
-            in_strip || in_pill || in_panel
+            in_strip || in_panel
         }
     }
 }
@@ -586,11 +601,10 @@ mod handoff_tests {
 
     #[test]
     fn pill_and_panel_are_separate_islands_from_the_strip() {
-        // Window 993 wide * 560 tall: strip 209 centered (offset 392), pill
-        // 148 at x=609, panel 384 starting at the pill's left edge and growing
-        // right to 993, bottom flush with the pill.
+        // Both islands together are centered. The panel opens at the pill's
+        // left edge, retaining the gap and sharing the bottom edge.
         let hit = HitArea {
-            width: 993, height: 560, strip_width: 209, strip_height: 56,
+            width: 1149, height: 560, strip_width: 209, strip_height: 56,
             menu_width: 384, menu_height: 300, radius: 16,
             pill_width: 148, pill_gap: 8, quick_h: 300,
         };

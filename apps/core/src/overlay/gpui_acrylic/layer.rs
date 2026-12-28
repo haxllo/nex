@@ -116,65 +116,19 @@ fn clip_rects(sheet: crate::overlay::gpui_acrylic::Sheet, dpi: u32) -> Vec<(i32,
     use crate::overlay::dock_shape::{SheetShape, union_right_edge};
     let scale = dpi as f32 / 96.;
     let radius = (sheet.radius_dip as f32 * scale).min(sheet.w.min(sheet.h) as f32 / 2.);
-    let SheetShape::DockUnion {
-        menu_w,
-        strip_w,
-        strip_h,
-        box_x,
-        box_y,
-        box_w,
-        box_h,
-    } = sheet.shape
-    else {
-        return vec![(sheet.x, sheet.y, sheet.w, sheet.h, radius)];
+    let (menu_w, strip_w, strip_h) = match sheet.shape {
+        SheetShape::Rounded => return vec![(sheet.x, sheet.y, sheet.w, sheet.h, radius)],
+        SheetShape::DockIslands { strip_x, strip_w, strip_h, box_x, box_w, box_h } => {
+            // Exactly two disjoint round rects at every point of the morph.
+            // Keep their brush origin fixed, without scanning every pixel.
+            let bottom = sheet.y + sheet.h;
+            return vec![
+                (sheet.x + strip_x as i32, bottom - strip_h as i32, strip_w as i32, strip_h as i32, radius),
+                (sheet.x + box_x as i32, bottom - box_h as i32, box_w as i32, box_h as i32, radius),
+            ];
+        }
+        SheetShape::DockUnion { menu_w, strip_w, strip_h } => (menu_w, strip_w, strip_h),
     };
-    if box_w > 0 {
-        // Strip + morphing box: coalesced scanline spans of the offset SDF
-        // keep the frost off the gap between strip and pill.
-        use crate::overlay::dock_shape::union_sdf_offset;
-        let sdf = |x: f32, y: f32| {
-            union_sdf_offset(
-                x, y, sheet.w as f32, sheet.h as f32, radius,
-                strip_w as f32, strip_h as f32, box_x as f32, box_y as f32, box_w as f32, box_h as f32,
-            )
-        };
-        let mut out: Vec<(i32, i32, i32, i32, f32)> = Vec::new();
-        let mut run: Option<(Vec<(i32, i32)>, i32)> = None;
-        for y in 0..sheet.h {
-            let yc = y as f32 + 0.5;
-            let mut spans: Vec<(i32, i32)> = Vec::new();
-            let mut x = 0;
-            while x < sheet.w {
-                if sdf(x as f32 + 0.5, yc) < 0.0 {
-                    let left = x;
-                    while x < sheet.w && sdf(x as f32 + 0.5, yc) < 0.0 {
-                        x += 1;
-                    }
-                    spans.push((left, x));
-                } else {
-                    x += 1;
-                }
-            }
-            match &run {
-                Some((held, first)) if *held == spans => {
-                    let _ = first;
-                }
-                Some((held, first)) => {
-                    for &(l, r) in held {
-                        out.push((sheet.x + l, sheet.y + first, r - l, y - first, 0.));
-                    }
-                    run = Some((spans, y));
-                }
-                None => run = Some((spans, y)),
-            }
-        }
-        if let Some((held, first)) = run {
-            for (l, r) in held {
-                out.push((sheet.x + l, sheet.y + first, r - l, sheet.h - first, 0.));
-            }
-        }
-        return out;
-    }
     let (w, h) = (sheet.w as f32, sheet.h as f32);
     let (menu_w, strip_w, strip_h) = (menu_w as f32, strip_w as f32, strip_h as f32);
     let mut out: Vec<(i32, i32, i32, i32, f32)> = Vec::new();
@@ -212,6 +166,24 @@ mod gpui_overlay_compositor_tests {
     use crate::overlay::gpui_acrylic::Sheet;
     use windows::Win32::{UI::WindowsAndMessaging as wm, Graphics::DirectComposition::*};
     use windows::core::w;
+
+    #[test]
+    fn gpui_dock_frost_uses_two_rounded_clips_at_every_panel_height() {
+        use crate::overlay::dock_shape::SheetShape;
+        for h in [48, 113, 390] {
+            let sheet = Sheet {
+                x: 11, y: 7, w: 581, h, radius_dip: 24,
+                shape: SheetShape::DockIslands {
+                    strip_x: 0, strip_w: 191, strip_h: 48,
+                    box_x: 197, box_w: 384, box_h: h as u32,
+                },
+            };
+            assert_eq!(clip_rects(sheet, 96), vec![
+                (11, 7 + h - 48, 191, 48, 24.),
+                (208, 7, 384, h, 24.),
+            ]);
+        }
+    }
 
     #[test]
     fn hidden_overlay_can_rebind_its_clip_without_a_second_hwnd_or_frame() {

@@ -48,7 +48,7 @@ cbuffer CB : register(b0)
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
     float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
     float4 uFade;    // x = whole-surface opacity (directional reveal/reverse fade)
-    float4 uUnion;   // xy = menu/strip half widths CSS px, z = menu height CSS px, w = 1 for Dock+menu union, 2 for the offset strip+pill+panel silhouette (then x = strip half width, z = strip height)
+    float4 uUnion;   // w=1: menu/strip half widths, menu height. w=2: strip half width, centre offset X, height. CSS px.
     float4 uPanel;   // offset mode only: xy = panel centre offset from sheet centre, zw = panel half extents (CSS px)
     float4 uPill;    // offset mode only: xy = pill centre offset from sheet centre, zw = pill half extents (CSS px)
 };
@@ -244,7 +244,7 @@ float BoxDistC(float2 p, float2 c, float2 halfExt, float r)
 float OffsetDistOnly(float2 p, float2 h, float r)
 {
     float stripHalfY = uUnion.z * 0.5;
-    float d = BoxDistC(p, float2(0.0, h.y - stripHalfY), float2(uUnion.x, stripHalfY), r);
+    float d = BoxDistC(p, float2(uUnion.y, h.y - stripHalfY), float2(uUnion.x, stripHalfY), min(r, stripHalfY));
     if (uPanel.w > 0.0)
         d = min(d, BoxDistC(p, uPanel.xy, uPanel.zw, r));
     if (uPill.w > 0.0)

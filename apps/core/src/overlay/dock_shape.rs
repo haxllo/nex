@@ -8,18 +8,15 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SheetShape {
     Rounded,
-    /// One sheet spanning the full window: a centered menu above a centered
-    /// strip, with both `strip_h` and the remaining height as the menu.
-    /// `box_w > 0` selects the offset form instead: the strip plus one
-    /// growing box that morphs from the quick pill's rect (closed) to the
-    /// panel rect above the strip (open) — the pill surface itself expands,
-    /// in sheet-local px. `menu_w` is unused in that form.
-    DockUnion {
-        menu_w: u32,
+    /// A menu and strip joined at the same horizontal center.
+    DockUnion { menu_w: u32, strip_w: u32, strip_h: u32 },
+    /// Two disjoint capsules on the same baseline. The right-hand one
+    /// expands into Quick Settings. All positions are local to the sheet.
+    DockIslands {
+        strip_x: u32,
         strip_w: u32,
         strip_h: u32,
         box_x: u32,
-        box_y: u32,
         box_w: u32,
         box_h: u32,
     },
@@ -29,29 +26,21 @@ impl SheetShape {
     pub(crate) fn valid(self, w: u32, h: u32) -> bool {
         match self {
             Self::Rounded => true,
-            Self::DockUnion {
-                menu_w,
-                strip_w,
-                strip_h,
-                box_x,
-                box_y,
-                box_w,
-                box_h,
-            } => {
-                strip_w != 0
-                    && strip_w <= w
-                    && strip_h != 0
-                    && if box_w > 0 {
-                        box_x + box_w <= w && box_y + box_h <= h && box_h > 0 && strip_h <= h
-                    } else {
-                        menu_w != 0 && menu_w <= w && strip_h < h
-                    }
+            Self::DockUnion { menu_w, strip_w, strip_h } => {
+                strip_w != 0 && strip_w <= w && strip_h != 0 && strip_h < h
+                    && menu_w != 0 && menu_w <= w
+            }
+            Self::DockIslands { strip_x, strip_w, strip_h, box_x, box_w, box_h } => {
+                strip_w > 0 && strip_h > 0 && strip_h <= h
+                    && box_w > 0 && box_h > 0 && box_h <= h
+                    && strip_x.checked_add(strip_w).is_some_and(|r| r < box_x)
+                    && box_x.checked_add(box_w).is_some_and(|r| r <= w)
             }
         }
     }
 
     pub(crate) fn is_union(self) -> bool {
-        matches!(self, Self::DockUnion { .. })
+        !matches!(self, Self::Rounded)
     }
 }
 
@@ -146,25 +135,23 @@ pub(crate) fn union_sdf(
 }
 
 /// Signed distance to the strip + growing-box silhouette, negative inside.
-/// Sheet-local device pixels from the sheet's top-left. The box morphs from
-/// the pill rect to the panel rect; at rest it is disjoint from the strip,
-/// mid-morph it is the pill surface itself expanding upward.
+/// Sheet-local device pixels from the sheet's top-left. The box morphs up and right while
+/// the strip moves out of the way on narrower displays.
 pub(crate) fn union_sdf_offset(
     x: f32,
     y: f32,
-    w: f32,
+    strip_x: f32,
     h: f32,
     radius: f32,
     strip_w: f32,
     strip_h: f32,
     box_x: f32,
-    box_y: f32,
     box_w: f32,
     box_h: f32,
 ) -> f32 {
     let strip = vertical_box(
         (x, y),
-        (w * 0.5, h - strip_h * 0.5),
+        (strip_x + strip_w * 0.5, h - strip_h * 0.5),
         (strip_w * 0.5, strip_h * 0.5),
         radius,
         radius,
@@ -174,7 +161,7 @@ pub(crate) fn union_sdf_offset(
     }
     let grow = vertical_box(
         (x, y),
-        (box_x + box_w * 0.5, box_y + box_h * 0.5),
+        (box_x + box_w * 0.5, h - box_h * 0.5),
         (box_w * 0.5, box_h * 0.5),
         radius,
         radius,
@@ -302,26 +289,17 @@ mod tests {
 
     #[test]
     fn offset_union_box_morphs_from_pill_to_panel() {
-        // Sheet 521x524 (panel 460 + gap 8 + strip 56). Closed: the box is
-        // the pill rect at the bottom right. Open: the box is the panel
-        // rect above the strip. The strip stays centered throughout.
-        let (w, h, r) = (521.0, 524.0, 16.0);
-        let closed = |x: f32, y: f32| {
-            union_sdf_offset(x, y, w, h, r, 209.0, 56.0, 373.0, 468.0, 148.0, 56.0) < 0.0
-        };
-        assert!(closed(260.0, 496.0)); // strip center
-        assert!(closed(440.0, 496.0)); // pill center
-        assert!(!closed(369.0, 496.0)); // strip/pill gap
-        assert!(!closed(440.0, 200.0)); // no panel yet
-        let open = |x: f32, y: f32| {
-            union_sdf_offset(x, y, w, h, r, 209.0, 56.0, 137.0, 0.0, 384.0, 460.0) < 0.0
-        };
-        assert!(open(260.0, 496.0)); // strip center
-        assert!(open(440.0, 200.0)); // panel
-        assert!(open(150.0, 200.0)); // panel left edge overhangs the strip
-        assert!(!open(100.0, 200.0)); // left of the panel
-        assert!(!open(440.0, 492.0)); // the gap below the panel
-        assert!(!open(369.0, 496.0)); // strip/pill gap is still clear
+        for (box_w, box_h) in [(140., 48.), (236., 180.), (384., 360.)] {
+            let inside = |x, y| union_sdf_offset(
+                x, y, 67., 360., 24., 191., 48., 264., box_w, box_h,
+            ) < 0.;
+            assert!(inside(160., 336.));
+            assert!(!inside(261., 336.));
+            assert!(inside(288., 336.));
+            assert!(inside(288., 360. - box_h + 1.));
+            assert!(!inside(288., 360. - box_h - 1.));
+            assert!(!inside(264., 359.));
+        }
     }
 
     #[test]

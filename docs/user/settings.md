@@ -91,6 +91,13 @@ taskbar. Loss of that Dock or its recovery route restores the taskbar.
 Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
 is visible; revealing it at the edge does not bring back the Windows taskbar.
 
+The Dock centers the app strip and status pill together. A short line marks
+the active app. A dot marks each other running app. Scroll over the app row
+to reach more icons. **All apps** and quick settings stay within reach. If
+there is little room at the right edge, opening quick settings slides the
+row left and narrows the space for icons. On very narrow displays the
+clock moves out of the way. Open Calendar from quick settings instead.
+
 Hold **Alt** and press **Tab** to preview the next window in the native Dock.
 Use **Shift+Tab** while holding Alt to go back, release Alt to switch, or press
 **Esc** to cancel. With auto-hide, hold Alt to reveal the Dock first. If the

@@ -462,26 +462,21 @@ fn distance(s: Sheet, scale: f32, x: f32, y: f32) -> f32 {
     let r = radius(s, scale);
     let x = x - s.x as f32;
     let y = y - s.y as f32;
-    if let crate::overlay::dock_shape::SheetShape::DockUnion {
-        menu_w,
-        strip_w,
-        strip_h,
-        box_x,
-        box_y,
-        box_w,
-        box_h,
-    } = s.shape
-    {
-        if box_w > 0 {
+    use crate::overlay::dock_shape::SheetShape;
+    match s.shape {
+        SheetShape::DockIslands { strip_x, strip_w, strip_h, box_x, box_w, box_h } => {
             return crate::overlay::dock_shape::union_sdf_offset(
-                x, y, s.w as f32, s.h as f32, r,
-                strip_w as f32, strip_h as f32, box_x as f32, box_y as f32, box_w as f32, box_h as f32,
+                x, y, strip_x as f32, s.h as f32, r,
+                strip_w as f32, strip_h as f32, box_x as f32, box_w as f32, box_h as f32,
             );
         }
-        return crate::overlay::dock_shape::union_sdf(
-            x, y, s.w as f32, s.h as f32, r,
-            menu_w as f32, strip_w as f32, strip_h as f32,
-        );
+        SheetShape::DockUnion { menu_w, strip_w, strip_h } => {
+            return crate::overlay::dock_shape::union_sdf(
+                x, y, s.w as f32, s.h as f32, r,
+                menu_w as f32, strip_w as f32, strip_h as f32,
+            );
+        }
+        SheetShape::Rounded => {}
     }
     let dx = (r - x.min(s.w as f32 - x)).max(0.);
     let dy = (r - y.min(s.h as f32 - y)).max(0.);

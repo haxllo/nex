@@ -41,28 +41,23 @@ fn capacity(panel: (u32, u32)) -> (u32, u32) {
 // width animations don't need to requalify an unmoved, fixed-width menu.
 fn menu_bounds(plane: Plane) -> Option<(u64, u32, u32, u32)> {
     let sheet = plane.sheet;
-    let crate::overlay::dock_shape::SheetShape::DockUnion {
-        menu_w, strip_h, box_x, box_y, box_w, box_h, ..
-    } = sheet.shape
-    else {
-        return None;
-    };
+    use crate::overlay::dock_shape::SheetShape;
     let crop = plane.crop;
-    if box_w > 0 {
-        // Offset form: bounds are the morphing box itself.
-        return Some((
+    match sheet.shape {
+        SheetShape::Rounded => None,
+        SheetShape::DockIslands { box_x, box_w, box_h, .. } => Some((
             2 * u64::from(crop.left + crop.pad + box_x),
-            crop.top + crop.pad + box_y,
+            crop.top + crop.pad + (sheet.h - box_h),
             box_w,
             box_h,
-        ));
+        )),
+        SheetShape::DockUnion { menu_w, strip_h, .. } => Some((
+            2 * u64::from(crop.left + crop.pad) + u64::from(sheet.w - menu_w),
+            crop.top + crop.pad,
+            menu_w,
+            sheet.h - strip_h,
+        )),
     }
-    Some((
-        2 * u64::from(crop.left + crop.pad) + u64::from(sheet.w - menu_w),
-        crop.top + crop.pad,
-        menu_w,
-        sheet.h - strip_h,
-    ))
 }
 
 impl Lens {
@@ -135,34 +130,29 @@ impl Lens {
         if output != crop.panel {
             look.sample_offset = (sheet.x, sheet.y);
         }
-        if let crate::overlay::dock_shape::SheetShape::DockUnion {
-            menu_w,
-            strip_w,
-            strip_h,
-            box_x,
-            box_y,
-            box_w,
-            box_h,
-        } = sheet.shape
-        {
-            let scale = dpi as f32 / 96.0;
-            if box_w > 0 {
-                // Offset form: the morphing box in sheet-local CSS px,
-                // centre relative to the sheet centre (the shader's `p`).
-                let (sw, sh) = (sheet.w as f32 / scale, sheet.h as f32 / scale);
+        use crate::overlay::dock_shape::SheetShape;
+        let scale = dpi as f32 / 96.0;
+        match sheet.shape {
+            SheetShape::Rounded => {}
+            SheetShape::DockIslands { strip_x, strip_w, strip_h, box_x, box_w, box_h } => {
+                // Preserve half-pixel centres for odd dimensions at fractional DPI.
+                let offset = |x: u32, w: u32| {
+                    (x as f32 + (w as f32 - sheet.w as f32) * 0.5) / scale
+                };
                 look.union_shape = [
                     strip_w as f32 / (2.0 * scale),
-                    0.0,
+                    offset(strip_x, strip_w),
                     strip_h as f32 / scale,
                     2.0,
                 ];
                 look.panel_shape = [
-                    (box_x + box_w / 2) as f32 / scale - sw / 2.0,
-                    (box_y + box_h / 2) as f32 / scale - sh / 2.0,
+                    offset(box_x, box_w),
+                    (sheet.h - box_h) as f32 / (2.0 * scale),
                     box_w as f32 / (2.0 * scale),
                     box_h as f32 / (2.0 * scale),
                 ];
-            } else {
+            }
+            SheetShape::DockUnion { menu_w, strip_w, strip_h } => {
                 look.union_shape = [
                     menu_w as f32 / (2.0 * scale),
                     strip_w as f32 / (2.0 * scale),

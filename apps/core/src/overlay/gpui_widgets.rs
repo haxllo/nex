@@ -406,8 +406,9 @@ pub(crate) struct SearchInput {
     last_layout: Option<ShapedLine>,
     last_display_start: usize,
     last_viewport: Option<InputViewport>,
-    state: Arc<SharedState>,
-    events: Sender<OverlayEvent>,
+    // Local find fields use the same Windows text editor, without access to
+    // the launcher's query state or event channel.
+    launcher: Option<(Arc<SharedState>, Sender<OverlayEvent>)>,
 }
 
 impl SearchInput {
@@ -418,12 +419,16 @@ impl SearchInput {
         events: Sender<OverlayEvent>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self { launcher: Some((state, events)), boxed: false, ..Self::local(theme, placeholder, cx) }
+    }
+
+    pub(crate) fn local(theme: Theme, placeholder: &str, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
             completion: None,
             placeholder: placeholder.to_string().into(),
-            boxed: false,
+            boxed: true,
             literal_query: false,
             motion_visible: false,
             motion: false,
@@ -438,13 +443,14 @@ impl SearchInput {
             last_layout: None,
             last_display_start: 0,
             last_viewport: None,
-            state,
-            events,
+            launcher: None,
         }
     }
 
     fn emit_query(&self) {
-        publish_query_edit(&self.state, &self.events, &self.content);
+        if let Some((state, events)) = &self.launcher {
+            publish_query_edit(state, events, &self.content);
+        }
     }
 
     /// Applies host text and its matching hint without overwriting live IME text.
@@ -502,7 +508,8 @@ impl SearchInput {
         let Some(title) = self.completion.as_deref() else {
             return;
         };
-        let Some(next) = publish_completion(&self.state, &self.events, &self.content, title) else {
+        let Some((state, events)) = &self.launcher else { return };
+        let Some(next) = publish_completion(state, events, &self.content, title) else {
             return;
         };
         let end = next.len();
@@ -658,7 +665,7 @@ impl SearchInput {
         }
     }
 
-    fn select_all(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
         self.reset_caret();

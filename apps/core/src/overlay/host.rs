@@ -770,27 +770,25 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
         .ok();
     let warm_release_arm = warm_release_tx.clone();
 
-    // UI-thread watchdog (CIQ-236). 50 ms is well inside the frame budget, so
-    // a tick that arrives late means the loop was not running at all.
+    // Native Dock foreground feedback needs the fast tick only while
+    // presenting. Keep a slower recovery heartbeat when the Dock is parked.
     let watchdog_proxy = proxy.clone();
+    LOOP_ALIVE.store(true, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("nex-ui-watchdog".into())
         .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(50));
             if !LOOP_ALIVE.load(Ordering::SeqCst) {
                 break;
             }
-            let sent_us = super::probe::tick_sent();
-            if watchdog_proxy
-                .send_event(UiCommand::ProbeTick(sent_us))
-                .is_err()
+            if let Some(sent_us) = super::probe::tick_sent()
+                && watchdog_proxy.send_event(UiCommand::ProbeTick(sent_us)).is_err()
             {
                 break;
             }
+            std::thread::sleep(super::probe::interval(native_dock_active()));
         })
         .ok();
 
-    LOOP_ALIVE.store(true, Ordering::SeqCst);
     let mut chat_picker_generation = 0_u64;
     let mut chat_picker_listing: Option<super::file_picker::ChatPickerDirectory> = None;
     let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -871,7 +869,7 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         OVERLAY_VISIBLE.store(true, Ordering::Release);
                         crate::overlay_state::OverlayState::notify_show_painted();
                         if let Some(start) = show_cmd_at.take() {
-                            crate::logging::info(&format!("[gpui] native launcher shown id={id} elapsed={}ms (no WebView paint wait)", start.elapsed().as_millis()));
+                            crate::logging::info(&format!("[gpui] native launcher shown id={id} elapsed={}ms", start.elapsed().as_millis()));
                         }
                     }
                 }
@@ -1573,9 +1571,6 @@ pub(crate) fn run(host: Host) -> Result<(), String> {
                         let _ = window.set_visible(false);
                     }
                     crate::overlay::hotkey::release_mask_after_hide();
-                    // CIQ-236: this hide starts the idle period the next show
-                    // is measured against, and resets the heartbeat gap.
-                    crate::overlay::probe::note_hide();
                     let fg_after = unsafe { GetForegroundWindow() };
                     // OS visibility distinguishes cloak (still "visible")
                     // from fallback real-hide; logical flag is always false

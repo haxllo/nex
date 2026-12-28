@@ -18,6 +18,26 @@ pull request, checks that a Linear (`CIQ-<n>`) or GitHub (`#<n>` or issue URL)
 reference appears in the title or body if any file under `apps/`, `scripts/`, or
 `manifests/` changed.
 
+## Measuring the native desktop
+
+Use a separate test profile with a solid background, disposable discovery roots
+and automatic startup disabled. Quit the existing Nex instance first. Set
+`NEX_TEST_SHOW` in the test process environment before running
+`NexUIProcess.exe --foreground`. Leave it unset for ordinary launches.
+
+- `1` or `true` opens the launcher once, as in the smoke test.
+- `settings` opens native Settings through the same event the tray uses.
+- `cycles` opens and dismisses the launcher 24 times. Keep the desktop
+  idle for this test. A visibility mismatch or four-second timeout interrupts
+  the run. Each show waits for the native presentation acknowledgement.
+
+Compare the `[desktop-probe]` private bytes and working set (both in KiB)
+and process handles every four cycles and after eight seconds of rest.
+Compare warm groups across runs with the same index, display, Dock and power
+settings. A single run includes initialization and cache growth. Inspect the
+indexer, GPU and any video player separately. The probe sends runtime events
+and cannot test the physical keyboard hook, pixel appearance or input latency.
+
 ## What each gate covers
 
 **JavaScript assets.** Vitest runs the TypeScript tests under `tests/js/`, which

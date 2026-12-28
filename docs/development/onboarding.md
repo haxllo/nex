@@ -5,7 +5,7 @@ assumes Windows, because Nex does not build anywhere else.
 
 If you are here to change behaviour, read [architecture.md](architecture.md) after
 this page. If you are here to fix a bug, `AGENTS.md` at the repository root states
-the process rules, including the Linear issue requirement.
+the process rules, including the issue requirement (Linear or GitHub).
 
 ## Prerequisites
 
@@ -119,12 +119,15 @@ docs/        this tree
 
 ## Your first change
 
-1. Find or create the Linear issue. `AGENTS.md` explains the search-first rule.
-2. Branch from `master`. Name it after the issue: `ciq-237-docs-reorg`.
+1. Find or create the issue (Linear or GitHub). `AGENTS.md` explains the
+   search-first rule.
+2. Branch from `master`. Name it after the issue: `ciq-237-docs-reorg` or
+   `gh-237-docs-reorg`.
 3. Make the change.
 4. Run the gates that match what you touched. At minimum
    `cargo test -p nex`; add `pnpm exec vitest --run` if you touched a web asset.
-5. Open a pull request with the issue id in the title.
+5. Open a pull request with a Linear (`CIQ-<n>`) or GitHub (`#<n>`) issue
+   reference in the title or body.
 
 ## Common friction
 

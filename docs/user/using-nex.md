@@ -18,6 +18,20 @@ before the glass material existed.
 Closing the panel does not shut Nex down. The web view stays resident so that the
 next press is a show rather than a cold start.
 
+## All apps
+
+Choose **All apps** on the dock, in the Nex menu on the top bar, or from
+the tray icon. Nex opens an app-only grid without changing your usual list or
+grid preference. The optional native dock comparison still uses the menu
+entry rather than a button on its own strip.
+
+Pinned apps come first, followed by up to eight recently launched apps.
+The other apps appear under their initials. An app appears only once. Type
+part of a name to filter the entire index, including other pages. Use the
+arrow keys to move between tiles, **Page Up** or **Page Down** to change
+pages, and **Enter** or a click to launch. Clear the search to browse
+again or press **Escape** to dismiss.
+
 ## Keyboard
 
 These work whenever the search field has focus.
@@ -151,3 +165,22 @@ does not show it. The same page is always available from Settings.
 - [search-syntax.md](search-syntax.md) for operators and filters
 - [assistant.md](assistant.md) for the assistant and its approval cards
 - [settings.md](settings.md) for every setting
+
+### Closing a result menu
+
+Click outside a search-result context menu to close it. The same click still
+reaches the control or result you selected. Escape closes only the menu.
+
+## Native interface feedback
+
+Search-result bookmarks show a pending change immediately and return to the
+previous state if saving fails. The pinned strip shows the saved configuration.
+Power and indexing respect Windows Animation effects; turning effects off
+keeps the indexing indicator still without hiding the item count or timer.
+
+Command mode crossfades the search icon and the @ badge without moving the
+query. Slow searches show a small progress hint; typing is never delayed.
+The AppBar's date and time use one text style and the Windows regional format.
+If the Dock loses its presentation, Windows gets the taskbar back. Nex retries
+when the desktop is ready, and hides the taskbar again only after a new Dock
+frame is verified and the emergency restore route is available.

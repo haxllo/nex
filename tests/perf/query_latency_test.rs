@@ -30,7 +30,10 @@ fn warm_query_p95_under_15ms() {
         "C:\\Reports\\Q4_Report.xlsx",
     ));
 
-    for _ in 0..30 {
+    let first_query_start = Instant::now();
+    let _ = search(&items, "q4 reort", 20);
+    let first_query_ms = first_query_start.elapsed().as_secs_f64() * 1000.0;
+    for _ in 1..30 {
         let _ = search(&items, "q4 reort", 20);
     }
 
@@ -47,6 +50,10 @@ fn warm_query_p95_under_15ms() {
 
     batch_p95.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let median_p95 = batch_p95[batch_p95.len() / 2];
+
+    eprintln!(
+        "in-memory search: first_query_ms={first_query_ms:.3} warm_median_batch_p95_ms={median_p95:.3} warm_batch_p95_ms={batch_p95:?}",
+    );
 
     assert!(
         median_p95 <= 15.0,

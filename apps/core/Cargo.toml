@@ -28,7 +28,6 @@ sha2 = "0.10"
 getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-webview2-com-sys = "0.38.2"
 windows-core = "0.61"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
@@ -36,8 +35,10 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Storage_Packaging_Appx",
   "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_Globalization",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
@@ -51,6 +52,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_ProcessStatus",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_SystemInformation",
+  "Win32_System_Time",
   "Win32_System_Registry",
   "Win32_Networking_WinInet",
   "Win32_Devices_Bluetooth",
@@ -77,19 +79,27 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 once_cell = "1.20"
 crossbeam-channel = "0.5"
 lru = "0.12"
-wry = { version = "0.55.1", default-features = false, features = ["os-webview", "protocol"] }
 tao = "0.35.3"
 window-vibrancy = "0.7.1"
 windows-numerics = "0.2"
+windows-future = { version = "0.2", optional = true }
+async-channel = { version = "2.5", optional = true }
 gpui = { version = "0.2.2", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
-windows = { version = "0.61", features = ["Media_Control", "Storage_Streams", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Devices_Radios", "Devices_Enumeration", "Win32_Devices_FunctionDiscovery", "Win32_System_WinRT", "Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel", "Win32_Graphics_Dwm"] }
+unicode-segmentation = { version = "1.13", optional = true }
+windows = { version = "0.61", features = ["Media_Control", "Storage_Streams", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition", "Win32_Media_MediaFoundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Devices_Radios", "Devices_Enumeration", "Win32_Devices_FunctionDiscovery", "Win32_System_WinRT", "Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "UI_Shell", "ApplicationModel", "Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 tempfile = "3.12.0"
 
 [features]
-default = []
-# GPUI migration spike (#528): opens a GPUI panel window beside the WebView2
-# overlay. Off by default so normal builds do not compile GPUI.
-gpui-panel = ["dep:gpui", "dep:raw-window-handle"]
+default = ["gpui-panel"]
+# GPUI builds use the native launcher without a WebView renderer fallback.
+gpui-panel = [
+    "windows-sys/Win32_UI_Accessibility", "dep:async-channel", "dep:gpui", "dep:raw-window-handle", "dep:unicode-segmentation",
+    "dep:windows-future", "windows/UI_Composition_Desktop", "windows/System",
+    "windows/Graphics_Effects", "windows/Win32_System_WinRT_Composition",
+    "windows/Win32_System_WinRT_Graphics_Direct2D",
+    "windows-sys/Win32_System_Performance", "windows/Graphics_Capture", "windows/Security_Authorization_AppCapabilityAccess", "windows/Graphics_DirectX_Direct3D11",
+    "windows/Win32_System_WinRT_Direct3D11", "windows/Win32_System_WinRT_Graphics_Capture",
+]

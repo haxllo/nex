@@ -183,6 +183,20 @@ foreach ($asset in $assetCandidates) {
   }
 }
 
+# Keep the embedded font's notice alongside the portable installation.
+foreach ($fontNotice in @(
+  (Join-Path $scriptDir "../assets/fonts/DM-Sans/OFL.txt"),
+  (Join-Path $scriptDir "../../apps/assets/fonts/DM-Sans/OFL.txt")
+)) {
+  if (Test-Path -LiteralPath $fontNotice -PathType Leaf) {
+    $fontNotices = Join-Path $assetsDir "fonts/DM-Sans"
+    New-Item -ItemType Directory -Force -Path $fontNotices | Out-Null
+    Copy-Item -LiteralPath $fontNotice -Destination (Join-Path $fontNotices "OFL.txt") -Force
+    break
+  }
+}
+
+
 $runbookCandidates = @(
   (Join-Path $scriptDir "..\docs\windows-operator-runbook.md"),                # packaged zip layout
   (Join-Path $scriptDir "..\..\docs\engineering\windows-operator-runbook.md")  # repo layout

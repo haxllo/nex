@@ -7,16 +7,25 @@ param(
   [string]$CertPath,
   [string]$CertPassword,
   [string]$TimestampUrl = "http://timestamp.digicert.com",
-  [string]$SignTool = "signtool.exe"
+  [string]$SignTool = "signtool.exe",
+  [switch]$GpuiPreview,
+  [switch]$LegacyWebView
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-$targetRoot = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-  Join-Path $repoRoot "target"
+if ($LegacyWebView) { throw "Legacy WebView build is unavailable on this branch; use the maintained release ref." }
+if ($GpuiPreview) {
+  if ($Sign) { throw "A GPUI verification package cannot be signed for release." }
+  $OutputRoot = Join-Path $OutputRoot "gpui-preview"
+}
+$targetRoot = if ($GpuiPreview) {
+  # Keep the preview objects out of the normal release target, even when
+  # CARGO_TARGET_DIR points at a shared release cache.
+  Join-Path $repoRoot "target/gpui-package-preview"
 } else {
-  [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+  Join-Path $repoRoot "target/gpui-package"
 }
 
 function Resolve-VersionFromCargo {
@@ -51,7 +60,8 @@ $stageDir = Join-Path $OutputRoot "$artifactName-stage"
 $zipPath = Join-Path $OutputRoot "$artifactName.zip"
 $manifestPath = Join-Path $OutputRoot "$artifactName-manifest.json"
 
-Write-Host "== Packaging $artifactName ==" -ForegroundColor Cyan
+$renderer = "gpui"
+Write-Host "== Packaging $artifactName ($renderer) ==" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
@@ -63,10 +73,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "docs") | Out-Nul
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-Null
 
 $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
-cargo build --manifest-path $workspaceManifest --release --quiet --bin NexUIProcess --bin NexIndexerProcess
-if ($LASTEXITCODE -ne 0) { throw "Failed to build Nex (exit code $LASTEXITCODE)." }
-cargo build --manifest-path $workspaceManifest -p nex-helper --release --quiet
-if ($LASTEXITCODE -ne 0) { throw "Failed to build NexHelper (exit code $LASTEXITCODE)." }
+cargo build --manifest-path $workspaceManifest --locked --release --target-dir $targetRoot --no-default-features -p nex-ui -p nex-indexer -p nex-helper --features nex/gpui-panel --bin NexUIProcess --bin NexIndexerProcess --bin NexHelper
+if ($LASTEXITCODE -ne 0) { throw "Failed to build the GPUI package binaries (exit code $LASTEXITCODE)." }
 
 $coreExe = Join-Path $targetRoot "release/NexUIProcess.exe"
 if (-not (Test-Path $coreExe)) {
@@ -136,10 +144,10 @@ Copy-Item $helperExe (Join-Path $stageDir "bin/NexHelper.exe") -Force
 if (Test-Path "apps/assets/nex.svg") {
   Copy-Item "apps/assets/nex.svg" (Join-Path $stageDir "assets/nex.svg") -Force
 }
-if (Test-Path "apps/assets/fonts/Inter") {
-  New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "assets/fonts") | Out-Null
-  Copy-Item "apps/assets/fonts/Inter" (Join-Path $stageDir "assets/fonts/Inter") -Recurse -Force
-}
+# Font binaries are embedded. Distribute their OFL notice with the executable.
+$fontNotices = Join-Path $stageDir "assets/fonts/DM-Sans"
+New-Item -ItemType Directory -Force -Path $fontNotices | Out-Null
+Copy-Item "apps/assets/fonts/DM-Sans/OFL.txt" (Join-Path $fontNotices "OFL.txt") -Force
 Copy-Item "docs/development/validation-checklist.md" (Join-Path $stageDir "docs/validation-checklist.md") -Force
 Copy-Item "docs/releases/windows-milestone-release-notes-template.md" (Join-Path $stageDir "docs/release-notes-template.md") -Force
 Copy-Item "scripts/windows/install-nex.ps1" (Join-Path $stageDir "scripts/install-nex.ps1") -Force
@@ -191,6 +199,7 @@ $manifest = [ordered]@{
   built_utc = (Get-Date).ToUniversalTime().ToString('o')
   build_stamp = $stamp
   os = "windows-x64"
+  ui_renderer = $renderer
   signed = [bool]$Sign
   artifacts = [ordered]@{
     zip = [ordered]@{
@@ -212,6 +221,7 @@ $manifest = [ordered]@{
   files = $stageFiles
 }
 
+if ($GpuiPreview) { $manifest["gpui_preview"] = $true }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $manifestPath
 
 Write-Host "Created artifact: $zipPath" -ForegroundColor Green

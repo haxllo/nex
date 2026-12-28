@@ -2780,7 +2780,7 @@ fn shortcut_has_launch_target(shortcut_path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_shortcut_target_for_discovery(shortcut_path: &Path) -> Option<String> {
+pub(crate) fn resolve_shortcut_target_for_discovery(shortcut_path: &Path) -> Option<String> {
     use windows_sys::Win32::UI::Shell::HlinkResolveShortcutToString;
 
     let wide_shortcut = to_wide(shortcut_path.to_string_lossy().as_ref());

@@ -4,18 +4,18 @@
 //! shows under "App volume and device preferences", and the list of render endpoints
 //! with the active one marked.
 //!
-//! **Switching the default output device is not here on purpose.** Windows has no
-//! public API for it - the only route is `IPolicyConfig`, an undocumented interface
-//! that has changed shape between releases and is what third-party mixer apps hook.
-//! Shipping a button that called it would break silently on the next Windows build, so
-//! the panel lists the devices, marks the active one, and hands switching to the page
-//! that owns it. Saying so is better than a control that works until it does not.
+//! Default-device changes reuse the existing Windows policy adapter. Resolve
+//! the current and requested endpoint on the worker, surface failures, and
+//! leave Windows Sound settings available if this OS build refuses a change.
+
+pub(crate) mod checked;
+pub(crate) mod intent;
 
 use windows::core::Interface;
 use windows::Win32::Media::Audio::{
-    IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IAudioSessionControl2,
-    IAudioSessionEnumerator, IAudioSessionManager2, ISimpleAudioVolume, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE, EDataFlow, eCapture, eConsole, eRender,
+    AudioSessionStateActive, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
+    IAudioSessionManager2, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, ISimpleAudioVolume,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE, EDataFlow, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -151,11 +151,13 @@ pub fn sessions() -> Vec<AppVolume> {
                 .ok()
                 .and_then(process_name)
                 .unwrap_or_else(|| "Unknown".to_string());
-            let percent = volume
-                .GetMasterVolume()
-                .map(|level| (level.clamp(0.0, 1.0) * 100.0).round() as u8)
-                .unwrap_or(0);
-            let muted = volume.GetMute().map(|muted| muted.as_bool()).unwrap_or(false);
+            // A session may disappear mid-scan. A failed read is not a
+            // zero-volume, unmuted control that the user can safely act on.
+            let (Ok(level), Ok(mute)) = (volume.GetMasterVolume(), volume.GetMute()) else {
+                continue;
+            };
+            let percent = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+            let muted = mute.as_bool();
             out.push(AppVolume {
                 id,
                 name,
@@ -169,11 +171,74 @@ pub fn sessions() -> Vec<AppVolume> {
     }
 }
 
+/// Whether any application holds an active capture session on an active
+/// microphone endpoint.
+///
+/// Newer Windows 11 builds (26200+) stopped writing the microphone's
+/// CapabilityAccessManager usage times, so the registry no longer reflects a
+/// live capture. The Core Audio session list is the same live signal Windows
+/// uses to draw the taskbar microphone indicator. Inactive sessions kept by
+/// idle apps are ignored; only `AudioSessionStateActive` counts.
+pub fn microphone_in_use() -> bool {
+    crate::media::ensure_com();
+    // SAFETY: COM is initialized above; every interface is live for this call.
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(devices) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+            return false;
+        };
+        let Ok(device_count) = devices.GetCount() else {
+            return false;
+        };
+        for device_index in 0..device_count {
+            let Ok(device) = devices.Item(device_index) else {
+                continue;
+            };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(list) = manager.GetSessionEnumerator() else {
+                continue;
+            };
+            let Ok(session_count) = list.GetCount() else {
+                continue;
+            };
+            for session_index in 0..session_count {
+                let Ok(control) = list.GetSession(session_index) else {
+                    continue;
+                };
+                let Ok(control) = control.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if control.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
+                    continue;
+                }
+                let Ok(base) = control.cast::<IAudioSessionControl>() else {
+                    continue;
+                };
+                if base
+                    .GetState()
+                    .is_ok_and(|state| state == AudioSessionStateActive)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Set one session's level, 0-100, matching by instance identifier.
 pub fn set_session_volume(id: &str, percent: u8) -> Result<(), String> {
     let device = default_render().ok_or("no audio endpoint")?;
-    let level = percent.min(100) as f32 / 100.0;
+    apply_session(&device, id, intent::Change::Level(percent))
+}
 
+fn apply_session(device: &IMMDevice, id: &str, change: intent::Change) -> Result<(), String> {
     // SAFETY: as in `sessions`.
     unsafe {
         let manager: IAudioSessionManager2 = device
@@ -201,15 +266,7 @@ pub fn set_session_volume(id: &str, percent: u8) -> Result<(), String> {
             let volume: ISimpleAudioVolume = control
                 .cast()
                 .map_err(|e| format!("session volume: {e}"))?;
-            // Unmuting on a level change is what every mixer does: dragging a slider on
-            // a muted row and hearing nothing reads as a broken slider.
-            if volume.GetMute().map(|muted| muted.as_bool()).unwrap_or(false) {
-                let _ = volume.SetMute(false, std::ptr::null());
-            }
-            volume
-                .SetMasterVolume(level, std::ptr::null())
-                .map_err(|e| format!("set volume: {e}"))?;
-            return Ok(());
+            return intent::apply(&checked::Session(volume), change);
         }
     }
     // A session can end between the read and the drag: that is not an error worth a
@@ -310,19 +367,6 @@ pub fn set_default_device(device_id: &str) -> Result<(), String> {
         set_endpoint_visibility: *const core::ffi::c_void,
     }
 
-    const CLSID_POLICY_CONFIG_CLIENT: windows_sys::core::GUID = windows_sys::core::GUID {
-        data1: 0x870af99c,
-        data2: 0x171d,
-        data3: 0x4f9e,
-        data4: [0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9],
-    };
-    const IID_IPOLICY_CONFIG: windows_sys::core::GUID = windows_sys::core::GUID {
-        data1: 0xf8679f50,
-        data2: 0x850a,
-        data3: 0x41c9,
-        data4: [0x90, 0xc7, 0x12, 0xd3, 0x0e, 0xff, 0xbf, 0xc6],
-    };
-
     crate::media::ensure_com();
     let mut config: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: COM is initialized on this worker; the GUIDs are the interface's
@@ -385,5 +429,34 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
         } else {
             Some(text)
         }
+    }
+}
+
+// IPolicyConfigWin7 (Win7–8 and Windows 10 RS1 onward), matching
+// the ten methods ahead of SetDefaultEndpoint above. Keep the canonical
+// GUID spelling to avoid byte-order errors in hand-written fields.
+const CLSID_POLICY_CONFIG_CLIENT: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x870AF99C_171D_4F9E_AF0D_E63DF40C2BC9);
+const IID_IPOLICY_CONFIG: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0xF8679F50_850A_41CF_9C72_430F290290C8);
+
+// Probe the same interface on Windows CI even without playback hardware.
+// Never select a device or change a role during the test.
+#[test]
+fn gpui_audio_policy_interface_opens_without_mutating_devices() {
+    crate::media::ensure_com();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: as in set_default_device. The owned COM reference is dropped
+    // via its IUnknown prefix, without calling any policy methods.
+    unsafe {
+        let hr = windows_sys::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            std::ptr::null_mut(),
+            windows_sys::Win32::System::Com::CLSCTX_ALL,
+            &IID_IPOLICY_CONFIG,
+            &mut raw,
+        );
+        assert!(hr >= 0 && !raw.is_null(), "IPolicyConfig: 0x{hr:08x}");
+        drop(windows::core::IUnknown::from_raw(raw));
     }
 }

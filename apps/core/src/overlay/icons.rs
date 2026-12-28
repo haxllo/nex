@@ -37,9 +37,9 @@ const TARGET_ICON_SIZE: u32 = 64;
 /// native smaller sources are kept native-sized to avoid blur.
 const EXTRACT_ICON_SIZE: i32 = 256;
 
-/// Bumped whenever `TARGET_ICON_SIZE` changes so the disk cache does not
-/// serve 128 px PNGs to a build that renders 64 px slots.
-const ICON_NORMALIZATION_VERSION: u8 = 4;
+/// Bump when normalized pixels or target dimensions change. Version 5
+/// invalidates PNGs whose transparent RGB was mixed into translucent edges.
+const ICON_NORMALIZATION_VERSION: u8 = 6;
 /// How long a memory entry is trusted before the prefetch thread re-stats
 /// its source. Keeps per-keystroke prefetch from re-reading every `.lnk`.
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(2);
@@ -91,8 +91,28 @@ pub struct IconCache {
     disk: Option<IconDiskCache>,
 }
 
+/// Which surface tone an icon is being drawn on. `Dark` is the white/default
+/// glyph for dark surfaces and adaptive dark Glass ink; `Light` is the black
+/// glyph variant supplied by theme-aware apps such as ChatGPT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IconVariant {
+    Dark,
+    Light,
+}
+
+type IconPair = (Arc<Vec<u8>>, Option<Arc<Vec<u8>>>);
+
+fn pick_variant(pair: &IconPair, variant: IconVariant) -> Arc<Vec<u8>> {
+    match variant {
+        IconVariant::Dark => pair.0.clone(),
+        IconVariant::Light => pair.1.clone().unwrap_or_else(|| pair.0.clone()),
+    }
+}
+
 struct Entry {
     bytes: Arc<Vec<u8>>,
+    /// Distinct light-surface glyph, when the app ships one.
+    light: Option<Arc<Vec<u8>>>,
     /// Source state at decode time; `None` for sources that cannot be
     /// fingerprinted (settings glyphs, virtual shell items).
     fingerprint: Option<Fingerprint>,
@@ -105,13 +125,13 @@ struct Inner {
     /// host pushes a state snapshot on every show and keystroke, and it
     /// used to re-encode every visible icon each time; the URI is stable
     /// for a cache entry, so encode once and keep it next to its source.
-    uri: HashMap<PathBuf, Arc<str>>,
+    uri: HashMap<(PathBuf, IconVariant), Arc<str>>,
     /// URIs the page already holds, keyed identically. A state push used to
     /// carry every warm icon for the current rows, so typing re-sent ~380 KB
     /// of base64 per keystroke for icons the WebView had already decoded.
     /// Entries are compared by `Arc` identity, so a re-decoded icon (source
     /// changed) is not mistaken for one already delivered.
-    sent: HashMap<PathBuf, Arc<str>>,
+    sent: HashMap<(PathBuf, IconVariant), Arc<str>>,
     last_touch: HashMap<PathBuf, Instant>,
     /// Paths whose extraction produced nothing, with the source state at the
     /// time. A hit suppresses another attempt: while the fingerprint is
@@ -122,6 +142,11 @@ struct Inner {
     max_entries: NonZeroUsize,
     idle_trim: Duration,
     no_icon_retry: Duration,
+    /// Bumped whenever a decoded entry leaves the LRU (eviction, trim,
+    /// revalidation, clear). The GPUI panel keeps its own `gpui::Image` per
+    /// icon and compares this to know when to drop the ones the cache let go,
+    /// so it follows the same retention as the page (CIQ-360).
+    removals: u64,
 }
 
 impl Inner {
@@ -137,7 +162,7 @@ impl Inner {
             self.last_touch.retain(|k, _| self.png.contains(k));
         }
         if self.uri.len() > self.png.len() {
-            self.uri.retain(|k, _| self.png.contains(k));
+            self.uri.retain(|(k, _), _| self.png.contains(k));
         }
     }
 }
@@ -161,6 +186,7 @@ impl IconCache {
                 max_entries,
                 idle_trim: Duration::from_millis(idle_trim_ms as u64),
                 no_icon_retry: NO_ICON_RETRY,
+                removals: 0,
             }),
             disk: None,
         }
@@ -182,19 +208,34 @@ impl IconCache {
         self
     }
 
-    /// Decode `path` (.ico/.png) and return PNG-encoded bytes for the
-    /// WebView `nexasset://icon/...` route. The cache key includes the
-    /// normalization version so algorithm changes invalidate old entries.
+    /// Decode `path` (.ico/.png) and return the default (dark-surface) PNG
+    /// bytes for the WebView `nexasset://icon/...` route. The cache key includes
+    /// the normalization version so algorithm changes invalidate old entries.
     pub fn png_bytes(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.ensure_pair(path).map(|(dark, _)| dark)
+    }
+
+    /// PNG bytes for an explicit surface tone. Apps with paired theme-aware
+    /// assets return their light-surface glyph when `variant` is `Light`;
+    /// everything else falls back to the default icon.
+    pub(crate) fn png_bytes_variant(
+        &self,
+        path: &str,
+        variant: IconVariant,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.ensure_pair(path).map(|pair| pick_variant(&pair, variant))
+    }
+
+    fn ensure_pair(&self, path: &str) -> Option<IconPair> {
         if path.is_empty() {
             return None;
         }
         let key = cache_key(path);
         if let Ok(mut inner) = self.inner.lock() {
-            let bytes = inner.png.get(&key).map(|e| e.bytes.clone());
-            if bytes.is_some() {
+            if let Some(entry) = inner.png.get(&key) {
+                let pair = (entry.bytes.clone(), entry.light.clone());
                 inner.touch(key);
-                return bytes;
+                return Some(pair);
             }
         }
         // A path that already produced nothing is not worth another chain of
@@ -207,38 +248,46 @@ impl IconCache {
         // stored fingerprint is the old one, so the next lookup re-extracts.
         let fingerprint = source_fingerprint(path);
         let from_disk = match (&self.disk, fingerprint) {
-            (Some(disk), Some(fp)) => disk.load(path, fp),
+            (Some(disk), Some(fp)) => disk.load_pair(path, fp),
             _ => None,
         };
-        let bytes = match from_disk {
-            Some(bytes) => bytes,
+        let (dark, light) = match from_disk {
+            Some((dark, light)) => (dark, light),
             None => {
-                let Some(bytes) = decode_png(&PathBuf::from(path)) else {
+                let Some((dark, light)) = decode_png_pair(&PathBuf::from(path)) else {
                     self.record_failure(&key, fingerprint);
                     return None;
                 };
                 if let (Some(disk), Some(fp)) = (&self.disk, fingerprint) {
-                    disk.store(path, fp, &bytes);
+                    disk.store_pair(path, fp, &dark, light.as_deref());
                 }
-                bytes
+                (dark, light)
             }
         };
-        let bytes = Arc::new(bytes);
+        let dark = Arc::new(dark);
+        let light = light.map(Arc::new);
         if let Ok(mut inner) = self.inner.lock() {
             inner.failed.remove(&key);
-            inner.png.put(
+            let evicted = inner.png.push(
                 key.clone(),
                 Entry {
-                    bytes: bytes.clone(),
+                    bytes: dark.clone(),
+                    light: light.clone(),
                     fingerprint,
                     verified_at: Instant::now(),
                 },
             );
-            inner.uri.remove(&key);
+            // GPUI must release both evictions and a replaced image under
+            // the same key (for example when two background loads raced).
+            if evicted.is_some() {
+                inner.removals += 1;
+            }
+            inner.uri.remove(&(key.clone(), IconVariant::Dark));
+            inner.uri.remove(&(key.clone(), IconVariant::Light));
             inner.touch(key);
             inner.clean_orphans();
         }
-        Some(bytes)
+        Some((dark, light))
     }
 
     /// True when a memory entry for `path` exists and its source has not
@@ -276,23 +325,40 @@ impl IconCache {
             inner.touch(key);
             return true;
         }
-        inner.png.pop(&key);
-        inner.uri.remove(&key);
-        inner.last_touch.remove(&key);
+        if inner.png.pop(&key).is_some() {
+            inner.removals += 1;
+        }
+        inner.uri.remove(&(key.clone(), IconVariant::Dark));
+        inner.uri.remove(&(key, IconVariant::Light));
+        inner.last_touch.remove(&cache_key(path));
         false
     }
 
     /// Same as `png_bytes` but never blocks — returns `None` if the
     /// icon has not been decoded yet. The versioned key mirrors `png_bytes`.
     pub fn png_bytes_cached(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.png_pair_cached(path).map(|(dark, _)| dark)
+    }
+
+    pub(crate) fn png_pair_cached(&self, path: &str) -> Option<IconPair> {
         if path.is_empty() {
             return None;
         }
         let key = cache_key(path);
         let mut inner = self.inner.lock().ok()?;
-        let bytes = inner.png.get(&key).map(|e| e.bytes.clone())?;
+        let entry = inner.png.get(&key)?;
+        let pair = (entry.bytes.clone(), entry.light.clone());
         inner.touch(key);
-        Some(bytes)
+        Some(pair)
+    }
+
+    pub(crate) fn png_bytes_cached_variant(
+        &self,
+        path: &str,
+        variant: IconVariant,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.png_pair_cached(path)
+            .map(|pair| pick_variant(&pair, variant))
     }
 
     /// `data:image/png;base64,…` for `path`, encoded once per cache entry.
@@ -303,7 +369,15 @@ impl IconCache {
     /// visible icon on every state push, which made each show pay for the
     /// same 48 base64 strings again.
     pub fn data_uri_cached(&self, path: &str) -> Option<Arc<str>> {
-        let (uri, _) = self.uri_inner(path)?;
+        self.data_uri_cached_variant(path, IconVariant::Dark)
+    }
+
+    pub(crate) fn data_uri_cached_variant(
+        &self,
+        path: &str,
+        variant: IconVariant,
+    ) -> Option<Arc<str>> {
+        let (uri, _) = self.uri_inner(path, variant)?;
         Some(uri)
     }
 
@@ -315,7 +389,15 @@ impl IconCache {
     /// icons), and the WebView paid to parse and re-decode icons it had. The
     /// page keeps its own `iconCache`, so a repeat adds nothing.
     pub fn data_uri_unsent(&self, path: &str) -> Option<Arc<str>> {
-        let (uri, key) = self.uri_inner(path)?;
+        self.data_uri_unsent_variant(path, IconVariant::Dark)
+    }
+
+    pub(crate) fn data_uri_unsent_variant(
+        &self,
+        path: &str,
+        variant: IconVariant,
+    ) -> Option<Arc<str>> {
+        let (uri, key) = self.uri_inner(path, variant)?;
         let mut inner = self.inner.lock().ok()?;
         if inner
             .sent
@@ -342,23 +424,23 @@ impl IconCache {
         }
     }
 
-    fn uri_inner(&self, path: &str) -> Option<(Arc<str>, PathBuf)> {
+    fn uri_inner(&self, path: &str, variant: IconVariant) -> Option<(Arc<str>, (PathBuf, IconVariant))> {
         if path.is_empty() {
             return None;
         }
-        let key = cache_key(path);
+        let key = (cache_key(path), variant);
         {
             let mut inner = self.inner.lock().ok()?;
             if let Some(uri) = inner.uri.get(&key).cloned() {
-                inner.touch(key.clone());
+                inner.touch(key.0.clone());
                 return Some((uri, key));
             }
         }
-        let bytes = self.png_bytes_cached(path)?;
+        let bytes = self.png_bytes_cached_variant(path, variant)?;
         let uri: Arc<str> = Arc::from(data_uri(&bytes));
         if let Ok(mut inner) = self.inner.lock() {
             inner.uri.insert(key.clone(), uri.clone());
-            inner.touch(key.clone());
+            inner.touch(key.0.clone());
             inner.clean_orphans();
         }
         Some((uri, key))
@@ -383,16 +465,26 @@ impl IconCache {
                 (expired || evicted).then(|| k.clone())
             })
             .collect();
+        let mut popped = 0;
         for k in &stale {
-            inner.png.pop(k);
-            inner.uri.remove(k);
+            if inner.png.pop(k).is_some() {
+                popped += 1;
+            }
+            inner.uri.remove(&(k.clone(), IconVariant::Dark));
+            inner.uri.remove(&(k.clone(), IconVariant::Light));
             inner.last_touch.remove(k);
+        }
+        if popped > 0 {
+            inner.removals += 1;
         }
         stale.len()
     }
 
     pub(crate) fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
+            if !inner.png.is_empty() {
+                inner.removals += 1;
+            }
             inner.png.clear();
             inner.uri.clear();
             inner.last_touch.clear();
@@ -459,13 +551,88 @@ impl IconCache {
     /// Bounded: at most `keep` PNGs (~4 KiB each) survive idle.
     pub(crate) fn retain_recent(&self, keep: usize) {
         if let Ok(mut inner) = self.inner.lock() {
+            let before = inner.png.len();
             while inner.png.len() > keep {
                 if inner.png.pop_lru().is_none() {
                     break;
                 }
             }
+            if inner.png.len() < before {
+                inner.removals += 1;
+            }
             inner.clean_orphans();
         }
+    }
+
+    /// Changes whenever a decoded entry has left the memory LRU. Cheap to
+    /// poll; the GPUI panel prunes its own images when it moves (CIQ-360).
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn removal_epoch(&self) -> u64 {
+        self.inner.lock().map(|inner| inner.removals).unwrap_or(0)
+    }
+
+    /// Read the current bytes without refreshing LRU order.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn peek_png_bytes(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+        self.peek_png_pair(path).map(|(dark, _)| dark)
+    }
+
+    pub(crate) fn peek_png_pair(&self, path: &str) -> Option<IconPair> {
+        if path.is_empty() {
+            return None;
+        }
+        self.inner
+            .lock()
+            .ok()?
+            .png
+            .peek(&cache_key(path))
+            .map(|entry| (entry.bytes.clone(), entry.light.clone()))
+    }
+
+    /// Whether the memory LRU still holds `path`. Unlike `png_bytes_cached`
+    /// it does not count as a use, so a retention check never keeps an icon
+    /// alive on its own.
+    #[cfg(all(feature = "gpui-panel", test))]
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        self.inner
+            .lock()
+            .map(|inner| inner.png.contains(&cache_key(path)))
+            .unwrap_or(false)
+    }
+
+    /// Resolve cache misses for the GPUI panel on one of its background
+    /// executor threads (CIQ-360): memory, then the fingerprinted disk cache,
+    /// then a decode, the same chain as `png_bytes`. Never call it on the
+    /// GPUI foreground.
+    ///
+    /// The executor lends pool threads, so COM is entered for the batch and
+    /// left again before the thread goes back, instead of the prefetch
+    /// worker's once-per-thread initialisation.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn load_batch_off_thread(
+        &self,
+        paths: &[String],
+    ) -> Vec<(String, Option<Arc<Vec<u8>>>)> {
+        let _com = ScopedCom::enter();
+        paths
+            .iter()
+            .map(|path| (path.clone(), self.png_bytes(path)))
+            .collect()
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn load_batch_pairs_off_thread(
+        &self,
+        paths: &[String],
+    ) -> Vec<(String, Option<IconPair>)> {
+        let _com = ScopedCom::enter();
+        paths
+            .iter()
+            .map(|path| (path.clone(), self.ensure_pair(path)))
+            .collect()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -491,7 +658,11 @@ impl IconCache {
         inner.max_entries = new_max;
         inner.idle_trim = Duration::from_millis(trim_ms as u64);
         if inner.png.cap().get() != new_max.get() {
+            let before = inner.png.len();
             inner.png.resize(new_max);
+            if inner.png.len() < before {
+                inner.removals += 1;
+            }
             inner.clean_orphans();
         }
         drop(inner);
@@ -611,6 +782,10 @@ fn take_decode_attempts() -> usize {
 }
 
 fn decode_png(path: &PathBuf) -> Option<Vec<u8>> {
+    decode_png_pair(path).map(|(dark, _)| dark)
+}
+
+fn decode_png_pair(path: &PathBuf) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     #[cfg(test)]
     DECODE_ATTEMPTS.with(|count| count.set(count.get() + 1));
     let path_str = path.to_string_lossy();
@@ -623,13 +798,13 @@ fn decode_png(path: &PathBuf) -> Option<Vec<u8>> {
             "[nex] settings icon: uri={uri} ok={}",
             png.is_some()
         ));
-        return png;
+        return png.map(|png| (png, None));
     }
 
     // .png files don't have embedded Windows icons; decode directly.
     if path_str.to_ascii_lowercase().ends_with(".png") {
         if let Ok(bytes) = std::fs::read(path) {
-            return decode_image_bytes(&bytes);
+            return decode_image_bytes(&bytes).map(|png| (png, None));
         }
     }
 
@@ -637,17 +812,17 @@ fn decode_png(path: &PathBuf) -> Option<Vec<u8>> {
     // the executable while the EXE icon resource remains a legacy raster.
     // Prefer those authoritative assets before invoking Windows extraction.
     #[cfg(target_os = "windows")]
-    if let Some(png) = vendor_asset_icon_png(&path_str) {
-        return Some(png);
+    if let Some(pair) = vendor_asset_icon_pair(&path_str) {
+        return Some(pair);
     }
 
     // Packaged Store apps expose a shell item that is not necessarily the
     // same logo Windows uses in Start and the taskbar. Resolve the package
-    // family from the AppsFolder identity and prefer its dense 44px logo
-    // variants before falling back to shell extraction.
+    // family from the AppsFolder identity (or the executable path inside the
+    // package) and prefer its dense 44px logo variants before falling back.
     #[cfg(target_os = "windows")]
-    if let Some(png) = package_logo_png(&path_str) {
-        return Some(png);
+    if let Some(pair) = package_logo_pair(&path_str) {
+        return Some(pair);
     }
 
     // .msc consoles carry no icon resource (generic white page); the
@@ -656,22 +831,21 @@ fn decode_png(path: &PathBuf) -> Option<Vec<u8>> {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
         let mmc = PathBuf::from(format!("{windir}\\System32\\mmc.exe"));
         if mmc.is_file() {
-            return extract_shell_icon_png(&mmc.to_string_lossy());
+            return extract_shell_icon_png(&mmc.to_string_lossy()).map(|png| (png, None));
         }
     }
 
     // Everything else: extract the shell icon.
     #[cfg(target_os = "windows")]
     {
-        let png = extract_shell_icon_png(&path_str);
-        if png.is_some() {
-            return png;
+        if let Some(png) = extract_shell_icon_png(&path_str) {
+            return Some((png, None));
         }
     }
 
     // Fallback: try direct read + decode (for .ico, cached PNGs, etc.)
     if let Ok(bytes) = std::fs::read(path) {
-        return decode_image_bytes(&bytes);
+        return decode_image_bytes(&bytes).map(|png| (png, None));
     }
     None
 }
@@ -686,13 +860,40 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "windows")]
-fn vendor_asset_icon_png(path: &str) -> Option<Vec<u8>> {
+fn vendor_asset_icon_pair(path: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let target = if path.to_ascii_lowercase().ends_with(".lnk") {
         resolve_lnk_target(path).unwrap_or_else(|| path.to_string())
     } else {
         path.to_string()
     };
     let lower = target.to_ascii_lowercase();
+    let executable = PathBuf::from(&target);
+    let root = executable.parent()?;
+
+    let decode_file = |relative: &str| -> Option<Vec<u8>> {
+        let candidate = root.join(relative);
+        let bytes = std::fs::read(&candidate).ok()?;
+        decode_image_bytes(&bytes)
+    };
+
+    // Desktop ChatGPT builds ship explicit dark/light app icons beside the
+    // executable. Dark surface = white glyph, light surface = black glyph.
+    if lower.ends_with(r"\chatgpt.exe") {
+        let dark_rel = r"resources\chatgpt-app-dark.ico";
+        let light_rel = r"resources\chatgpt-app-light.ico";
+        if let Some(dark) = decode_file(dark_rel) {
+            let light = decode_file(light_rel);
+            let light = light.filter(|light| light != &dark);
+            crate::logging::info(&format!(
+                "[nex] vendor icon: executable={} assets={} light={}",
+                executable.display(),
+                root.join(dark_rel).display(),
+                light.is_some()
+            ));
+            return Some((dark, light));
+        }
+    }
+
     let candidates: &[&str] = if lower.ends_with(r"\cloudflare warp.exe") {
         &[
             r"data\flutter_assets\assets\app_icon\pngs\cloudflare-one-client-logo.png",
@@ -707,8 +908,6 @@ fn vendor_asset_icon_png(path: &str) -> Option<Vec<u8>> {
     } else {
         &[]
     };
-    let executable = PathBuf::from(target);
-    let root = executable.parent()?;
     for relative in candidates {
         let candidate = root.join(relative);
         let Ok(bytes) = std::fs::read(&candidate) else { continue };
@@ -718,11 +917,12 @@ fn vendor_asset_icon_png(path: &str) -> Option<Vec<u8>> {
                 executable.display(),
                 candidate.display()
             ));
-            return Some(png);
+            return Some((png, None));
         }
     }
     None
 }
+
 fn package_family(apps_folder_path: &str) -> Option<String> {
     let identity = apps_folder_path
         .strip_prefix("shell:AppsFolder\\")
@@ -940,21 +1140,70 @@ fn resolve_package_dirs(family: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+fn package_dirs_for_icon_path(path: &str) -> Vec<PathBuf> {
+    if let Some(family) = package_family(path) {
+        return resolve_package_dirs(&family);
+    }
+    let lower = path.to_ascii_lowercase();
+    let marker = "\\windowsapps\\";
+    if let Some(pos) = lower.find(marker) {
+        let after = &path[pos + marker.len()..];
+        if let Some(end) = after.find(|c| c == (92 as char) || c == '/') {
+            let name = &after[..end];
+            let root = PathBuf::from(&path[..pos + marker.len()]).join(name);
+            if root.join("Assets").is_dir() || root.join("Images").is_dir()
+                || root.join("assets").is_dir() || root.join("images").is_dir()
+            {
+                return vec![root];
+            }
+            // App execution aliases live under a family-named folder that
+            // points at the real versioned package; resolve that family.
+            if name.contains('_') {
+                let dirs = resolve_package_dirs(name);
+                if !dirs.is_empty() {
+                    return dirs;
+                }
+            }
+            if root.is_dir() {
+                return vec![root];
+            }
+        }
+    }
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && let Some(name) = parent.file_name().and_then(|v| v.to_str())
+        && name.contains('_')
+        && !name.contains(' ')
+        && parent.join("Assets").is_dir()
+    {
+        return vec![parent.to_path_buf()];
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
 /// Load the same family logo Windows uses for a packaged Start-menu app.
 /// AppsFolder's shell provider may return a sparse legacy logo or only a
 /// 16/32px bitmap, so the package assets are a more reliable quality source.
-fn package_logo_png(apps_folder_path: &str) -> Option<Vec<u8>> {
-    let family = package_family(apps_folder_path)?;
-    let packages = resolve_package_dirs(&family);
-    let mut candidates = Vec::new();
+/// Returns the dark-surface default and an optional distinct light-surface
+/// glyph (`altform-lightunplated`) when the package ships one.
+fn package_logo_pair(path: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let packages = package_dirs_for_icon_path(path);
+    let family = package_family(path)
+        .or_else(|| {
+            packages.first().and_then(|p| {
+                p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+            })
+        })
+        .unwrap_or_default();
+    let mut candidates: Vec<(i32, i32, PathBuf)> = Vec::new();
     for package in packages {
-        let assets_root = package.join("Assets");
-        let images_root = package.join("Images");
-        for root in [assets_root, images_root] {
+        let roots = ["Assets", "Images"];
+        for dir in roots {
+            let root = package.join(dir);
             if !root.is_dir() {
                 continue;
             }
-            for entry in walkdir::WalkDir::new(root)
+            for entry in walkdir::WalkDir::new(&root)
                 .max_depth(2)
                 .into_iter()
                 .filter_map(Result::ok)
@@ -978,33 +1227,57 @@ fn package_logo_png(apps_folder_path: &str) -> Option<Vec<u8>> {
                 {
                     continue;
                 }
-                let mut score = 0i32;
-                if lower.contains("targetsize-256") { score += 1000; }
-                if lower.contains("targetsize-") { score += 400; }
-                if lower.contains("applist") { score += 350; }
-                if lower.contains("square44") { score += 300; }
-                if lower.contains("storelogo") { score += 250; }
-                if lower.contains("logo") { score += 150; }
-                if lower.contains("scale-400") { score += 100; }
-                if score == 0 { continue; }
-                candidates.push((score, path.to_path_buf()));
+                let mut base = 0i32;
+                if lower.contains("targetsize-256") { base += 1000; }
+                if lower.contains("targetsize-") { base += 400; }
+                if lower.contains("applist") { base += 350; }
+                if lower.contains("square44") { base += 300; }
+                if lower.contains("storelogo") { base += 250; }
+                if lower.contains("logo") { base += 150; }
+                if lower.contains("scale-400") { base += 100; }
+                if base == 0 { continue; }
+                if lower.contains("contrast") { base -= 1000; }
+                let is_light = lower.contains("lightunplated");
+                let is_unplated = !is_light && lower.contains("unplated");
+                let dark = base + if is_unplated { 500 } else if is_light { -500 } else { 0 };
+                let light = base + if is_light { 500 } else if is_unplated { -500 } else { 0 };
+                candidates.push((dark, light, path.to_path_buf()));
             }
         }
     }
-    candidates.sort_by(|(score_a, path_a), (score_b, path_b)| {
-        score_b.cmp(score_a).then_with(|| path_a.cmp(path_b))
-    });
-    for (_, path) in candidates {
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        if let Some(png) = decode_image_bytes(&bytes) {
-            crate::logging::info(&format!(
-                "[nex] package icon: family={family} asset={}",
-                path.display()
-            ));
-            return Some(png);
-        }
-    }
-    None
+    let pick = |which: usize| -> Option<PathBuf> {
+        candidates
+            .iter()
+            .max_by(|a, b| {
+                let (sa, sb) = (if which == 0 { a.0 } else { a.1 }, if which == 0 { b.0 } else { b.1 });
+                sa.cmp(&sb).then_with(|| b.2.cmp(&a.2))
+            })
+            .map(|(_, _, path)| path.clone())
+    };
+    let dark_path = pick(0)?;
+    let dark_bytes = std::fs::read(&dark_path).ok()?;
+    let dark = decode_image_bytes(&dark_bytes)?;
+    let light_path = pick(1).filter(|path| *path != dark_path);
+    let light = light_path
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| decode_image_bytes(&bytes))
+        .filter(|light| light != &dark);
+    crate::logging::info(&format!(
+        "[nex] package icon: family={family} dark={} light={}",
+        dark_path.display(),
+        light_path
+            .as_ref()
+            .filter(|_| light.is_some())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "same".into())
+    ));
+    Some((dark, light))
+}
+
+#[cfg(test)]
+fn package_logo_png(path: &str) -> Option<Vec<u8>> {
+    package_logo_pair(path).map(|(dark, _)| dark)
 }
 
 /// Fraction of pixels with meaningful alpha. Shared by the sparse-bitmap
@@ -1037,13 +1310,16 @@ fn normalize_to_square_png(img: image::RgbaImage) -> Option<Vec<u8>> {
     }
 
     let mut content_px = 0u64;
+    let mut opaque = true;
     let mut min_x = w;
     let mut min_y = h;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     for y in 0..h {
         for x in 0..w {
-            if img.get_pixel(x, y)[3] > 8 {
+            let alpha = img.get_pixel(x, y)[3];
+            opaque &= alpha == 255;
+            if alpha > 8 {
                 content_px += 1;
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
@@ -1088,7 +1364,14 @@ fn normalize_to_square_png(img: image::RgbaImage) -> Option<Vec<u8>> {
 
     let dst_w = ((source.width() as f32 * scale).round() as u32).max(1);
     let dst_h = ((source.height() as f32 * scale).round() as u32).max(1);
-    let resized = imageops::resize(&source, dst_w, dst_h, FilterType::Lanczos3);
+    let resized = if source.dimensions() == (dst_w, dst_h) {
+        source
+    } else if opaque {
+        // No transparency to correct: preserve the fast original u8 path.
+        imageops::resize(&source, dst_w, dst_h, FilterType::Lanczos3)
+    } else {
+        super::icon_raster::resize_with_coverage(&source, dst_w, dst_h, FilterType::Lanczos3)
+    };
     let mut canvas = image::RgbaImage::from_pixel(
         target,
         target,
@@ -1116,10 +1399,41 @@ fn rgba_to_png(rgba: image::RgbaImage) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-#[cfg(target_os = "windows")]
+// Convert the GDI compositing representation to the straight RGBA expected
+// by PNG and the shared normalizer. Never apply this to decoded PNG pixels.
+#[cfg(any(target_os = "windows", test))]
+fn unassociate_gdi_rgba(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        let a = u32::from(pixel[3]);
+        match a {
+            255 => {}
+            0 => pixel[..3].fill(0),
+            _ => {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u32::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn straighten_shell_bitmap(rgba: &mut [u8]) {
+    // ICONONLY normally supplies compositable colors. A visible channel
+    // above its own alpha proves a provider already supplied straight data.
+    // RGB under zero coverage is unrelated payload, not a format signal.
+    if !rgba.chunks_exact(4).any(|p| p[3] != 0 && p[..3].iter().any(|c| *c > p[3])) {
+        unassociate_gdi_rgba(rgba);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn recover_gdi_alpha(rgba: &mut [u8]) {
     let alpha_present = rgba.chunks_exact(4).any(|pixel| pixel[3] != 0);
     if alpha_present {
+        // DrawIconEx(DI_NORMAL) uses AC_SRC_OVER on a clear DIB for 32-bit
+        // alpha icons. Its output color already contains the coverage once.
+        unassociate_gdi_rgba(rgba);
         return;
     }
     let rgb_present = rgba.chunks_exact(4).any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
@@ -1589,6 +1903,8 @@ fn hbitmap_to_rgba_png(hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP, target_
         DeleteObject(dst_bmp as _);
         DeleteDC(dst_dc);
 
+        // SRCCOPY preserves the original icon-only shell bitmap's channels.
+        straighten_shell_bitmap(&mut rgba);
         let img = image::RgbaImage::from_raw(canvas as u32, canvas as u32, rgba)?;
         // Sparse large bitmaps (a 24px frame on 128px transparency from
         // shell items without hi-res art) serve tiny and never recover
@@ -1802,6 +2118,43 @@ fn ensure_worker_com_initialized() {
     // up by ExitProcess when the process terminates. Calling
     // CoUninitialize here would undo the initialization for the
     // entire thread, requiring re-initialization on the next call.
+}
+
+/// COM for one batch on a borrowed thread, released on drop. Only a
+/// successful `CoInitializeEx` (S_OK or S_FALSE) is paired with
+/// `CoUninitialize`; a thread already in another apartment is left alone.
+#[cfg(feature = "gpui-panel")]
+struct ScopedCom {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    entered: bool,
+}
+
+#[cfg(feature = "gpui-panel")]
+impl ScopedCom {
+    fn enter() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let hr = unsafe {
+                windows_sys::Win32::System::Com::CoInitializeEx(
+                    std::ptr::null(),
+                    0, // COINIT_MULTITHREADED, same as the prefetch worker
+                )
+            };
+            Self { entered: hr >= 0 }
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self { entered: false }
+    }
+}
+
+#[cfg(feature = "gpui-panel")]
+impl Drop for ScopedCom {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.entered {
+            unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+        }
+    }
 }
 
 fn unique_cold_icon_paths(paths: &[String], cache: &IconCache) -> Vec<(usize, String)> {
@@ -2117,7 +2470,7 @@ mod tests {
                 url: None,
                 icon_path: format!("C:\\app{i}.exe"),
                 clipboard_thumbnail: None,
-                clipboard_full_image: None,
+                clipboard_preview: None,
                 tile_size: None,
                 command_kind: String::new(),
                 launch_count: 0,
@@ -2233,6 +2586,104 @@ mod tests {
         assert_ne!(first, second, "disk entry for the old source rejected");
     }
 
+    /// Plain PNG sources at distinct paths, so each one is its own entry.
+    #[cfg(feature = "gpui-panel")]
+    fn gpui_test_icons(dir: &std::path::Path, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| {
+                let path = dir.join(format!("icon-{index}.png"));
+                write_test_png(&path, [index as u8, 20, 30]);
+                path.to_string_lossy().to_string()
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_batch_load_decodes_then_reuses_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gpui_test_icons(dir.path(), 2);
+        let missing = dir.path().join("missing.png").to_string_lossy().to_string();
+        let cache = IconCache::new(8, 60_000).with_disk_cache_at(&dir.path().join("cache"));
+        assert!(
+            cache.png_bytes_cached(&paths[0]).is_none(),
+            "cold before the load"
+        );
+
+        let mut wanted = paths.clone();
+        wanted.push(missing.clone());
+        let loaded = cache.load_batch_off_thread(&wanted);
+        assert_eq!(loaded.len(), 3, "one answer per requested path, in order");
+        assert_eq!(loaded[0].0, paths[0]);
+        assert!(loaded[0].1.is_some() && loaded[1].1.is_some());
+        assert!(loaded[2].1.is_none(), "a missing source loads nothing");
+        // The batch fills the memory tier the GPUI view reads from.
+        assert!(cache.png_bytes_cached(&paths[0]).is_some());
+
+        // A new process starts cold in memory and is served from disk.
+        let restarted = IconCache::new(8, 60_000).with_disk_cache_at(&dir.path().join("cache"));
+        let again = restarted.load_batch_off_thread(&paths[..1]);
+        assert_eq!(again[0].1.as_deref(), loaded[0].1.as_deref());
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_removal_epoch_moves_only_when_entries_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gpui_test_icons(dir.path(), 3);
+        let cache = IconCache::new(2, 60_000);
+        let start = cache.removal_epoch();
+
+        cache.png_bytes(&paths[0]).unwrap();
+        cache.png_bytes(&paths[1]).unwrap();
+        assert_eq!(
+            cache.removal_epoch(),
+            start,
+            "filling the LRU removes nothing"
+        );
+        // Re-reading a held entry is not a removal either.
+        cache.png_bytes(&paths[0]).unwrap();
+        assert_eq!(cache.removal_epoch(), start);
+        // `holds` is not a use: paths[1] stays least recently used.
+        assert!(cache.holds(&paths[1]));
+
+        // Capacity 2: a third icon evicts the least recently used one.
+        cache.png_bytes(&paths[2]).unwrap();
+        let evicted = cache.removal_epoch();
+        assert_ne!(evicted, start, "an LRU eviction is a removal");
+        assert!(!cache.holds(&paths[1]));
+        assert!(cache.holds(&paths[0]) && cache.holds(&paths[2]));
+
+        // Warm-release keeps the most recent entry and drops the other.
+        cache.retain_recent(1);
+        let retained = cache.removal_epoch();
+        assert_ne!(retained, evicted);
+        assert!(cache.holds(&paths[2]) && !cache.holds(&paths[0]));
+        // Nothing left to drop: no change.
+        cache.retain_recent(1);
+        assert_eq!(cache.removal_epoch(), retained);
+
+        cache.clear();
+        assert_ne!(cache.removal_epoch(), retained);
+        assert!(!cache.holds(&paths[2]));
+        assert!(!cache.holds(""));
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_idle_trim_moves_the_removal_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gpui_test_icons(dir.path(), 1);
+        // Idle window of 0 ms: everything touched before now is stale.
+        let cache = IconCache::new(4, 0);
+        cache.png_bytes(&paths[0]).unwrap();
+        let before = cache.removal_epoch();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(cache.trim_unused(), 1);
+        assert_ne!(cache.removal_epoch(), before);
+        assert!(!cache.holds(&paths[0]));
+    }
+
     #[test]
     fn clear_resets_cache() {
         let cache = IconCache::new(4, 60_000);
@@ -2266,6 +2717,181 @@ mod tests {
             }
         }
         found.then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    }
+
+    #[test]
+    fn normalizing_transparent_icons_preserves_color_on_light_and_dark() {
+        let ink = [202, 77, 41];
+        let fixture = |side, hidden: [u8; 3]| {
+            let source = image::RgbaImage::from_fn(side, side, |x, y| {
+                if x <= y {
+                    image::Rgba([ink[0], ink[1], ink[2], 255])
+                } else {
+                    image::Rgba([hidden[0], hidden[1], hidden[2], 0])
+                }
+            });
+            image::load_from_memory(&normalize_to_square_png(source).unwrap())
+                .unwrap().into_rgba8()
+        };
+        // Include both high-resolution reduction and legacy native enlargement.
+        for side in [256, 32] {
+            let result = fixture(side, [0, 255, 0]);
+            assert_eq!(result, fixture(side, [0, 0, 0]));
+            assert_eq!(result.dimensions(), (TARGET_ICON_SIZE, TARGET_ICON_SIZE));
+            assert!(result.pixels().any(|p| (32..=223).contains(&p[3])));
+            for p in result.pixels().filter(|p| p[3] > 0) {
+                for bg in [18_u32, 250] {
+                    let a = u32::from(p[3]);
+                    let over = |c: u8| (u32::from(c) * a + bg * (255 - a) + 127) / 255;
+                    for (color, expected) in p.0[..3].iter().zip(ink) {
+                        assert!(over(*color).abs_diff(over(expected)) <= 1,
+                            "{side}px {p:?} over {bg}: constant edge color shifted");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gdi_converts_real_alpha_once_and_keeps_legacy_mask_recovery() {
+        let mut native = [100, 37, 10, 128, 9, 8, 7, 255, 0, 0, 0, 0];
+        recover_gdi_alpha(&mut native);
+        assert_eq!(native, [199, 74, 20, 128, 9, 8, 7, 255, 0, 0, 0, 0]);
+        let mut legacy = [100, 37, 10, 0, 0, 0, 0, 0];
+        recover_gdi_alpha(&mut legacy);
+        assert_eq!(legacy, [100, 37, 10, 100, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn shell_bitmap_ignores_invisible_payload_when_identifying_straight_color() {
+        let mut premul = [100, 37, 10, 128, 0, 255, 0, 0];
+        straighten_shell_bitmap(&mut premul);
+        assert_eq!(premul, [199, 74, 20, 128, 0, 0, 0, 0]);
+        let mut straight = [200, 74, 20, 128, 0, 0, 0, 0];
+        straighten_shell_bitmap(&mut straight);
+        assert_eq!(straight, [200, 74, 20, 128, 0, 0, 0, 0]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_icon_resource_and_shell_bitmap_preserve_partial_alpha_color() {
+        // A real ICO with one 256px PNG image. Both Windows extractors should
+        // preserve the same color in the translucent interior as the opaque
+        // border. Only this temporary icon is opened, never an installed app.
+        let source = image::RgbaImage::from_fn(256, 256, |x, y| {
+            let a = if (64..192).contains(&x) && (64..192).contains(&y) { 128 } else { 255 };
+            image::Rgba([201, 77, 39, a])
+        });
+        let png = rgba_to_png(source).unwrap();
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coverage.ico");
+        std::fs::write(&path, ico).unwrap();
+        let path = path.to_str().unwrap();
+        ensure_worker_com_initialized();
+        for (label, result) in [
+            ("HICON/DrawIconEx", private_extract_icons_png(path)),
+            ("shell HBITMAP", shell_item_image_factory_png(path)),
+        ] {
+            let result = result.unwrap_or_else(|| panic!("failed to extract {label} test icon"));
+            let image = image::load_from_memory(&result).unwrap().into_rgba8();
+            // Shell images can include padding. Find the fixture's flat interior
+            // rather than requiring identical shell geometry across Windows versions.
+            let matches = image.pixels().filter(|p| {
+                p[3].abs_diff(128) <= 2
+                    && p[0].abs_diff(201) <= 3 && p[1].abs_diff(77) <= 3 && p[2].abs_diff(39) <= 3
+            }).count();
+            assert!(matches >= 16, "{label}: partial alpha darkened or over-brightened");
+        }
+    }
+
+    #[test]
+    fn normalized_cache_does_not_reuse_v4_and_restarts_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("icon.png");
+        let root = dir.path().join("cache");
+        write_test_png(&source, [81, 95, 140]);
+        let key = source.to_string_lossy().into_owned();
+        let fp = source_fingerprint(&key).unwrap();
+        // Give the v4 entry even the *current* fingerprint; the directory
+        // version alone must still keep the stale pixels out.
+        let stale = rgba_to_png(image::RgbaImage::from_pixel(1, 1, image::Rgba([9; 4]))).unwrap();
+        let old = IconDiskCache::new(&root, "v4", 0);
+        old.store(&key, fp, &stale);
+        assert_eq!(old.load(&key, fp).as_ref(), Some(&stale));
+        take_decode_attempts();
+        let cache = IconCache::new(4, 60_000).with_disk_cache_at(&root);
+        let fresh = cache.png_bytes(&key).unwrap();
+        assert_ne!(&*fresh, &stale);
+        assert_eq!(take_decode_attempts(), 1);
+        assert!(!root.join("v4").exists());
+        assert!(Arc::ptr_eq(&cache.png_bytes(&key).unwrap(), &fresh));
+        let restarted = IconCache::new(4, 60_000).with_disk_cache_at(&root);
+        assert_eq!(restarted.png_bytes(&key).as_deref(), Some(&*fresh));
+        assert_eq!(take_decode_attempts(), 0, "no repeated extraction on warm hits");
+    }
+
+    #[test]
+    fn light_variant_aliases_unpaired_icon_without_extra_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_png(dir.path());
+        let cache = IconCache::default();
+        take_decode_attempts();
+        let dark = cache.png_bytes_variant(&path, IconVariant::Dark).unwrap();
+        let light = cache.png_bytes_variant(&path, IconVariant::Light).unwrap();
+        assert!(Arc::ptr_eq(&dark, &light));
+        assert_eq!(take_decode_attempts(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn vendor_chatgpt_assets_produce_dark_and_light_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = dir.path().join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        write_test_png(&resources.join("chatgpt-app-dark.ico"), [255, 255, 255]);
+        write_test_png(&resources.join("chatgpt-app-light.ico"), [0, 0, 0]);
+        let exe = dir.path().join("chatgpt.exe");
+        let (dark, light) = vendor_asset_icon_pair(&exe.to_string_lossy()).expect("vendor pair");
+        let light = light.expect("distinct light variant");
+        assert_ne!(dark, light);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn packaged_assets_select_dark_and_light_unplated_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("WindowsApps").join("Fake.App_abc123__pub");
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        write_test_png(
+            &assets.join("Square44x44Logo.targetsize-256_altform-unplated.png"),
+            [255, 255, 255],
+        );
+        write_test_png(
+            &assets.join("Square44x44Logo.targetsize-256_altform-lightunplated.png"),
+            [0, 0, 0],
+        );
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("fake.exe");
+        let (dark, light) = package_logo_pair(&exe.to_string_lossy()).expect("package pair");
+        let light = light.expect("distinct light variant");
+        assert_ne!(dark, light);
+    }
+
+    #[test]
+    fn opaque_icon_resize_matches_original_lanczos_bytes() {
+        let src = image::RgbaImage::from_fn(256, 256, |x,y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        });
+        let expected = image::imageops::resize(&src, 64, 64, image::imageops::FilterType::Lanczos3);
+        let result = image::load_from_memory(&normalize_to_square_png(src).unwrap())
+            .unwrap().into_rgba8();
+        assert_eq!(result, expected);
     }
 
     #[test]

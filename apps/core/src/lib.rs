@@ -1,3 +1,6 @@
+#[cfg(all(windows, not(feature = "gpui-panel")))]
+compile_error!("Windows builds on this branch require the native gpui-panel renderer");
+
 pub mod action_executor;
 pub mod audio_mixer;
 pub mod action_registry;
@@ -22,6 +25,7 @@ pub(crate) mod console_signal;
 pub mod control_panel;
 pub mod core_service;
 pub mod discovery;
+mod dock_snapshot;
 #[cfg(target_os = "windows")]
 pub(crate) mod file_watcher;
 #[cfg(target_os = "windows")]

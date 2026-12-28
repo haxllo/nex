@@ -6,9 +6,9 @@
 //! window: borderless, click-through, never activating, hidden from
 //! taskbar and Alt-Tab, kept pixel-aligned below the main panel.
 //!
-//! Step 3 feeds it live desktop pixels via DXGI Desktop Duplication
-//! (no picker, no OS border — WGC's interop helpers aren't projected
-//! in this windows version). All capture + render work runs on one
+//! The legacy host feeds it live pixels via DXGI Desktop Duplication.
+//! The opt-in GPUI launcher has a separate same-HWND WGC path in
+//! `launcher`. Legacy capture + render work runs on one
 //! worker thread; the UI thread only moves/shows the window. The host
 //! sends configs; the worker owns every D3D/D2D object.
 //!
@@ -19,6 +19,16 @@
 //! forced. Logs use the `[nex][refract]` prefix.
 
 #![cfg(target_os = "windows")]
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod launcher;
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod dock;
+pub(crate) mod live;
+#[cfg(feature = "gpui-panel")]
+mod external;
+#[cfg(feature = "gpui-panel")]
+pub(crate) mod popover;
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -1439,7 +1449,9 @@ struct Presenter {
     swapchain: IDXGISwapChain1,
     /// Composition tree: the backbuffer alpha carries the rounded silhouette.
     /// DirectComposition composes in device pixels, so the visual keeps its
-    /// identity transform and the buffer maps 1:1.
+    /// identity transform and the buffer maps 1:1. The only offset ever set is
+    /// the temporary hold that keeps a finished frame on the same screen pixels
+    /// while the window has resized and the replacement frame is composed.
     ///
     /// Held, not read: dropping the device/target/visual would tear the tree
     /// down and blank the layer.
@@ -1449,10 +1461,20 @@ struct Presenter {
     target: IDCompositionTarget,
     #[allow(dead_code)]
     visual: IDCompositionVisual,
+    /// The visual is attached to the window only together with the first
+    /// finished frame, so DirectComposition never shows an uninitialized
+    /// swap-chain buffer before the lens has drawn.
+    attached: std::cell::Cell<bool>,
 }
 
 impl Presenter {
     fn create(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
+        Self::bind(device, hwnd, width, height, true)
+    }
+
+    // GPUI owns the topmost slot. Its independent material must use the
+    // lower DirectComposition tree on that same HWND, never a top-level twin.
+    fn bind(device: &ID3D11Device, hwnd: HWND, width: u32, height: u32, topmost: bool) -> Result<Self, String> {
         let factory: IDXGIFactory2 =
             unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
                 .map_err(|e| format!("CreateDXGIFactory2 failed: {e:?}"))?;
@@ -1480,32 +1502,43 @@ impl Presenter {
             .map_err(|e| format!("QI IDXGIDevice failed: {e:?}"))?;
         let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
             .map_err(|e| format!("DCompositionCreateDevice failed: {e:?}"))?;
-        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
+        let target: IDCompositionTarget = unsafe { dcomp.CreateTargetForHwnd(hwnd, topmost) }
             .map_err(|e| format!("composition target failed: {e:?}"))?;
         let visual: IDCompositionVisual = unsafe { dcomp.CreateVisual() }
             .map_err(|e| format!("composition visual failed: {e:?}"))?;
-        unsafe {
-            visual
-                .SetContent(&swapchain)
-                .map_err(|e| format!("composition content failed: {e:?}"))?;
-            target
-                .SetRoot(&visual)
-                .map_err(|e| format!("composition root failed: {e:?}"))?;
-            dcomp
-                .Commit()
-                .map_err(|e| format!("composition commit failed: {e:?}"))?;
-        }
         Ok(Self {
             swapchain,
             dcomp,
             target,
             visual,
+            attached: std::cell::Cell::new(false),
         })
+    }
+
+    /// Attach the visual to the window only once the first finished frame is
+    /// in its backbuffer, then commit the tree.
+    fn attach(&self) -> Result<(), String> {
+        if self.attached.replace(true) {
+            return Ok(());
+        }
+        unsafe {
+            self.visual
+                .SetContent(&self.swapchain)
+                .map_err(|e| format!("composition content failed: {e:?}"))?;
+            self.target
+                .SetRoot(&self.visual)
+                .map_err(|e| format!("composition root failed: {e:?}"))?;
+            self.dcomp
+                .Commit()
+                .map_err(|e| format!("composition commit failed: {e:?}"))?;
+        }
+        Ok(())
     }
 
     /// Present the backbuffer. `Present(0)` avoids the extra vblank wait that
     /// throttled the glass to ~20 FPS while the desktop was also presenting.
     fn present(&self) -> Result<(), String> {
+        self.attach()?;
         unsafe {
             self.swapchain
                 .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
@@ -1526,6 +1559,36 @@ impl Presenter {
             )
         }
         .map_err(|e| format!("ResizeBuffers failed: {e:?}"))
+    }
+
+    /// Keep a finished frame registered to the screen while a changed
+    /// geometry is composed. The window moved or resized; the pixels did not.
+    /// Device pixels, matching the identity transform the tree composes in.
+    fn offset(&self, x: f32, y: f32) -> Result<(), String> {
+        unsafe {
+            // `SetOffsetX2`/`SetOffsetY2` are the float overloads; the plain
+            // names take an `IDCompositionAnimation`.
+            self.visual.SetOffsetX2(x).map_err(|e| format!("composition offset: {e:?}"))?;
+            self.visual.SetOffsetY2(y).map_err(|e| format!("composition offset: {e:?}"))?;
+            self.dcomp.Commit().map_err(|e| format!("composition commit: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if !self.attached.replace(false) {
+            return;
+        }
+        // Commit the removal of the old lens tree. Dropping the COM objects
+        // alone can leave the last committed frame composed on the window,
+        // which then shows for a frame when the window is revealed again.
+        unsafe {
+            let _ = self.visual.SetContent(None::<&windows::core::IUnknown>);
+            let _ = self.target.SetRoot(None::<&IDCompositionVisual>);
+            let _ = self.dcomp.Commit();
+        }
     }
 }
 
@@ -2655,6 +2718,7 @@ impl Engine {
         };
         ps.draw(
             source,
+            None,
             (
                 self.panel_w + BLUR_PAD * 2,
                 self.panel_h + BLUR_PAD * 2,

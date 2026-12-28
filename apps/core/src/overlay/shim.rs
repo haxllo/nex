@@ -1,6 +1,6 @@
 //! `NativeOverlayShell` — the imperative overlay API the runtime uses.
 //!
-//! Internally the shim owns an `Arc<Mutex<ShimState>>` (the shared,
+//! Internally the shim owns an `Arc<SharedState>` (the shared,
 //! framework-agnostic snapshot of the overlay), an `Arc<IconCache>`,
 //! and a slot holding the WebView host's `EventLoopProxy<UiCommand>`.
 //! Every public setter mutates the shared state and, when the change
@@ -22,9 +22,9 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 use tao::event_loop::EventLoopProxy;
 
-use crate::overlay::host::UiCommand;
+use crate::overlay::host::{HideAck, UiCommand};
 use crate::overlay::icons::IconCache;
-use crate::overlay::model::{OverlayEvent, OverlayRow, QuickLaunchItem, ShimState};
+use crate::overlay::model::{AppPage, GpuiRowTarget, LauncherEntry, OverlayEvent, OverlayRow, QueryRevision, QuickLaunchItem, SharedState, ShimState};
 
 /// A safe-to-clone handle to the WebView overlay. Cheap to clone
 /// (`Arc` inside) so callers like `runtime_loop.rs` can hold one
@@ -69,12 +69,12 @@ fn next_prefetch_step(notify: &Receiver<()>, work: &Mutex<Option<Vec<String>>>) 
 }
 
 struct Inner {
-    state: Arc<Mutex<ShimState>>,
+    state: Arc<SharedState>,
     icon_cache: Arc<IconCache>,
     is_running: Arc<AtomicBool>,
     /// Filled in by [`crate::overlay::host::run`] once the event loop
     /// is built. `None` until then — setters degrade to state-only
-    /// updates (the host pushes the full snapshot on `WebviewReady`).
+    /// updates from the shared launcher model.
     proxy: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>>,
     /// Send a stop signal to the message pump. When the host event loop
     /// exits, the runtime calls `stop()` so the worker thread unblocks
@@ -97,6 +97,8 @@ struct Inner {
     /// the host event-loop thread (a slow session wedges the overlay).
     media_dirty: Arc<AtomicBool>,
     media_notify_tx: Sender<()>,
+    #[cfg(feature = "gpui-panel")]
+    media_controls: Option<Sender<(String, crate::media::Transport)>>,
 
 }
 
@@ -122,10 +124,29 @@ impl NativeOverlayShell {
         // proxy_slot() returns the same Arc the thread holds.
         let proxy: Arc<Mutex<Option<EventLoopProxy<UiCommand>>>> = Arc::new(Mutex::new(None));
         let proxy_for_thread = proxy.clone();
-        let proxy_for_media = proxy.clone();
+        #[cfg(feature = "gpui-panel")]
+        let publish_native_media = super::gpui_host::enabled();
         let (media_notify_tx, media_notify_for_thread) =
             crossbeam_channel::bounded::<()>(1);
         let media_dirty: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        // One bounded FIFO only for the opted-in renderer. A hung SMTC
+        // source cannot accumulate commands or spawn an unbounded thread pool.
+        #[cfg(feature = "gpui-panel")]
+        let media_controls = if publish_native_media {
+            let (tx, rx) = crossbeam_channel::bounded::<(String, crate::media::Transport)>(8);
+            let dirty = media_dirty.clone();
+            let refresh = media_notify_tx.clone();
+            std::thread::Builder::new().name("nex-media-controls".into()).spawn(move || {
+                for (key, intent) in rx {
+                    if let Err(error) = intent.run(&key) {
+                        crate::logging::warn(&format!("[nex] media control failed: {error}"));
+                    }
+                    dirty.store(true, Ordering::SeqCst);
+                    let _ = refresh.try_send(());
+                }
+            }).map_err(|e| format!("native media worker: {e}"))?;
+            Some(tx)
+        } else { None };
         let media_dirty_for_thread = media_dirty.clone();
         // A hung WinRT call abandons its snapshot thread (see the 3s timeout
         // below). Without this flag every 500ms tick would spawn another
@@ -137,8 +158,8 @@ impl NativeOverlayShell {
 
         // Spawn a single persistent media-refresh thread. WinRT session
         // calls can block (slow thumbnails, busy sessions) — they run
-        // here, never on the host event-loop thread. Only ready JSON is
-        // posted back via `UiCommand::ApplyMediaData`.
+        // here, never on the host event-loop thread. Publish the typed
+        // snapshot directly to GPUI.
         std::thread::Builder::new()
             .name("nex-media-refresh".into())
             .spawn(move || loop {
@@ -152,13 +173,14 @@ impl NativeOverlayShell {
                     continue;
                 }
                 let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+                #[cfg(feature = "gpui-panel")]
+                let started = crate::media::unix_millis();
                 let inflight_for_snapshot = media_inflight_for_thread.clone();
                 if std::thread::Builder::new()
                     .name("nex-media-snapshot".into())
                     .spawn(move || {
                         let state = crate::media::snapshot();
-                        let json = serde_json::json!({ "media": state }).to_string();
-                        let _ = snapshot_tx.send(json);
+                        let _ = snapshot_tx.send(state);
                         inflight_for_snapshot.store(false, Ordering::SeqCst);
                     })
                     .is_err()
@@ -170,7 +192,7 @@ impl NativeOverlayShell {
                 }
                 // A hung WinRT call must not wedge the worker: abandon the
                 // snapshot (and its thread) and try again on next refresh.
-                let Ok(json) = snapshot_rx.recv_timeout(Duration::from_secs(3)) else {
+                let Ok(_media_state) = snapshot_rx.recv_timeout(Duration::from_secs(3)) else {
                     crate::logging::warn("[nex] media snapshot timed out; skipping refresh");
                     // Flag stays set: the hung thread clears it when (if) its
                     // WinRT call returns. Clearing here would spawn a fresh
@@ -178,10 +200,9 @@ impl NativeOverlayShell {
                     // pile-up this flag exists to prevent.
                     continue;
                 };
-                if let Ok(slot) = proxy_for_media.lock() {
-                    if let Some(proxy) = slot.as_ref() {
-                        let _ = proxy.send_event(UiCommand::ApplyMediaData(json));
-                    }
+                #[cfg(feature = "gpui-panel")]
+                if publish_native_media {
+                    super::gpui_host::publish_media(_media_state, started);
                 }
             })
             .ok();
@@ -251,7 +272,7 @@ impl NativeOverlayShell {
                     let mut s = ShimState::default();
                     s.theme = crate::overlay::platform::detect_system_theme();
                     s.accent_color = crate::overlay::platform::detect_accent_color();
-                    s
+                    s.into()
                 })),
                 icon_cache,
                 is_running: Arc::new(AtomicBool::new(false)),
@@ -262,17 +283,21 @@ impl NativeOverlayShell {
                 prefetch_notify_tx,
                 media_dirty,
                 media_notify_tx,
+                #[cfg(feature = "gpui-panel")]
+                media_controls,
             }),
         })
     }
 
     /// Post a command to the WebView host, if the event loop is up.
     fn post(&self, cmd: UiCommand) {
-        if let Ok(slot) = self.inner.proxy.lock() {
-            if let Some(proxy) = slot.as_ref() {
-                let _ = proxy.send_event(cmd);
-            }
-        }
+        let _ = self.post_if_ready(cmd);
+    }
+
+    fn post_if_ready(&self, cmd: UiCommand) -> bool {
+        self.inner.proxy.lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|proxy| proxy.send_event(cmd).is_ok())
+        })
     }
 
     /// Mutate the shared state under the lock.
@@ -285,7 +310,7 @@ impl NativeOverlayShell {
     /// The shared overlay state. The host reads this to build the JSON
     /// snapshot it pushes to the WebView; the IPC handler writes the
     /// live `query`/`selected` values back here.
-    pub fn shared_state(&self) -> Arc<Mutex<ShimState>> {
+    pub fn shared_state(&self) -> Arc<SharedState> {
         self.inner.state.clone()
     }
 
@@ -313,6 +338,21 @@ impl NativeOverlayShell {
     /// resolves result-row icons through it.
     pub fn icon_cache(&self) -> Arc<IconCache> {
         self.inner.icon_cache.clone()
+    }
+
+    pub(crate) fn apply_power_intent(
+        &self,
+        expected: super::power_menu::Snapshot,
+        intent: super::power_menu::Intent,
+    ) -> Option<super::power_menu::Action> {
+        if !super::host::native_owner() { return None; }
+        let mut state = self.inner.state.lock().ok()?;
+        let current = state.power_snapshot()?;
+        if current != expected { return None; }
+        state.power_menu = current;
+        // The visible GPUI owner picks up this revision on its existing tick.
+        // The hidden Tao coordinator must not resize the native launcher.
+        state.power_menu.apply(expected, intent)?
     }
 
     pub fn is_visible(&self) -> bool {
@@ -358,6 +398,10 @@ impl NativeOverlayShell {
     }
 
     pub fn show_and_focus(&self) {
+        self.show_and_focus_from(LauncherEntry::Direct);
+    }
+
+    pub(crate) fn show_and_focus_from(&self, entry: LauncherEntry) {
         self.with_state(|s| {
             s.visible = true;
             // Don't claim has_focus here — the window hasn't been shown
@@ -370,12 +414,12 @@ impl NativeOverlayShell {
             // is actually shown and gains focus.
         });
         crate::overlay::hotkey::set_overlay_visible(true);
-        self.post(UiCommand::Show);
+        self.post(UiCommand::Show(entry));
     }
 
     pub fn focus_input_and_select_all(&self) {
         self.with_state(|s| s.has_focus = true);
-        self.post(UiCommand::Show);
+        self.post(UiCommand::Show(LauncherEntry::Direct));
     }
 
     /// Focus the search input without toggling visibility.
@@ -384,61 +428,94 @@ impl NativeOverlayShell {
     }
 
     pub fn hide(&self) {
+        self.hide_with_command(UiCommand::Hide);
+    }
+
+    pub(crate) fn hide_after_app_switch(&self) {
+        self.hide_with_command(UiCommand::HideAfterAppSwitch);
+    }
+
+    fn hide_with_command(&self, command: UiCommand) {
         self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
-            s.query.clear();
-            s.rows.clear();
+            s.set_query("");
+            s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
-            s.completion = None;
+            s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
-        self.post(UiCommand::Hide);
+        self.post(command);
     }
 
     pub fn hide_now(&self) {
         self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
             // Full cleanup, same as hide(): hide_now callers (settings
             // open, lock/sleep) do not reset the session afterwards, so a
             // stale query/rows/bento would still be on screen next show.
-            s.query.clear();
-            s.rows.clear();
+            s.set_query("");
+            s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
-            s.completion = None;
+            s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
-        self.post(UiCommand::Hide);
+        self.post(UiCommand::HideNow);
     }
 
-    pub fn hide_sync(&self) {        self.with_state(|s| {
+    pub fn hide_sync(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.hide_with_ack(HideAck::Restore(tx));
+        let _ = rx.recv_timeout(Duration::from_millis(500));
+    }
+
+    /// Let the GPUI task await the actual hide without blocking the
+    /// runtime worker or letting a late previous-app restore win.
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn hide_for_settings(&self) -> async_channel::Receiver<super::gpui_host::settings::Foreground> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.hide_with_ack(HideAck::Settings(tx));
+        rx
+    }
+
+    fn hide_with_ack(&self, ack: HideAck) {
+        self.with_state(|s| {
             s.visible = false;
+            s.power_menu.reset();
             s.has_focus = false;
-            s.query.clear();
-            s.rows.clear();
+            s.set_query("");
+            s.clear_rows();
             s.selected = 0;
             s.bento_view = false;
             s.placeholder_hint = None;
             s.status_text.clear();
-            s.completion = None;
+            s.clear_completion();
         });
         crate::overlay::hotkey::set_overlay_visible(false);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.post(UiCommand::HideSync(tx));
-        let _ = rx.recv_timeout(Duration::from_millis(500));
+        self.post(UiCommand::HideSync(ack));
     }
 
     /// Close the chat file picker without hiding the overlay. The host
     /// clears the flags and tells the page; no settle delay involved.
     pub fn cancel_chat_picker(&self) {
         self.post(UiCommand::ChatPickerCancel { dismiss_overlay: false });
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn native_foreground_departed(&self, show: u64) -> bool {
+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+        self.inner.state.lock().is_ok_and(|s| {
+            s.hwnd != 0 && s.native_foreground_departed(show, foreground != 0 && foreground != s.hwnd)
+        })
     }
 
     pub fn query_text(&self) -> String {
@@ -449,14 +526,44 @@ impl NativeOverlayShell {
             .unwrap_or_default()
     }
 
-    pub fn set_query_text(&self, query: &str) {
-        self.with_state(|s| s.query = query.to_string());
+    pub(crate) fn query_snapshot(&self) -> (String, QueryRevision) {
+        let s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.query.clone(), s.query_revision)
+    }
+
+    pub(crate) fn query_revision_for(&self, query: &str) -> Option<QueryRevision> {
+        let s = self.inner.state.lock().ok()?;
+        (s.query.trim() == query.trim()).then_some(s.query_revision)
+    }
+
+    pub(crate) fn replace_query_if_current(
+        &self,
+        source: QueryRevision,
+        query: &str,
+    ) -> Option<QueryRevision> {
+        let revision = {
+            let mut s = self.inner.state.lock().ok()?;
+            if s.query_revision != source {
+                return None;
+            }
+            s.set_query(query)
+        };
         self.post(UiCommand::Apply);
+        Some(revision)
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    pub(crate) fn queue_media_transport(&self, key: String, intent: crate::media::Transport) {
+        if let Some(tx) = &self.inner.media_controls {
+            // If the worker stalls, discard excess key repeat rather than
+            // playing a long backlog after the launcher has closed.
+            let _ = tx.try_send((key, intent));
+        }
     }
 
     /// Request a now-playing media refresh. Only wakes the media worker —
-    /// the snapshot runs off the event-loop thread and posts back ready
-    /// JSON, so this never blocks the caller.
+    /// the snapshot runs off the event-loop thread, so this never blocks
+    /// the caller.
     pub fn refresh_media(&self) {
         self.inner
             .media_dirty
@@ -473,17 +580,27 @@ impl NativeOverlayShell {
 
     pub fn set_status_text(&self, message: &str) {
         self.with_state(|s| s.status_text = message.to_string());
-        self.post(UiCommand::ApplyStatus);
+    }
+
+    pub(crate) fn configure_dock_recovery(&self, enabled: bool) -> bool {
+        self.post_if_ready(UiCommand::ConfigureDockRecovery(enabled))
+    }
+
+    pub(crate) fn native_dock_replacement_health(
+        &self,
+        now: std::time::Instant,
+    ) -> super::shell_surface::recovery::Access {
+        super::host::native_dock_replacement_health(&self.inner.state, now)
     }
 
     /// Enter or leave the dock resting mode.
-    pub fn set_dock_mode(&self, on: bool) {
-        self.post(UiCommand::DockMode(on));
+    pub fn set_dock_mode(&self, on: bool) -> bool {
+        self.post_if_ready(UiCommand::DockMode { on, retry_generation: None })
     }
 
-    /// The dock's running windows, as a `dockState` JSON message.
-    pub fn set_dock_groups(&self, json: String) {
-        self.post(UiCommand::DockGroups(json));
+    /// Publish the new snapshot to the current dock renderer.
+    pub(crate) fn set_dock_groups(&self, snapshot: Arc<crate::dock_snapshot::DockSnapshot>) {
+        self.post(UiCommand::DockGroups(snapshot));
     }
 
     /// Decode these icons in the background. The dock has no search rows to
@@ -507,16 +624,11 @@ impl NativeOverlayShell {
     /// Clear the status line only while it still shows `message`, so a
     /// transient hint never wipes a newer, unrelated status.
     pub fn clear_status_text_if(&self, message: &str) {
-        let mut cleared = false;
         self.with_state(|s| {
             if s.status_text == message {
                 s.status_text.clear();
-                cleared = true;
             }
         });
-        if cleared {
-            self.post(UiCommand::ApplyStatus);
-        }
     }
 
     /// Set status text AND re-push the full state so the page re-renders
@@ -560,29 +672,37 @@ impl NativeOverlayShell {
     }
 
     pub fn set_compact_view(&self, enabled: bool) {
-        self.with_state(|s| s.compact_view = enabled);
+        self.with_state(|s| {
+            if s.compact_view != enabled {
+                s.power_menu.reset();
+            }
+            s.compact_view = enabled;
+        });
         self.post(UiCommand::Apply);
     }
 
     /// Show clipboard history in bento grid view.
     pub fn show_clipboard_history(&self, rows: Vec<OverlayRow>) {
-        self.with_state(|s| {
-            s.rows = rows;
-            s.selected = 0;
-            s.bento_view = true;
-            s.grid_view = false;
-            s.placeholder_hint = None;
-            s.status_text.clear();
-        });
+        {
+            let Ok(mut s) = self.inner.state.lock() else { return };
+            if !s.open_clipboard(rows) { return; }
+        }
         self.post(UiCommand::Apply);
     }
 
-    /// True while the clipboard bento grid owns the result list.
-    pub fn is_bento_view(&self) -> bool {
+    pub(crate) fn back_from_clipboard(&self, show: u64, revision: u64, query: &str) {
+        let changed = self.inner.state.lock()
+            .is_ok_and(|mut s| s.back_from_clipboard(show, revision, query));
+        if changed { self.post(UiCommand::Apply); }
+    }
+
+    /// Drop search replies for the edit that opened the clipboard grid, but
+    /// allow a new edit (even one returning to the same text) to replace it.
+    pub(crate) fn clipboard_owns_current_query(&self) -> bool {
         self.inner
             .state
             .lock()
-            .map(|s| s.bento_view)
+            .map(|s| s.clipboard_owns_current_query())
             .unwrap_or(false)
     }
 
@@ -600,17 +720,12 @@ impl NativeOverlayShell {
     /// Set the command-mode autofill title (`None` clears it). Only
     /// re-renders when the value actually changed so per-keystroke
     /// updates stay cheap.
-    pub fn set_completion(&self, completion: Option<&str>) {
+    pub(crate) fn set_completion_for(&self, source: QueryRevision, title: Option<&str>) {
         let changed = self
             .inner
             .state
             .lock()
-            .map(|mut s| {
-                let next = completion.map(|c| c.to_string());
-                let changed = s.completion != next;
-                s.completion = next;
-                changed
-            })
+            .map(|mut s| s.set_completion_for(source, title))
             .unwrap_or(false);
         if changed {
             self.post(UiCommand::Apply);
@@ -621,7 +736,7 @@ impl NativeOverlayShell {
     pub fn exit_bento_view(&self) {
         self.with_state(|s| {
             s.bento_view = false;
-            s.rows.clear();
+            s.clear_rows();
         });
         self.post(UiCommand::Apply);
     }
@@ -661,7 +776,12 @@ impl NativeOverlayShell {
         // on screen: it is the only surface that can approve or cancel it, so
         // losing focus to another app must not dismiss it.
         if let Some(pending) = pending_action_state(&json) {
-            self.with_state(|s| s.chat_action_pending = pending);
+            self.with_state(|s| {
+                if pending && !s.chat_action_pending {
+                    s.power_menu.reset();
+                }
+                s.chat_action_pending = pending;
+            });
         }
         self.post(UiCommand::ChatData(json));
     }
@@ -692,7 +812,9 @@ impl NativeOverlayShell {
     }
 
     pub fn clear_query_text(&self) {
-        self.with_state(|s| s.query.clear());
+        self.with_state(|s| {
+            s.set_query("");
+        });
         self.post(UiCommand::Apply);
     }
 
@@ -700,41 +822,83 @@ impl NativeOverlayShell {
     pub fn quit_if_running(&self) {
         self.post(UiCommand::Quit);
     }
-    pub fn open_settings(&self, snapshot: String) {
-        self.post(UiCommand::OpenSettings { snapshot });
-    }
-    pub fn settings_save_result(&self, json: String) {
-        self.post(UiCommand::SettingsSaveResult { json });
-    }
-    pub fn settings_hotkey_recorded(&self, combo: String) {
-        self.post(UiCommand::SettingsHotkeyRecorded { combo });
+
+    pub(crate) fn begin_app_library(&self, entry: LauncherEntry) {
+        self.with_state(|s| {
+            s.clear_rows();
+            s.set_query("");
+            s.clear_completion();
+            s.power_menu.reset();
+            s.app_library = Some(AppPage::default());
+            s.selected = 0;
+            s.status_text = "Loading apps…".into();
+            s.placeholder_hint = Some("Search all apps".into());
+            s.content_pending = false;
+            s.quick_launch_visible = false;
+            s.bento_view = false;
+        });
+        self.show_and_focus_from(entry);
     }
 
-    pub fn set_results(&self, rows: &[OverlayRow], selected_index: usize) {
+    pub(crate) fn app_library(&self) -> Option<AppPage> {
+        self.inner.state.lock().ok()?.app_library
+    }
+
+    pub(crate) fn adjacent_app_page(&self, revision: u64, forward: bool) -> Option<usize> {
+        let s = self.inner.state.lock().ok()?;
+        if !s.gpui_snapshot_is_current(revision, &s.query) { return None; }
+        s.app_library?.adjacent(forward)
+    }
+
+    pub(crate) fn set_app_page(
+        &self,
+        rows: &[OverlayRow],
+        source: QueryRevision,
+        page: AppPage,
+        message: &str,
+    ) -> bool {
+        self.publish_rows(rows, 1, source, Some((page, message)))
+    }
+
+    pub(crate) fn set_results(
+        &self,
+        rows: &[OverlayRow],
+        selected_index: usize,
+        source: QueryRevision,
+    ) -> bool {
+        self.publish_rows(rows, selected_index, source, None)
+    }
+
+    fn publish_rows(
+        &self,
+        rows: &[OverlayRow],
+        selected_index: usize,
+        source: QueryRevision,
+        library: Option<(AppPage, &str)>,
+    ) -> bool {
         let quick_launch_icons = {
-            let mut paths = Vec::new();
-            if let Ok(state) = self.inner.state.lock() {
-                paths.extend(
-                    state
-                        .quick_launch_items
-                        .iter()
-                        .filter(|item| item.is_pinned)
-                        .map(|item| item.icon_path.clone()),
-                );
+            let Ok(mut s) = self.inner.state.lock() else { return false };
+            if s.app_library.is_some() != library.is_some() || !s.replace_rows(rows, source) {
+                return false;
             }
-            paths
-        };
-        self.with_state(|s| {
-            s.rows = rows.to_vec();
             s.selected = selected_index.min(s.rows.len().saturating_sub(1));
-            s.placeholder_hint = None;
+            if let Some((page, message)) = library {
+                s.app_library = Some(page);
+                s.status_text = message.to_string();
+            } else {
+                s.placeholder_hint = None;
+            }
             // Any regular results push replaces the clipboard bento grid —
             // leaving the flag on would render plain rows inside the grid
             // layout (the "bento stuck" broken-UI bug).
             s.bento_view = false;
             // Update quick_launch_visible based on whether we're showing Quick Launch rows
             s.quick_launch_visible = rows.iter().any(|r| r.role == crate::overlay::model::OverlayRowRole::QuickLaunch);
-        });
+            s.quick_launch_items.iter()
+                .filter(|item| item.is_pinned)
+                .map(|item| item.icon_path.clone())
+                .collect::<Vec<_>>()
+        };
         // Queue result icons first, then pinned icons for the compact bar.
         // Extraction stays on the prefetch thread, away from input handling.
         let mut icon_paths: Vec<String> = rows
@@ -745,6 +909,7 @@ impl NativeOverlayShell {
         icon_paths.extend(quick_launch_icons);
         self.queue_icon_prefetch(icon_paths);
         self.post(UiCommand::Apply);
+        true
     }
 
     /// Set Quick Launch items for idle state display.
@@ -763,7 +928,7 @@ impl NativeOverlayShell {
                     .map(|row| row.icon_path.clone())
                     .filter(|path| !path.is_empty()),
             );
-            s.quick_launch_items = items;
+            s.replace_quick_launch_items(items);
         });
         self.queue_icon_prefetch(icon_paths);
         let warm_pinned_icons: Vec<String> = pinned_icon_paths
@@ -809,14 +974,9 @@ impl NativeOverlayShell {
     }
 
     pub fn set_selected_index(&self, selected_index: usize) {
-        let clamped = if let Ok(mut s) = self.inner.state.lock() {
-            let idx = selected_index.min(s.rows.len().saturating_sub(1));
-            s.selected = idx;
-            idx
-        } else {
-            return;
-        };
-        self.post(UiCommand::SelectChanged(clamped));
+        self.with_state(|s| {
+            s.selected = selected_index.min(s.rows.len().saturating_sub(1));
+        });
     }
 
     pub fn selected_index(&self) -> Option<usize> {
@@ -825,6 +985,31 @@ impl NativeOverlayShell {
             .lock()
             .ok()
             .and_then(|s| if s.rows.is_empty() { None } else { Some(s.selected) })
+    }
+
+    pub(crate) fn resolve_result_action(&self, request: super::result_context::ResultActionRequest) -> Option<OverlayEvent> {
+        self.inner.state.lock().ok()?.resolve_result_action(request)
+    }
+
+    pub(crate) fn select_gpui_row(
+        &self,
+        revision: u64,
+        index: usize,
+        query: &str,
+    ) -> Option<GpuiRowTarget> {
+        self.inner.state.lock().ok()?.select_gpui_row(revision, index, query)
+    }
+
+    pub(crate) fn gpui_result_pin_is_current(
+        &self,
+        revision: u64,
+        index: usize,
+        query: &str,
+        target: &str,
+    ) -> bool {
+        self.inner.state.lock().is_ok_and(|state| {
+            state.gpui_result_pin_is_current(revision, index, query, target)
+        })
     }
 
     /// Drain `event_rx` and call `on_event` for each event. Loops

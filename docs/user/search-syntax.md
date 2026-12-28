@@ -119,3 +119,10 @@ implement them. Use `@files` or `@folders`, or the equivalent `mode:` filter.
 
 - [using-nex.md](using-nex.md) for the keyboard
 - [settings.md](settings.md) for `search_dsl_enabled` and the related keys
+
+## Pinning a search result
+
+Click the bookmark on a result to pin or unpin it in Quick Launch without
+opening the result. The bookmark previews the requested change while it saves.
+If the save fails, the previous pin state returns and the footer tells you to
+try again. The pinned strip changes only after the save succeeds.

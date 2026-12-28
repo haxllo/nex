@@ -53,9 +53,33 @@ static HOOK_CTX: Mutex<Option<HookContext>> = Mutex::new(None);
 static WIN_PRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD_SEEN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "gpui-panel")]
+static CANCELLED_WIN_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// The recorder, not the launcher, owns this press. A cancelled capture
+/// must not summon the launcher if Settings closes before Win comes up.
+/// The helper sends its bare-Win HOTKEY on release, on a different thread.
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn finish_recording_press(held: bool, helper_detects_win: bool) {
+    if held && helper_detects_win {
+        CANCELLED_WIN_RELEASE.store(true, Ordering::SeqCst);
+    }
+    reset_win_press_state();
+    finish_bare_win_press();
+}
+
+#[cfg(feature = "gpui-panel")]
+fn take_cancelled_release() -> bool {
+    CANCELLED_WIN_RELEASE.swap(false, Ordering::SeqCst)
+}
+
 /// Start of a physical Win press. Idempotent — auto-repeat and the second
 /// detector both land here and neither may extend the press.
 pub(crate) fn note_win_press_start() {
+    // A chord can end without the helper emitting any HOTKEY. Do not
+    // carry a cancelled release into the next physical Win press.
+    #[cfg(feature = "gpui-panel")]
+    CANCELLED_WIN_RELEASE.store(false, Ordering::SeqCst);
     WIN_CHORD_SEEN.store(false, Ordering::SeqCst);
     WIN_PRESS_ACTIVE.store(true, Ordering::SeqCst);
 }
@@ -228,7 +252,7 @@ pub(crate) fn send_hotkey_event(sender: &Sender<OverlayEvent>, hotkey_id: i32) -
         logging::info("[nex::debug] Hotkey: duplicate detection path ignored");
         return false;
     }
-    sender.send(OverlayEvent::Hotkey(hotkey_id)).is_ok()
+    sender.send(OverlayEvent::hotkey(hotkey_id)).is_ok()
 }
 
 /// Is `now_ms` the same physical press as the previous one at `prev_ms`?
@@ -434,6 +458,19 @@ const VK_RSHIFT: u32 = 0xA1;
 // GetAsyncKeyState reports false once the WebView consumes Ctrl-down.
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "gpui-panel")]
+static NATIVE_ALT_TAB: AtomicBool = AtomicBool::new(false);
+
+/// Prime auto-hide through the normal reveal policy. Once Windows gets the
+/// first Tab it owns the entire chord, even if the Dock paints mid-cycle.
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn dock_reveal_requested() -> bool {
+    ALT_DOWN.load(Ordering::Acquire)
+        && !CTRL_DOWN.load(Ordering::Acquire)
+        && !NATIVE_ALT_TAB.load(Ordering::Acquire)
+        && !super::host::RECORDING_HOTKEY.load(Ordering::Acquire)
+        && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_ALT as i32) < 0 }
+}
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 
 
@@ -660,6 +697,33 @@ unsafe fn keyboard_hook_proc_inner(
         }
     }
 
+    #[cfg(feature = "gpui-panel")]
+    if !injected && (is_keydown || is_keyup) {
+        use super::gpui_host::native_dock::switcher;
+        let handled = match vk {
+            0x09 if is_keydown
+                && ALT_DOWN.load(Ordering::SeqCst)
+                && !CTRL_DOWN.load(Ordering::SeqCst)
+                && !WIN_PRESS_ACTIVE.load(Ordering::SeqCst)
+                && !OVERLAY_VISIBLE.load(Ordering::SeqCst)
+                && !super::host::RECORDING_HOTKEY.load(Ordering::SeqCst)
+                && !NATIVE_ALT_TAB.load(Ordering::Acquire)
+                && ctx.target_key != vk => {
+                    let taken = switcher::step(SHIFT_DOWN.load(Ordering::SeqCst));
+                    NATIVE_ALT_TAB.store(!taken, Ordering::Release);
+                    taken
+                }
+            VK_LMENU | VK_RMENU if is_keyup => {
+                NATIVE_ALT_TAB.store(false, Ordering::Release);
+                switcher::finish(true);
+                false
+            }
+            0x1B if is_keydown => switcher::finish(false),
+            _ => false,
+        };
+        if handled { return 1; }
+    }
+
     // Recording a hotkey in Settings: a bare Win tap must not open Start.
     // Raw input (the recorder) can observe keys but not block them, so the
     // menu mask has to be held for this press.
@@ -837,6 +901,8 @@ unsafe extern "system" fn mouse_hook_proc(
         // Skip injected (SendInput) clicks.
         const LLMHF_INJECTED: u32 = 0x1;
         if (msll.flags & LLMHF_INJECTED) == 0 {
+            #[cfg(feature = "gpui-panel")]
+            super::gpui_host::native_dock::observe_pointer_down(msll.pt);
             emit_outside_click_if_outside("mouse hook");
         }
     }
@@ -880,13 +946,31 @@ fn emit_outside_click_if_outside(source: &str) {
     if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
         return;
     }
-    if !cursor_outside_rect(cursor.x, cursor.y, rect.left, rect.top, rect.right, rect.bottom) {
+    let inside = !cursor_outside_rect(
+        cursor.x, cursor.y, rect.left, rect.top, rect.right, rect.bottom,
+    );
+    // A GPUI owner can have genuinely empty corners and invisible frame
+    // insets. The first press there must dismiss *and* reach the window below.
+    #[cfg(feature = "gpui-panel")]
+    let inside = inside
+        && (super::gpui_host::owner_hwnd() != Some(hwnd as isize)
+            || super::gpui_host::inside_region(hwnd, cursor.x - rect.left, cursor.y - rect.top));
+    if inside {
         if OVERLAY_VISIBLE.load(Ordering::SeqCst) {
             logging::info(&format!(
                 "[nex::debug] outside click ({source}) ignored: cursor inside panel cursor=({}, {}) rect=({},{})-({},{})",
                 cursor.x, cursor.y, rect.left, rect.top, rect.right, rect.bottom
             ));
         }
+        return;
+    }
+
+    // In interactive comparison, the actual native reader can extend below
+    // the WebView panel. Do not classify its own input as a desktop click.
+    #[cfg(feature = "gpui-panel")]
+    if super::gpui_host::mirror_input::owns(|| unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(cursor)
+    }) {
         return;
     }
 
@@ -938,6 +1022,8 @@ fn start_click_away_fallback(should_exit: Arc<AtomicBool>) {
             };
 
             let mut was_down = false;
+            #[cfg(feature = "gpui-panel")]
+            let mut picker_poll_active = false;
             logging::info("[nex] click-away poll active (40ms, visible only)");
             loop {
                 if should_exit.load(Ordering::SeqCst) {
@@ -945,7 +1031,14 @@ fn start_click_away_fallback(should_exit: Arc<AtomicBool>) {
                 }
                 thread::sleep(Duration::from_millis(40));
 
-                if !OVERLAY_VISIBLE.load(Ordering::SeqCst) {
+                let launcher_visible = OVERLAY_VISIBLE.load(Ordering::SeqCst);
+                #[cfg(feature = "gpui-panel")]
+                let dock_picker = super::gpui_host::native_dock::picker_open();
+                #[cfg(not(feature = "gpui-panel"))]
+                let dock_picker = false;
+                if !launcher_visible && !dock_picker {
+                    #[cfg(feature = "gpui-panel")]
+                    { picker_poll_active = false; }
                     was_down = false;
                     continue;
                 }
@@ -955,8 +1048,16 @@ fn start_click_away_fallback(should_exit: Arc<AtomicBool>) {
                         || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0
                 };
                 if down && !was_down {
+                    // The right button that *opened* a picker may still be
+                    // held on the first sample; it isn't an outside down.
+                    #[cfg(feature = "gpui-panel")]
+                    if picker_poll_active && dock_picker {
+                        super::gpui_host::native_dock::observe_pointer_down_at_cursor();
+                    }
                     emit_outside_click_if_outside("poll");
                 }
+                #[cfg(feature = "gpui-panel")]
+                { picker_poll_active = dock_picker; }
                 was_down = down;
             }
         });
@@ -1774,6 +1875,11 @@ fn read_helper_pipe(pipe_file: std::fs::File, event_tx: &Sender<OverlayEvent>) {
     for line in reader.lines() {
         match line {
             Ok(l) if l == "HOTKEY" => {
+                #[cfg(feature = "gpui-panel")]
+                if take_cancelled_release() && is_win_key_hotkey() {
+                    finish_bare_win_press();
+                    continue;
+                }
                 logging::info("[nex] pipe: HOTKEY received from helper");
                 // Stamped on arrival: the helper's copy of a press that raw
                 // input also saw lands here within the same 50 ms gate.
@@ -1787,6 +1893,8 @@ fn read_helper_pipe(pipe_file: std::fs::File, event_tx: &Sender<OverlayEvent>) {
                 if OVERLAY_VISIBLE.load(Ordering::SeqCst) {
                     logging::info("[nex::debug] helper mouse-down received");
                 }
+                #[cfg(feature = "gpui-panel")]
+                super::gpui_host::native_dock::observe_pointer_down_at_cursor();
                 emit_outside_click_if_outside("helper")
             }
             Ok(_) => {}
@@ -3262,6 +3370,29 @@ mod tests {
         WIN_PRESS_GATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "gpui-panel")]
+    #[test]
+    fn gpui_cancel_during_win_press_clears_local_and_helper_release_once() {
+        let _gate = win_press_guard();
+        note_win_press_start();
+        set_suppress_focus_escape(true);
+        finish_recording_press(true, true);
+        assert!(!is_bare_win_press_active());
+        assert!(!finish_win_press());
+        assert!(take_cancelled_release());
+        assert!(!take_cancelled_release());
+
+        // A chord never sends a helper release. The next bare tap is valid.
+        finish_recording_press(true, true);
+        note_win_press_start();
+        assert!(!take_cancelled_release());
+        assert!(finish_win_press());
+        finish_recording_press(true, false);
+        assert!(!take_cancelled_release());
+        finish_recording_press(false, true);
+        assert!(!take_cancelled_release());
     }
 
     #[test] fn bare_press_fires_exactly_once() {

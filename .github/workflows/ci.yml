@@ -41,7 +41,7 @@ jobs:
           # on a push, which a depth-1 clone does not contain.
           fetch-depth: 2
 
-      - name: Require Linear issue for code changes
+      - name: Require issue reference for code changes
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,14 +54,15 @@ jobs:
           changed=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate \
             --jq '.[].filename' | grep -E '^(apps|scripts|manifests)/' || true)
           if [ -z "$changed" ]; then
-            echo "No code-path changes; Linear issue not required."
+            echo "No code-path changes; issue reference not required."
             exit 0
           fi
-          if printf '%s\n%s' "$PR_TITLE" "$PR_BODY" | grep -Eq 'CIQ-[0-9]+'; then
-            echo "Linear issue referenced."
+          issue_ref_re='(CIQ-[0-9]+|(^|[^[:alnum:]_])#[0-9]+|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)'
+          if printf '%s\n%s' "$PR_TITLE" "$PR_BODY" | grep -Eq "$issue_ref_re"; then
+            echo "Issue referenced."
             exit 0
           fi
-          echo "::error::This PR changes apps/, scripts/, or manifests/ but names no Linear issue (CIQ-<n>) in its title or body."
+          echo "::error::This PR changes apps/, scripts/, or manifests/ but names no Linear issue (CIQ-<n>) or GitHub issue (#<n> or issue URL) in its title or body."
           exit 1
 
       # Runs on a pull request and on a push to master. A squash merge lands as a
@@ -155,15 +156,82 @@ jobs:
         timeout-minutes: 10
         run: pnpm exec vitest --run
 
+      - name: Verify the Windows lockfile before compiling
+        run: |
+          if ! cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc > /dev/null; then
+            # Show the resolver's required lockfile delta, but do not let
+            # an unlocked dependency resolution satisfy the build gate.
+            cargo tree -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc > /dev/null || true
+            git diff -- Cargo.lock
+            exit 1
+          fi
+
       - name: Run release build gate
         timeout-minutes: 60
         run: cargo build --locked --release --bin NexUIProcess --bin NexHelper --bin NexIndexerProcess
 
-      # The default build never compiles the GPUI migration code, which is
-      # behind `gpui-panel`. Check it here so it cannot rot silently.
-      - name: Check GPUI panel feature
+      - name: Verify the native Windows build has no legacy page payload
+        run: |
+          set -euo pipefail
+          gpui_tree=$(cargo tree --locked -p nex-ui -p nex-indexer -p nex-helper --target x86_64-pc-windows-msvc --edges normal,build --prefix none)
+          grep -Eq '^gpui v' <<< "$gpui_tree"
+          if grep -Eq '^(wry|webview2-com(-[[:alnum:]_-]+)?) v' <<< "$gpui_tree"; then
+            echo "::error::Native package unexpectedly pulls in Wry or WebView2"
+            exit 1
+          fi
+          for page in apps/core/assets/app.js apps/core/assets/bar.css apps/core/assets/bar.html apps/core/assets/bar.js apps/core/assets/index.html apps/core/assets/media_clock.js apps/core/assets/settings.html apps/core/assets/settings.js apps/core/assets/style.css apps/core/src/overlay/host/legacy_pages.rs apps/core/src/overlay/bar/legacy.rs apps/core/src/overlay/bar/presentation.rs apps/core/src/overlay/indexing_progress/legacy.rs; do
+            if test -e "$page"; then
+              echo "::error::Legacy web source reappeared: $page"
+              exit 1
+            fi
+          done
+          if grep -En '(wry::|webview2_com(_sys)?::|WebViewBuilder::new|serve_asset\(|UiCommand::(WebviewReady|Painted|ApplyResize|DockFrame)\b)' apps/core/src/overlay/host.rs; then
+            echo "::error::A retired WebView renderer entry point reappeared"
+            exit 1
+          fi
+
+      # Build and link the actual Windows UI executable with GPUI enabled.
+      # The debug artifact exercises the feature without replacing the default
+      # release build or requiring the release-only FXC shader compiler.
+      - name: Build GPUI-enabled UI executable
         timeout-minutes: 60
-        run: cargo check --locked -p nex --features gpui-panel
+        run: cargo build --locked --target-dir target --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+
+      # Exercise process startup and CLI dispatch without starting the tray,
+      # touching the active launcher, or depending on an interactive desktop.
+      - name: Smoke-test GPUI-enabled UI executable
+        timeout-minutes: 2
+        shell: pwsh
+        run: ./scripts/windows/test-gpui-entry-point.ps1 -Executable ./target/debug/NexUIProcess.exe
+
+      # Exercise the native modules early. Filter to the
+      # gpui modules so this stays a small, targeted run.
+      - name: Test GPUI panel helpers
+        timeout-minutes: 60
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui
+
+      # WARP replays only generated pixels; this step never opens a window
+      # or enables screen capture. Keep the A/B evidence with this run.
+      - name: Render synthetic historical and GPUI optical samples
+        shell: pwsh
+        env:
+          NEX_TEST_SYNTHETIC_GLASS_DIR: ${{ github.workspace }}/artifacts/glass-optics-ab
+        run: |
+          cargo test --locked -p nex --lib --no-default-features --features gpui-panel overlay::refraction::launcher::optics_test -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content -LiteralPath (Join-Path $env:NEX_TEST_SYNTHETIC_GLASS_DIR 'measurements.txt')
+
+      - name: Upload optical A/B evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: nex-glass-optics-ab-${{ github.event.pull_request.head.sha || github.sha }}
+          path: artifacts/glass-optics-ab/
+          if-no-files-found: error
+
+      # This test writes synthetic data to the disposable runner clipboard.
+      - name: Test clipboard history restore on Windows
+        timeout-minutes: 10
+        run: cargo test --locked -p nex --lib --no-default-features --features gpui-panel clipboard_history::tests::restored_text_and_images_do_not_reenter_history -- --ignored --exact
 
       - name: Verify release binaries
         run: |
@@ -177,7 +245,7 @@ jobs:
 
       - name: Run Rust perf exact gate
         timeout-minutes: 20
-        run: cargo test --locked -p nex --test perf_query_latency_test -- --exact warm_query_p95_under_15ms
+        run: cargo test --locked -p nex --test perf_query_latency_test -- --exact warm_query_p95_under_15ms --nocapture
 
       - name: Run runtime smoke harness gate
         timeout-minutes: 20

@@ -387,10 +387,8 @@ impl Default for QuickLaunchConfig {
 pub enum PanelBackground {
     /// Live refraction over the captured desktop.
     Glass,
-    /// The same backdrop capture and the same silhouette, with the lens
-    /// stages switched off: a frosted, tinted sheet of the desktop behind the
-    /// panel. Corners come from the shared `CORNER_RADIUS` mask, so an acrylic
-    /// panel and a glass one have the same outline.
+    /// Windows Desktop Acrylic across GPUI windows. Unlike the optional
+    /// optical Glass preview it never requests monitor capture.
     Acrylic,
     #[default]
     Black,
@@ -639,23 +637,14 @@ pub struct Config {
     pub plugins_safe_mode: bool,
     pub game_mode_enabled: bool,
     pub grid_view: bool,
-    /// Keep every Windows taskbar hidden while Nex is running.
-    ///
-    /// This is deliberately independent from `bar_enabled`: a top bar can be
-    /// useful while retaining the Windows taskbar, and hiding Explorer's bar is
-    /// a much stronger, opt-in shell change that also hides it during shell use.
+    /// A separate Desktop > Dock choice. None distinguishes pre-switch
+    /// profiles: the UI owner checks their old gate only in its original mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_enabled: Option<bool>,
+    /// Compatibility input only. A deliberate Dock choice supersedes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub taskbar_gate_enabled: bool,
-    /// Reserve the top edge of the screen for a bar, the way the Windows taskbar
-    /// reserves the bottom one.
-    ///
-    /// Off by default **until the bar has contents**. Phase 1 reserves the edge
-    /// correctly and paints nothing, so switching it on today buys a transparent
-    /// gap at the top of the screen - the reserve is visible, the bar is not. The
-    /// default flips when the bar gets its own WebView page; see the milestone
-    /// "Top bar and dock".
-    ///
-    /// Off hands the edge back: the bar unregisters itself, so maximised windows
-    /// cover the whole display again.
+    /// Reserve the top edge independently of Dock or Explorer replacement.
     pub bar_enabled: bool,
     /// Hide the dock until the pointer reaches the bottom edge.
     ///
@@ -663,6 +652,14 @@ pub struct Config {
     /// or while working in a maximised window, leaving it always visible costs
     /// the bottom of every app; auto-hide keeps the reveal one mouse move away.
     pub dock_auto_hide: bool,
+    /// Explicit permission to sample the Dock display for local refraction.
+    pub dock_glass_display_capture: bool,
+    /// Explicit permission to sample the Launcher display for local refraction.
+    pub launcher_glass_display_capture: bool,
+    /// Explicit permission to sample the foreground window for local refraction.
+    pub appbar_glass_window_capture: bool,
+    /// Explicit permission to sample the display behind an AppBar dropdown for local refraction.
+    pub appbar_glass_display_capture: bool,
     pub panel_background: PanelBackground,
     /// Compact (bar-only when idle) or expanded (idle app feed).
     pub view_mode: ViewMode,
@@ -748,9 +745,14 @@ impl Default for Config {
             plugins_safe_mode: true,
             game_mode_enabled: false,
             grid_view: false,
+            dock_enabled: None,
             taskbar_gate_enabled: false,
             bar_enabled: false,
             dock_auto_hide: false,
+            dock_glass_display_capture: false,
+            launcher_glass_display_capture: false,
+            appbar_glass_window_capture: false,
+            appbar_glass_display_capture: false,
             panel_background: PanelBackground::Glass,
             view_mode: ViewMode::Compact,
             idle_cache_trim_ms: 900,
@@ -1309,12 +1311,16 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     text.push_str("grid_view = ");
     text.push_str(if cfg.grid_view { "true" } else { "false" });
     text.push('\n');
-    text.push_str(
-        "# Taskbar gate: hide the Windows taskbar completely. The pointer at the bottom\n# edge will not reveal it. Nex restores the previous auto-hide setting when disabled.\n",
-    );
-    text.push_str("taskbar_gate_enabled = ");
-    text.push_str(if cfg.taskbar_gate_enabled { "true" } else { "false" });
-    text.push('\n');
+    if cfg.dock_enabled.is_none() && cfg.taskbar_gate_enabled {
+        // An unrelated template rewrite must not activate a dormant gate.
+        text.push_str("# Legacy taskbar setting. Choose Dock in Settings to replace this key.\n");
+        text.push_str("taskbar_gate_enabled = true\n");
+    } else {
+        text.push_str("# Dock: hide the Windows taskbar while Nex runs. Ctrl+Alt+Shift+F11 restores it.\n");
+        text.push_str("dock_enabled = ");
+        text.push_str(if cfg.dock_enabled.unwrap_or(false) { "true" } else { "false" });
+        text.push('\n');
+    }
     text.push_str(
         "# Top bar: reserve the top edge of the screen for a bar. false hands the edge\n# back, so maximised windows cover the whole display again.\n",
     );
@@ -1326,6 +1332,22 @@ fn write_user_template_toml(cfg: &Config, path: &Path) -> Result<(), ConfigError
     );
     text.push_str("dock_auto_hide = ");
     text.push_str(if cfg.dock_auto_hide { "true" } else { "false" });
+    text.push('\n');
+    text.push_str("# Opt in to local display capture for Dock Liquid Glass.\n");
+    text.push_str("dock_glass_display_capture = ");
+    text.push_str(if cfg.dock_glass_display_capture { "true" } else { "false" });
+    text.push('\n');
+    text.push_str("# Opt in to local display capture for Launcher Liquid Glass.\n");
+    text.push_str("launcher_glass_display_capture = ");
+    text.push_str(if cfg.launcher_glass_display_capture { "true" } else { "false" });
+    text.push('\n');
+    text.push_str("# Opt in to local window capture for AppBar Liquid Glass.\n");
+    text.push_str("appbar_glass_window_capture = ");
+    text.push_str(if cfg.appbar_glass_window_capture { "true" } else { "false" });
+    text.push('\n');
+    text.push_str("# Opt in to local display capture for AppBar Liquid Glass.\n");
+    text.push_str("appbar_glass_display_capture = ");
+    text.push_str(if cfg.appbar_glass_display_capture { "true" } else { "false" });
     text.push('\n');
     text.push_str("# Panel background: glass (live refraction) | acrylic (frosted blur) | black (opaque) | white (opaque)\n");
     text.push_str("panel_background = ");

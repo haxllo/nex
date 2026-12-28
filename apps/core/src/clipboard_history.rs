@@ -48,6 +48,31 @@ fn system_clipboard_sequence() -> u32 {
     0
 }
 
+/// A private format attached alongside the real paste data, never a separate
+/// clipboard write. Windows may synthesize formats on close or first paste,
+/// so the final sequence number alone is not a reliable origin marker.
+#[cfg(target_os = "windows")]
+fn history_restore_format() -> u32 {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    static FORMAT: OnceLock<u32> = OnceLock::new();
+    *FORMAT.get_or_init(|| unsafe {
+        RegisterClipboardFormatW(windows_sys::w!("Nex.ClipboardHistory.Restored"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_history_restore(sequence: u32) -> bool {
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let format = history_restore_format();
+    if format == 0 {
+        return false;
+    }
+    // Check the same snapshot before marking it. A later external copy will
+    // have a different sequence and will still be collected on the next open.
+    (unsafe { IsClipboardFormatAvailable(format) != 0 }) && system_clipboard_sequence() == sequence
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ClipboardContentType {
     Text,
@@ -157,6 +182,12 @@ pub fn maybe_capture_latest(cfg: &Config) -> Result<bool, String> {
     // opens, and the usual answer is "same clipboard as last time".
     let sequence = system_clipboard_sequence();
     if !clipboard_is_new(sequence) {
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "windows")]
+    if is_history_restore(sequence) {
+        mark_clipboard_seen(sequence);
         return Ok(false);
     }
 
@@ -730,50 +761,87 @@ fn read_system_clipboard_text() -> Result<Option<String>, String> {
 
 #[cfg(target_os = "windows")]
 fn write_system_clipboard_text(value: &str) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    let bytes: Vec<u8> = value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    write_clipboard_bytes(u32::from(CF_UNICODETEXT), &bytes, true)
+}
+
+/// Publish a single clipboard snapshot. Prepare both blocks before clearing
+/// the old value; after SetClipboardData succeeds, Windows owns that block.
+#[cfg(target_os = "windows")]
+fn write_clipboard_bytes(format: u32, bytes: &[u8], from_history: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
-    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("failed to open clipboard".to_string());
+    fn block(bytes: &[u8]) -> Result<HGLOBAL, String> {
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if mem.is_null() {
+                return Err("failed to allocate clipboard memory".into());
+            }
+            let ptr = GlobalLock(mem) as *mut u8;
+            if ptr.is_null() {
+                GlobalFree(mem);
+                return Err("failed to lock clipboard memory".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(mem);
+            Ok(mem)
         }
-        if EmptyClipboard() == 0 {
-            CloseClipboard();
-            return Err("failed to clear clipboard".to_string());
-        }
-
-        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if mem.is_null() {
-            CloseClipboard();
-            return Err("failed to allocate clipboard memory".to_string());
-        }
-
-        let ptr = GlobalLock(mem) as *mut u16;
-        if ptr.is_null() {
-            GlobalFree(mem);
-            CloseClipboard();
-            return Err("failed to lock clipboard memory".to_string());
-        }
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-        GlobalUnlock(mem);
-
-        if SetClipboardData(u32::from(CF_UNICODETEXT), mem).is_null() {
-            GlobalFree(mem);
-            CloseClipboard();
-            return Err("failed to set clipboard data".to_string());
-        }
-
-        CloseClipboard();
     }
-    Ok(())
+
+    let data = block(bytes)?;
+    let origin = if from_history {
+        history_restore_format()
+    } else {
+        0
+    };
+    let marker = if origin != 0 {
+        // Marker carries no history content or entry identifiers.
+        block(&[1]).unwrap_or(std::ptr::null_mut())
+    } else {
+        std::ptr::null_mut()
+    };
+    unsafe {
+        let result = if OpenClipboard(std::ptr::null_mut()) == 0 {
+            Err("failed to open clipboard".into())
+        } else {
+            let result = if EmptyClipboard() == 0 {
+                Err("failed to clear clipboard".into())
+            } else if SetClipboardData(format, data).is_null() {
+                Err("failed to set clipboard data".into())
+            } else {
+                let marked = !marker.is_null() && !SetClipboardData(origin, marker).is_null();
+                if from_history {
+                    // The marker is authoritative even if Windows later changes
+                    // the sequence. If tagging fails, the owned sequence still
+                    // covers the common case, without swallowing an outside copy.
+                    mark_clipboard_seen(system_clipboard_sequence());
+                }
+                CloseClipboard();
+                if !marked && !marker.is_null() {
+                    GlobalFree(marker);
+                }
+                return Ok(());
+            };
+            CloseClipboard();
+            result
+        };
+        GlobalFree(data);
+        if !marker.is_null() {
+            GlobalFree(marker);
+        }
+        result
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -801,7 +869,7 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Max dimension accepted from the clipboard (reject before any alloc).
 const MAX_CAPTURE_DIM: u32 = 2560;
 /// Thumbnail size for bento grid display.
-const MAX_THUMBNAIL_DIM: u32 = 512;
+pub(crate) const MAX_THUMBNAIL_DIM: u32 = 512;
 /// Max number of full-res image files in the cache.
 const IMAGE_CACHE_MAX_ITEMS: usize = 50;
 /// Max total disk usage for full-res images (bytes).
@@ -819,6 +887,25 @@ fn image_cache_dir(cfg: &Config) -> PathBuf {
 fn fullres_path(cfg: &Config, hash: u64) -> PathBuf {
     image_cache_dir(cfg).join(format!("full_{hash:016x}.png"))
 }
+
+/// Issued by the host from the history hash, never a renderer-supplied filename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewSource(Option<std::sync::Arc<std::path::Path>>);
+
+impl PreviewSource {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn for_entry(cfg: &Config, entry: &ClipboardEntry) -> Self {
+        Self(entry.image_hash.map(|hash| fullres_path(cfg, hash).into()))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "gpui-panel"))]
+    pub(crate) fn read(&self) -> Option<image::RgbaImage> {
+        preview::read_capture_png(self.0.as_deref()?, MAX_CAPTURE_DIM)
+    }
+}
+
+#[cfg(any(all(target_os = "windows", feature = "gpui-panel"), test))]
+mod preview;
 
 /// Thumbnail file path for a given xxh3 hash.
 fn thumbnail_path(cfg: &Config, hash: u64) -> PathBuf {
@@ -1279,42 +1366,8 @@ fn write_fullres_to_clipboard(cfg: &Config, hash: u64) -> Result<(), String> {
         }
     }
 
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::Ole::CF_DIB;
-
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("failed to open clipboard".into());
-        }
-        if EmptyClipboard() == 0 {
-            CloseClipboard();
-            return Err("failed to clear clipboard".into());
-        }
-        let mem = GlobalAlloc(GMEM_MOVEABLE, total_size as usize);
-        if mem.is_null() {
-            CloseClipboard();
-            return Err("failed to allocate clipboard memory".into());
-        }
-        let ptr = GlobalLock(mem) as *mut u8;
-        if ptr.is_null() {
-            GlobalFree(mem);
-            CloseClipboard();
-            return Err("failed to lock clipboard memory".into());
-        }
-        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-        GlobalUnlock(mem);
-        if SetClipboardData(u32::from(CF_DIB), mem).is_null() {
-            GlobalFree(mem);
-            CloseClipboard();
-            return Err("failed to set clipboard image".into());
-        }
-        CloseClipboard();
-    }
-    Ok(())
+    write_clipboard_bytes(u32::from(CF_DIB), &dib, true)
 }
 
 #[cfg(test)]
@@ -1568,6 +1621,65 @@ mod tests {
             clipboard_is_new(0),
             "an unavailable sequence number must never stick"
         );
+    }
+
+    /// Uses a disposable Windows runner clipboard. Never run as part of the
+    /// normal local suite, which must not overwrite the developer's paste data.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "writes synthetic data to the Windows runner clipboard"]
+    fn restored_text_and_images_do_not_reenter_history() {
+        use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+        use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.clipboard_enabled = true;
+        let write_external = |text: &str| {
+            let bytes: Vec<_> = text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            write_clipboard_bytes(u32::from(CF_UNICODETEXT), &bytes, false).unwrap();
+        };
+        write_external("first fixture");
+        assert!(maybe_capture_latest(&cfg).unwrap());
+        write_external("second fixture");
+        assert!(maybe_capture_latest(&cfg).unwrap());
+        let mut before = load_all_entries(&cfg);
+        let text_id = before[1].id.clone();
+
+        let image = image_entry(21, None);
+        std::fs::create_dir_all(image_cache_dir(&cfg)).unwrap();
+        std::fs::write(
+            fullres_path(&cfg, 21),
+            encode_thumbnail_png(&[240, 120, 40, 255, 10, 20, 30, 255], 2, 1).unwrap(),
+        )
+        .unwrap();
+        // The image is not the newest entry either.
+        before.insert(1, image);
+        save_entries(&cfg, &before).unwrap();
+
+        copy_result_to_clipboard(&cfg, &format!("clipboard:{text_id}")).unwrap();
+        assert_eq!(read_system_clipboard_text().unwrap().as_deref(), Some("first fixture"));
+        LAST_CAPTURED_SEQUENCE.store(0, Ordering::Relaxed); // emulate a fresh process
+        assert!(!maybe_capture_latest(&cfg).unwrap());
+        assert_eq!(load_all_entries(&cfg), before);
+
+        copy_result_to_clipboard(&cfg, "clipboard:clip-21").unwrap();
+        assert_ne!(unsafe { IsClipboardFormatAvailable(u32::from(CF_DIB)) }, 0);
+        LAST_CAPTURED_SEQUENCE.store(0, Ordering::Relaxed);
+        assert!(!maybe_capture_latest(&cfg).unwrap());
+        assert_eq!(load_all_entries(&cfg), before);
+
+        // Copying that same text from another app is still a real new capture.
+        write_external("first fixture");
+        assert!(maybe_capture_latest(&cfg).unwrap());
+        let after = load_all_entries(&cfg);
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after[0].text, "first fixture");
+        assert_eq!(&after[1..], &before);
     }
 
     #[test]

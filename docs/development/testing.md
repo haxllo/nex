@@ -14,8 +14,9 @@ before a pull request is what keeps a red build from being a surprise.
 | Runtime smoke | `cargo test --locked -p nex --test windows_runtime_smoke_test` |
 
 CI also verifies the three binaries exist before running the test gates, and, on a
-pull request, checks that a `CIQ-<n>` id appears in the title or body if any file
-under `apps/`, `scripts/`, or `manifests/` changed.
+pull request, checks that a Linear (`CIQ-<n>`) or GitHub (`#<n>` or issue URL)
+reference appears in the title or body if any file under `apps/`, `scripts/`, or
+`manifests/` changed.
 
 ## What each gate covers
 
@@ -105,3 +106,47 @@ ordinary HTML and CSS; only the native material behind it is out of reach.
 - [onboarding.md](onboarding.md) for build setup and common build failures
 - [overlay-and-glass.md](overlay-and-glass.md) for why capture and synthetic input fail
 - [releasing.md](releasing.md) for what happens after the gates pass
+
+## Testing a foreground build without changing Windows login registration
+
+A temporary `APPDATA` is **not** a separate Windows account. Both the Nex
+Run value (including cleanup of the old SwiftFind value) and the Explorer
+StartupApproved flag live under the signed-in user's HKCU, outside that
+directory. A duplicate UI launch now checks the singleton before automatic
+registration. A test binary that *wins* the singleton would otherwise
+register its own path or disable the installed copy, depending on its config.
+
+For a foreground test build from this revision or later, set the opt-out **in
+that process only**. Build first, then run from PowerShell:
+
+```powershell
+cargo build --locked --release --no-default-features -p nex-ui --bin NexUIProcess --features nex/gpui-panel
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+$exe = (Resolve-Path (Join-Path $target 'release\NexUIProcess.exe')).Path
+$start = [System.Diagnostics.ProcessStartInfo]::new()
+$start.FileName = $exe
+$start.Arguments = '--foreground'
+$start.UseShellExecute = $false
+$start.EnvironmentVariables['NEX_SKIP_STARTUP_SYNC'] = '1'
+$testProcess = [System.Diagnostics.Process]::Start($start)
+```
+
+- [ ] With Nex already running, the second process signals the existing UI
+      and exits rather than opening a second launcher.
+- [ ] To test the new UI itself, quit the installed UI normally first, then
+      run the snippet. The test build opens and does **not** sync the startup
+      entries, even when its config has `launch_at_startup = false`. Quit it
+      normally; launching the installed copy later is unaffected by this
+      child-process-only switch.
+- [ ] Run `cargo test --locked -p nex --lib startup_registration`. The fake
+      writer verifies no change for a losing/failed claim or an opted-out
+      owner, and one sync for a normal owner. No registry writes are needed
+      to verify these paths.
+
+This switch only skips the **automatic** startup sync. Do not use
+`--sync-startup` or `--set-launch-at-startup` for this test: they still
+explicitly change registration. This is not a second runtime or a general
+sandbox: logging, config/index paths, indexer startup, the session singleton,
+clipboard, hotkeys and shell UI still follow the normal runtime/config.
+For full isolation, use a disposable Windows VM/account rather than only
+changing `APPDATA`. Older builds do not recognise the opt-out.

@@ -32,6 +32,7 @@ pub(crate) enum ConfirmationKind {
 pub(crate) struct PendingConfirmation {
     pub(crate) kind: ConfirmationKind,
     pub(crate) uninstall_action: Option<SearchItem>,
+    pub(crate) context_uninstall: Option<crate::uninstall_registry::context::ContextUninstall>,
     pub(crate) previous_results: Vec<SearchItem>,
     pub(crate) previous_selected_index: usize,
     pub(crate) previous_command_mode: bool,
@@ -158,7 +159,7 @@ pub(crate) fn overlay_rows_ext(
             url: None,
             icon_path: String::new(),
             clipboard_thumbnail: None,
-            clipboard_full_image: None,
+            clipboard_preview: None,
             tile_size: None,
             command_kind: String::new(),
             launch_count: 0,
@@ -260,7 +261,7 @@ pub(crate) fn result_row(
         url: item.path.starts_with("http").then(|| item.path.clone()),
         icon_path,
         clipboard_thumbnail: None,
-        clipboard_full_image: None,
+        clipboard_preview: None,
         tile_size: None,
         command_kind: command_kind_for(item),
         launch_count: item.launch_count,
@@ -323,7 +324,7 @@ pub(crate) fn header_row(label: &str) -> OverlayRow {
         command_kind: String::new(),
         launch_count: 0,
         last_launched_at: 0,
-        clipboard_full_image: None,
+        clipboard_preview: None,
         tile_size: None,
     }
 }
@@ -685,8 +686,9 @@ pub(crate) fn abbreviate_path(path: &str) -> String {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn set_idle_overlay_state(overlay: &NativeOverlayShell) {
+    let Some(source) = overlay.query_revision_for("") else { return };
     overlay.clear_placeholder_hint();
-    overlay.set_results(&[], 0);
+    overlay.set_results(&[], 0, source);
     overlay.set_status_text("");
 }
 
@@ -736,7 +738,7 @@ pub(crate) fn build_quick_launch_rows(
                 last_launched_at: 0,
             icon_path: item.icon_path.clone(),
             clipboard_thumbnail: None,
-            clipboard_full_image: None,
+            clipboard_preview: None,
             tile_size: None,
         })
         .collect()
@@ -748,9 +750,10 @@ pub(crate) fn set_quick_launch_overlay_state(
     overlay: &NativeOverlayShell,
     quick_launch_items: &[crate::overlay::model::QuickLaunchItem],
 ) {
+    let Some(source) = overlay.query_revision_for("") else { return };
     overlay.clear_placeholder_hint();
     let rows = build_quick_launch_rows(quick_launch_items);
-    overlay.set_results(&rows, 0);
+    overlay.set_results(&rows, 0, source);
     overlay.set_status_text("");
 }
 
@@ -774,24 +777,22 @@ fn tile_size_for_entry(entry: &ClipboardEntry) -> TileSize {
 /// Build bento grid rows for clipboard history view.
 /// Each entry becomes a tile with variable size based on content type and length.
 #[cfg(target_os = "windows")]
-pub(crate) fn build_clipboard_bento_rows(entries: &[ClipboardEntry]) -> Vec<OverlayRow> {
+pub(crate) fn build_clipboard_bento_rows(
+    cfg: &crate::config::Config,
+    entries: Vec<ClipboardEntry>,
+) -> Vec<OverlayRow> {
     entries
-        .iter()
+        .into_iter()
         .map(|entry| {
-            let tile_size = tile_size_for_entry(entry);
-            let (title, thumbnail, full_image) = match entry.content_type {
+            let tile_size = tile_size_for_entry(&entry);
+            let (title, thumbnail, preview) = match entry.content_type {
                 ClipboardContentType::Image => {
-                    let thumb = entry
-                        .thumbnail_data
-                        .as_ref()
-                        .map(|d| format!("data:image/png;base64,{}", base64_encode(d)));
-                    let full = entry
-                        .image_data
-                        .as_ref()
-                        .map(|d| format!("data:image/png;base64,{}", base64_encode(d)));
-                    (String::new(), thumb, full)
+                    let preview = crate::clipboard_history::PreviewSource::for_entry(cfg, &entry);
+                    let thumb = entry.thumbnail_data
+                        .map(|png| crate::overlay::model::ClipboardThumbnail::new(png).into());
+                    (String::new(), thumb, Some(preview))
                 }
-                ClipboardContentType::Text => (entry.text.clone(), None, None),
+                ClipboardContentType::Text => (entry.text, None, None),
             };
 
             OverlayRow {
@@ -799,11 +800,11 @@ pub(crate) fn build_clipboard_bento_rows(entries: &[ClipboardEntry]) -> Vec<Over
                 result_index: None,
                 kind: "clipboard_history".to_string(),
                 title,
-                path: entry.id.clone(),
+                path: entry.id,
                 url: None,
                 icon_path: String::new(),
                 clipboard_thumbnail: thumbnail,
-                clipboard_full_image: full_image,
+                clipboard_preview: preview,
                 tile_size: Some(tile_size),
                 command_kind: String::new(),
                 launch_count: 0,
@@ -813,34 +814,17 @@ pub(crate) fn build_clipboard_bento_rows(entries: &[ClipboardEntry]) -> Vec<Over
         .collect()
 }
 
-/// Encode bytes as base64 string (standard alphabet, with padding).
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(CHARS[((n >> 18) & 63) as usize] as char);
-        out.push(CHARS[((n >> 12) & 63) as usize] as char);
-        if chunk.len() >= 2 {
-            out.push(CHARS[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() >= 3 {
-            out.push(CHARS[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+#[cfg(target_os = "windows")]
+pub(crate) fn set_status_row_overlay_state(overlay: &NativeOverlayShell, message: &str) {
+    set_status_row_overlay_state_for_query(overlay, message, overlay.query_snapshot().1);
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn set_status_row_overlay_state(overlay: &NativeOverlayShell, message: &str) {
-    overlay.clear_placeholder_hint();
+pub(crate) fn set_status_row_overlay_state_for_query(
+    overlay: &NativeOverlayShell,
+    message: &str,
+    source: crate::overlay::model::QueryRevision,
+) -> bool {
     let rows = [OverlayRow {
         role: OverlayRowRole::Status,
         result_index: None,
@@ -853,11 +837,14 @@ pub(crate) fn set_status_row_overlay_state(overlay: &NativeOverlayShell, message
         url: None,
         icon_path: String::new(),
         clipboard_thumbnail: None,
-        clipboard_full_image: None,
+        clipboard_preview: None,
         tile_size: None,
     }];
-    overlay.set_results(&rows, 0);
+    if !overlay.set_results(&rows, 0, source) {
+        return false;
+    }
     overlay.set_status_text("");
+    true
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

@@ -141,3 +141,14 @@ portable one. Two things outlive the binaries:
 - [using-nex.md](using-nex.md) for the keyboard and the panel
 - [settings.md](settings.md) for every setting
 - [troubleshooting.md](troubleshooting.md) when the hotkey or the panel misbehaves
+
+
+### Dock replacement preview and recovery
+
+When you opt into the single-monitor dock replacement preview, a second
+non-elevated `NexUIProcess.exe` may appear while Nex runs. It has no launcher
+window and owns only the temporary Windows taskbar lease. Use **Restore
+Windows taskbar** on the dock, turn off **Hide Windows taskbar** in Settings,
+or quit Nex normally to restore your prior preference. If a forced stop
+killed every Nex process, relaunch with the normal dock preview (`=1`) to
+recover the saved setting; no registry edits or Explorer restart are needed.

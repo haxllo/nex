@@ -223,7 +223,7 @@ pub(crate) fn execute_action_selection(
                 );
                 return Ok(false);
             }
-            let rows = crate::runtime_overlay_rows::build_clipboard_bento_rows(&entries);
+            let rows = crate::runtime_overlay_rows::build_clipboard_bento_rows(cfg, entries);
             overlay.show_clipboard_history(rows);
             // Don't reset session — we just set up the bento view
             return Ok(false);

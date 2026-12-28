@@ -1,0 +1,169 @@
+name: Verify GPUI Windows package
+
+# Read-only verification; no tag trigger, signing, installation, or publication.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/verify-gpui-package.yml'
+      - '.github/scripts/dock-capture-fixture.ps1'
+      - 'scripts/windows/test-dock-live-glass.ps1'
+      # Verify the exact portable package when Launcher ownership or the host changes.
+      - 'apps/core/src/overlay/gpui_host.rs'
+      - 'apps/core/src/overlay/host.rs'
+      # Changes in the native Launcher optical preset and shader change the exe.
+      - 'apps/core/src/overlay/glass_ps.hlsl'
+      - 'apps/core/src/overlay/glass_ps.rs'
+      - 'apps/core/src/overlay/refraction/launcher.rs'
+      - 'apps/core/src/overlay/refraction/live.rs'
+      - 'apps/core/src/overlay/refraction/live/**'
+      # Shell material policy changes also affect the packaged executable.
+      - 'apps/core/src/overlay/gpui_acrylic.rs'
+      - 'apps/core/src/overlay/gpui_acrylic/**'
+      - 'apps/core/src/overlay/gpui_host/native_dock/**'
+      - 'apps/core/src/overlay/bar/native/**'
+      - 'apps/core/src/overlay/refraction/dock.rs'
+      - 'apps/core/src/overlay/refraction/dock/**'
+      - 'apps/core/src/overlay/refraction/external.rs'
+      - 'apps/core/src/overlay/refraction/popover.rs'
+      - 'Cargo.lock'
+      - 'apps/core/Cargo.toml'
+      - 'apps/ui/Cargo.toml'
+      - 'apps/indexer/Cargo.toml'
+      - 'scripts/windows/package-windows-artifact.ps1'
+      - 'scripts/windows/package-windows-installer.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the preview source revision
+        env:
+          PREVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:PREVIEW_SHA) {
+            throw "Preview source mismatch: expected $env:PREVIEW_SHA, got $actual."
+          }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the default Windows package without renderer flags
+        run: ./scripts/windows/package-windows-artifact.ps1 -OutputRoot artifacts/windows/gpui-verification
+      - name: Verify the extracted binary and companion processes
+        run: |
+          $root = 'artifacts/windows/gpui-verification'
+          $manifests = @(Get-ChildItem -LiteralPath $root -Filter '*-manifest.json' -File)
+          if ($manifests.Count -ne 1) { throw "Expected one preview manifest." }
+          $manifest = Get-Content -LiteralPath $manifests[0].FullName -Raw | ConvertFrom-Json
+          if ($manifest.ui_renderer -ne 'gpui' -or $manifest.gpui_preview -or $manifest.signed) { throw "Expected an unsigned GPUI verification package." }
+          $extract = Join-Path $env:RUNNER_TEMP 'nex-gpui-unpacked'
+          $zip = Join-Path $root $manifest.artifacts.zip.name
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $manifest.artifacts.zip.sha256) {
+            throw "Preview ZIP does not match its manifest."
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          foreach ($name in 'NexUIProcess.exe', 'NexHelper.exe', 'NexIndexerProcess.exe') {
+            $path = Join-Path $extract "bin/$name"
+            $entry = @($manifest.files | Where-Object path -eq "bin/$name")
+            if ($entry.Count -ne 1 -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry[0].sha256) {
+              throw "Packaged $name does not match its manifest."
+            }
+          }
+          $fontNotice = Get-ChildItem -LiteralPath $extract -Recurse -File -Filter OFL.txt |
+            Where-Object { $_.Directory.Name -eq 'DM-Sans' }
+          if (-not $fontNotice) { throw 'The package is missing the DM Sans font license.' }
+          $exe = Join-Path $extract 'bin/NexUIProcess.exe'
+          $built = 'target/gpui-package/release/NexUIProcess.exe'
+          if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
+            throw "The archive does not contain the GPUI release build."
+          }
+          ./scripts/windows/test-gpui-entry-point.ps1 -Executable $exe
+      - name: Verify the packaged Dock presents live Glass over the generated window
+        id: live-dock
+        continue-on-error: true
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'nex-gpui-unpacked/bin/NexUIProcess.exe'
+          ./scripts/windows/test-dock-live-glass.ps1 -Executable $exe
+          ./scripts/windows/test-dock-live-glass.ps1 -Executable $exe -BelowWindow
+      - name: Record the live Dock verdict
+        env:
+          LIVE_DOCK_OUTCOME: ${{ steps.live-dock.outcome }}
+        run: |
+          "Packaged Dock live Glass: $env:LIVE_DOCK_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload the independently verified portable ZIP
+        if: ${{ steps.live-dock.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nex-live-dock-portable-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            artifacts/windows/gpui-verification/*.zip
+            artifacts/windows/gpui-verification/*-manifest.json
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Install Inno Setup 7.1.1
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri $url -OutFile $out
+          Start-Process -FilePath $out -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
+          $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 7.1.1 did not install; ISCC.exe is missing at $iscc" }
+          # The pinned 7.1.1 installer supplies this console stub. It has no
+          # PE version resource; the real compiler is exercised below.
+          Write-Host "Using pinned Inno Setup 7.1.1 at $iscc"
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compile and verify the preview installer
+        run: |
+          $root = 'artifacts/windows/gpui-verification'
+          $manifests = @(Get-ChildItem -LiteralPath $root -Filter '*-manifest.json' -File)
+          if ($manifests.Count -ne 1) { throw "Expected one preview manifest." }
+          $path = $manifests[0].FullName
+          $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          $stage = Join-Path $root ($manifest.artifact + '-stage')
+          $stageExe = Join-Path $stage 'bin/NexUIProcess.exe'
+          $built = 'target/gpui-package/release/NexUIProcess.exe'
+          if ((Get-FileHash -LiteralPath $stageExe).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
+            throw "Preview installer input is not the GPUI release build."
+          }
+          $rejected = $false
+          try {
+            ./scripts/windows/package-windows-installer.ps1 -Version $manifest.version -OutputRoot $root -InnoCompiler $env:ISCC -LegacyWebView
+          } catch {
+            if ($_.Exception.Message -notlike 'Staged package does not match*') { throw }
+            $rejected = $true
+          }
+          if (-not $rejected) { throw "The installer accepted a GPUI stage for legacy WebView packaging." }
+          ./scripts/windows/package-windows-installer.ps1 -Version $manifest.version -OutputRoot $root -InnoCompiler $env:ISCC
+          $manifest = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          $setup = Join-Path $root $manifest.artifacts.setup.name
+          if ($manifest.ui_renderer -ne 'gpui' -or $manifest.artifacts.setup.size_bytes -le 0 -or
+              (Get-FileHash -LiteralPath $setup).Hash -ne $manifest.artifacts.setup.sha256) {
+            throw "Preview installer does not match its manifest."
+          }
+      - name: Upload the verification archive and installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-windows-preview-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            artifacts/windows/gpui-verification/*.zip
+            artifacts/windows/gpui-verification/*-manifest.json
+            artifacts/windows/gpui-verification/*-setup.exe
+          if-no-files-found: error
+          retention-days: 5

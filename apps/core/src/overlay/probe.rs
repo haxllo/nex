@@ -28,6 +28,7 @@
 #![cfg(target_os = "windows")]
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// When the panel was last hidden, so a show can say how long it slept.
@@ -38,6 +39,14 @@ static LAST_HEARTBEAT: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 static WORST_GAP_MS: Mutex<u32> = Mutex::new(0);
 /// When the UI-thread watchdog last sent a tick, on its own clock.
 static TICK_SENT_US: Mutex<u64> = Mutex::new(0);
+static HANDLED_TICK_US: AtomicU64 = AtomicU64::new(0);
+
+/// Reuse the existing watchdog. The sending time (not the receipt time)
+/// ensures an old queue cannot make a stalled UI healthy.
+pub(crate) fn ui_responsive() -> bool {
+    let sent = HANDLED_TICK_US.load(Ordering::Acquire);
+    sent != 0 && monotonic_us().saturating_sub(sent) < super::shell_surface::RECOVERY_TTL.as_micros() as u64
+}
 /// Worst watchdog latency seen since the last hide, in microseconds.
 static WORST_TICK_US: Mutex<u64> = Mutex::new(0);
 
@@ -340,6 +349,7 @@ pub(crate) fn tick_sent() -> u64 {
 
 /// Called on the UI thread when a watchdog tick arrives.
 pub(crate) fn tick_handled(sent_us: u64) {
+    HANDLED_TICK_US.store(sent_us, Ordering::Release);
     let latency_us = monotonic_us().saturating_sub(sent_us);
     if let Ok(mut worst) = WORST_TICK_US.lock() {
         *worst = (*worst).max(latency_us);

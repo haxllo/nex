@@ -1,17 +1,330 @@
 # The overlay and the glass material
 
-The panel is a native window hosting a WebView2 control. Everything visible inside
-it is HTML, CSS, and JavaScript. The glass material behind it is drawn separately,
-by a GPU renderer. The relevant modules are `overlay::host`, `overlay::glass_ps`,
-`overlay::refraction`, `overlay::icons`, and `overlay::platform`.
+## Desktop Acrylic in GPUI
 
-## What renders what
+Choose **Acrylic** in Settings and save. Settings uses checked Windows
+Desktop Acrylic on its standard window frame. Compact and expanded search,
+All Apps, Clipboard, Power, What's New, Media, the Dock and chooser, AppBar
+and its popups, and the indexing notice are borderless GPUI surfaces. They
+use capture-free Windows host-backdrop Acrylic: a Gaussian-blurred host
+brush with no Nex-added color wash. It samples behind the window, not a screenshot
+of the window or an image of the wallpaper.
+
+Acrylic overlays render on the lower composition slot of the **same HWND**.
+Their compositor clips are physical-pixel rectangles with the same rounded
+outline as GPUI. A two-part Dock has two clips so no blur or input fills its
+gap. Keep the front opaque until the effect factory and first composition
+commit succeed on the current HWND, geometry and DPI. Resizes invalidate
+old receipts, including compact → expanded → compact. The optical Glass
+worker and launcher Acrylic never use the lower slot concurrently. The
+Windows tray menu and common dialogs continue to follow the OS. Settings
+uses the operating system's intrinsic Desktop Acrylic tones, not an added
+Nex palette.
+
+No whole-window frame expansion on borderless surfaces. No additional HWND,
+screen capture, permission prompt, AppBar requirement, or preview flag for
+Acrylic. Unsupported composition, High Contrast and disabled transparency
+retain a solid face. Windows 10/11 always compose: qualification uses the
+actual composition HWND and a successful DWM attribute read, not the
+legacy `DwmIsCompositionEnabled` Boolean. Without a compatibility manifest
+that Boolean can say FALSE even when DWM is on. A log saying `clipped compositor Acrylic committed`
+means the clip and effect submitted, **not** visual verification. Move a
+contrast pattern behind the initial compact launcher, then repeat at expanded
+height and over another app with the Dock and AppBar unfocused. No second
+square layer, rectangular color bleed, or unblurred desktop text.
+
+### Edge and exterior shadow
+
+Acrylic has no added body tint. The launcher reuses its existing physical
+one-pixel stroke with a neutral edge to stay recognisable on both white and
+black; the neutral edge is important because a black shadow cannot be seen on
+a black background. The Dock, its picker, AppBar menus and the indexing notice
+also retain a bounded edge. Do not give the full-width AppBar strip a floating
+shadow over its reserved work area. Settings keeps its native Windows frame
+and shadow.
+
+A rounded Acrylic client can have a small exterior-only alpha shadow on a
+nonactivating, click-through owned Win32 window. The mask is clear over every
+painted sample of GPUI and the Dock picker gap. Paint it above the source's
+HWND so its darkness cannot feed the host-backdrop brush behind that HWND.
+The screen work-area bounds cap uploads. Geometry changes and hide/cloak
+invalidate stale shadows; no owner resize, input or focus change. Honor
+Windows' window shadow and High Contrast policy. Leave the optional optical
+Glass worker and the older opaque-shadow experiment unchanged.
+
+## GPUI optical launcher preview
+
+In Settings → Appearance, select Liquid Glass and explicitly allow Launcher
+display capture. The legacy process override
+`NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` also grants permission
+independently of the switch. Use a disposable
+Windows desktop without private content. This grants the preview access to
+**the whole monitor** containing the launcher while it is visible in Glass. Nex requests borderless capture through Windows. A denied or unsupported request leaves the Windows indicator in place. No frames are saved,
+read back to the CPU or transmitted by this path. The worker reads only
+transient binary ink decisions from the GPU, once at start and at bounded cadence on fresh frames. Remove the opt-in and
+restart to disable it. A GPUI build never starts the legacy DXGI worker,
+including during rollback or recovery.
+
+GPUI 0.2.2 binds the topmost [DirectComposition tree](https://learn.microsoft.com/en-us/windows/win32/api/dcomp/nf-dcomp-idcompositiondevice-createtargetforhwnd).
+The shader owns the lower tree of the **same** capture-excluded launcher
+HWND. The default Liquid lens keeps the 16-DIP contour and a registered
+center. All three surfaces zoom the backdrop a little (`LIQUID_ZOOM`, 1.05)
+and soften it with the same subtle blur (`LIQUID_BLUR`, 2 CSS px sigma) before
+the lens displacement, plus 1.06 saturation and subpixel dispersion. The
+transmitted ray bends along the smooth normal of the rounded contour over a
+shoulder of 48% of the short side, capped at 36 DIP. Both the bend direction
+and its inward depth come from one optical rounded box whose corner radius is
+the shoulder width, so a corner turns the pull continuously through a quarter
+circle instead of joining two straight axis pulls at a right angle. The
+optical corner radius is kept close to the true contour radius: max(r, 24 DIP)
+capped by the sheet's half short side. The shoulder width is min(36 DIP, 72%
+of the half short side, 1.32 optical radii): the 72% cap leaves a flat middle
+on short sheets so the top and bottom bends never meet in a horizontal seam,
+and the radius cap keeps the 56.7% peak lip travel inside the optical corner
+radius so adjacent rays stay ordered. The lip slope of 1.5, index of 1.5 and
+effective depth of 1.36 shoulder widths set peak travel to 56.7% of the
+shoulder; a bounded ramp reverses the offset to −5.5% at 88% of the shoulder,
+then eases back to zero with zero slope. The optical box's distance field only
+creases at full shoulder depth where the shoulder is already flat, so no
+straight seam appears inside a corner.
+
+Lighting retains a separate bevel covering 44% of the short side up to
+24 DIP. A rounded lip modulates Schlick reflectance. A second ray approximates
+internal reflection by sampling 1.82 shoulder widths inward at the edge
+and converging on the transmitted ray over the outer 17% of the shoulder. This compresses a reversed band of nearby
+color into the edge. The tap stays inside the existing crop. Two opposing
+glints follow the contour while the main image keeps its continuous ray
+map. The flat body receives no displacement or extra reflection.
+
+Liquid lifts midtones by 0.12 × channel × (1 − channel), independent of
+the selected ink. Changing ink cannot dim the center or lift a dark window.
+A bounded directional footprint derived from the local warp Jacobian
+compensates for changing magnification. It does not blur the outline,
+edge light, or foreground. The 0.58-DIP specular line retains its one
+physical-pixel minimum and is symmetric in |depth|: pixels whose centres fall
+just outside the contour while still carrying partial coverage are lit rather
+than turning the sheen into an undefined (NaN) colour that would cut the lip
+short around corners. At higher DPI the surrounding source pad scales
+with the lens; it still
+never crosses outputs. The foreground stays transparent except its ink
+and controls, and never paints a second outline over the shader. Apple's [Liquid Glass
+walkthrough](https://developer.apple.com/videos/play/wwdc2025/219/?time=363)
+describes the adaptive balance of lensing, edge highlights and softer
+scattering, and its [Control Center image](https://support.apple.com/guide/mac-help/quickly-change-settings-with-control-center-mchlc9d0e1f2/27/mac/27)
+shows grouped controls on one reading plane. Apple's [material
+guidelines](https://developer.apple.com/design/human-interface-guidelines/materials)
+distinguish Regular and Clear but do not publish the system blur or
+lens constants. The settings above therefore describe Nex, not macOS.
+
+The old WebView painted no container tint: its lower shader applied a
+3–12% scene-adaptive wash, and the page selected its own light/dark ink
+using worst contrast across a 4×4 tile grid, a 300-ms dwell, a 500-ms
+cooldown and a quantized 5%-step luminance ramp. The new preview leaves
+out that whole-panel wash. The GPU chooses one black- or white-ink palette for the launcher as a whole.
+Only that binary choice reaches the foreground; no image, image sample,
+luminance, statistic, or histogram is read to the CPU, stored, logged or sent.
+Liquid and `classic-unfolded` can vote on new accepted frames up
+to five times per second, with a non-blocking one-byte poll. The original
+`classic-corner` comparison and the `baseline` comparison retain their original
+fixed vote and transfer. A distinct crop owns the vote in the combined path.
+Liquid votes on an 8×8 grid with a soft luminance threshold around 0.18.
+The middle 42–58% of the vote holds the existing ink. The worker rejects
+stale votes and waits for stability. A still may settle from one fresh vote.
+Moving scenes require two matching votes. Each committed sheet eases its
+foreground colors over 140 ms while the lower tree stays visible. A single
+palette cannot ensure contrast over every detail on mixed backgrounds.
+The classic unfolded profile keeps its opaque handoff because its shader
+changes brightness with the foreground.
+
+The Launcher uses the shared live Glass engine (`refraction/live.rs`), the
+same one the Dock uses. It is one full-window sheet sized to the physical
+client rect with the Launcher's 16-DIP corner radius, padded and clamped inside
+the monitor it is on. Near the silhouette the Liquid coverage is supersampled
+(8x8 sub-pixel area coverage in the shader) so curved corners carry the same
+smooth anti-aliasing as the WebView/Chromium clip; the GDI contour mask sits
+2 px outside the outline (the WebView region slack) so partial coverage and
+integer region rounding can never shave a corner pixel. Every live sheet (Dock strip and picker, Launcher, AppBar
+dropdown) uses the Liquid look: the backdrop is read slightly magnified
+(`LIQUID_ZOOM`, 1.05) and softened with one subtle uniform blur (`LIQUID_BLUR`,
+2 CSS px sigma) from the crop's 13-tap mip pyramid before the lens
+displacement, with the frost kept even to the edge (`rim_frost` 1.0). That is a
+light softening far short of Windows Acrylic frost (`ACRYLIC_BLUR`, 18 CSS px):
+it calms a busy backdrop without hazing the pane or leaving a sharp ring at the
+rim. Compact search, results and the app library are geometry
+changes on that same live surface: the worker re-clips in place from its
+retained backdrop frame, the finished frame holds its screen pixels with a
+temporary visual offset through the resize, and the acknowledgement stays live
+(see [the Dock note](gpui-dock-glass.md)). The old 34 ms resize deadline, the
+one-time capture refresh and the opaque ink cover are gone. While the first
+verified frame for a placement is pending, the sheet paints nothing: the
+desktop stays visible until the lens frame and its scene-voted ink arrive
+together, so there is no scrim flash, no opaque block and no guessed white
+foreground. With no clipped Acrylic layer to release, the worker starts in
+the same draw instead of waiting a frame.
+
+With `classic-unfolded`, each compact or expanded placement votes on its own
+first accepted crop, holding the previous polarity only inside the new crop's
+hysteresis; the previous geometry cannot acknowledge the new frame. A
+placement that stays invalid for 600 ms fails open instead of holding a stale
+image. WARP uses the exact crop and tone paths but cannot prove a flash-free
+live Windows animation. The historical 30-DIP outer contact shadow depended on
+a separate, padded window; it is preserved only in the test baseline, not
+approximated inside the client.
+
+This covers the Launcher and its views only, including the compact bar,
+results, All Apps, Clipboard, Media, Power and What's New. Selecting Glass
+with no optical consent uses clipped Windows Acrylic, not refraction and
+not a wallpaper substitution. It uses the existing rounded Launcher bezel,
+with a readable cover until Windows commits the current clip. When the OS
+refuses transparency or enables high contrast, the cover remains solid. A
+failed optical worker can also use Acrylic, but only after its queued/active
+lower-tree reservation is released. The two layers never share the lower
+target. Only a fresh GPUI draw that has released Acrylic may start the optical
+worker, even if a geometry message arrives first.
+
+No new window, work-area change, focus target or capture permission.
+Launcher consent applies to none of the other windows; AppBar and Dock
+have separate policies and Settings is unchanged. Black, White and Acrylic
+keep their existing behavior. `surface=solid-until-presented` only reports
+an optical request. The Launcher logs `[gpui] Launcher material=glass face=…`
+(`solid`, `frost` or `lens`) and the engine logs
+`Launcher live Glass presented … source=display-backdrop cursor=off`.
+
+The worker requests [cursor-free Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)
+and checks the setting before starting. The worker also re-checks its
+own exclusion before opening capture and before processing each frame.
+A presentation needs a matching monitor-sized source, a compositor
+timestamp after the current placement, and a successful swap-chain
+present and composition commit. On an excluded window changing size on
+an otherwise static desktop, the worker can restart that same already
+authorized source once if no fresh frame arrives. It never reuses a stale
+one. Hiding, changing materials or losing ownership invalidates old tickets.
+Unsupported composition, failed exclusion readback, High Contrast,
+disabled transparency, a missing shader or a failed source keeps the
+launcher opaque. Look for `[gpui] launcher material=Glass refracting lens
+presented`, not a legacy renderer line.
+
+A present proves the renderer ran, **not** that a particular driver returned
+live pixels behind the excluded window. Check a moving pattern, no reflected
+pointer or text, no black rectangle, switching in and out of both materials,
+and compact ↔ results ↔ media at 100/125/150%. Hide immediately and verify
+the WGC indicator ends. Do not treat a screenshot or a solid fallback as a
+visual pass.
+
+### Historical WebView corner/softness proof
+
+The archive is exact `glass_ps.hlsl` from both latest shipped WebView
+[v3.5.2](https://github.com/haxllo/nex/blob/b70a733103f2b59615cc775d5079d28535a95a9a/apps/core/src/overlay/glass_ps.hlsl)
+and [the final pre-removal parent](https://github.com/haxllo/nex/blob/71e90c9062d28af30617e6bbd4335be7d5e2ef70/apps/core/src/overlay/glass_ps.hlsl)
+of #706 (the same Git blob `bc4d9abd9cf4f5606d27101e72e9522a27272057`).
+Their window Launcher calls `Look::clear`; the final WebView AppBar had
+its own shorter shoulder and is not a Launcher reference.
+
+The candidate is a Launcher-only opt-in preview. In an explicitly authorized
+disposable Windows desktop with generated content, set the existing
+`NEX_GPUI_LAUNCHER_MATERIALS=allow-monitor-capture` consent and additionally
+`NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-corner`. The profile variable alone
+does not start capture or change its bounds. The log reports
+`profile=ClassicCorner` only after a valid frame. Restart with the
+profile set to `baseline` to compare the #738 preset in the same binary. Remove
+the capture opt-in and restart after the session.
+
+The original Classic Corner profile intentionally retains WebView's signed
+normal reversal. It leaves the signed straight-edge source map, body zoom
+and body mip unchanged.
+Only the wider optical rounded-box normal’s local C² tangent join
+changes, inside the same measured 16-DIP outline. The original static
+directional light and outline ramp stay; there is no dynamic lighting.
+Band filtering uses that map’s footprint, tapering to the unchanged
+2-DIP historic body filter. It matches softness within the Launcher;
+it does not change blur on separate Dock, AppBar, or Settings surfaces.
+
+Rows top to bottom: authored source, archived compiled WebView shader
+with a settled 3–12% fixture wash and 44-physical-pixel shadow margin,
+same archive without wash/shadow, current #738 softness candidate,
+localized corner/softness candidate. The archive preserves the full
+historical material pass, not a recreated CSS screenshot. Legacy ink
+and text are not painted in the proofs; existing GPUI semantic ink
+and no-label-background policy are unchanged. The opt-in native candidate
+does not restore the adaptive decorative wash or padded outer shadow.
+
+### Classic Unfolded optical A/B
+
+A bright line under the old lens can appear twice: the old inward sample
+offset falls faster than one screen pixel per pixel of depth across much
+of the rim. Its sample position first moves backward, then forward as the
+shoulder blends into the body. More blur does not fix that fold.
+
+The combined `classic-unfolded` Launcher profile keeps Classic Corner's
+rounded direction, original thin directional light, 1.03× body zoom and
+2-DIP target softness. The optical change replaces the source distance with
+a compact smootherstep shoulder and small outer lip that meet the unchanged
+center smoothly. The same opt-in also selects the adaptive ink path described
+above. Other surfaces, default optics, accessibility fallback and capture
+eligibility are unchanged. The original `classic-corner` still provides its
+existing optics and held ink during expansion for direct comparison. This
+preview does not represent Apple's private optical renderer.
+
+In synthetic CI, `classic-unfolded-*-*dip.png` puts the generated source,
+Classic Corner, and Classic Unfolded in that order. Dark scenes occupy
+rows 1–3, bright scenes rows 4–6. The report checks signed two-dimensional
+source steps, a single marker line's repeated crossings, corner coverage,
+and center invariance across both Launcher sizes and 100/125/150%. These
+generated images do not verify actual Windows backdrop capture. The separate
+`classic-unfolded-expansion-measurements.txt` follows one fixed screen-space
+line from compact to expanded in 17 steps at each DPI, including the
+44-DIP shoulder cap around 104.5 DIP. The 150% left-edge contact sheet
+(`classic-unfolded-expansion-150pct.png`) compares source, Classic Corner,
+and Classic Unfolded in columns, with heights 64/88/104/108/186/272/418 DIP
+down the rows. This checks the sample field during modeled growth, not the
+timing of HWND resize, capture, or reveal.
+
+Test live
+only under the existing disposable-desktop conditions above: the profile
+selector is `NEX_GPUI_LAUNCHER_GLASS_PROFILE=classic-unfolded` and a valid
+presentation reports `profile=ClassicUnfolded`. The separate existing
+material flag remains the only capture consent.
+
+### Synthetic A/B evidence
+
+The Windows CI artifact `nex-glass-optics-ab-<revision>` contains generated
+rows: unmodified source, historical WebView optics, the untinted optical
+control, and current GPUI contrast treatment at 100%, 125%, and 150%. Also includes 150% expanded size. The
+GPU test compares tilt polarity at both edges against zero depth, checks
+the 16-DIP antialias ramp and transparent corners, measures center detail
+vs a 5.6-DIP frost control and verifies that the center difference is only
+the legacy wash. Historical adaptive ink is calculated from synthetic
+tiles for reference; the image rows isolate the lens, not a screenshot
+of the foreground or window manager. Additional WARP checks classify
+flat dark and light scenes, then keep that ink fixed while bright, dark,
+busy and split scenes pass underneath. They check center detail, rim
+stability and contrast of body, secondary and faint text. The
+`rim-softness.txt` test evidence compares phase-resolved sinusoidal
+modulation at the rim and center, factoring out a simple side's measured
+magnification. Compact and expanded are each checked at 100/125/150%;
+a flat-backdrop fixture isolates the unchanged directional light and
+edge mask. The historical row includes the old external shadow.
+
+To reproduce offscreen on Windows, run
+`cargo test --locked -p nex --lib --no-default-features --features gpui-panel gpui_legacy_optical_launcher_compares_historical_and_tint_free_lenses`.
+Set `NEX_TEST_SYNTHETIC_GLASS_DIR` to an output folder to retain the PNGs
+and numeric results. This test reads only its own generated render targets
+and never opens a window, sets a capture opt-in, or samples the desktop.
+It is not the disposable desktop presentation test.
+
+## What renders what (legacy launcher)
+
+Historical WebView architecture follows. It is not the current GPUI path.
+
+The Settings button is an action, not a second embedded editor. In a GPUI
+build it opens [native Settings](gpui-migration.md#native-settings-535)
+even on the legacy launcher. Only feature-off builds have a Settings page.
 
 Two surfaces are stacked and kept aligned:
 
 | Surface | Drawn by | Contains |
 |---|---|---|
-| Page | WebView2, from HTML, CSS, and JavaScript | The search field, rows, tiles, the assistant, settings, What's New |
+| Page | WebView2, from HTML, CSS, and JavaScript | The search field, rows, tiles, the assistant, the Settings button, What's New |
 | Glass | A Direct3D 11 and Direct2D renderer on its own thread | The backdrop capture, the pane material, the rim, the shadow |
 
 The glass window is a separate top-level window: borderless, click-through, never
@@ -24,6 +337,12 @@ bitblt, and GDI alike. Input reached it; pixels did not. Moving the material to 
 top-level window is what made it visible.
 
 ### The bar
+
+**GPUI builds:** [the native AppBar](gpui-opaque-bar-preview.md) uses a
+single Win32 reservation and a verified GPUI frame. It has no page, page
+transport or backing glass pane; unsupported geometry returns the edge.
+The page and material notes below describe the separate
+**feature-off** build, not a fallback or a second live strip.
 
 The bar along the top edge is the same split at a different edge, and it was only
 learned once the hard way. `overlay::bar` registers with `SHAppBarMessage` so the
@@ -320,18 +639,202 @@ sub-resource loads, so an `nexasset://` URL in an `<img>` tag is silently ignore
 Inlining the bytes is the way an icon reaches the page at all.
 
 Extraction uses a 256-pixel native icon request normalised to a square, which is why
-icons stay crisp in tiles and rows alike.
+icons stay crisp in tiles and rows alike. When shrinking or enlarging a
+transparent icon, normalization filters color multiplied by alpha, then writes
+straight-alpha PNG pixels. Alpha-blended Windows icon bitmaps are converted
+back from premultiplied color before normalization. Invisible RGB in a source cannot tint its soft
+edges on light or dark backgrounds. Opaque sources keep the original fast
+Lanczos path; native sizes that do not need resampling are not filtered.
 
 Two caches back it: an LRU in memory and a bounded disk cache under
 `%APPDATA%\Nex\icon-cache`, validated by source size and modification time. The
-disk cache is versioned, and directories from an older version are removed on
-first write. Hiding the panel trims the memory tier only; the disk tier survives,
-which is why the second show is cheap.
+disk cache is versioned. Version 5 (CIQ-385) rebuilds icon entries on
+demand, not by scanning or reindexing installed apps. The first miss per icon
+may pay extraction and filtering once; subsequent loads reuse memory or disk.
+No manual clear is needed. Older cache directories are removed on first write.
+Hiding the panel trims the memory tier only; the disk tier survives, which is why
+the second show is cheap.
 
 Shortcut files are resolved to their targets so the icon comes from the real
 executable rather than from a low-resolution embedded copy.
 
-## Glass on the bar: one capture, two presenters
+## Running-window dock (CIQ-365)
+
+The runtime publishes a typed list of applications and windows. A foreground
+change does not reorder app icons; window rows within an app still follow
+z-order. Unchanged scans do not encode or send the icon payload. WebView2 is
+an adapter to this model, not the source of window identity.
+
+Click, middle-click and the per-window menu send the rendered window identity
+(HWND, process/thread IDs and a host observation generation) back to the input-owning host. The dock must
+still be the visible surface, the latest snapshot must contain that target, and
+a fresh task-window lookup must still match its owner and executable. A stale
+row is a no-op if its target vanished from the host snapshot. Windows has no
+general creation ID for a top-level window: identical handle/owner reuse wholly
+between scans is not detectable. Nothing here changes
+taskbar settings, and this model is not itself a native dock renderer.
+
+The dock also has a separate presentation generation. Each Win/Escape round
+trip invalidates the old dock measurement, timeout, and click; the newly
+prepared dock is revealed only after the current page reports its layout.
+A slow WebView can measure on request without revealing unconfirmed
+launcher pixels. Closing the GPUI launcher stops its own focus commands even
+if a second GPUI window still exists.
+
+## Shared live Glass engine
+
+The Dock, the Launcher and AppBar dropdowns all run on `refraction/live.rs`.
+One surface is one non-activating HWND whose lower DirectComposition tree
+carries one or two sheets (a Dock strip or its combined strip+menu union
+sheet; the Launcher; a dropdown) over a display or external-window backdrop.
+Each sheet has its own geometry and DIP corner radius (16 for the Launcher, the
+Dock strip and its union menu; 16 for a dropdown, matching the Launcher), its
+own adaptive ink, and the same Liquid lens
+zoom (`LIQUID_ZOOM`, 1.05) and subtle uniform blur (`LIQUID_BLUR`, 2 CSS px
+sigma, even to the edge), so every glass window matches; each surface supplies its own consent, ownership,
+capture-exclusion and refusal policy plus its log names. Geometry changes on
+the same window, epoch and backdrop re-clip in place, and the lens shoulder
+width and optical corner radius glide from the previous sheet's values to the
+new ones over about 160 ms (composed from the retained backdrop frame at the
+16 ms pulse) so a Launcher or Dock resize morphs its curvature instead of
+snapping; a retarget mid-glide redirects the destination without restarting
+the clock. The Launcher also tweens its bottom edge/client height over that
+same 160 ms ease-out (top anchor fixed, intermediate plans published per
+frame, content crossfading 135 ms), and the Dock animates its strip width,
+slot slide and leaving-icon fade on every face including live Glass, where the
+sheet is re-clipped in place from the retained backdrop on each sampled width.
+The Dock picker settles its content over 160 ms, AppBar dropdowns open over
+140 ms, and page/view switches slide-and-fade by a few pixels. Dropdowns close
+immediately: Solid, clipped Acrylic and live Glass each own a lower layer, so
+a close fade that left that layer up would show a blank panel/lens and an
+optical teardown racing it could commit an Acrylic fallback flash. Clicking
+the AppBar strip background also dismisses an open dropdown; button clicks
+stop propagation so they keep their own toggle/switch behaviour. All of this honours Windows "Show animations in Windows"; a new
+window, display, epoch or policy retires the show.
+
+The Dock's combined sheet passes its strip/menu silhouette through
+`uUnion` / `uUnionB`: the shader evaluates one union SDF (menu box, strip box
+and concave quarter-circle fillets) for coverage, depth, rim normal and
+shadow, so the open menu and Dock share a single outer rim instead of two
+touching rounded rectangles. Independent sheets remain strictly disjoint.
+
+`uUnion.w = 2` selects the offset form used by the Dock quick-settings
+pill: the same one sheet carries the strip box plus one morphing box
+(`uPanel`: centre offset and half extents in the shader's sheet-centre
+space) that interpolates from the pill rect (closed) to the panel rect
+above the strip (open) with the picker tween, so the pill surface itself
+expands instead of a second sheet appearing above a static pill.
+`union_sdf_offset` in `dock_shape.rs` is the CPU mirror, and the Acrylic
+clip and exterior shadow read the same offset SDF; `uPill` is carried at
+zero in this form. Panel and strip heights come from one sizing function
+shared by rendering, placement and the input region, and the client never
+resizes when the panel opens — the reserved box just changes shape.
+
+The two ink passes sample separate regions in offset form: the strip ink
+votes over the strip box and the menu ink votes over the current
+`uPanel` box (the pill while closed, the panel while open), so the pill
+and its panel keep their own adaptive foreground instead of reusing the
+strip's tone.
+
+Directional Launcher reveals and reverse dismissals also fade the whole
+surface: `Look.fade` multiplies the final premultiplied shader output
+(`uFade`) while GPUI content opacity follows the same smoothstep clock. Mid-show
+geometry retargets reuse the compiled lens shader, ink classifier and palette
+watch and round the lens target texture up to a power-of-two capacity, so a
+morph does not compile a shader, block on a GPU ink readback, or recreate D3D
+targets every frame; the compositor copies only the current sheet sub-rect.
+
+For Dock All Apps and AppBar Search, the blur pyramid covers the Launcher
+client with padding bounded by both ends of the travel path. The exclusion
+check covers the entire sampled area. The visible sheet moves within that
+texture. `Look.sample_offset` supplies its physical origin in `uReg.xy` to
+the lens and palette passes. Other surfaces keep a zero offset. The same
+animation sample drives lens curvature, opacity and native clipping. A
+matching presentation wakes the GPUI owner asynchronously. Stale revisions
+cannot consume the new frame's wake.
+
+## Native GPUI Dock optical preview
+
+The native Dock and its grouped-window picker use the Liquid
+profile without changing the Launcher or the taskbar lease. Each face has its
+own optical geometry and adaptive foreground ink, but when the menu opens
+they are one union-shaped sheet and receipt in the same transparent lower
+tree. The fixed-width menu centers above the strip with no gap and concave
+fillets, while the strip's placement and icon layout are unchanged; there is
+no extra capture or input window.
+
+Dock no longer relies on a foreground-window environment flag. **Allow display
+capture for Dock Glass**, off by default, permits local sampling of the Dock's
+display only while Glass is selected and the Dock is visible. Windows controls
+the capture border. Nex excludes cursor pixels, checks its own capture
+exclusion, and falls back to clipped Acrylic (or solid) when required. A
+geometry change on the live surface re-clips in the same worker and reuses the
+`Presenter`: its visual keeps the identity transform at rest and holds a
+temporary offset equal to the window's move only while the replacement frame
+is composed, so the finished frame stays on the same screen pixels through a
+resize. See [the Dock verification checklist](gpui-dock-glass.md).
+
+## Native AppBar: wallpaper strip, optional optical popovers
+
+The native Glass strip is an alpha-tinted menu bar, not a magnifier. Its controls
+are drawn once in the ordinary GPUI tree. It doesn't capture the monitor, read
+wallpaper files or change Shell AppBar reservation. The scrim and status inks
+maintain contrast with bright and dark wallpaper; composition off, reduced
+transparency or high contrast use the existing solid face.
+
+With Glass selected, the normal dropdown fallback is Windows' clipped Desktop
+Acrylic (solid if the compositor cannot provide it). To explicitly opt into
+**local capture of the entire previously focused application window** while a
+dropdown is open, enable AppBar window capture in Appearance. For a
+process override on a disposable test desktop, set
+
+```powershell
+$env:NEX_GPUI_APPBAR_POPOVER_GLASS = 'allow-foreground-window-capture'
+```
+
+Then start Nex. With AppBar display capture off, this grants only one
+external window. Launcher and Dock permissions never apply here. Windows must confirm
+cursor and secondary-window capture are both off. The same Windows permission controls the border. Windows can refuse this or omit unsupported API properties. No
+frames, paths or window names are logged or written to disk. There's no image
+readback, synthetic wallpaper substitute or screen-sharing change.
+
+A live dropdown is one full-window sheet on the shared live Glass engine at
+the Launcher's 16-DIP corner radius, with an independent adaptive palette
+based on the captured region and the Launcher's monochrome theme tokens,
+typography and rhythm. The lens plan is published when the optics qualify; the
+worker starts in the same draw once any clipped Acrylic target has been
+released. Until the first verified frame commits, the sheet paints nothing
+(transparent) and hides its content instead of flashing the solid fallback or
+a stale frame, so the glass and ink arrive together. Without optical consent
+the popup uses clipped Acrylic from its first frame rather than a solid
+fallback followed by Acrylic. One persistent worker per capture scope stays
+warm between popups (the GPU device and shaders are reused; capture still
+stops when the popup closes), so a dropdown's glass lands at Launcher speed.
+DWM's own popup rounding and border are disabled so only the 16-DIP GPUI /
+Acrylic / lens contour defines the edge.
+
+The window-only path conservatively refuses shell/Explorer, Nex, layered or ambiguous
+windows. A partially covered background, unknown bounds, loss of foreground or
+policy, or changed source geometry retires optics. A maximized app's exact
+visible work-area bounds can still qualify: the shader's padding contracts to
+fit rather than reaching upward into the reserved strip. On wallpaper/unsupported
+sources the dropdown uses clipped capture-free Acrylic; with transparency off
+it uses solid. These are **not refraction**.
+
+For wallpaper and mixed backgrounds, **Allow display capture for AppBar Glass**
+authorizes the entire dropdown monitor and takes priority over window capture.
+It defaults off, including when upgrading from window-only permission.
+Nex verifies the popup's capture exclusion, placement, monitor and overlapping
+Nex windows. The lens crop is padded like the Dock's, but the padding is
+clamped inside the monitor's work area, so the reserved AppBar strip never
+enters the crop and cannot veto the lens; a band that reaches into the strip
+is refused rather than sampled or vetoed. A failed source never escalates to
+another scope. Closing the menu releases capture. Disable both switches and
+remove any process override to revoke all dropdown access.
+The popup allows up to 120 ms for activation and uncloaking before deciding
+whether to use the fallback. Hover and press feedback stay in the GPUI tree.
+
+## Historical WebView Glass on the bar: one capture, two presenters
 
 Phase 4 is the strip wearing the panel's material. This is the handoff for it, because the shape is forced and a later session that does not know why will do it the wrong way.
 
@@ -367,9 +870,9 @@ What shipped, in order:
 12. **Every COM read happens on the machine worker, never on the bar's thread.** `audio_mixer::sessions()` initialized an MTA on the bar thread and WebView2 answered `HRESULT(0x80010106)` "Cannot change thread mode after it is set" - the whole strip went dark, for the second time and by the same route as the volume reader before it. The worker (`nex-audio-status`) now owns the apartment and publishes audio, mixer and devices into caches that `status::read()` only loads from; commands (set volume, mute, set app level) are posted to it. The rule to keep: **`status::read()` may touch atomics and mutexes, never COM.**
 13. **Each status owns its panel, and their sizes come from one token set.** Network, Bluetooth, Sound and Display & Focus are separate popups, opened by the icon that answers for them - one mega Control Center made every click open a panel about four different things. The tray menu stays on the left as the Nex menu. `bar.css` derives every control height, padding, row inset, type size and hover fill from the `--bar-*` variables plus the shared `--r-*`, `--dur*`, `--ease-out`, `--ring` and `--shadow-pop` in `style.css`; before that the same surface held 22px, `7px 8px`, `6px 10px` and `10px` paddings side by side, which is how a panel ends up looking assembled rather than designed. A radio the machine lacks is disabled and dimmed, not removed: "no Bluetooth" is information, and a button that cannot do anything must not accept a click.
 14. **Brightness is probed, not reported.** `GetMonitorBrightness` can answer and still refuse to change - external monitors over DisplayPort/HDMI usually do. The first version reported those as **0%**, a level that looked real and could not be moved. `brightness()` now asks the display to hold the level it already has and treats a refusal as "unavailable", so the row is hidden instead of lying.
-15. **The strip yields to a fullscreen app, and that does not un-gate the taskbar.** It used to stay over everything; the first version that hid did so on `SHQueryUserNotificationState`, which reports busy and quiet states for reasons unrelated to the screen, so it vanished with nothing taking the screen. The decision is now the foreground window's rect (`window_list::foreground_is_fullscreen`): it covers its monitor, has no caption frame, and is not ours. A maximised window stops at the work area, so it does not count. Hiding hands the AppBar edge back, and `bar::is_available()` stays true so the taskbar gate keeps the taskbar out of the fullscreen app's way. Hover-to-reveal, the other half of macOS behaviour, is CIQ-350.
+15. **The strip yields to a fullscreen app.** It used to stay over everything; the first version that hid did so on `SHQueryUserNotificationState`, which reports busy and quiet states for reasons unrelated to the screen, so it vanished with nothing taking the screen. The decision is now the foreground window's rect (`window_list::foreground_is_fullscreen`): it covers its monitor, has no caption frame, and is not ours. A maximised window stops at the work area, so it does not count. Hiding hands the AppBar edge back. A verified Dock replacement keeps its Explorer lease through fullscreen via the independent Restore shortcut. Hover-to-reveal, the other half of macOS behaviour, is CIQ-350.
 16. **The clock never stops.** It used to stop on `visibilitychange -> hidden`, which is right for a page nobody can see - except a strip is a window the browser may consider occluded while it is plainly on screen, and the transition back is not guaranteed to arrive. The clock then froze at the minute the strip went quiet and stayed there, which reads as "the bar went to sleep". One `setTimeout` a second costs nothing beside the frame the strip already renders.
-17. **The tray is the fallback surface, not a second menu.** The tray popup and the strip's menu are the same `menu_entries`, so showing both shows one list twice. The rule: the tray icon exists whenever the strip is not actually carrying the menu - the bar switched off, failed to start, or hung. A bar hidden for a fullscreen app is still carrying it and comes straight back, so that case keeps the tray retired. `TrayClient` owns both decisions (create at launch, bring back or drop later), and visibility follows a **bar-enabled-and-bar-available comparison on the tick** rather than each write site. The bar answers `bar::is_available()` from its own loop with a heartbeat, so a hung strip goes stale after five seconds. The taskbar gate follows the same answer (`taskbar::gate_should_run`): hiding Explorer while no bar carries its menu is exactly the lockout this rule exists to prevent. A user who turns the bar off must still reach settings and quit.
+17. **The tray is the fallback surface, not a second menu.** The tray popup and the strip's menu are the same `menu_entries`, so showing both shows one list twice. The rule: the tray icon exists whenever the strip is not actually carrying the menu - the bar switched off, failed to start, or hung. A bar hidden for a fullscreen app is still carrying it and comes straight back, so that case keeps the tray retired. `TrayClient` owns both decisions (create at launch, bring back or drop later), and visibility follows a **bar-enabled-and-bar-available comparison on the tick** rather than each write site. The bar answers `bar::is_available()` from its own loop with a heartbeat, so a hung strip goes stale after five seconds. GPUI and Dock keep a fallback tray entry. Only the [recovery-capable Dock](gpui-migration.md#appbar-and-dock-migration-ciq-365), never the bar heartbeat, authorises taskbar replacement. A user who turns the bar off must still reach settings and quit.
 18. **The update indicator disappears when there is nothing to install.** It carries the version, not a dot: "an update is available" without a number is a nag the reader cannot weigh. The version comes from `OverlayEvent::UpdateAvailable` and is held on the runtime worker (`bar_update`) rather than read back out of the overlay's snapshot - the strip is pushed from that worker, and reading the same fact twice is a second answer waiting to disagree. Clicking it sends `menu|updates`, the tray's own "Check for Updates" row, so the strip cannot start an update path the tray would not.
 19. **The adapter and device lists come from the machine, not a guess.** `GetAdaptersAddresses` reports operational state and link type together - which is the whole difference between "has a Wi-Fi adapter" and "is on Wi-Fi" - and the strip lists only adapters whose `OperStatus` is `IfOperStatusUp`, so a disabled adapter cannot read as a connection. Bluetooth devices come from `BluetoothFindFirstDevice` with `fIssueInquiry: 0`: the list Windows already holds, not a discovery pass that would spin the radio for seconds every ten seconds. Both are plain Win32 calls, no COM - only volume needs an apartment. Two `windows-sys` feature wrinkles, both silent until a build: `IP_ADAPTER_ADDRESSES_LH` exists only with **both** `Win32_NetworkManagement_Ndis` and `Win32_Networking_WinSock`, and `IfOperStatusUp` lives in `Ndis`, not in `IpHelper` where the rest of the call does.
 20. **Volume is read on a thread of its own, never on the bar's.** The bar's thread is WebView2's STA. Calling `CoInitializeEx(COINIT_MULTITHREADED)` from `status::read()` - which runs before the WebView is created - made WebView2 refuse its environment with `HRESULT(0x80010106)` "Cannot change thread mode after it is set", and the whole strip went dark, not just the volume. `status::audio_thread` owns COM instead: one worker reads `media::volume_state()` each second into two atomics, slider moves are posted to the same worker, and the bar only ever loads an atomic. Slider input is coalesced to one Core Audio call per 80 ms pause - a call per pixel of drag would be a syscall storm for a level nobody can hear at that resolution.
@@ -433,3 +936,15 @@ reason `ui_warm_release_ms` exists as a knob.
 - [architecture.md](architecture.md) for where the overlay sits in the process model
 - [testing.md](testing.md) for how to verify layout and glass work
 - [../adr/](../adr/) for the stack and renderer decisions
+
+### Shared Liquid lens verification
+A 56-DIP Dock strip has a 26.88-DIP optical shoulder with approximately
+15.2 DIP of inward travel at the contour and a 1.48-DIP outward bend
+before the unmagnified center. A thin, backdrop-colored reflected rim uses one tap inside the
+already validated source crop; this does not extend capture or alter the
+16-DIP outline. Launcher, picker and AppBar share this profile.
+The synthetic Dock tests check the signed GPU ray map for a visible minimum
+displacement and no folding at three scales, plus a moving color boundary
+and diagonal line rendered with the old and new presets. At the orange
+and blue boundary in frame 2, the readback checks opposite color polarity
+on the first pixel and 3 DIP inward along both horizontal edges.

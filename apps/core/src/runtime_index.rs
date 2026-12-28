@@ -88,6 +88,7 @@ fn start_ui_snapshot_sync(
     let applied_worker = applied.clone();
     let service = Arc::clone(service);
     std::thread::spawn(move || {
+        let mut uninstall_apps = crate::uninstall_registry::context::SnapshotApps::default();
         let mut last_generation = 0_u64;
         let mut last_instance = 0_u64;
         loop {
@@ -109,6 +110,7 @@ fn start_ui_snapshot_sync(
                 }
                 SnapshotSync::Full(generation, instance, items) => {
                     let count = items.len();
+                    let app_updates = uninstall_apps.updates(&items);
                     let mut applied = false;
                     // The main loop only takes short read locks; retry a
                     // write instead of stalling it behind a writer request.
@@ -126,9 +128,12 @@ fn start_ui_snapshot_sync(
                             Err(_) => std::thread::sleep(Duration::from_millis(50)),
                         }
                     }
+                    if applied { uninstall_apps.apply(true, app_updates, &[]); }
                     applied.then_some((generation, instance))
                 }
                 SnapshotSync::Delta(generation, instance, upserts, deleted) => {
+                    let app_updates = uninstall_apps.updates(&upserts);
+                    let removed_apps: Vec<_> = deleted.iter().filter(|id| uninstall_apps.tracks(id)).cloned().collect();
                     let upserts_n = upserts.len();
                     let deleted_n = deleted.len();
                     let mut outcome = None;
@@ -144,10 +149,13 @@ fn start_ui_snapshot_sync(
                             Err(_) => std::thread::sleep(Duration::from_millis(50)),
                         }
                     }
+                    if outcome.is_some() { uninstall_apps.apply(false, app_updates, &removed_apps); }
                     outcome
                 }
             };
 
+            // Resolve action capabilities only after giving the new search rows to the UI.
+            uninstall_apps.publish_if_due();
             if let Some((generation, instance)) = applied_generation {
                 last_generation = generation;
                 last_instance = instance;

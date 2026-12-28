@@ -9,6 +9,17 @@
 //! Nothing in this module decides what a status *looks* like. It reports the
 //! machine; the page turns that into ink, the same division the palette uses.
 
+#[cfg(windows)]
+use windows::core::implement;
+#[cfg(windows)]
+use windows::Win32::Media::MediaFoundation::{
+    IMFSensorActivitiesReport, IMFSensorActivitiesReportCallback,
+    IMFSensorActivitiesReportCallback_Impl, IMFSensorActivityMonitor,
+};
+pub(crate) mod display;
+pub(crate) mod notifications;
+mod radio_policy;
+
 /// The battery, when the machine has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Battery {
@@ -31,10 +42,11 @@ pub struct NetworkAdapter {
     /// and the panel says which one it is instead of leaving a row that reads as a
     /// broken connection.
     pub ssid: Option<String>,
-    /// Carrying the machine's traffic right now, as opposed to present and
-    /// usable. The page groups on this: connected adapters first, the rest under
-    /// Available.
+    /// Selected as the primary/default route, not necessarily every live link.
     pub connected: bool,
+    /// Operational interface state; kept separate from preferred route.
+    #[serde(skip)]
+    pub(crate) link_up: bool,
 }
 
 /// Read a NUL-terminated UTF-16 string the API handed us.
@@ -163,6 +175,7 @@ fn networks() -> Vec<NetworkAdapter> {
                 kind,
                 ssid,
                 connected: false,
+                link_up: oper_up,
             },
             index,
             has_gateway,
@@ -230,6 +243,9 @@ fn networks() -> Vec<NetworkAdapter> {
 unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex,
+    };
     use windows_sys::Win32::NetworkManagement::WiFi::{
         WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
         WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_current_connection,
@@ -265,9 +281,16 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
             (*list).dwNumberOfItems as usize,
         );
         for interface in interfaces {
-            // The WLAN API has its own interface GUIDs, so the adapter is matched by
-            // taking the connection this GUID reports and comparing its index with
-            // the one `GetAdaptersAddresses` gave us.
+            // Match the WLAN GUID to the actual interface index before querying.
+            // Two radios can be on different networks; never borrow another SSID.
+            let mut luid = std::mem::zeroed();
+            let mut index = 0u32;
+            if ConvertInterfaceGuidToLuid(&interface.InterfaceGuid, &mut luid) != 0
+                || ConvertInterfaceLuidToIndex(&luid, &mut index) != 0
+                || index != if_index
+            {
+                continue;
+            }
             let mut size = 0u32;
             let mut data: *mut c_void = std::ptr::null_mut();
             let mut kind = 0;
@@ -281,6 +304,10 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
                 &mut kind,
             );
             if result != 0 || data.is_null() {
+                continue;
+            }
+            if (size as usize) < std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                WlanFreeMemory(data);
                 continue;
             }
             let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
@@ -304,42 +331,299 @@ unsafe fn wifi_ssid(if_index: u32) -> Option<String> {
         WlanFreeMemory(list as *const c_void);
     }
     unsafe { WlanCloseHandle(client, std::ptr::null()) };
-    // `if_index` is not used to filter here on purpose: the WLAN API does not expose
-    // the NDIS index, and the caller passes it only to document which adapter asked.
-    // The first associated interface is the machine's Wi-Fi network either way.
-    let _ = if_index;
     out
 }
 
-/// The devices the Bluetooth radio remembers, by name.
+/// One scanned Wi-Fi network. `profile` is Windows' saved-profile name for a
+/// known network, empty when there is none; it is never sent to a renderer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// 0-100 as reported by WLAN.
+    pub signal: u8,
+    pub secure: bool,
+    pub known: bool,
+    pub connected: bool,
+    pub profile: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiConnect {
+    Connected,
+    /// Secured and unknown: joining needs a password prompt, which belongs
+    /// to Windows Settings, not a silent retry here.
+    NeedsPassword,
+}
+
+fn dedupe_wifi(mut found: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
+    let mut out: Vec<WifiNetwork> = Vec::new();
+    for w in found.drain(..) {
+        match out.iter_mut().find(|o| o.ssid == w.ssid) {
+            Some(o) => {
+                o.signal = o.signal.max(w.signal);
+                o.known |= w.known;
+                o.secure |= w.secure;
+                o.connected |= w.connected;
+                if o.profile.is_empty() {
+                    o.profile = w.profile;
+                }
+            }
+            None => out.push(w),
+        }
+    }
+    out.sort_by_key(|w| (!w.connected, !w.known, std::cmp::Reverse(w.signal)));
+    out.truncate(32);
+    out
+}
+
+#[cfg(windows)]
+struct Wlan {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    interface: windows_sys::core::GUID,
+}
+
+#[cfg(windows)]
+impl Wlan {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::NetworkManagement::WiFi::{
+            WLAN_INTERFACE_INFO_LIST, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+        };
+        unsafe {
+            let (mut version, mut handle) = (0u32, std::ptr::null_mut());
+            if WlanOpenHandle(2, std::ptr::null_mut(), &mut version, &mut handle) != 0 {
+                return None;
+            }
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            let mut w = Wlan { handle, interface: windows_sys::core::GUID::default() };
+            if WlanEnumInterfaces(handle, std::ptr::null_mut(), &mut list) != 0 || list.is_null() {
+                return None;
+            }
+            let found = (*list).dwNumberOfItems > 0;
+            if found {
+                w.interface = (*list).InterfaceInfo[0].InterfaceGuid;
+            }
+            WlanFreeMemory(list.cast());
+            found.then_some(w)
+        }
+    }
+
+    fn list(&self) -> Result<Vec<WifiNetwork>, String> {
+        use windows_sys::Win32::NetworkManagement::WiFi::{
+            WLAN_AVAILABLE_NETWORK_LIST, WlanFreeMemory, WlanGetAvailableNetworkList,
+        };
+        unsafe {
+            let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+            let code = WlanGetAvailableNetworkList(
+                self.handle,
+                &self.interface,
+                0,
+                std::ptr::null_mut(),
+                &mut list,
+            );
+            if code != 0 || list.is_null() {
+                return Err(format!("available networks unavailable ({code})"));
+            }
+            let items =
+                std::slice::from_raw_parts((*list).Network.as_ptr(), (*list).dwNumberOfItems as usize);
+            let out: Vec<WifiNetwork> = items
+                .iter()
+                .filter_map(|n| {
+                    let s = &n.dot11Ssid;
+                    let len = (s.uSSIDLength as usize).min(32);
+                    let ssid = String::from_utf8_lossy(&s.ucSSID[..len]).into_owned();
+                    (!ssid.is_empty()).then(|| WifiNetwork {
+                        ssid,
+                        signal: n.wlanSignalQuality.min(100) as u8,
+                        secure: n.bSecurityEnabled != 0,
+                        known: n.dwFlags & 2 != 0,
+                        connected: n.dwFlags & 1 != 0,
+                        profile: wide_string(n.strProfileName.as_ptr()),
+                    })
+                })
+                .collect();
+            WlanFreeMemory(list.cast());
+            Ok(dedupe_wifi(out))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Wlan {
+    fn drop(&mut self) {
+        use windows_sys::Win32::NetworkManagement::WiFi::WlanCloseHandle;
+        unsafe {
+            let _ = WlanCloseHandle(self.handle, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wifi_networks_fresh() -> Vec<WifiNetwork> {
+    Wlan::open().and_then(|w| w.list().ok()).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn wifi_networks_fresh() -> Vec<WifiNetwork> {
+    Vec::new()
+}
+
+static WIFI_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<WifiNetwork>)>> =
+    std::sync::Mutex::new(None);
+
+/// Scanned networks, cached briefly: a WLAN scan is a radio operation and
+/// the status poll must not run one on every read.
+pub fn wifi_networks() -> Vec<WifiNetwork> {
+    let mut slot = WIFI_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, list)) = slot.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return list.clone();
+    }
+    let list = wifi_networks_fresh();
+    *slot = Some((std::time::Instant::now(), list.clone()));
+    list
+}
+
+/// A join/leave changed the network list; make the next status read rescan
+/// instead of showing the previous connected state for the cache lifetime.
+pub fn invalidate_wifi_cache() {
+    if let Ok(mut slot) = WIFI_CACHE.lock() {
+        *slot = None;
+    }
+}
+
+#[cfg(windows)]
+fn open_wifi_profile(ssid: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let s = esc(ssid);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{s}</name><SSIDConfig><SSID><name>{s}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><MSM><security><authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption></security></MSM></WLANProfile>"
+    )
+}
+
+/// Join a scanned network when Windows can do it without asking us for a
+/// password: already-connected, a saved profile, or an open network. A
+/// secured unknown network is reported, never guessed at. Re-lists first so
+/// a stale row cannot join a network that has gone or changed kind.
+pub fn connect_wifi(ssid: &str) -> Result<WifiConnect, String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::WiFi::{
+            WLAN_CONNECTION_PARAMETERS, WlanConnect, WlanSetProfile, dot11_BSS_type_any,
+            wlan_connection_mode_profile,
+        };
+        let wlan = Wlan::open().ok_or("no Wi-Fi interface available")?;
+        let found = wlan
+            .list()?
+            .into_iter()
+            .find(|w| w.ssid == ssid)
+            .ok_or("network is no longer available")?;
+        if found.connected {
+            return Ok(WifiConnect::Connected);
+        }
+        let profile = if found.known && !found.profile.is_empty() {
+            found.profile.clone()
+        } else if !found.secure {
+            let xml: Vec<u16> = open_wifi_profile(&found.ssid)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut reason = 0u32;
+            let code = unsafe {
+                WlanSetProfile(
+                    wlan.handle,
+                    &wlan.interface,
+                    0,
+                    xml.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut reason,
+                )
+            };
+            if code != 0 {
+                return Err(format!("could not save Wi-Fi profile ({code})"));
+            }
+            found.ssid.clone()
+        } else {
+            return Ok(WifiConnect::NeedsPassword);
+        };
+        let name: Vec<u16> = profile.encode_utf16().chain(std::iter::once(0)).collect();
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: name.as_ptr(),
+            dot11BssType: dot11_BSS_type_any,
+            ..Default::default()
+        };
+        let code = unsafe {
+            WlanConnect(wlan.handle, &wlan.interface, &params, std::ptr::null_mut())
+        };
+        if code != 0 {
+            return Err(format!("could not join Wi-Fi network ({code})"));
+        }
+        invalidate_wifi_cache();
+        Ok(WifiConnect::Connected)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ssid;
+        Err("Wi-Fi is unavailable".into())
+    }
+}
+
+/// Leave the current Wi-Fi network. The panel's connected row is its
+/// disconnect affordance, mirroring the scan list's own vocabulary.
+pub fn disconnect_wifi() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::WiFi::WlanDisconnect;
+        let wlan = Wlan::open().ok_or("no Wi-Fi interface available")?;
+        let code = unsafe { WlanDisconnect(wlan.handle, &wlan.interface, std::ptr::null_mut()) };
+        if code != 0 {
+            return Err(format!("could not disconnect Wi-Fi ({code})"));
+        }
+        invalidate_wifi_cache();
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Wi-Fi is unavailable".into())
+    }
+}
+
+/// Classic Bluetooth devices Windows reports without doing an inquiry. Neither
+/// a remembered name nor a live device implies that a generic Connect API exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothDevice {
+    /// Windows Bluetooth Class of Device, independent of the user-editable name.
+    pub class: u32,
+    pub name: String,
+    pub connected: bool,
+    pub paired: bool,
+}
+
+// Preserve the old status wire format (names only) for the remaining consumers.
+fn bluetooth_names<S: serde::Serializer>(devices: &[BluetoothDevice], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(devices.iter().map(|d| &d.name))
+}
+
+/// The classic devices the Bluetooth radio remembers and their observed state.
 ///
 /// Remembered and authenticated, not scanning: `fIssueInquiry` is off, so this is
 /// the list Windows already holds and not a discovery pass that would spin the radio
 /// for seconds every ten seconds. A radio that is off reports nothing, and the panel
 /// says so rather than showing an empty list as "no devices".
 #[cfg(windows)]
-fn bluetooth_devices() -> Vec<String> {
+fn bluetooth_devices() -> Vec<BluetoothDevice> {
     use windows_sys::Win32::Devices::Bluetooth::{
-        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS,
-        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
-        BluetoothFindNextDevice, BluetoothFindRadioClose,
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
     };
-    use windows_sys::Win32::Foundation::CloseHandle;
 
-    /// The panel is a glance, not a device manager.
-    const MAX_DEVICES: usize = 8;
-
+    // A bounded snapshot of remembered/connected classic devices; no pairing
+    // inquiry and no attempt to connect. Null radio means all local radios.
+    const MAX_DEVICES: usize = 65;
     let mut out = Vec::new();
-    let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
-        dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
-    };
-    let mut radio: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
-    // SAFETY: the params are sized as the API requires and `radio` is a live out
-    // parameter. Every handle opened below is closed on this thread before return.
-    let find = unsafe { BluetoothFindFirstRadio(&radio_params, &mut radio) };
-    if find.is_null() {
-        return out;
-    }
 
     let mut info = BLUETOOTH_DEVICE_INFO {
         dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
@@ -353,15 +637,21 @@ fn bluetooth_devices() -> Vec<String> {
         fReturnUnknown: 0,
         fIssueInquiry: 0,
         cTimeoutMultiplier: 0,
-        hRadio: radio,
+        hRadio: std::ptr::null_mut(),
     };
 
-    let mut found = unsafe { BluetoothFindFirstDevice(&search, &mut info) };
+    let found = unsafe { BluetoothFindFirstDevice(&search, &mut info) };
     if !found.is_null() {
         loop {
-            let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(0);
-            if end > 0 {
-                out.push(String::from_utf16_lossy(&info.szName[..end]));
+            let end = info.szName.iter().position(|unit| *unit == 0).unwrap_or(info.szName.len());
+            let name = String::from_utf16_lossy(&info.szName[..end]);
+            if !name.trim().is_empty() {
+                out.push(BluetoothDevice {
+                    class: info.ulClassofDevice,
+                    name,
+                    connected: info.fConnected != 0,
+                    paired: info.fAuthenticated != 0,
+                });
             }
             if out.len() >= MAX_DEVICES {
                 break;
@@ -377,26 +667,40 @@ fn bluetooth_devices() -> Vec<String> {
         }
         unsafe { BluetoothFindDeviceClose(found) };
     }
-    unsafe {
-        BluetoothFindRadioClose(find);
-        let _ = CloseHandle(radio);
-    }
+    out.sort_by_key(|device| !device.connected);
     out
 }
 
 #[cfg(not(windows))]
-fn bluetooth_devices() -> Vec<String> {
+fn bluetooth_devices() -> Vec<BluetoothDevice> {
     Vec::new()
 }
 
 /// A radio the strip can switch, and whether it is on.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RadioSwitch {
     /// "wifi" or "bluetooth" - what the row is, not what the API calls it.
     pub kind: &'static str,
     pub on: bool,
     /// The radio's own name, for a machine with two of one kind.
     pub name: String,
+    /// Local-only WinRT interface ID; never serialize, log or send to GPUI.
+    #[serde(skip)]
+    pub(crate) device_id: String,
+    #[serde(skip)]
+    pub(crate) controllable: bool,
+}
+
+// Keep OS identifiers out of diagnostic formatting, not just JSON.
+impl std::fmt::Debug for RadioSwitch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioSwitch")
+            .field("kind", &self.kind)
+            .field("on", &self.on)
+            .field("name", &self.name)
+            .field("controllable", &self.controllable)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether the microphone and camera are in use right now.
@@ -418,8 +722,13 @@ pub struct Audio {
 }
 
 /// One toast the shell still holds, for the bar's notification panel.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NotificationEntry {
+    // Host-only receipt. The legacy JSON timestamp loses sub-second precision.
+    #[serde(skip)]
+    pub(crate) ticks: i64,
+    #[serde(skip)]
+    pub(crate) app_id: String,
     /// The shell's id, which is what dismissing it takes.
     pub id: u32,
     pub app: String,
@@ -429,8 +738,15 @@ pub struct NotificationEntry {
     pub created: i64,
 }
 
+impl std::fmt::Debug for NotificationEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotificationEntry(<redacted>)")
+    }
+}
+
 /// One reading of the machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
     /// `None` on a desktop: no battery is not the same as an empty one, and a
     /// strip that paints 0% on a machine with no battery is a strip that lies.
@@ -443,10 +759,16 @@ pub struct Status {
     /// answer to "can this machine reach the network", and a list that showed every
     /// adapter would make the panel a device manager rather than a status.
     pub networks: Vec<NetworkAdapter>,
+    /// Scanned Wi-Fi networks from the first WLAN interface. Skipped on the
+    /// wire: the list is a panel input, not strip state, and rescanning is
+    /// cached in `wifi_networks` rather than serialized every poll.
+    #[serde(skip)]
+    pub wifi_networks: Vec<WifiNetwork>,
     /// Whether a Bluetooth radio is present and switched on.
     pub bluetooth: bool,
-    /// Devices the radio remembers, by name. Empty when the radio is off.
-    pub bluetooth_devices: Vec<String>,
+    /// Remembered/connected classic devices as reported by Windows.
+    #[serde(serialize_with = "bluetooth_names")]
+    pub bluetooth_devices: Vec<BluetoothDevice>,
     /// The default output device's level, when Core Audio answers.
     pub audio: Option<Audio>,
     /// The default capture device's level, when Core Audio answers.
@@ -455,9 +777,15 @@ pub struct Status {
     pub privacy: Privacy,
     /// The radios the strip can switch: Wi-Fi, Bluetooth.
     pub radios: Vec<RadioSwitch>,
+    /// Recent rejected commands, local-only and tied to radio identity.
+    #[serde(skip)]
+    pub(crate) radio_failures: Vec<RadioFailure>,
     /// Monitor brightness 0-100, when the panel answers. `None` on a display that
     /// cannot report it, so the row is hidden rather than shown dead.
     pub brightness: Option<u8>,
+    /// Local AppBar worker ticket; the renderer cannot name a monitor.
+    #[serde(skip)]
+    pub(crate) brightness_generation: u64,
     /// Do Not Disturb: Windows' toast suppression, which is the closest thing the
     /// platform offers to a focus mode.
     pub dnd: bool,
@@ -475,56 +803,43 @@ pub struct Status {
 }
 
 impl Status {
-    /// What the page receives.
+    /// A failed command is only shown for the same current radio and state,
+    /// never for a replacement device or if Windows has since applied it.
+    pub(crate) fn radio_change_failed(&self, radio: &RadioSwitch) -> bool {
+        self.radio_failures.iter().any(|failure| failure.matches(radio, std::time::Instant::now()))
+    }
+
+    /// The same wire representation consumed by the WebView bar.
     pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "battery": self.battery.map(|battery| serde_json::json!({
-                "percent": battery.percent,
-                "charging": battery.charging,
-            })),
-            "network": self.network,
-            "networks": self.networks,
-            "bluetooth": self.bluetooth,
-            "bluetoothDevices": self.bluetooth_devices,
-            // Absent rather than zero when there is no endpoint: the panel hides
-            // its slider instead of offering a control that would do nothing.
-            "audio": self.audio.map(|audio| serde_json::json!({
-                "percent": audio.percent,
-                "muted": audio.muted,
-            })),
-            "microphone": self.microphone.map(|microphone| serde_json::json!({
-                "percent": microphone.percent,
-                "muted": microphone.muted,
-            })),
-            "privacy": self.privacy,
-            "radios": self.radios,
-            "brightness": self.brightness,
-            "dnd": self.dnd,
-            "notifications": self.notifications,
-            "notificationsAvailable": self.notifications_available,
-            "appVolumes": self.app_volumes,
-            "outputDevices": self.output_devices,
-            "inputDevices": self.input_devices,
-        })
+        serde_json::json!(self)
     }
 }
 
 /// Read the machine now.
 pub fn read() -> Status {
+    let mut status = read_with_brightness(brightness(), 0);
+    notifications::update_page(true, &mut status);
+    status
+}
+
+pub(crate) fn read_with_brightness(level: Option<u8>, generation: u64) -> Status {
     Status {
         battery: battery(),
         network: network(),
         networks: networks(),
+        wifi_networks: wifi_networks(),
         bluetooth: bluetooth(),
         bluetooth_devices: bluetooth_devices(),
         audio: audio(),
         microphone: microphone(),
-        privacy: privacy(),
+        privacy: privacy_now(),
         radios: radios(),
-        brightness: brightness(),
+        radio_failures: radio_failures(),
+        brightness: level,
+        brightness_generation: generation,
         dnd: dnd(),
-        notifications: notifications(),
-        notifications_available: notifications_available(),
+        notifications: Vec::new(),
+        notifications_available: None,
         // Read from the worker's cache: `sessions()` and `devices()` are COM calls, and
         // COM on the bar's thread is WebView2's STA - calling it there is what made
         // WebView2 refuse its environment with "Cannot change thread mode after it is
@@ -574,7 +889,40 @@ static MIC_PERCENT: std::sync::atomic::AtomicU8 =
 static MIC_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<AudioCmd>> = std::sync::OnceLock::new();
 
+// An audio command can return before the next slow status poll. Refresh just
+// the audio projection on the owner loop, without touching other devices.
+static AUDIO_UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn take_audio_update() -> bool {
+    AUDIO_UPDATED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn apply_checked_audio(action: crate::audio_mixer::checked::Action) {
+    let _ = audio_thread().send(AudioCmd::Checked(action));
+}
+
+#[cfg(feature = "gpui-panel")]
+pub(crate) fn refresh_audio_cache(machine: &mut Status) {
+    machine.audio = audio();
+    machine.microphone = microphone();
+    machine.app_volumes = app_volumes();
+    machine.output_devices = output_devices();
+    machine.input_devices = input_devices();
+}
+
+fn replace_audio_reading<T: PartialEq>(slot: &std::sync::Mutex<Vec<T>>, value: Vec<T>) -> bool {
+    if let Ok(mut guard) = slot.lock() && *guard != value {
+        *guard = value;
+        true
+    } else {
+        false
+    }
+}
+
 enum AudioCmd {
+    Checked(crate::audio_mixer::checked::Action),
     Set(u8),
     Mute(bool),
     /// The capture endpoint's level and mute.
@@ -664,8 +1012,23 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                 // scan keeps its own clock so a drag cannot run it per pixel.
                 let scan_every = Duration::from_secs(2);
                 let mut next_scan = Instant::now();
+                let rescan = std::cell::Cell::new(false);
+                let mut earliest_forced = Instant::now();
+                let levels = || (
+                    AUDIO_PERCENT.load(Ordering::Relaxed), AUDIO_MUTED.load(Ordering::Relaxed),
+                    MIC_PERCENT.load(Ordering::Relaxed), MIC_MUTED.load(Ordering::Relaxed),
+                );
                 let apply = |command: AudioCmd| {
                     let _ = match command {
+                        AudioCmd::Checked(action) => {
+                            let needs_scan = !matches!(&action, crate::audio_mixer::checked::Action::Endpoint { .. });
+                            let result = crate::audio_mixer::checked::apply(action);
+                            if let Err(error) = &result {
+                                crate::logging::warn(&format!("[nex][status] audio action declined: {error}"));
+                            }
+                            if needs_scan { rescan.set(true); }
+                            result
+                        }
                         AudioCmd::Set(percent) => {
                             crate::media::set_volume(percent as f32 / 100.0)
                         }
@@ -696,6 +1059,7 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                     while let Ok(command) = rx.try_recv() {
                         apply(command);
                     }
+                    let before = levels();
                     match crate::media::volume_state() {
                         Some((level, muted)) => {
                             AUDIO_PERCENT.store(
@@ -722,24 +1086,23 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
                     // name per session, which is why it is not on the frame path. Two
                     // seconds is faster than a person switches windows and slower than
                     // the traffic of a machine with twenty sessions open.
-                    if Instant::now() >= next_scan {
-                        next_scan = Instant::now() + scan_every;
-                        let found = crate::audio_mixer::sessions();
-                        if let Ok(mut slot) = mixer_slot().lock() {
-                            *slot = found;
-                        }
-                        if let Ok(mut slot) = devices_slot().lock() {
-                            *slot = crate::audio_mixer::devices();
-                        }
-                        if let Ok(mut slot) = input_devices_slot().lock() {
-                            *slot = crate::audio_mixer::input_devices();
-                        }
+                    let now = Instant::now();
+                    let forced = rescan.get() && now >= earliest_forced;
+                    let mut changed = before != levels();
+                    if forced || now >= next_scan {
+                        next_scan = now + scan_every;
+                        earliest_forced = now + Duration::from_millis(200);
+                        rescan.set(false);
+                        changed |= replace_audio_reading(mixer_slot(), crate::audio_mixer::sessions());
+                        changed |= replace_audio_reading(devices_slot(), crate::audio_mixer::devices());
+                        changed |= replace_audio_reading(input_devices_slot(), crate::audio_mixer::input_devices());
                     }
-
+                    if changed { AUDIO_UPDATED.store(true, Ordering::Release); }
                     // Sleep to the next scan, unless a command arrives first. The
                     // fixed two-second sleep this replaces is why the volume
                     // lagged behind the slider by up to two seconds.
-                    match rx.recv_timeout(next_scan.saturating_duration_since(Instant::now())) {
+                    let deadline = if rescan.get() { next_scan.min(earliest_forced) } else { next_scan };
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(command) => apply(command),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -755,17 +1118,77 @@ fn audio_thread() -> &'static std::sync::mpsc::Sender<AudioCmd> {
     })
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RadioFailure {
+    device_id: String,
+    wanted: bool,
+    at: std::time::Instant,
+}
+impl RadioFailure {
+    fn matches(&self, radio: &RadioSwitch, now: std::time::Instant) -> bool {
+        self.device_id == radio.device_id
+            && self.wanted != radio.on
+            && now.saturating_duration_since(self.at) < std::time::Duration::from_secs(8)
+    }
+}
+impl std::fmt::Debug for RadioFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RadioFailure(<redacted>)")
+    }
+}
+static RADIO_FAILURES: std::sync::Mutex<Vec<RadioFailure>> = std::sync::Mutex::new(Vec::new());
+
+fn radio_failures() -> Vec<RadioFailure> {
+    RADIO_FAILURES.lock().map(|mut rows| {
+        rows.retain(|failure| failure.at.elapsed() < std::time::Duration::from_secs(8));
+        rows.clone()
+    }).unwrap_or_default()
+}
+
+// At most two recent changes; replacement IDs and
+// transient failures never stay latched. Do not expose hardware IDs in logs.
+#[cfg(windows)]
+fn note_radio_result(device_id: &str, on: bool, failed: bool) {
+    if let Ok(mut rows) = RADIO_FAILURES.lock() {
+        rows.retain(|failure| failure.device_id != device_id
+            && failure.at.elapsed() < std::time::Duration::from_secs(8));
+        if failed {
+            if rows.len() >= 2 {
+                rows.remove(0);
+            }
+            rows.push(RadioFailure {
+                device_id: device_id.into(),
+                wanted: on,
+                at: std::time::Instant::now(),
+            });
+        }
+    }
+    RADIO_UPDATED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// The radios last read by the machine worker.
 static RADIOS: std::sync::OnceLock<std::sync::Mutex<Vec<RadioSwitch>>> = std::sync::OnceLock::new();
 
 /// What the page can ask a radio to do.
 #[cfg(windows)]
 enum RadioCmd {
-    Set { kind: String, on: bool },
+    Set {
+        kind: String,
+        on: bool,
+        device_id: String,
+    },
 }
 
 #[cfg(windows)]
 static RADIO_TX: std::sync::OnceLock<std::sync::mpsc::Sender<RadioCmd>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static RADIO_UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn take_radio_update() -> bool {
+    RADIO_UPDATED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
 
 fn radios_slot() -> &'static std::sync::Mutex<Vec<RadioSwitch>> {
     RADIOS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -787,16 +1210,29 @@ fn radios() -> Vec<RadioSwitch> {
 /// require elevation, which would make a Wi-Fi button on the strip ask for a UAC prompt.
 /// The WinRT path switches the same radios the Settings app does, unelevated.
 pub fn set_radio(kind: &str, on: bool) {
-    #[cfg(windows)]
+    // Older bar callers know only the kind. Never guess between two radios.
+    if let Some(r) = radios_slot()
+        .lock()
+        .ok()
+        .and_then(|rows| radio_policy::unique(rows.iter().filter(|r| r.kind == kind)).cloned())
     {
-        let sender = radio_worker();
-        let _ = sender.send(RadioCmd::Set {
-            kind: kind.to_string(),
+        set_checked_radio(&r, on);
+    }
+}
+
+/// A delayed click is conditional, not a request to toggle whichever adapter
+/// happens to enumerate first. The worker repeats the identity/state check.
+pub(crate) fn set_checked_radio(r: &RadioSwitch, on: bool) {
+    #[cfg(windows)]
+    if r.controllable && r.on != on && !r.device_id.is_empty() {
+        let _ = radio_worker().send(RadioCmd::Set {
+            kind: r.kind.to_string(),
             on,
+            device_id: r.device_id.clone(),
         });
     }
     #[cfg(not(windows))]
-    let _ = (kind, on);
+    let _ = (r, on);
 }
 
 /// Start the radio worker, once per process, and hand back its command channel.
@@ -822,27 +1258,44 @@ fn radio_worker() -> &'static std::sync::mpsc::Sender<RadioCmd> {
                     crate::logging::warn(&format!("[nex][status] RoInitialize: {error}"));
                 }
                 loop {
-                    // Apply what the strip asked for first: a radio that was just
-                    // switched off must be read back as off, not as the state it had a
-                    // second ago.
-                    while let Ok(RadioCmd::Set { kind, on }) = rx.try_recv() {
-                        if let Err(error) = apply_radio(&kind, on) {
-                            crate::logging::warn(&format!(
-                                "[nex][status] radio {kind} -> {on}: {error}"
-                            ));
-                        }
-                    }
                     match read_radios() {
                         Ok(found) => {
-                            if let Ok(mut slot) = radios_slot().lock() {
+                            if let Ok(mut slot) = radios_slot().lock()
+                                && *slot != found
+                            {
                                 *slot = found;
+                                RADIO_UPDATED.store(true, std::sync::atomic::Ordering::Release);
                             }
                         }
                         Err(error) => {
+                            if let Ok(mut slot) = radios_slot().lock()
+                                && !slot.is_empty()
+                            {
+                                slot.clear();
+                                RADIO_UPDATED.store(true, std::sync::atomic::Ordering::Release);
+                            }
                             crate::logging::warn(&format!("[nex][status] radios: {error}"));
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    // Read periodically when idle, but never make a button press
+                    // wait behind the five-second interval. OS ownership stays here.
+                    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                        Ok(RadioCmd::Set {
+                            kind,
+                            on,
+                            device_id,
+                        }) => {
+                            let result = apply_radio(&kind, &device_id, on);
+                            note_radio_result(&device_id, on, result.is_err());
+                            if let Err(error) = result {
+                                crate::logging::warn(&format!(
+                                    "[nex][status] radio {kind} -> {on}: {error}"
+                                ));
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             });
         if let Err(error) = worker {
@@ -879,156 +1332,33 @@ fn read_radios() -> Result<Vec<RadioSwitch>, String> {
             // that has one button per kind.
             _ => continue,
         };
-        let on = matches!(radio.State(), Ok(RadioState::On));
+        let (on, controllable) = match radio.State() {
+            Ok(RadioState::On) => (true, true),
+            Ok(RadioState::Off) => (false, true),
+            _ => (false, false),
+        };
         let name = radio
             .Name()
             .map(|name| name.to_string_lossy())
             .unwrap_or_default();
-        out.push(RadioSwitch { kind, on, name });
+        out.push(RadioSwitch {
+            kind,
+            on,
+            name,
+            device_id: id.to_string_lossy(),
+            controllable,
+        });
     }
     Ok(out)
 }
 
-/// Recent toasts, as the notification worker last read them.
-static NOTIFICATIONS: std::sync::OnceLock<std::sync::Mutex<Vec<NotificationEntry>>> =
-    std::sync::OnceLock::new();
-/// 0 unknown, 1 allowed, 2 denied.
-static NOTIFICATIONS_ACCESS: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-static NOTIFICATION_TX: std::sync::OnceLock<std::sync::mpsc::Sender<NotificationCmd>> =
-    std::sync::OnceLock::new();
-
-enum NotificationCmd {
-    Dismiss(u32),
-    Clear,
-}
-
-fn notifications_slot() -> &'static std::sync::Mutex<Vec<NotificationEntry>> {
-    NOTIFICATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-fn notifications() -> Vec<NotificationEntry> {
-    let _ = notification_worker();
-    notifications_slot()
-        .lock()
-        .map(|slot| slot.clone())
-        .unwrap_or_default()
-}
-
-fn notifications_available() -> Option<bool> {
-    let _ = notification_worker();
-    match NOTIFICATIONS_ACCESS.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Some(true),
-        2 => Some(false),
-        _ => None,
-    }
-}
-
-/// Dismiss one toast by the shell's id.
+/// Legacy page actions are limited to its last published batch, too.
 pub fn dismiss_notification(id: u32) {
-    let _ = notification_worker().send(NotificationCmd::Dismiss(id));
+    notifications::dismiss_page(Some(id));
 }
 
-/// Dismiss every toast.
 pub fn clear_notifications() {
-    let _ = notification_worker().send(NotificationCmd::Clear);
-}
-
-/// Start the notification reader, once per process.
-///
-/// WinRT needs its own apartment and `IAsyncOperation::get()` blocks, so this is a
-/// thread of its own for the same reason as the radio worker: the bar's thread is
-/// WebView2's STA. Access is asked once; a user who changes it in Windows Settings
-/// gets a fresh answer on the next launch.
-fn notification_worker() -> &'static std::sync::mpsc::Sender<NotificationCmd> {
-    NOTIFICATION_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<NotificationCmd>();
-        let worker = std::thread::Builder::new()
-            .name("nex-notifications".into())
-            .spawn(move || {
-                use std::sync::atomic::Ordering;
-                use windows::UI::Notifications::Management::{
-                    UserNotificationListener, UserNotificationListenerAccessStatus,
-                };
-                use windows::UI::Notifications::NotificationKinds;
-
-                // Multithreaded: this worker blocks on `get()` and a
-                // single-threaded apartment would deadlock waiting on itself.
-                if let Err(error) = unsafe {
-                    windows::Win32::System::WinRT::RoInitialize(
-                        windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-                    )
-                } {
-                    crate::logging::warn(&format!(
-                        "[nex][status] notifications RoInitialize: {error}"
-                    ));
-                }
-                let listener = match UserNotificationListener::Current() {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        crate::logging::warn(&format!("[nex][status] notifications: {error}"));
-                        NOTIFICATIONS_ACCESS.store(2, Ordering::Relaxed);
-                        return;
-                    }
-                };
-                let allowed = matches!(
-                    listener.GetAccessStatus(),
-                    Ok(UserNotificationListenerAccessStatus::Allowed)
-                );
-                NOTIFICATIONS_ACCESS.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
-                if !allowed {
-                    return;
-                }
-
-                let apply = |command: NotificationCmd| {
-                    let _ = match command {
-                        NotificationCmd::Dismiss(id) => listener.RemoveNotification(id),
-                        NotificationCmd::Clear => listener.ClearNotifications(),
-                    };
-                };
-
-                loop {
-                    while let Ok(command) = rx.try_recv() {
-                        apply(command);
-                    }
-                    match listener.GetNotificationsAsync(NotificationKinds::Toast) {
-                        Ok(operation) => match operation.get() {
-                            Ok(list) => {
-                                let mut found = Vec::new();
-                                for index in 0..list.Size().unwrap_or(0) {
-                                    let Ok(item) = list.GetAt(index) else { continue };
-                                    if let Some(entry) = notification_entry(&item) {
-                                        found.push(entry);
-                                    }
-                                }
-                                found.sort_by_key(|entry| std::cmp::Reverse(entry.created));
-                                found.truncate(30);
-                                if let Ok(mut slot) = notifications_slot().lock() {
-                                    *slot = found;
-                                }
-                            }
-                            Err(error) => {
-                                crate::logging::warn(&format!(
-                                    "[nex][status] notifications read: {error}"
-                                ));
-                            }
-                        },
-                        Err(error) => {
-                            crate::logging::warn(&format!("[nex][status] notifications: {error}"));
-                        }
-                    }
-                    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                        Ok(command) => apply(command),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
-        if let Err(error) = worker {
-            crate::logging::warn(&format!("[nex][status] notification thread: {error}"));
-        }
-        tx
-    })
+    notifications::dismiss_page(None);
 }
 
 /// One shell toast as a row, or `None` when it has no identity left.
@@ -1036,18 +1366,19 @@ fn notification_entry(
     item: &windows::UI::Notifications::UserNotification,
 ) -> Option<NotificationEntry> {
     let id = item.Id().ok()?;
-    let app = item
-        .AppInfo()
-        .and_then(|info| info.DisplayInfo())
-        .and_then(|display| display.DisplayName())
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-    let created = item
-        .CreationTime()
-        .map(|time| time.UniversalTime / 10_000_000 - 11_644_473_600)
-        .unwrap_or(0);
+    let info = item.AppInfo().ok()?;
+    let app_id = info.AppUserModelId().ok()?.to_string_lossy();
+    let ticks = item.CreationTime().ok()?.UniversalTime;
+    if ticks <= 0 || app_id.is_empty() {
+        return None;
+    }
+    let app = info.DisplayInfo().and_then(|display| display.DisplayName())
+        .map(|name| name.to_string_lossy()).unwrap_or_default();
+    let created = ticks / 10_000_000 - 11_644_473_600;
     let (title, body) = notification_text(item);
     Some(NotificationEntry {
+        ticks,
+        app_id,
         id,
         app,
         title,
@@ -1094,37 +1425,66 @@ fn notification_text(
 
 /// Switch one radio by kind.
 #[cfg(windows)]
-fn apply_radio(kind: &str, on: bool) -> Result<(), String> {
+fn apply_radio(kind: &str, displayed_id: &str, on: bool) -> Result<(), String> {
     use windows::Devices::Enumeration::DeviceInformation;
     use windows::Devices::Radios::{Radio, RadioKind, RadioState};
-
     let selector = Radio::GetDeviceSelector().map_err(|e| format!("selector: {e}"))?;
     let infos = DeviceInformation::FindAllAsyncAqsFilter(&selector)
         .map_err(|e| format!("find radios: {e}"))?
         .get()
         .map_err(|e| format!("find radios (wait): {e}"))?;
 
-    let wanted = if on { RadioState::On } else { RadioState::Off };
+    let mut chosen = None;
     for info in infos {
         let Ok(id) = info.Id() else { continue };
-        let Ok(pending) = Radio::FromIdAsync(&id) else { continue };
-        let Ok(radio) = pending.get() else { continue };
-        let matched = match (radio.Kind(), kind) {
-            (Ok(RadioKind::WiFi), "wifi") => true,
-            (Ok(RadioKind::Bluetooth), "bluetooth") => true,
-            _ => false,
+        let Ok(radio) = Radio::FromIdAsync(&id).and_then(|pending| pending.get()) else {
+            continue;
         };
-        if !matched {
+        if !matches!(
+            (radio.Kind(), kind),
+            (Ok(RadioKind::WiFi), "wifi") | (Ok(RadioKind::Bluetooth), "bluetooth")
+        ) {
             continue;
         }
-        radio
-            .SetStateAsync(wanted)
-            .map_err(|e| format!("set state: {e}"))?
-            .get()
-            .map_err(|e| format!("set state (wait): {e}"))?;
-        return Ok(());
+        if chosen.is_some() {
+            return Err("multiple matching radios; use Windows Settings".into());
+        }
+        chosen = Some((radio, id));
     }
-    Err(format!("no {kind} radio found"))
+    let (radio, id) = chosen.ok_or("radio no longer available")?;
+    let state = match radio.State() {
+        Ok(RadioState::On) => Some(true),
+        Ok(RadioState::Off) => Some(false),
+        _ => None,
+    };
+    if !radio_policy::still_matches(displayed_id, &id.to_string_lossy(), state, on) {
+        return Err("radio identity or state changed; reopen the panel".into());
+    }
+    let wanted = if on { RadioState::On } else { RadioState::Off };
+    let result = radio
+        .SetStateAsync(wanted)
+        .and_then(|op| op.get())
+        .map_err(|e| format!("set state: {e}"))?;
+    radio_access_result(result)
+}
+
+#[cfg(windows)]
+fn radio_access_result(result: windows::Devices::Radios::RadioAccessStatus) -> Result<(), String> {
+    use windows::Devices::Radios::RadioAccessStatus;
+    if result == RadioAccessStatus::Allowed {
+        Ok(())
+    } else {
+        Err("Windows did not allow the requested radio change".into())
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn gpui_winrt_radio_change_requires_an_explicit_allowed_result() {
+    use windows::Devices::Radios::RadioAccessStatus as S;
+    assert!(radio_access_result(S::Allowed).is_ok());
+    for denied in [S::DeniedByUser, S::DeniedBySystem, S::Unspecified] {
+        assert!(radio_access_result(denied).is_err());
+    }
 }
 
 /// Whether the microphone and camera are in use, from the consent store.
@@ -1148,6 +1508,29 @@ fn privacy() -> Privacy {
     ///
     /// Bounded: the store has one subkey per app that has ever asked, which runs to
     /// hundreds, and this is read on a ten-second clock.
+    fn stop_is_zero(key: HKEY) -> bool {
+        let mut value_name: Vec<u16> = "LastUsedTimeStop"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut kind = 0u32;
+        let mut data = [0u8; 8];
+        let mut size = data.len() as u32;
+        // SAFETY: buffers and their sizes describe the same arrays.
+        let read = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_mut_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        // REG_QWORD, little endian: zero means the app still holds it.
+        read == 0 && u64::from_le_bytes(data) == 0
+    }
+
     fn any_in_use(capability: &str) -> bool {
         const MAX_APPS: u32 = 512;
 
@@ -1183,7 +1566,8 @@ fn privacy() -> Privacy {
                 break;
             }
             index += 1;
-            let sub: Vec<u16> = name[..name_len as usize]
+            let child_name = name[..name_len as usize].to_vec();
+            let sub: Vec<u16> = child_name
                 .iter()
                 .copied()
                 .chain(std::iter::once(0))
@@ -1193,31 +1577,54 @@ fn privacy() -> Privacy {
             if unsafe { RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut child) } != 0 {
                 continue;
             }
-            let mut value_name: Vec<u16> = "LastUsedTimeStop"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut kind = 0u32;
-            let mut data = [0u8; 8];
-            let mut size = data.len() as u32;
-            // SAFETY: buffers and their sizes describe the same arrays.
-            let read = unsafe {
-                RegQueryValueExW(
-                    child,
-                    value_name.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                    &mut kind,
-                    data.as_mut_ptr(),
-                    &mut size,
-                )
-            };
+            let mut child_in_use = stop_is_zero(child);
+            // Desktop apps are grouped under the `NonPackaged` subkey with one
+            // nested key per executable, not directly under the capability.
+            // Ignoring that level hid Chrome, Discord, OBS and other Win32
+            // privacy users entirely.
+            if !child_in_use
+                && child_name == "NonPackaged".encode_utf16().collect::<Vec<u16>>()
+            {
+                let mut sub_index = 0u32;
+                while !child_in_use && sub_index < MAX_APPS {
+                    let mut grand_name = [0u16; 256];
+                    let mut grand_len = grand_name.len() as u32;
+                    // SAFETY: buffers and sizes describe the same arrays.
+                    let sub_opened = unsafe {
+                        RegEnumKeyExW(
+                            child,
+                            sub_index,
+                            grand_name.as_mut_ptr(),
+                            &mut grand_len,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if sub_opened != 0 {
+                        break;
+                    }
+                    sub_index += 1;
+                    let grand_path: Vec<u16> = grand_name[..grand_len as usize]
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let mut grand: HKEY = std::ptr::null_mut();
+                    // SAFETY: grand_path is NUL-terminated; grand is closed below.
+                    if unsafe { RegOpenKeyExW(child, grand_path.as_ptr(), 0, KEY_READ, &mut grand) } != 0 {
+                        continue;
+                    }
+                    child_in_use = stop_is_zero(grand);
+                    // SAFETY: grand came from RegOpenKeyExW and is closed once.
+                    unsafe { RegCloseKey(grand) };
+                }
+            }
             // SAFETY: `child` came from `RegOpenKeyExW` and is closed once.
             unsafe { RegCloseKey(child) };
-            if read == 0 {
-                // REG_QWORD, little endian: zero means the app still holds it.
-                if u64::from_le_bytes(data) == 0 {
-                    in_use = true;
-                }
+            if child_in_use {
+                in_use = true;
             }
         }
         // SAFETY: `root` came from `RegOpenKeyExW` and is closed once.
@@ -1228,6 +1635,118 @@ fn privacy() -> Privacy {
     Privacy {
         microphone: any_in_use("microphone"),
         camera: any_in_use("webcam"),
+    }
+}
+
+static PRIVACY_MIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRIVACY_CAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CAMERA_MONITOR_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Read the camera/microphone use bits for the AppBar's faster privacy poll.
+///
+/// Live detection runs on its own COM apartment thread: Core Audio capture
+/// sessions for the microphone and the Media Foundation sensor activity
+/// monitor for the camera. Windows 11 26200+ stopped updating the
+/// CapabilityAccessManager usage times, so the registry is only a fallback.
+pub(crate) fn privacy_now() -> Privacy {
+    privacy_worker();
+    Privacy {
+        microphone: PRIVACY_MIC.load(std::sync::atomic::Ordering::Acquire),
+        camera: PRIVACY_CAM.load(std::sync::atomic::Ordering::Acquire),
+    }
+}
+
+fn privacy_worker() {
+    static START: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    START.get_or_init(|| {
+        let worker = std::thread::Builder::new()
+            .name("nex-privacy-status".into())
+            .spawn(|| {
+                crate::media::ensure_com();
+                #[cfg(windows)]
+                let _camera_monitor = start_camera_monitor();
+                loop {
+                    let registry = privacy();
+                    let microphone =
+                        crate::audio_mixer::microphone_in_use() || registry.microphone;
+                    #[cfg(windows)]
+                    let camera = CAMERA_MONITOR_ACTIVE
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || registry.camera;
+                    #[cfg(not(windows))]
+                    let camera = registry.camera;
+                    PRIVACY_MIC.store(microphone, std::sync::atomic::Ordering::Release);
+                    PRIVACY_CAM.store(camera, std::sync::atomic::Ordering::Release);
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            });
+        if let Err(error) = worker {
+            crate::logging::warn(&format!("[nex][status] privacy thread: {error}"));
+        }
+    });
+}
+
+#[cfg(windows)]
+#[implement(IMFSensorActivitiesReportCallback)]
+struct SensorActivity;
+
+#[cfg(windows)]
+impl IMFSensorActivitiesReportCallback_Impl for SensorActivity_Impl {
+    fn OnActivitiesReport(
+        &self,
+        sensoractivitiesreport: windows::core::Ref<'_, IMFSensorActivitiesReport>,
+    ) -> windows::core::Result<()> {
+        let streaming = unsafe {
+            (|| -> windows::core::Result<bool> {
+                let Some(report) = sensoractivitiesreport.as_ref() else {
+                    return Ok(false);
+                };
+                for index in 0..report.GetCount()? {
+                    let activity = report.GetActivityReport(index)?;
+                    for process in 0..activity.GetProcessCount()? {
+                        if activity
+                            .GetProcessActivity(process)?
+                            .GetStreamingState()?
+                            .as_bool()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })()
+        }
+        .unwrap_or(false);
+        CAMERA_MONITOR_ACTIVE.store(streaming, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct CameraMonitor {
+    _callback: IMFSensorActivitiesReportCallback,
+    _monitor: IMFSensorActivityMonitor,
+}
+
+#[cfg(windows)]
+fn start_camera_monitor() -> Option<CameraMonitor> {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFSensorActivitiesReportCallback, IMFSensorActivityMonitor, MFCreateSensorActivityMonitor,
+        MFStartup, MFSTARTUP_LITE, MF_VERSION,
+    };
+    crate::media::ensure_com();
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE).ok()?;
+        let callback: IMFSensorActivitiesReportCallback = SensorActivity.into();
+        let monitor: IMFSensorActivityMonitor =
+            MFCreateSensorActivityMonitor(&callback).ok()?;
+        monitor.Start().ok()?;
+        Some(CameraMonitor {
+            _callback: callback,
+            _monitor: monitor,
+        })
     }
 }
 
@@ -1244,38 +1763,7 @@ fn privacy() -> Privacy {
 /// to hide the row instead of showing a slider that does nothing.
 #[cfg(windows)]
 fn brightness() -> Option<u8> {
-    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
-    use windows_sys::Win32::Graphics::Gdi::{
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    };
-
-    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-    // SAFETY: the point is a value; the monitor handle is only read from.
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
-    if monitor.is_null() {
-        return None;
-    }
-    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
-    // SAFETY: three live out parameters; a FALSE answer leaves them untouched.
-    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
-        return None;
-    }
-    if maximum <= minimum {
-        return None;
-    }
-    let span = maximum - minimum;
-    // A display can answer the query and still refuse to change: external monitors over
-    // DisplayPort/HDMI usually do exactly that, and the first version of this reported
-    // them as "0%" - a level that looked real and could not be moved. Asking it to hold
-    // the level it already has costs nothing and settles the question, so the row is
-    // hidden instead of lying.
-    // SAFETY: the handle and the level both came from the call above.
-    if unsafe { SetMonitorBrightness(monitor, current) } == 0 {
-        return None;
-    }
-    Some(
-        ((current.saturating_sub(minimum) as f32 / span as f32) * 100.0).round() as u8,
-    )
+    display::Physical::open(display::Target::primary()?)?.level()
 }
 
 #[cfg(not(windows))]
@@ -1286,31 +1774,10 @@ fn brightness() -> Option<u8> {
 /// Set the primary monitor's brightness, 0-100.
 #[cfg(windows)]
 pub fn set_brightness(percent: u8) -> Result<(), String> {
-    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-
-    let point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-    // SAFETY: as in `brightness`.
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
-    if monitor.is_null() {
-        return Err("no primary monitor".to_string());
-    }
-    let (mut minimum, mut current, mut maximum) = (0u32, 0u32, 0u32);
-    // SAFETY: three live out parameters.
-    if unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) } == 0 {
-        return Err("this display does not report brightness".to_string());
-    }
-    if maximum <= minimum {
-        return Err("this display has one brightness level".to_string());
-    }
-    let span = maximum - minimum;
-    let wanted = minimum + ((percent.min(100) as f32 / 100.0) * span as f32).round() as u32;
-    // SAFETY: the handle came from `MonitorFromPoint` and the level is inside the
-    // range the display reported.
-    if unsafe { SetMonitorBrightness(monitor, wanted) } == 0 {
-        return Err("the display refused the level".to_string());
-    }
-    Ok(())
+    let target = display::Target::primary().ok_or("no primary display")?;
+    display::Physical::open(target)
+        .ok_or("no unambiguous brightness control")?
+        .set(percent)
 }
 
 #[cfg(not(windows))]
@@ -1536,6 +2003,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radio_failure_expires_and_cannot_follow_a_replacement() {
+        let mut status = Status::default();
+        let mut radio = RadioSwitch {
+            kind: "wifi", name: "sample".into(), on: false,
+            device_id: "first".into(), controllable: true,
+        };
+        status.radio_failures.push(RadioFailure {
+            device_id: radio.device_id.clone(), wanted: true, at: std::time::Instant::now(),
+        });
+        assert!(status.radio_change_failed(&radio));
+        assert!(!format!("{status:?}").contains("first"));
+        assert!(!status.json().to_string().contains("first"));
+        radio.on = true;
+        assert!(!status.radio_change_failed(&radio));
+        radio.on = false;
+        radio.device_id = "replacement".into();
+        assert!(!status.radio_change_failed(&radio));
+        radio.device_id = "first".into();
+        let failure = &status.radio_failures[0];
+        assert!(!failure.matches(&radio, failure.at + std::time::Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn wifi_scan_dedupes_by_ssid_keeping_strongest_signal_first() {
+        let net = |ssid: &str, signal: u8, connected: bool, known: bool| WifiNetwork {
+            ssid: ssid.into(),
+            signal,
+            secure: true,
+            known,
+            connected,
+            profile: String::new(),
+        };
+        let out = dedupe_wifi(vec![
+            net("far", 20, false, false),
+            net("home", 40, false, true),
+            net("home", 85, false, true),
+            net("phone", 90, true, true),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].ssid, "phone");
+        assert_eq!(out[1].ssid, "home");
+        assert_eq!(out[1].signal, 85);
+        assert_eq!(out[2].ssid, "far");
+    }
+
+    #[test]
     fn json_reports_no_battery_as_null_not_zero() {
         let status = Status {
             battery: None,
@@ -1562,15 +2075,19 @@ mod tests {
                     kind: "wifi",
                     ssid: Some("HOME-5G".to_string()),
                     connected: true,
+                    link_up: true,
                 },
                 NetworkAdapter {
                     name: "Ethernet".to_string(),
                     kind: "ethernet",
                     ssid: None,
                     connected: false,
+                    link_up: false,
                 },
             ],
-            bluetooth_devices: vec!["Surface Headphones".to_string()],
+            bluetooth_devices: vec![BluetoothDevice {
+                class: 0x0418, name: "Surface Headphones".into(), connected: true, paired: true,
+            }],
             ..Default::default()
         };
         let json = status.json();

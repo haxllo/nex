@@ -2,7 +2,8 @@
 
 Settings live in `%APPDATA%\Nex\config.toml`. Nex writes the file with comments on
 first launch. Most keys also appear in the in-app Settings view, which writes the
-same file.
+same file. On the GPUI migration branch, the Settings window is native; removing
+its old WebView page does not change the configuration file or its location.
 
 ## How changes take effect
 
@@ -48,13 +49,90 @@ These are the keys people change first.
 | `max_results` | `20` | Rows shown per query, 5 to 100 |
 | `show_files` | `true` | Include files in results |
 | `show_folders` | `true` | Include folders in results |
-| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` refracts the desktop behind the panel and bends at its edges; `acrylic` frosts the same backdrop with no lens — a tinted, evenly blurred sheet; `black` and `white` are opaque. |
+| `panel_background` | `"glass"` | `glass`, `acrylic`, `black`, or `white`. `glass` uses the capture-free fallback described below unless live refraction is explicitly enabled; `acrylic` requests frosted Windows compositor material across Nex without screen capture; `black` and `white` are opaque. |
 | `view_mode` | `"compact"` | `compact` is a bare search field until you type; `expanded` shows the idle app list |
 | `grid_view` | `false` | Tiles for applications when on. Files, folders, and actions always stay as rows. |
-| `bar_enabled` | `false` | A slim bar along the top edge, with that edge reserved from the shell so maximised windows stop below it instead of sliding under. It carries the Nex menu (the tray's rows: settings, game mode, updates, power and quit), a search entry that opens the panel, and a status cluster (update badge, privacy dots, network, Bluetooth, sound with mute, microphone level and a per-app mixer, battery, per-feature panels, and a clock that opens the calendar and notification centre). It steps aside for a fullscreen app and returns when the app leaves, handing the reserved edge over in the meantime. **Off by default until the bar's remaining acceptance checks pass.** |
-| `dock_auto_hide` | `false` | Show the dock only when the pointer reaches the bottom edge, and hide it once the pointer moves away. On by default is a smaller screen and fewer accidental clicks; off keeps every running app in sight. |
-| `taskbar_gate_enabled` | `false` | Keep the Windows taskbar hidden, including during bottom-edge hover and Windows shell interactions, while Nex runs. It is enforced only while the top bar is actually on screen: if the bar is switched off, fails to start, or stops responding, the taskbar is restored and the tray icon stays available. Nex restores your previous auto-hide setting when you turn this off or quit normally. |
+| `bar_enabled` | `false` | **AppBar** reserves the top edge for the Nex menu, Search, clock and system controls. Maximised windows stop below it. Fullscreen apps temporarily get the edge back. |
+| `dock_enabled` | `false` | **Dock** shows running apps and keeps the Windows taskbar hidden while Nex runs, including during search, auto-hide and fullscreen. Requires one display. AppBar is optional. A separate pill to the right of the Dock has two buttons: the network and sound glyphs open quick settings, and the date/time column opens Calendar directly. Quick settings covers Wi-Fi (scan and join saved or open networks; secured unknown networks open Windows), Bluetooth, sound output and mixer, brightness/display, Windows quick actions, the Calendar page, and the Nex menu. Calendar and Nex-menu buttons also live in the quick panel footer. |
+| `dock_auto_hide` | `false` | **Auto-hide Dock** reveals the dock at the bottom edge. It stays visible while you use its window list. Nex remembers this preference when Dock is off. |
+| `launcher_glass_display_capture` | `false` | Allow local display capture while the Glass Launcher is visible. |
+| `dock_glass_display_capture` | `false` | Allow local display capture for the Glass Dock and its picker. |
+| `appbar_glass_display_capture` | `false` | Allow whole-display capture for open Glass dropdowns. Takes priority over AppBar window capture. |
+| `appbar_glass_window_capture` | `false` | Allow capture of the previously focused app window while a Glass dropdown is open. |
 | `game_mode_enabled` | `false` | Suppress the hotkey while a fullscreen game has focus |
+
+In **Settings → Desktop**, choose AppBar and Dock independently,
+then select **Save changes**. Neither needs a restart. The Dock hint reports
+when Windows still has the taskbar, for example while waiting for the dock
+or when a second display is connected.
+
+Turn **Dock** off in Settings to bring the Windows taskbar back. If
+Settings is not accessible, **Ctrl+Alt+Shift+F11** turns Dock off and
+restores the taskbar even while Dock is hidden or Search is open. The
+WebView Dock also offers **Restore Windows taskbar**; the native Dock
+has no separate Restore button. Quitting Nex restores the previous
+Windows auto-hide preference without forgetting your Dock choice.
+
+Nex checks the shortcut before hiding anything. If another app owns it,
+or a second display is connected, Windows keeps its taskbar. The native
+preview also waits for the Dock to draw and respond before hiding the
+taskbar. Loss of that Dock or its recovery route restores the taskbar.
+Once replacement is active, **Auto-hide Dock** only changes when Nex Dock
+is visible; revealing it at the edge does not bring back the Windows taskbar.
+
+Hold **Alt** and press **Tab** to preview the next window in the native Dock.
+Use **Shift+Tab** while holding Alt to go back, release Alt to switch, or press
+**Esc** to cancel. With auto-hide, hold Alt to reveal the Dock first. If the
+Dock is off, not ready, or has fewer than two windows, Windows handles the
+whole shortcut. The preview uses Windows compositor thumbnails, not display
+capture; a protected window may show only its title.
+
+In GPUI builds the native Dock stays active when you switch between Black,
+White, Acrylic and Liquid Glass. Changing the theme does not hand the
+taskbar back to Windows.
+
+In Settings → Appearance → **Shell material**, choose **Acrylic**.
+Settings previews the choice locally; **Save** applies it to the launcher
+(including All Apps, Clipboard, Media and Power), Dock and window list,
+AppBar and its menus, and the indexing notice. Blur follows each rounded
+surface, including the smaller compact launcher, and does not fill the Dock's
+popup gap. Nex does not add a fixed color wash. Windows controls backdrop
+availability and the inherent tone of the Settings material.
+On unsupported systems, with transparency disabled or with High Contrast,
+Nex uses a readable solid background instead. System dialogs and the
+Windows tray menu follow Windows. No screen-capture permission is needed.
+
+For **Liquid Glass**, choose **Settings → Appearance**. Under **Live refraction**,
+enable each surface you want and select **Save**. The Launcher and Dock can
+each capture their entire display. AppBar dropdowns have two options.
+
+- **Allow window capture for AppBar Glass** samples the previous app window
+  when it covers the menu and passes the source checks.
+- **Allow display capture for AppBar Glass** samples the whole monitor while
+  a dropdown is open. Choose this to refract wallpaper or several windows.
+  If both switches are on, display capture takes priority.
+Windows may ask to hide the capture border. If you decline or Windows
+requires the border, it can remain visible while Glass is active. Turn off
+display capture for Launcher, Dock and AppBar to stop monitor capture.
+Nex processes the frames locally and
+does not save or send them. These choices persist when switching materials.
+Without permission or a usable source,
+the Launcher (including All Apps), Dock and AppBar menus use native Acrylic
+when available, or solid backgrounds when Windows cannot provide Acrylic. The
+AppBar strip uses capture-free wallpaper translucency when available. Settings
+does not use live refraction. For source scopes and synthetic test steps, see
+the [native Glass preview guide](../development/gpui-shell-glass.md).
+
+The old **Hide Windows taskbar** switch is no longer needed. Previously
+active legacy replacement settings are recognised only in compatible
+launch modes. A saved but inactive legacy preference does not opt you in
+to Dock simply because you turn on AppBar.
+
+A dock badge shows the number of windows in that app's group. The badge uses
+matching foreground and background colors so its count remains readable in
+both light and dark appearances.
+
+Top bar diagnostics describe page and action events without logging the bar's status payload, network names, or launch paths.
 
 ## What is indexed
 
@@ -98,7 +176,8 @@ Everything SDK backend no longer exists.
 | `clipboard_retention_minutes` | `480` | How long entries are kept, 5 to 43200 |
 | `clipboard_exclude_sensitive_patterns` | `password`, `passcode`, `otp`, `token`, `secret`, `apikey`, `api_key` | Substrings that stop an entry being recorded |
 
-History is local. Nothing is sent anywhere.
+History is local. Nothing is sent anywhere. Copying an item from Nex’s
+clipboard history restores it for pasting without adding it to history again.
 
 ## Appearance and performance
 
@@ -152,3 +231,20 @@ The plugin SDK is a preview. Leave safe mode on unless you wrote the plugin.
 - [troubleshooting.md](troubleshooting.md) when a setting does not seem to take
 - [../development/configuration.md](../development/configuration.md) for how
   migrations and live reload work internally
+
+### Native Settings navigation
+
+Use the sidebar or Ctrl+1 through Ctrl+5 to switch between Desktop,
+Appearance, Launcher, Search and Folders. Narrow windows move navigation
+to the top. Save and Revert appear when there are pending changes.
+The Desktop illustration shows the proposed AppBar and Dock layout, not the
+current state of the Windows taskbar. It disappears in smaller windows.
+
+Choose a material in Appearance and a starting layout in Launcher. Tab moves
+between controls. The left and right arrow keys move between choices in a
+group. Save (Ctrl+S) applies changes across all tabs. Revert discards the
+draft. When you close Settings with unsaved edits, you can keep editing,
+discard them or save and close.
+
+Settings and the other native Nex views use bundled DM Sans. Nex does not
+install the font system-wide.

@@ -84,7 +84,8 @@ window-vibrancy = "0.7.1"
 windows-numerics = "0.2"
 windows-future = { version = "0.2", optional = true }
 async-channel = { version = "2.5", optional = true }
-gpui = { version = "0.2.2", optional = true }
+# NexUIProcess embeds the DPI, common-controls and compatibility manifest.
+gpui = { version = "0.2.2", optional = true, default-features = false }
 raw-window-handle = { version = "0.6", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 windows = { version = "0.61", features = ["Media_Control", "Storage_Streams", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition", "Win32_Media_MediaFoundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_LibraryLoader", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Devices_Radios", "Devices_Enumeration", "Win32_Devices_FunctionDiscovery", "Win32_System_WinRT", "Foundation", "Foundation_Collections", "UI_Notifications", "UI_Notifications_Management", "UI_Shell", "ApplicationModel", "Win32_Graphics_Dwm"] }

@@ -125,16 +125,17 @@ impl Desktop {
                 None,
             )
             .ok()?;
-            if below.is_some() {
-                SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA).ok()?;
-            }
-            Some(Self {
+            let desktop = Self {
                 window,
                 parent,
                 below,
                 bounds,
                 probe,
-            })
+            };
+            if below.is_some() {
+                SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA).ok()?;
+            }
+            Some(desktop)
         }
     }
 

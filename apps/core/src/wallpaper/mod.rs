@@ -151,7 +151,7 @@ fn start(path: &Path) -> Outcome<Lease> {
         Ok("No compatible Explorer background layer.") => {
             Err("This Explorer layout cannot host video.")
         }
-        Err(_) => Err("The player took too long to start."),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("The player took too long to start."),
         _ => Err("Windows could not play the video. Try H.264 MP4."),
     }
 }
@@ -173,6 +173,7 @@ pub(crate) fn apply(request: Request) -> Outcome<&'static str> {
     // starting. Never race two downloads into the same cache or play out of order.
     static CHANGES: Mutex<()> = Mutex::new(());
     let _guard = CHANGES.try_lock().map_err(|_| "A wallpaper change is already in progress.")?;
+    let downloaded = matches!(request, Request::Web(_));
     let path = match request {
         Request::File(path) => path,
         Request::Web(link) => download::fetch(&link)?,
@@ -186,13 +187,23 @@ pub(crate) fn apply(request: Request) -> Outcome<&'static str> {
             return Ok("Opened Windows background settings.");
         }
     };
-    match inspect(&path)? {
+    let result = apply_file(&path);
+    if result.is_err() && downloaded {
+        // A rejected download must not become the newest cache entry and
+        // displace the last working wallpaper on the next attempt.
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+fn apply_file(path: &Path) -> Outcome<&'static str> {
+    match inspect(path)? {
         Kind::Mp4 | Kind::Webm => {
-            replace(Some(start(&path)?));
+            replace(Some(start(path)?));
             Ok("Muted video is playing until you stop it or quit Nex.")
         }
         _ => {
-            picture(&path)?;
+            picture(path)?;
             replace(None);
             Ok("Windows applied the picture to all displays.")
         }

@@ -16,6 +16,16 @@ use windows_sys::Win32::UI::HiDpi::{
 
 const EVENT: u32 = WM_APP + 1;
 
+struct Timer(usize);
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = KillTimer(None, self.0);
+        }
+    }
+}
+
 #[implement(IMFMediaEngineNotify)]
 struct Notify(u32);
 
@@ -79,6 +89,7 @@ fn pump(d: &Desktop, engine: &IMFMediaEngine, url: &url::Url, probe: bool) -> Re
         if timer == 0 {
             return Err(Error::from_win32());
         }
+        let timer = Timer(timer);
         let mut ready = false;
         let mut paused = false;
         let mut msg = MSG::default();
@@ -102,7 +113,7 @@ fn pump(d: &Desktop, engine: &IMFMediaEngine, url: &url::Url, probe: bool) -> Re
                         break;
                     }
                 }
-            } else if msg.hwnd.is_invalid() && msg.message == WM_TIMER && msg.wParam.0 == timer {
+            } else if msg.hwnd.is_invalid() && msg.message == WM_TIMER && msg.wParam.0 == timer.0 {
                 if !d.valid() {
                     break;
                 }
@@ -120,7 +131,6 @@ fn pump(d: &Desktop, engine: &IMFMediaEngine, url: &url::Url, probe: bool) -> Re
                 DispatchMessageW(&msg);
             }
         }
-        let _ = KillTimer(None, timer);
         Ok(())
     }
 }

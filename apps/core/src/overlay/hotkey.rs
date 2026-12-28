@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(target_os = "windows")]
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
@@ -1682,16 +1682,8 @@ fn wait_for_previous_helper_to_exit(previous_generation: u64) {
     }
     crate::mft_channel::drop_helper_connection();
 
-    // Ring the config doorbell: a helper that is still alive reloads, finds
-    // the new config and re-checks its pipes. Harmless if it never sees it.
-    {
-        use windows_sys::Win32::System::Threading::SetEvent;
-        if let Ok(guard) = CONFIG_CHANGED_EVENT.lock() {
-            if *guard != 0 {
-                unsafe { SetEvent(*guard as *mut core::ffi::c_void) };
-            }
-        }
-    }
+    // A live helper rechecks its pipes when the config changes.
+    ring_config_changed_event();
 
     let started = std::time::Instant::now();
     loop {
@@ -2129,11 +2121,7 @@ fn abort_blocked_accept(thread_id: u32) -> Result<(), String> {
 /// Ownership follows the same rule as `NexHelperCmd`, only mirrored: here the
 /// UI owns the pipe and reads, and the elevated helper connects as the client
 /// that writes. Writing *down* into a Medium-IL pipe is permitted.
-fn create_helper_detection_pipe(
-    pipe_name: &str,
-    abort_tid: &AtomicU32,
-) -> Result<std::fs::File, String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+fn create_helper_detection_pipe(pipe_name: &str) -> Result<std::fs::File, String> {
 
     const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
     // BYTE mode, not MESSAGE: the reader is a `BufReader::lines()` loop, which
@@ -2149,7 +2137,6 @@ fn create_helper_detection_pipe(
     // buffer nobody was draining and blocked the helper's loop, freezing input
     // for ~10s on the first press after a hotkey save.
     const PIPE_SINGLE_INSTANCE: u32 = 1;
-    const ERROR_PIPE_CONNECTED: u32 = 535;
     // All pipe instances for this name are in use. The previous handle is
     // still closing, so the name is briefly unavailable. Observed on this
     // machine in 13 of 19 spawn attempts before this was handled.
@@ -2172,14 +2159,19 @@ fn create_helper_detection_pipe(
             nDefaultTimeOut: u32,
             lpSecurityAttributes: *mut core::ffi::c_void,
         ) -> *mut core::ffi::c_void;
-        fn ConnectNamedPipe(
-            hNamedPipe: *mut core::ffi::c_void,
-            lpOverlapped: *mut core::ffi::c_void,
-        ) -> i32;
     }
 
     let wide = to_wide(pipe_name);
     let handle = create_pipe_retrying_busy(&wide, pipe_name, CreateNamedPipeW)?;
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+fn accept_helper(
+    server: std::fs::File,
+    abort_tid: &AtomicU32,
+) -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError};
+    use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
 
     // Publish this thread before blocking, so the supervisor can cancel the
     // connect if no helper arrives. Nothing is published earlier on purpose:
@@ -2189,18 +2181,15 @@ fn create_helper_detection_pipe(
         Ordering::SeqCst,
     );
 
-    let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
+    let connected = unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) };
     if connected == 0 {
         let error = unsafe { GetLastError() };
+        // The client can open the pipe between task launch and this call.
         if error != ERROR_PIPE_CONNECTED {
-            unsafe { CloseHandle(handle) };
-            return Err(format!(
-                "ConnectNamedPipe(inbound) failed for {pipe_name}: err={error}"
-            ));
+            return Err(format!("ConnectNamedPipe(inbound) failed: err={error}"));
         }
     }
-
-    Ok(unsafe { std::fs::File::from_raw_handle(handle as *mut _) })
+    Ok(server)
 }
 
 /// Clear a helper left over from a previous connection before reconnecting.
@@ -2237,24 +2226,28 @@ fn post_quit_to_thread(thread_id: u32) {
 /// nex.exe creates the event so that the mandatory label stays at Medium
 /// IL.  If the helper created it (High IL), nex.exe couldn't open it with
 /// EVENT_MODIFY_STATE due to UIPI write-up restriction.
-static OVERLAY_READY_EVENT: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
+static OVERLAY_READY_EVENT: OnceLock<OwnedHandle> = OnceLock::new();
+static CONFIG_CHANGED_EVENT: OnceLock<OwnedHandle> = OnceLock::new();
 
-/// Create the overlay-ready named event.  Called before spawning the
-/// helper so the event exists when the helper tries to open it.
-fn create_overlay_event() -> String {
+/// Event names are scoped to the UI process, not a helper generation.
+/// Keep a single handle per event. A failed creation can be retried and a
+/// racing initializer drops its extra handle without invalidating readers.
+fn helper_event(slot: &OnceLock<OwnedHandle>, name: String) -> Result<String, String> {
     use windows_sys::Win32::System::Threading::CreateEventW;
-    let pid = std::process::id();
-    let name = format!("Global\\nex-overlay-ready-{pid}");
-    let wide = to_wide(&name);
-    // bManualReset=0 (auto-reset), bInitialState=0 (not signaled).
-    // Auto-reset means MsgWaitForMultipleObjects in the helper will
-    // automatically reset the event after WAIT_OBJECT_0, so the helper
-    // only needs SYNCHRONIZE access (no EVENT_MODIFY_STATE needed).
-    let handle = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, wide.as_ptr()) };
-    if let Ok(mut guard) = OVERLAY_READY_EVENT.lock() {
-        *guard = handle as isize;
+    if slot.get().is_none() {
+        let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, to_wide(&name).as_ptr()) };
+        if raw.is_null() {
+            return Err(format!("CreateEventW failed: {}", std::io::Error::last_os_error()));
+        }
+        let _ = slot.set(unsafe { OwnedHandle::from_raw_handle(raw) });
     }
-    name
+    Ok(name)
+}
+
+fn signal_helper_event(slot: &OnceLock<OwnedHandle>) {
+    if let Some(handle) = slot.get() {
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(handle.as_raw_handle()) };
+    }
 }
 
 /// Whether the elevated helper is connected. Gates the single-activation
@@ -2273,17 +2266,8 @@ pub(crate) fn helper_owns_detection() -> bool {
 /// Signal the elevated helper that the overlay is now visible.  Called
 /// from host.rs's Painted handler after force_foreground().
 pub(crate) fn signal_overlay_ready() {
-    use windows_sys::Win32::System::Threading::SetEvent;
-    let handle = match OVERLAY_READY_EVENT.lock() {
-        Ok(g) => *g,
-        _ => 0,
-    };
-    if handle != 0 {
-        unsafe { SetEvent(handle as *mut core::ffi::c_void); }
-    }
+    signal_helper_event(&OVERLAY_READY_EVENT);
 }
-
-static CONFIG_CHANGED_EVENT: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
 
 /// Thread id of the live in-process hook thread (owns the RegisterHotKeyW
 /// fallback registration), 0 when none. Rewritten by every listener start:
@@ -2307,22 +2291,6 @@ pub(crate) fn request_fallback_reregister() {
     }
 }
 
-/// Create the config-changed doorbell event.
-///
-/// Created by nex (Medium IL) so the High-IL helper can open it —
-/// UIPI blocks Medium→High writes, so the helper can never own this
-/// object. Mirrors [`create_overlay_event`].
-fn create_config_event() -> String {
-    use windows_sys::Win32::System::Threading::CreateEventW;
-    let pid = std::process::id();
-    let name = format!("Global\\nex-hotkey-config-{pid}");
-    let wide = to_wide(&name);
-    let handle = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, wide.as_ptr()) };
-    if let Ok(mut guard) = CONFIG_CHANGED_EVENT.lock() {
-        *guard = handle as isize;
-    }
-    name
-}
 
 /// The overlay-ready event name this process created and the helper opens.
 fn overlay_event_name() -> String {
@@ -2341,11 +2309,7 @@ fn helper_detection_pipe_name() -> String {
 
 /// Ring the config-changed doorbell so a running helper re-reads its config.
 fn ring_config_changed_event() {
-    use windows_sys::Win32::System::Threading::SetEvent;
-    let handle = CONFIG_CHANGED_EVENT.lock().map(|guard| *guard).unwrap_or(0);
-    if handle != 0 {
-        unsafe { SetEvent(handle as *mut core::ffi::c_void) };
-    }
+    signal_helper_event(&CONFIG_CHANGED_EVENT);
 }
 
 /// Live-update the hotkey of an already-running elevated helper.
@@ -2620,8 +2584,9 @@ fn spawn_and_connect_helper(
     //    the mandatory label stays at Medium IL (nex.exe's integrity level).
     //    If the helper created it (High IL), nex.exe couldn't open it with
     //    EVENT_MODIFY_STATE due to UIPI write-up restriction.
-    let event_name = create_overlay_event();
-    let config_event_name = create_config_event();
+    let helper_path = find_helper_exe()?;
+    let event_name = helper_event(&OVERLAY_READY_EVENT, overlay_event_name())?;
+    let config_event_name = helper_event(&CONFIG_CHANGED_EVENT, config_event_name())?;
     let pipe_name = helper_detection_pipe_name();
 
     // 2. Write JSON config for the helper (includes event name).
@@ -2643,14 +2608,13 @@ fn spawn_and_connect_helper(
     )?;
 
     // 3. Ensure scheduled task exists (one-time UAC if not yet created)
-    let helper_path = find_helper_exe()?;
     ensure_helper_task(&helper_path, &config_path)?;
 
-    // 4. Create the detection pipe and accept the helper's connection on a
-    //    helper thread, so this supervisor is not blocked past a bounded wait.
-    //    nex owns the pipe (Medium IL); the elevated helper connects as the
-    //    client that writes. See `create_helper_detection_pipe`.
-    let accept_name = pipe_name.clone();
+    // Create the server before starting the client, but only block on
+    // ConnectNamedPipe after a successful launch. Failure drops the server
+    // immediately, with no thread waiting for a client that cannot arrive.
+    let server = create_helper_detection_pipe(&pipe_name)?;
+    run_helper_task()?;
     let (pipe_tx, pipe_rx) = std::sync::mpsc::channel();
     // The accept thread publishes its id just before blocking, so a connect
     // that outlives this wait can be cancelled instead of abandoned.
@@ -2659,14 +2623,10 @@ fn spawn_and_connect_helper(
     thread::Builder::new()
         .name("nex-helper-pipe-accept".into())
         .spawn(move || {
-            let result = create_helper_detection_pipe(&accept_name, &accept_tid_thread);
+            let result = accept_helper(server, &accept_tid_thread);
             let _ = pipe_tx.send(result);
         })
         .map_err(|e| format!("failed to spawn pipe accept thread: {e}"))?;
-
-    // 5. Run the scheduled task (no UAC) — the helper connects to the pipe
-    //    created above as soon as it starts.
-    run_helper_task()?;
 
     // 6. Take the accepted connection. Bounded so a helper that never starts
     //    cannot wedge the supervisor; the caller retries with backoff.
@@ -3551,6 +3511,36 @@ mod tests {
         assert!(started.elapsed() <= HELPER_REPLACE_GRACE + Duration::from_millis(500));
         HELPER_ACTIVE.store(false, Ordering::SeqCst);
     }
+    #[test]
+    fn helper_retries_reuse_and_release_named_events() {
+        use windows_sys::Win32::System::Threading::{OpenEventW, WaitForSingleObject};
+        let name = format!("nex-test-doorbell-{}", std::process::id());
+        let slot = OnceLock::new();
+        helper_event(&slot, name.clone()).unwrap();
+        let first = slot.get().unwrap().as_raw_handle();
+        for _ in 0..256 {
+            helper_event(&slot, name.clone()).unwrap();
+            assert_eq!(slot.get().unwrap().as_raw_handle(), first);
+        }
+        signal_helper_event(&slot);
+        assert_eq!(unsafe { WaitForSingleObject(first, 0) }, 0);
+        assert_eq!(unsafe { WaitForSingleObject(first, 0) }, 258); // auto-reset
+        drop(slot);
+        let reopened = unsafe { OpenEventW(0x0010_0000, 0, to_wide(&name).as_ptr()) };
+        assert!(reopened.is_null(), "an extra handle kept the event alive");
+    }
+
+    #[test]
+    fn failed_task_launch_releases_pipe_and_early_client_can_connect() {
+        let name = format!("{}-launch-test-{}", HELPER_PIPE_NAME, std::process::id());
+        // A failed launch returns before the accept thread is created.
+        drop(create_helper_detection_pipe(&name).unwrap());
+        let server = create_helper_detection_pipe(&name).unwrap();
+        let _client = std::fs::OpenOptions::new().write(true).open(&name).unwrap();
+        let tid = AtomicU32::new(0);
+        drop(accept_helper(server, &tid).unwrap());
+    }
+
     /// A supervisor that gives up on a slow accept must free the pipe name.
     ///
     /// The accept thread blocks in `ConnectNamedPipe` holding the single
@@ -3573,7 +3563,8 @@ mod tests {
         let name_in_thread = name.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let accept = thread::spawn(move || {
-            let result = create_helper_detection_pipe(&name_in_thread, &tid_in_thread);
+            let result = create_helper_detection_pipe(&name_in_thread)
+                .and_then(|server| accept_helper(server, &tid_in_thread));
             let _ = done_tx.send(match result {
                 Ok(_) => "connected".to_string(),
                 Err(error) => error,

@@ -1,0 +1,48 @@
+name: Verify GPUI installer legacy archive handoff
+on:
+  pull_request:
+    branches: [gpui-migration]
+    paths:
+      - '.github/workflows/verify-legacy-installer-handoff.yml'
+      - 'scripts/windows/test-installer-archive-handoff.ps1'
+      - 'scripts/windows/nex.iss'
+      - 'scripts/windows/package-windows-installer.ps1'
+      - 'scripts/windows/preserve-legacy-local-storage.ps1'
+permissions:
+  contents: read
+concurrency:
+  group: legacy-handoff-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unpublished-fixture:
+    if: github.repository == 'haxllo/nex' && github.event.pull_request.head.ref == 'gpui-preserve-legacy-local-storage'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the project’s Inno Setup compiler
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.1-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $out -TimeoutSec 120
+          $p = Start-Process -FilePath $out -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup installer failed: $($p.ExitCode)" }
+          $iscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup compiler missing.' }
+          "ISCC=$iscc" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Compile the legacy WebView2 probe
+        run: cargo build --locked -p nex --example legacy_chat_storage_probe
+      - name: Build the unsigned, unpublished candidate Setup
+        run: |
+          ./scripts/windows/package-windows-artifact.ps1 -Version 3.5.3 -OutputRoot artifacts/windows/archive-fixture
+          ./scripts/windows/package-windows-installer.ps1 -Version 3.5.3 -OutputRoot artifacts/windows/archive-fixture -InnoCompiler $env:ISCC -TestLegacyArchiveHandoff
+      - name: Run the installer handoff and recover after simulated cleanup
+        run: |
+          $root = 'artifacts/windows/archive-fixture/nex-3.5.3-windows-x64'
+          ./scripts/windows/test-installer-archive-handoff.ps1 -ProbeExecutable ./target/debug/examples/legacy_chat_storage_probe.exe -CandidateSetup "$root-setup.exe" -CandidateManifest "$root-manifest.json"

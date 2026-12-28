@@ -12,7 +12,17 @@ pub(super) const DEFAULT_SIZE: (f32, f32) = (912., 608.);
 pub(super) const PREVIEW_WIDTH: f32 = 164.;
 pub(super) const RAIL: f32 = 196.;
 pub(super) const NAV_HEIGHT: f32 = 52.;
+pub(super) const HEADER_HEIGHT: f32 = 60.;
 pub(super) const FOOTER_HEIGHT: f32 = 56.;
+
+pub(super) fn tab_width(page: Page) -> f32 {
+    match page {
+        Page::Desktop => 112.,
+        Page::Appearance => 134.,
+        Page::Launcher => 118.,
+        Page::Search | Page::Folders => 102.,
+    }
+}
 
 pub(super) fn initial_size(width: f32, height: f32) -> (f32, f32) {
     // Leave space for window decorations and the desktop edges at high DPI.
@@ -115,17 +125,22 @@ pub(super) fn desktop_preview(v: Values, t: Theme) -> AnyElement {
         area.flex().items_center().child(if v.dock_auto_hide {
             div().w(px(48.)).h(px(4.)).rounded(px(2.)).bg(t.bg_opaque)
         } else {
-            let mut strip = div().h(px(20.)).px(px(6.)).rounded(px(6.))
+            let mut strip = div().h(px(20.)).px(px(7.)).rounded_full()
                 .flex().items_center().gap(px(6.)).bg(t.bg_opaque)
                 .child(glyph("show-apps.svg", 11., t.text));
             for tone in [0x7ba7de, 0x65a8a2, 0xe6a46a, 0x948ac7] {
                 strip = strip.child(div().size(px(10.)).rounded(px(3.)).bg(rgb(tone)));
             }
-            strip
+            div().flex().items_center().gap(px(4.)).child(strip)
+                .child(div().h(px(20.)).px(px(6.)).rounded_full().bg(t.bg_opaque)
+                    .flex().items_center().gap(px(3.))
+                    .child(glyph("bar-wifi.svg", 9., t.text))
+                    .child(glyph("bar-sound.svg", 9., t.text)))
         })
     });
     div().flex().flex_col().flex_shrink_0().w(px(PREVIEW_WIDTH)).pb(px(16.)).gap(px(8.))
-        .child(div().h(px(106.)).rounded(px(12.)).overflow_hidden().bg(rgb(0x8096ab))
+        .child(div().h(px(106.)).rounded(px(12.)).overflow_hidden()
+            .bg(if t.mode == ThemeMode::Dark { rgb(0x455573) } else { rgb(0xb6cce2) })
             .flex().flex_col().items_center().justify_between()
             .child(bar).child(launcher).child(dock))
         .child(div().text_size(px(12.)).text_color(t.text_dim).text_center().child("Layout preview"))
@@ -161,6 +176,7 @@ mod gpui_settings_studio_tests {
         assert_eq!(initial_size(1280., 720.), DEFAULT_SIZE);
         assert_eq!(initial_size(628., 516.), MIN_SIZE);
         assert_eq!(initial_size(800., 600.), (752., 492.));
+        assert!(Page::ALL.into_iter().map(tab_width).sum::<f32>() <= MIN_SIZE.0);
         for (w, h, preview) in [
             (912., 608., true), (784., 520., true), (783., 560., false),
             (736., 489., false), (580., 408., false), (1920., 1080., true),
@@ -172,7 +188,8 @@ mod gpui_settings_studio_tests {
                 let body = w - layout.gutter * 2. - reserved;
                 assert!(body >= 440. && body <= 880.);
                 if page == Page::Launcher { assert!(body >= 540.); }
-                assert!(h - NAV_HEIGHT - FOOTER_HEIGHT >= 300.);
+                // At least four 52-DIP rows with a dirty draft on a small display.
+                assert!(h - NAV_HEIGHT - HEADER_HEIGHT - FOOTER_HEIGHT >= 4. * 52.);
             }
         }
     }
@@ -207,7 +224,8 @@ mod gpui_settings_studio_tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let t = palette(mode);
             for bg in [t.bg_opaque, t.bg_raised, t.sel, t.hover, t.pressed] {
-                assert!(contrast(t.focus, bg) >= 3.);
+                // Focus is also the label ink on selected tabs and results.
+                assert!(contrast(t.focus, bg) >= 4.5);
                 assert!(contrast(t.text_dim, bg) >= 4.5);
             }
             assert!(contrast(t.accent, t.accent_fg) >= 4.5);

@@ -2,6 +2,8 @@
 mod all_apps;
 #[cfg(target_os = "windows")]
 mod dock_inventory;
+#[cfg(target_os = "windows")]
+mod desktop_probe;
 #[cfg(any(target_os = "windows", test))]
 mod startup_registration;
 #[cfg(target_os = "windows")]
@@ -470,23 +472,12 @@ fn seeded_quick_launch_items(
         is_running: is_running.clone(),
     };
 
-    // Diagnostic: if `--test-show` was passed, post a synthetic
-    // `OverlayEvent::hotkey(1)` 2 s after the WebView host event loop
-    // is about to start. This exercises the full show/hide path
-    // without depending on a physical keyboard, so the build is
-    // verifiable in a CI / scripted environment.
-    let test_show = matches!(
-        std::env::var("NEX_TEST_SHOW").as_deref(),
-        Ok("1") | Ok("true")
-    );
-    if test_show {
+    // Only an explicit diagnostic launch creates this finite worker.
+    if let Some(probe) = desktop_probe::mode() {
         let tx = event_tx.clone();
         std::thread::Builder::new()
             .name("nex-test-show".into())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let _ = tx.send(OverlayEvent::hotkey(1));
-            })
+            .spawn(move || desktop_probe::run(probe, tx))
             .map_err(|e| RuntimeError::Overlay(format!("test-show thread: {e}")))?;
     }
 
